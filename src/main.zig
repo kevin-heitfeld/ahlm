@@ -1,0 +1,320 @@
+//! ahlm-bench: command-line entry point for the AHLM synthetic HSMM benchmark (M2).
+
+const std = @import("std");
+const Io = std.Io;
+const perf = @import("core/perf.zig");
+const parallel = @import("core/parallel.zig");
+const Rng = @import("core/rng.zig").Rng;
+const source = @import("synth/source.zig");
+const sampler = @import("synth/sampler.zig");
+const forward = @import("synth/forward.zig");
+const bench = @import("synth/bench.zig");
+
+const usage =
+    \\usage: ahlm-bench <command> [options]
+    \\
+    \\commands:
+    \\  gen      generate the benchmark package (train/val/test + exact likelihoods)
+    \\  sample   print a few documents with their true segmentation
+    \\  score    exact -log2 p of a byte file under the source (e.g. model samples)
+    \\  perf     throughput microbenchmark of sampler and forward algorithm
+    \\  help     show this text
+    \\
+    \\common options:
+    \\  --preset NAME       source preset: default | tiny        (default: default)
+    \\  --model-seed N      seed of the source definition        (default: 1)
+    \\  --data-seed N       seed of the sampled documents        (default: 1)
+    \\  --doc-len N         bytes per document                   (default: 4096)
+    \\  --threads N         worker threads                       (default: all CPUs)
+    \\
+    \\gen options:
+    \\  --out DIR           output directory                     (default: data/synth-<preset>)
+    \\  --train-docs N      (default: 2048)   --val-docs N (default: 256)   --test-docs N (default: 256)
+    \\  --score-train       also run the exact forward algorithm on the training split
+    \\
+    \\sample options:      --docs N (default: 3), --doc-len defaults to 400 here
+    \\score options:       --bytes FILE (required); the file is split into --doc-len chunks
+    \\perf options:        --docs N (default: 64)
+    \\
+;
+
+const Args = struct {
+    command: []const u8 = "help",
+    preset: []const u8 = "default",
+    model_seed: u64 = 1,
+    data_seed: u64 = 1,
+    doc_len: ?usize = null,
+    threads: usize = 0,
+    out: ?[]const u8 = null,
+    train_docs: usize = 2048,
+    val_docs: usize = 256,
+    test_docs: usize = 256,
+    score_train: bool = false,
+    docs: ?usize = null,
+    bytes_path: ?[]const u8 = null,
+};
+
+fn parseArgs(argv: []const [:0]const u8) !Args {
+    var a: Args = .{};
+    if (argv.len < 2) return a;
+    a.command = argv[1];
+    var i: usize = 2;
+    while (i < argv.len) : (i += 1) {
+        const opt = argv[i];
+        if (std.mem.eql(u8, opt, "--score-train")) {
+            a.score_train = true;
+            continue;
+        }
+        if (i + 1 >= argv.len) {
+            std.log.err("missing value for option '{s}'", .{opt});
+            return error.InvalidArgs;
+        }
+        const val = argv[i + 1];
+        i += 1;
+        if (std.mem.eql(u8, opt, "--preset")) {
+            a.preset = val;
+        } else if (std.mem.eql(u8, opt, "--model-seed")) {
+            a.model_seed = try parseInt(u64, opt, val);
+        } else if (std.mem.eql(u8, opt, "--data-seed")) {
+            a.data_seed = try parseInt(u64, opt, val);
+        } else if (std.mem.eql(u8, opt, "--doc-len")) {
+            a.doc_len = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--threads")) {
+            a.threads = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--out")) {
+            a.out = val;
+        } else if (std.mem.eql(u8, opt, "--train-docs")) {
+            a.train_docs = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--val-docs")) {
+            a.val_docs = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--test-docs")) {
+            a.test_docs = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--docs")) {
+            a.docs = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--bytes")) {
+            a.bytes_path = val;
+        } else {
+            std.log.err("unknown option '{s}'", .{opt});
+            return error.InvalidArgs;
+        }
+    }
+    return a;
+}
+
+fn parseInt(comptime T: type, opt: []const u8, val: []const u8) !T {
+    return std.fmt.parseInt(T, val, 10) catch {
+        std.log.err("invalid integer '{s}' for option '{s}'", .{ val, opt });
+        return error.InvalidArgs;
+    };
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const io = init.io;
+    const gpa = init.gpa;
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+
+    var out_buf: [8192]u8 = undefined;
+    var stdout_w = Io.File.stdout().writer(io, &out_buf);
+    const out = &stdout_w.interface;
+    defer out.flush() catch {};
+
+    const args = parseArgs(argv) catch {
+        try out.writeAll(usage);
+        return 2;
+    };
+    const cfg = source.Config.preset(args.preset) orelse {
+        std.log.err("unknown preset '{s}'", .{args.preset});
+        return 2;
+    };
+    const threads = if (args.threads == 0) parallel.defaultThreadCount() else args.threads;
+    if (args.doc_len) |n| if (n == 0) {
+        std.log.err("--doc-len must be positive", .{});
+        return 2;
+    };
+
+    perf.begin(io);
+    if (std.mem.eql(u8, args.command, "gen")) {
+        var out_name_buf: [256]u8 = undefined;
+        const out_dir = args.out orelse try std.fmt.bufPrint(&out_name_buf, "data/synth-{s}", .{args.preset});
+        const splits = [_]bench.SplitSpec{
+            .{ .name = "train", .id = 0, .docs = args.train_docs, .score = args.score_train },
+            .{ .name = "val", .id = 1, .docs = args.val_docs, .score = true },
+            .{ .name = "test", .id = 2, .docs = args.test_docs, .score = true },
+        };
+        try bench.generate(gpa, io, .{
+            .preset_name = args.preset,
+            .cfg = cfg,
+            .model_seed = args.model_seed,
+            .data_seed = args.data_seed,
+            .doc_len = args.doc_len orelse 4096,
+            .splits = &splits,
+            .threads = threads,
+            .out_dir = out_dir,
+        }, out);
+    } else if (std.mem.eql(u8, args.command, "sample")) {
+        try cmdSample(gpa, out, cfg, args);
+    } else if (std.mem.eql(u8, args.command, "score")) {
+        const rc = try cmdScore(gpa, io, out, cfg, args, threads);
+        if (rc != 0) return rc;
+    } else if (std.mem.eql(u8, args.command, "perf")) {
+        try cmdPerf(gpa, io, out, cfg, args, threads);
+    } else {
+        try out.writeAll(usage);
+        return if (std.mem.eql(u8, args.command, "help")) 0 else 2;
+    }
+    try perf.report(io, out);
+    return 0;
+}
+
+/// Print documents with the true hierarchy: '.' syllable boundary, ' ' motif boundary,
+/// new line + [Rr] regime boundary. Noise bytes are upper-cased, repeated key motifs get '*'.
+fn cmdSample(gpa: std.mem.Allocator, out: *Io.Writer, cfg: source.Config, args: Args) !void {
+    var src = try source.Source.build(gpa, cfg, args.model_seed);
+    defer src.deinit();
+    const n_docs = args.docs orelse 3;
+    const N = args.doc_len orelse 400;
+    const bytes = try gpa.alloc(u8, N);
+    defer gpa.free(bytes);
+    const labels = try gpa.alloc(sampler.Label, N);
+    defer gpa.free(labels);
+    var lay = try forward.Layout.init(gpa, &src);
+    defer lay.deinit();
+    var fw = try forward.Forward.init(gpa, &lay);
+    defer fw.deinit();
+
+    for (0..n_docs) |d| {
+        var rng = Rng.derive(args.data_seed, 1, d); // same documents as the val split
+        const res = sampler.sampleDoc(&src, &rng, bytes, labels, null);
+        const exact = fw.run(bytes, null).bits;
+        const nf: f64 = @floatFromInt(N);
+        try out.print("--- doc {d}: true {d:.4} bits/byte, joint {d:.4} bits/byte\n", .{ d, exact / nf, res.bitsJoint() / nf });
+        for (bytes, labels) |b, l| {
+            if (l.flags & sampler.flag_regime_start != 0) try out.print("\n[R{d}] ", .{l.regime});
+            const c = if (l.flags & sampler.flag_noise != 0) std.ascii.toUpper(b) else b;
+            try out.writeByte(c);
+            if (l.flags & sampler.flag_end_l2 != 0) {
+                if (l.flags & sampler.flag_repeat != 0) try out.writeByte('*');
+                try out.writeByte(' ');
+            } else if (l.flags & sampler.flag_end_l1 != 0) {
+                try out.writeByte('.');
+            }
+        }
+        try out.writeAll("\n\n");
+    }
+}
+
+fn cmdScore(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, cfg: source.Config, args: Args, threads: usize) !u8 {
+    const path = args.bytes_path orelse {
+        std.log.err("score requires --bytes FILE", .{});
+        return 2;
+    };
+    const data = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+    defer gpa.free(data);
+    var src = try source.Source.build(gpa, cfg, args.model_seed);
+    defer src.deinit();
+    var lay = try forward.Layout.init(gpa, &src);
+    defer lay.deinit();
+
+    const N = args.doc_len orelse 4096;
+    const n_docs = std.math.divCeil(usize, data.len, N) catch 0;
+    const bits = try gpa.alloc(f64, n_docs);
+    defer gpa.free(bits);
+    const fws = try gpa.alloc(forward.Forward, threads);
+    defer gpa.free(fws);
+    var n_fw: usize = 0;
+    defer for (fws[0..n_fw]) |*f| f.deinit();
+    while (n_fw < threads) : (n_fw += 1) fws[n_fw] = try forward.Forward.init(gpa, &lay);
+
+    const Ctx = struct {
+        data: []const u8,
+        n: usize,
+        bits: []f64,
+        fws: []forward.Forward,
+        fn run(c: *const @This(), i: usize, w: usize) void {
+            const lo = i * c.n;
+            const hi = @min(c.data.len, lo + c.n);
+            c.bits[i] = c.fws[w].run(c.data[lo..hi], null).bits;
+        }
+    };
+    const ctx: Ctx = .{ .data = data, .n = N, .bits = bits, .fws = fws };
+    try parallel.forEach(threads, n_docs, &ctx, Ctx.run);
+
+    try out.writeAll("doc,bytes,bits,bits_per_byte\n");
+    var total: f64 = 0;
+    for (bits, 0..) |b, i| {
+        const len = @min(data.len, (i + 1) * N) - i * N;
+        try out.print("{d},{d},{d:.6},{d:.6}\n", .{ i, len, b, b / @as(f64, @floatFromInt(len)) });
+        total += b;
+    }
+    try out.print("# total: {d} bytes, {d:.6} bits/byte (exact, under source '{s}' model seed {d})\n", .{
+        data.len, total / @as(f64, @floatFromInt(@max(1, data.len))), args.preset, args.model_seed,
+    });
+    return 0;
+}
+
+fn cmdPerf(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, cfg: source.Config, args: Args, threads: usize) !void {
+    var src = try source.Source.build(gpa, cfg, args.model_seed);
+    defer src.deinit();
+    var lay = try forward.Layout.init(gpa, &src);
+    defer lay.deinit();
+    const n_docs = args.docs orelse 64;
+    const N = args.doc_len orelse 4096;
+    const bytes = try gpa.alloc(u8, n_docs * N);
+    defer gpa.free(bytes);
+    const labels = try gpa.alloc(sampler.Label, n_docs * N);
+    defer gpa.free(labels);
+
+    const t0 = Io.Clock.awake.now(io);
+    for (0..n_docs) |d| {
+        var rng = Rng.derive(args.data_seed, 1, d);
+        _ = sampler.sampleDoc(&src, &rng, bytes[d * N ..][0..N], labels[d * N ..][0..N], null);
+    }
+    const t_sample = secondsSince(io, t0);
+
+    const fws = try gpa.alloc(forward.Forward, threads);
+    defer gpa.free(fws);
+    var n_fw: usize = 0;
+    defer for (fws[0..n_fw]) |*f| f.deinit();
+    while (n_fw < threads) : (n_fw += 1) fws[n_fw] = try forward.Forward.init(gpa, &lay);
+    const bits = try gpa.alloc(f64, n_docs);
+    defer gpa.free(bits);
+
+    const Ctx = struct {
+        bytes: []const u8,
+        n: usize,
+        bits: []f64,
+        fws: []forward.Forward,
+        fn run(c: *const @This(), i: usize, w: usize) void {
+            c.bits[i] = c.fws[w].run(c.bytes[i * c.n ..][0..c.n], null).bits;
+        }
+    };
+    const ctx: Ctx = .{ .bytes = bytes, .n = N, .bits = bits, .fws = fws };
+
+    const total: f64 = @floatFromInt(n_docs * N);
+    try out.print("source '{s}': {d} motif positions, window {d}, {d} contexts\n", .{
+        args.preset, lay.n_pos, lay.window, src.cfg.n_regimes * src.cfg.lexicon_size * src.cfg.regime_len_max,
+    });
+    try out.print("sampler (1 thread):  {d:>9.2} MB/s\n", .{total / t_sample * 1e-6});
+    for ([_]usize{ 1, threads }) |nt| {
+        const t1 = Io.Clock.awake.now(io);
+        try parallel.forEach(nt, n_docs, &ctx, Ctx.run);
+        const dt = secondsSince(io, t1);
+        try out.print("forward ({d:>2} threads): {d:>9.3} MB/s  ({d:.1} ns/byte/thread)\n", .{ nt, total / dt * 1e-6, dt * 1e9 * @as(f64, @floatFromInt(nt)) / total });
+    }
+    var sum: f64 = 0;
+    for (bits) |b| sum += b;
+    try out.print("mean true BPB over {d} docs: {d:.5}\n", .{ n_docs, sum / total });
+}
+
+fn secondsSince(io: Io, t: Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(t.durationTo(Io.Clock.awake.now(io)).toNanoseconds())) * 1e-9;
+}
+
+test {
+    _ = @import("core/rng.zig");
+    _ = @import("core/parallel.zig");
+    _ = @import("core/json.zig");
+    _ = @import("synth/source.zig");
+    _ = @import("synth/sampler.zig");
+    _ = @import("synth/forward.zig");
+}

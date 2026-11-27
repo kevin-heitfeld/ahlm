@@ -1,0 +1,683 @@
+//! Exact likelihood of a byte string under the synthetic source: log p(b_1:N) and the
+//! exact per-byte predictive code lengths -log2 p(b_t | b_<t).
+//!
+//! Algorithm: segment-level (semi-Markov) forward recursion over motif boundaries, with a
+//! small motif-internal DP over syllable positions.
+//!
+//!   Context  c = (regime r, key slot k, motifs completed in the regime n) = R*Lx*n_max values.
+//!   S_s(c)   mass of "a motif starts at byte s+1 in context c", jointly with b_1:s.
+//!   Row s    motif-internal forward variables for a motif that starts at byte s+1, for all
+//!            motifs at once (flattened over motif/slot/variant/char positions). It does not
+//!            depend on the context, because the motif choice factorises:
+//!              P(m | r, k) = rep*[m = key(r,k)] + (1-rep)*P_r(m).
+//!            Hence per row only the per-motif prefix/complete sums are needed, contracted
+//!            with the regime lexicons (R*Lx numbers), instead of one row per context.
+//!
+//! At most W = max motif length rows are alive. The cost per byte is
+//! O(W * (positions + R*Lx*n_max)), about 3e4 flops for the default preset, with all state in
+//! L1/L2. Everything runs in f64 with per-byte normalisation (the normaliser is the
+//! predictive probability q_t), so the result is exact up to double rounding.
+//!
+//! Normalisation: rows hold motif-internal masses divided by prod_{u=s+1}^{t-1} q_u and the
+//! start masses hold S_s / p(b_1:s). Then
+//!   q_t = Sum_s Sum_{r,k} Sbar_s(r,k) * [rep*Pre_key + (1-rep)*Sum_m P_r(m) Pre_m](s, t)
+//! where Pre_m is the probability that motif m emits b_{s+1..t} as a (possibly complete)
+//! prefix. Motif ends at t (Cmp_m) feed the hazard and regime transitions that produce S_t.
+
+const std = @import("std");
+const source = @import("source.zig");
+const Source = source.Source;
+const perf = @import("../core/perf.zig");
+
+const V = @Vector(4, f64);
+const vlen = 4;
+
+const Entry = struct {
+    pos: u32,
+    weight: f64,
+};
+
+/// Transition from the end of slot i to the start of slot i+1 of one motif.
+const SlotTransition = struct {
+    ends_off: u32,
+    ends_len: u32,
+    entries_off: u32,
+    entries_len: u32,
+};
+
+/// Static, source-dependent tables for the forward pass (shared read-only by all threads).
+pub const Layout = struct {
+    arena: std.heap.ArenaAllocator,
+    src: *const Source,
+    n_pos: usize,
+    /// Row length in f64 (index 0 is a zero pad, positions are 1..n_pos, then pad to vlen).
+    stride: usize,
+    /// Max motif length in bytes = number of live rows.
+    window: usize,
+    /// Number of padded regime-duration counters per (r, k).
+    n_cnt: usize,
+    /// [A * stride] e(a | char at j) * [j continues a syllable]
+    kshift: []f64,
+    /// [A * stride] e(a | char at j)
+    emis: []f64,
+    /// [M] position range [start, end) of each motif within a row
+    motif_range: [][2]u32,
+    /// end positions of the final slot of motif m: final_ends[final_off[m]..final_off[m+1]]
+    final_ends: []u32,
+    final_off: []u32,
+    transitions: []SlotTransition,
+    trans_ends: []u32,
+    trans_entries: []Entry,
+    /// First-slot entries for every motif (used to initialise a fresh row).
+    first_entries: []Entry,
+    /// [R * n_cnt] hazard after the (c+1)-th motif, h_r(c+1), zero for c >= n_max.
+    haz_v: []f64,
+    /// [R * n_cnt] survival into counter c, 1 - h_r(c), for 1 <= c < n_max, else zero.
+    surv_v: []f64,
+
+    pub fn init(gpa: std.mem.Allocator, src: *const Source) !Layout {
+        var self: Layout = undefined;
+        self.arena = .init(gpa);
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        self.src = src;
+        const M = src.cfg.n_motifs;
+        const A = src.alphabetSize();
+
+        // Count positions.
+        var n_pos: usize = 0;
+        for (0..M) |m| for (src.motifSlots(@intCast(m))) |slot| for (src.slotVariants(slot)) |v| {
+            n_pos += src.syllables[v.syllable].len;
+        };
+        self.n_pos = n_pos;
+        self.stride = std.mem.alignForward(usize, n_pos + 1, vlen);
+        self.window = src.max_motif_len;
+        self.n_cnt = std.mem.alignForward(usize, src.cfg.regime_len_max, vlen);
+
+        const char_at = try a.alloc(u8, self.stride);
+        const cont = try a.alloc(bool, self.stride);
+        @memset(char_at, 0);
+        @memset(cont, false);
+        self.motif_range = try a.alloc([2]u32, M);
+        self.final_off = try a.alloc(u32, M + 1);
+
+        var final_ends: std.ArrayList(u32) = .empty;
+        var transitions: std.ArrayList(SlotTransition) = .empty;
+        var trans_ends: std.ArrayList(u32) = .empty;
+        var trans_entries: std.ArrayList(Entry) = .empty;
+        var first_entries: std.ArrayList(Entry) = .empty;
+
+        // Assign positions: entry[m][i][v] and end[m][i][v].
+        var j: u32 = 1;
+        var slot_ends: std.ArrayList(u32) = .empty; // per motif, flattened over (slot, variant)
+        var slot_entries: std.ArrayList(u32) = .empty;
+        for (0..M) |mi| {
+            const m: u32 = @intCast(mi);
+            const start = j;
+            slot_ends.clearRetainingCapacity();
+            slot_entries.clearRetainingCapacity();
+            const slots = src.motifSlots(m);
+            for (slots) |slot| {
+                for (src.slotVariants(slot)) |v| {
+                    const chars = src.syllableChars(v.syllable);
+                    try slot_entries.append(a, j);
+                    for (chars, 0..) |c, ci| {
+                        char_at[j] = c;
+                        cont[j] = ci > 0;
+                        j += 1;
+                    }
+                    try slot_ends.append(a, j - 1);
+                }
+            }
+            self.motif_range[m] = .{ start, j };
+
+            // first-slot entries, transitions, final ends
+            var off: usize = 0;
+            for (slots, 0..) |slot, i| {
+                const vars = src.slotVariants(slot);
+                if (i == 0) {
+                    for (vars, 0..) |v, vi| try first_entries.append(a, .{ .pos = slot_entries.items[off + vi], .weight = v.weight });
+                }
+                if (i + 1 < slots.len) {
+                    const next_vars = src.slotVariants(slots[i + 1]);
+                    const next_off = off + vars.len;
+                    const tr: SlotTransition = .{
+                        .ends_off = @intCast(trans_ends.items.len),
+                        .ends_len = @intCast(vars.len),
+                        .entries_off = @intCast(trans_entries.items.len),
+                        .entries_len = @intCast(next_vars.len),
+                    };
+                    for (0..vars.len) |vi| try trans_ends.append(a, slot_ends.items[off + vi]);
+                    for (next_vars, 0..) |v, vi| try trans_entries.append(a, .{ .pos = slot_entries.items[next_off + vi], .weight = v.weight });
+                    try transitions.append(a, tr);
+                } else {
+                    self.final_off[m] = @intCast(final_ends.items.len);
+                    for (0..vars.len) |vi| try final_ends.append(a, slot_ends.items[off + vi]);
+                }
+                off += vars.len;
+            }
+        }
+        self.final_off[M] = @intCast(final_ends.items.len);
+        std.debug.assert(j == n_pos + 1);
+        self.final_ends = final_ends.items;
+        self.transitions = transitions.items;
+        self.trans_ends = trans_ends.items;
+        self.trans_entries = trans_entries.items;
+        self.first_entries = first_entries.items;
+
+        self.kshift = try a.alloc(f64, A * self.stride);
+        self.emis = try a.alloc(f64, A * self.stride);
+        for (0..A) |ai| {
+            const byte = src.cfg.alphabet[ai];
+            for (0..self.stride) |p| {
+                const real = p >= 1 and p <= n_pos;
+                const e = if (real) src.emission(byte, char_at[p]) else 0;
+                self.emis[ai * self.stride + p] = e;
+                self.kshift[ai * self.stride + p] = if (real and cont[p]) e else 0;
+            }
+        }
+
+        const R = src.cfg.n_regimes;
+        const NC = self.n_cnt;
+        const n_max = src.cfg.regime_len_max;
+        self.haz_v = try a.alloc(f64, R * NC);
+        self.surv_v = try a.alloc(f64, R * NC);
+        for (0..R) |r| {
+            for (0..NC) |c| {
+                self.haz_v[r * NC + c] = if (c < n_max) src.hazardAt(@intCast(r), @intCast(c + 1)) else 0;
+                self.surv_v[r * NC + c] = if (c >= 1 and c < n_max) 1 - src.hazardAt(@intCast(r), @intCast(c)) else 0;
+            }
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Layout) void {
+        self.arena.deinit();
+    }
+};
+
+pub const Result = struct {
+    /// -log2 p(b_1:N); +inf if the string is impossible under the source.
+    bits: f64,
+};
+
+/// Largest supported max motif length (= number of live rows / SIMD lanes).
+pub const max_window = 64;
+/// Largest supported (padded) number of regime-duration counters, kept in registers.
+pub const max_cnt = 128;
+
+/// Per-thread workspace. Reusable across documents of any length.
+///
+/// State layout is lane-transposed: the W live rows (one per motif start s, lane = s mod W)
+/// are SIMD lanes, so `st[p]` holds motif position p of all rows as `nv` vectors of 4 doubles.
+/// All rows consume the same byte, so every shift, slot transition and motif sum costs one
+/// vector operation per position instead of one scalar operation per position and row.
+///
+/// All arrays live in one 64-byte aligned block and each array is padded to whole cache
+/// lines, so workspaces of different threads never share a cache line (no false sharing).
+pub const Forward = struct {
+    gpa: std.mem.Allocator,
+    lay: *const Layout,
+    block: []align(64) f64,
+    /// Vectors per position: lanes = nv * vlen >= window.
+    nv: usize,
+    /// [(n_pos + 1) * lanes] motif-internal forward variables (position 0 is a zero pad).
+    st: []f64,
+    /// [window][R*Lx][n_cnt] normalised start masses, lane-indexed by s mod window.
+    s_ring: []f64,
+    /// [R*Lx][lanes] Sum over duration counters of s_ring.
+    ssum: []f64,
+    /// [M][lanes] per-motif prefix (pre) and complete (cmp) masses.
+    pre: []f64,
+    cmp: []f64,
+    /// [transitions][lanes] slot-end masses.
+    xt: []f64,
+    /// [R*Lx][lanes] motif-complete mass contracted with P(m | r, k).
+    acmp: []f64,
+    regime_end: []f64,
+
+    const line = 64 / @sizeOf(f64);
+
+    pub fn init(gpa: std.mem.Allocator, lay: *const Layout) !Forward {
+        if (lay.window > max_window) return error.MotifTooLong;
+        const src = lay.src;
+        const RK = src.cfg.n_regimes * src.cfg.lexicon_size;
+        const lanes = std.mem.alignForward(usize, lay.window, vlen);
+        const sizes = [_]usize{
+            (lay.n_pos + 1) * lanes,
+            lay.window * RK * lay.n_cnt,
+            RK * lanes,
+            src.cfg.n_motifs * lanes,
+            src.cfg.n_motifs * lanes,
+            @max(1, lay.transitions.len) * lanes,
+            RK * lanes,
+            src.cfg.n_regimes,
+        };
+        var total: usize = 0;
+        for (sizes) |n| total += std.mem.alignForward(usize, n, line);
+        var self: Forward = undefined;
+        self.gpa = gpa;
+        self.lay = lay;
+        self.nv = lanes / vlen;
+        self.block = try gpa.alignedAlloc(f64, .@"64", total);
+        @memset(self.block, 0);
+        var off: usize = 0;
+        const fields = [_]*[]f64{ &self.st, &self.s_ring, &self.ssum, &self.pre, &self.cmp, &self.xt, &self.acmp, &self.regime_end };
+        for (fields, sizes) |f, n| {
+            f.* = self.block[off..][0..n];
+            off += std.mem.alignForward(usize, n, line);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Forward) void {
+        self.gpa.free(self.block);
+    }
+
+    /// Compute -log2 p(bytes). If `nll` is given (same length as `bytes`), it receives the
+    /// exact per-byte predictive code lengths -log2 p(b_t | b_<t) in bits.
+    pub fn run(self: *Forward, bytes: []const u8, nll: ?[]f32) Result {
+        const z = perf.zone("synth.forward_doc");
+        defer z.end();
+        perf.count("synth.forward_bytes", bytes.len);
+        if (nll) |v| std.debug.assert(v.len == bytes.len);
+        if (bytes.len == 0) return .{ .bits = 0 };
+        return switch (self.nv) {
+            inline 1...max_window / vlen => |n| self.runLanes(n, bytes, nll),
+            else => unreachable,
+        };
+    }
+
+    inline fn vecs(buf: []f64) [*]V {
+        return @ptrCast(@alignCast(buf.ptr));
+    }
+
+    fn runLanes(self: *Forward, comptime n: usize, bytes: []const u8, nll: ?[]f32) Result {
+        const lay = self.lay;
+        const src = lay.src;
+        const cfg = src.cfg;
+        const R = cfg.n_regimes;
+        const Lx = cfg.lexicon_size;
+        const RK = R * Lx;
+        const NC = lay.n_cnt;
+        const W = lay.window;
+        const lanes = n * vlen;
+        const stride = lay.stride;
+        const n_pos = lay.n_pos;
+        const N = bytes.len;
+        const zero: V = @splat(0);
+        const rep: V = @splat(cfg.repeat_prob);
+        const not_rep: V = @splat(1 - cfg.repeat_prob);
+
+        const st = vecs(self.st);
+        const ssum = vecs(self.ssum);
+        const pre = vecs(self.pre);
+        const cmp = vecs(self.cmp);
+        const xt = vecs(self.xt);
+        const acmp = vecs(self.acmp);
+
+        @memset(self.st, 0);
+        @memset(self.ssum, 0);
+        @memset(self.s_ring, 0);
+
+        // S_0 (lane 0): a regime and its key are drawn, then the first motif starts at byte 1.
+        for (0..RK) |rk| {
+            const v = src.regime_init[rk / Lx] * src.lexicon_prob[rk];
+            self.s_ring[rk * NC] = v;
+            self.ssum[rk * lanes] = v;
+        }
+
+        var inv_q_prev: f64 = 1;
+        var total_ln: f64 = 0;
+
+        for (1..N + 1) |t| {
+            const ai = src.alpha_index[bytes[t - 1]];
+            if (ai == source.not_in_alphabet) return impossible(nll, t);
+            const kshift = lay.kshift[@as(usize, ai) * stride ..][0..stride];
+            const emis = lay.emis[@as(usize, ai) * stride ..][0..stride];
+
+            // The lane of start s = t-1 held the expired row s = t-1-W: clear it via the
+            // scale vector and initialise it with the first-slot entries below.
+            const lane_f = (t - 1) % W;
+            var sc: [n]V = @splat(@as(V, @splat(inv_q_prev)));
+            @as(*[lanes]f64, @ptrCast(&sc))[lane_f] = 0;
+
+            // ---- 1. advance all rows by byte b_t ----
+            for (lay.transitions, 0..) |tr, ti| {
+                var x: [n]V = @splat(zero);
+                for (lay.trans_ends[tr.ends_off..][0..tr.ends_len]) |p| {
+                    inline for (0..n) |i| x[i] += st[p * n + i];
+                }
+                inline for (0..n) |i| xt[ti * n + i] = x[i] * sc[i];
+            }
+            {
+                var p: usize = n_pos;
+                while (p >= 1) : (p -= 1) {
+                    const k: V = @splat(kshift[p]);
+                    inline for (0..n) |i| st[p * n + i] = st[(p - 1) * n + i] * sc[i] * k;
+                }
+            }
+            for (lay.transitions, 0..) |tr, ti| {
+                for (lay.trans_entries[tr.entries_off..][0..tr.entries_len]) |e| {
+                    const f: V = @splat(e.weight * emis[e.pos]);
+                    inline for (0..n) |i| st[e.pos * n + i] = xt[ti * n + i] * f;
+                }
+            }
+            for (lay.first_entries) |e| self.st[e.pos * lanes + lane_f] = e.weight * emis[e.pos];
+
+            // ---- 2. per-motif prefix and complete masses ----
+            for (lay.motif_range, 0..) |rg, m| {
+                var acc: [n]V = @splat(zero);
+                for (rg[0]..rg[1]) |p| {
+                    inline for (0..n) |i| acc[i] += st[p * n + i];
+                }
+                var c: [n]V = @splat(zero);
+                for (lay.final_ends[lay.final_off[m]..lay.final_off[m + 1]]) |p| {
+                    inline for (0..n) |i| c[i] += st[p * n + i];
+                }
+                inline for (0..n) |i| {
+                    pre[m * n + i] = acc[i];
+                    cmp[m * n + i] = c[i];
+                }
+            }
+
+            // ---- 3. contract with P(m | r, k): predictive q_t and per-context completion ----
+            var qv: [n]V = @splat(zero);
+            for (0..R) |r| {
+                var pr: [n]V = @splat(zero);
+                var cr: [n]V = @splat(zero);
+                for (0..Lx) |k| {
+                    const m = src.lexicon[r * Lx + k];
+                    const w: V = @splat(src.lexicon_prob[r * Lx + k]);
+                    inline for (0..n) |i| {
+                        pr[i] += w * pre[m * n + i];
+                        cr[i] += w * cmp[m * n + i];
+                    }
+                }
+                for (0..Lx) |k| {
+                    const rk = r * Lx + k;
+                    const key = src.lexicon[rk];
+                    inline for (0..n) |i| {
+                        qv[i] += ssum[rk * n + i] * (rep * pre[key * n + i] + not_rep * pr[i]);
+                        acmp[rk * n + i] = rep * cmp[key * n + i] + not_rep * cr[i];
+                    }
+                }
+            }
+            var q: f64 = 0;
+            inline for (0..n) |i| q += @reduce(.Add, qv[i]);
+            if (!(q > 0)) return impossible(nll, t);
+            const inv_q = 1.0 / q;
+            total_ln += @log(q);
+            if (nll) |v| v[t - 1] = @floatCast(-@log2(q));
+            inv_q_prev = inv_q;
+            if (t == N) break;
+
+            // ---- 4.+5. motif ends per context, hazards, regime switches -> S_t ----
+            switch (NC / vlen) {
+                inline 1...max_cnt / vlen => |ncv| self.contextStep(ncv, t % W, inv_q),
+                else => unreachable,
+            }
+        }
+        return .{ .bits = -total_ln / std.math.ln2 };
+    }
+
+    /// For every context (r, k): motif-end masses E(c) = Sum_lanes S_lane(r, k, c) * acmp
+    /// accumulated in registers, then the duration hazard: continue to counter c+1 with
+    /// 1 - h(c+1) or end the regime with h(c+1). Writes S_t into lane `lane_n`.
+    fn contextStep(self: *Forward, comptime ncv: usize, lane_n: usize, inv_q: f64) void {
+        const lay = self.lay;
+        const src = lay.src;
+        const R = src.cfg.n_regimes;
+        const Lx = src.cfg.lexicon_size;
+        const RK = R * Lx;
+        const NC = ncv * vlen;
+        const W = lay.window;
+        const lanes = self.nv * vlen;
+        const zero: V = @splat(0);
+        const scale: V = @splat(inv_q);
+        const snew = self.s_ring[lane_n * RK * NC ..][0 .. RK * NC];
+
+        for (0..R) |r| {
+            const hz = lay.haz_v[r * NC ..][0..NC];
+            const sv = lay.surv_v[r * NC ..][0..NC];
+            var re: V = zero;
+            for (0..Lx) |k| {
+                const rk = r * Lx + k;
+                var e: [ncv]V = @splat(zero);
+                for (self.acmp[rk * lanes ..][0..W], 0..) |a, lane| {
+                    if (a == 0) continue;
+                    const av: V = @splat(a);
+                    const s = self.s_ring[(lane * RK + rk) * NC ..][0..NC];
+                    inline for (0..ncv) |j| e[j] += @as(V, s[j * vlen ..][0..vlen].*) * av;
+                }
+                // out[c] = (1 - h(c)) * E(c-1): shift E by one counter across vectors.
+                // (E is fully computed above before lane_n's old values are overwritten.)
+                const out = snew[rk * NC ..][0..NC];
+                var prev: V = zero;
+                var sum: V = zero;
+                inline for (0..ncv) |j| {
+                    const ej = e[j] * scale;
+                    re += @as(V, hz[j * vlen ..][0..vlen].*) * ej;
+                    const shifted = @shuffle(f64, prev, ej, [4]i32{ 3, -1, -2, -3 });
+                    const o = @as(V, sv[j * vlen ..][0..vlen].*) * shifted;
+                    out[j * vlen ..][0..vlen].* = o;
+                    sum += o;
+                    prev = ej;
+                }
+                self.ssum[rk * lanes + lane_n] = @reduce(.Add, sum);
+            }
+            self.regime_end[r] = @reduce(.Add, re);
+        }
+        // Regime ended: switch regime, draw a new key, counter 0.
+        for (0..R) |r2| {
+            var into: f64 = 0;
+            for (0..R) |r| into += self.regime_end[r] * src.regime_trans[r * R + r2];
+            for (0..Lx) |k| {
+                const rk = r2 * Lx + k;
+                const v = into * src.lexicon_prob[rk];
+                snew[rk * NC] = v;
+                self.ssum[rk * lanes + lane_n] += v;
+            }
+        }
+    }
+
+    fn impossible(nll: ?[]f32, t: usize) Result {
+        if (nll) |v| @memset(v[t - 1 ..], std.math.inf(f32));
+        return .{ .bits = std.math.inf(f64) };
+    }
+};
+
+// ------------------------------------------------------------------------------------
+// Verification: independent brute-force enumeration of the generative process.
+// ------------------------------------------------------------------------------------
+
+/// p(b_1:N) by exhaustive recursion over all latent paths (tiny sources only).
+pub fn bruteForceProb(src: *const Source, bytes: []const u8) f64 {
+    const B = Brute{ .src = src, .b = bytes };
+    var total: f64 = 0;
+    for (0..src.cfg.n_regimes) |r| {
+        for (0..src.cfg.lexicon_size) |k| {
+            const p = src.regime_init[r] * src.keyProb(@intCast(r), @intCast(k));
+            total += B.motifStart(@intCast(r), @intCast(k), 0, 0, p);
+        }
+    }
+    return total;
+}
+
+const Brute = struct {
+    src: *const Source,
+    b: []const u8,
+
+    fn motifStart(B: Brute, r: u32, k: u32, completed: u32, t: usize, p: f64) f64 {
+        if (t == B.b.len) return p;
+        var total: f64 = 0;
+        for (0..B.src.cfg.n_motifs) |mi| {
+            const m: u32 = @intCast(mi);
+            const pm = B.src.motifChoiceProb(r, k, m);
+            if (pm == 0) continue;
+            total += B.slot(r, k, completed, m, 0, t, p * pm);
+        }
+        return total;
+    }
+
+    fn slot(B: Brute, r: u32, k: u32, completed: u32, m: u32, i: usize, t0: usize, p0: f64) f64 {
+        if (t0 == B.b.len) return p0;
+        const slots = B.src.motifSlots(m);
+        var total: f64 = 0;
+        for (B.src.slotVariants(slots[i])) |v| {
+            var p = p0 * v.weight;
+            var t = t0;
+            var horizon = false;
+            for (B.src.syllableChars(v.syllable)) |c| {
+                if (t == B.b.len) {
+                    horizon = true;
+                    break;
+                }
+                p *= B.src.emission(B.b[t], c);
+                t += 1;
+            }
+            if (horizon) {
+                total += p;
+            } else if (i + 1 < slots.len) {
+                total += B.slot(r, k, completed, m, i + 1, t, p);
+            } else {
+                total += B.motifEnd(r, k, completed, t, p);
+            }
+        }
+        return total;
+    }
+
+    fn motifEnd(B: Brute, r: u32, k: u32, completed0: u32, t: usize, p: f64) f64 {
+        if (t == B.b.len) return p;
+        const completed = completed0 + 1;
+        const h = B.src.hazardAt(r, completed);
+        var total: f64 = 0;
+        if (h < 1) total += B.motifStart(r, k, completed, t, p * (1 - h));
+        if (h > 0) {
+            const R = B.src.cfg.n_regimes;
+            for (0..R) |r2| {
+                const tr = B.src.regime_trans[r * R + r2];
+                if (tr == 0) continue;
+                for (0..B.src.cfg.lexicon_size) |k2| {
+                    total += B.motifStart(@intCast(r2), @intCast(k2), 0, t, p * h * tr * B.src.keyProb(@intCast(r2), @intCast(k2)));
+                }
+            }
+        }
+        return total;
+    }
+};
+
+const testing = std.testing;
+const Rng = @import("../core/rng.zig").Rng;
+const sampler = @import("sampler.zig");
+
+test "forward matches brute-force enumeration on the tiny source" {
+    const gpa = testing.allocator;
+    for ([_]u64{ 1, 2, 3 }) |seed| {
+        var src = try Source.build(gpa, .tiny, seed);
+        defer src.deinit();
+        var lay = try Layout.init(gpa, &src);
+        defer lay.deinit();
+        var fw = try Forward.init(gpa, &lay);
+        defer fw.deinit();
+
+        var rng = Rng.init(seed);
+        for (0..20) |_| {
+            var buf: [9]u8 = undefined;
+            const n = 1 + rng.below(buf.len);
+            for (buf[0..n]) |*x| x.* = src.cfg.alphabet[@intCast(rng.below(src.alphabetSize()))];
+            const exact = bruteForceProb(&src, buf[0..n]);
+            const got = fw.run(buf[0..n], null).bits;
+            try testing.expectApproxEqRel(-@log2(exact), got, 1e-12);
+        }
+    }
+}
+
+test "forward distribution is normalised over all strings of length N" {
+    const gpa = testing.allocator;
+    var src = try Source.build(gpa, .tiny, 7);
+    defer src.deinit();
+    var lay = try Layout.init(gpa, &src);
+    defer lay.deinit();
+    var fw = try Forward.init(gpa, &lay);
+    defer fw.deinit();
+
+    const N = 8;
+    var total: f64 = 0;
+    var buf: [N]u8 = undefined;
+    for (0..(@as(usize, 1) << N)) |code| {
+        for (0..N) |i| buf[i] = src.cfg.alphabet[(code >> @intCast(i)) & 1];
+        total += std.math.exp2(-fw.run(&buf, null).bits);
+    }
+    try testing.expectApproxEqAbs(@as(f64, 1), total, 1e-12);
+}
+
+test "per-byte predictive is causal and sums to the total" {
+    const gpa = testing.allocator;
+    var src = try Source.build(gpa, .default, 11);
+    defer src.deinit();
+    var lay = try Layout.init(gpa, &src);
+    defer lay.deinit();
+    var fw = try Forward.init(gpa, &lay);
+    defer fw.deinit();
+
+    const N = 600;
+    var bytes: [N]u8 = undefined;
+    var labels: [N]sampler.Label = undefined;
+    var rng = Rng.init(99);
+    _ = sampler.sampleDoc(&src, &rng, &bytes, &labels, null);
+
+    var nll_a: [N]f32 = undefined;
+    var nll_b: [N]f32 = undefined;
+    const ra = fw.run(&bytes, &nll_a);
+    var sum: f64 = 0;
+    for (nll_a) |x| sum += x;
+    try testing.expectApproxEqRel(ra.bits, sum, 1e-5); // f32 per-byte storage
+
+    // Perturb the suffix from position u on: predictions before u must not change.
+    const u = 300;
+    for (bytes[u..]) |*x| x.* = src.cfg.alphabet[0];
+    _ = fw.run(&bytes, &nll_b);
+    try testing.expectEqualSlices(f32, nll_a[0..u], nll_b[0..u]);
+}
+
+test "joint code length along the true path upper-bounds the marginal" {
+    const gpa = testing.allocator;
+    var src = try Source.build(gpa, .default, 5);
+    defer src.deinit();
+    var lay = try Layout.init(gpa, &src);
+    defer lay.deinit();
+    var fw = try Forward.init(gpa, &lay);
+    defer fw.deinit();
+
+    var bytes: [1024]u8 = undefined;
+    var labels: [1024]sampler.Label = undefined;
+    for (0..8) |d| {
+        var rng = Rng.derive(1, 2, d);
+        const res = sampler.sampleDoc(&src, &rng, &bytes, &labels, null);
+        const marginal = fw.run(&bytes, null).bits;
+        try testing.expect(std.math.isFinite(marginal));
+        // -log p(b) <= -log p(b, z)  <=>  H(z | b) contribution >= 0
+        try testing.expect(marginal <= res.bitsJoint() + 1e-9);
+    }
+}
+
+test "joint probability of the tiny sampler matches its brute-force marginal bound" {
+    // Sampled documents from the tiny source are scored with both implementations.
+    const gpa = testing.allocator;
+    var src = try Source.build(gpa, .tiny, 4);
+    defer src.deinit();
+    var lay = try Layout.init(gpa, &src);
+    defer lay.deinit();
+    var fw = try Forward.init(gpa, &lay);
+    defer fw.deinit();
+    var bytes: [10]u8 = undefined;
+    var labels: [10]sampler.Label = undefined;
+    for (0..10) |d| {
+        var rng = Rng.derive(3, 0, d);
+        const res = sampler.sampleDoc(&src, &rng, &bytes, &labels, null);
+        const exact = -@log2(bruteForceProb(&src, &bytes));
+        try testing.expectApproxEqRel(exact, fw.run(&bytes, null).bits, 1e-12);
+        try testing.expect(exact <= res.bitsJoint() + 1e-9);
+    }
+}

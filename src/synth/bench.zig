@@ -1,0 +1,466 @@
+//! Benchmark package generation (milestone M2): samples train/val/test splits from the
+//! synthetic source, scores them with the exact forward algorithm, and writes data files,
+//! ground truth and a summary with the known answers.
+//!
+//! Output directory layout (all binary data little-endian):
+//!   source.json        full source definition (config, syllables, motifs, lexicons, hazards)
+//!   summary.json       known answers per split (true BPB, per-level rates, timescales, ...)
+//!   <split>.bytes      raw bytes, docs concatenated, each exactly doc_len bytes
+//!   <split>.labels     6-byte records per byte, see sampler.Label
+//!   <split>.nll        f32 per byte: exact -log2 p(b_t | b_<t) (scored splits only)
+//!   <split>.docs.csv   per-document exact and joint code lengths, segment counts
+
+const std = @import("std");
+const Io = std.Io;
+const Rng = @import("../core/rng.zig").Rng;
+const parallel = @import("../core/parallel.zig");
+const perf = @import("../core/perf.zig");
+const Json = @import("../core/json.zig").Writer;
+const source = @import("source.zig");
+const Source = source.Source;
+const Config = source.Config;
+const sampler = @import("sampler.zig");
+const forward = @import("forward.zig");
+const stats = @import("stats.zig");
+
+pub const format_version = 1;
+pub const n_pos_bins = 64;
+
+pub const SplitSpec = struct {
+    name: []const u8,
+    /// Stable stream id: documents of a split never depend on the size of other splits.
+    id: u64,
+    docs: usize,
+    score: bool,
+};
+
+pub const Options = struct {
+    preset_name: []const u8,
+    cfg: Config,
+    model_seed: u64,
+    data_seed: u64,
+    doc_len: usize,
+    splits: []const SplitSpec,
+    threads: usize,
+    out_dir: []const u8,
+};
+
+const SplitResult = struct {
+    spec: SplitSpec,
+    acc: stats.Accum,
+    docs: []stats.DocResult,
+    seconds_sample: f64,
+    seconds_total: f64,
+};
+
+const Worker = struct {
+    src: *const Source,
+    data_seed: u64,
+    split_id: u64,
+    doc_len: usize,
+    bytes: []u8,
+    labels: []sampler.Label,
+    nll: ?[]f32,
+    results: []stats.DocResult,
+    accs: []stats.Accum,
+    fws: []forward.Forward,
+
+    fn run(self: *const Worker, i: usize, worker: usize) void {
+        const N = self.doc_len;
+        const b = self.bytes[i * N ..][0..N];
+        const l = self.labels[i * N ..][0..N];
+        var rng = Rng.derive(self.data_seed, self.split_id, i);
+        const acc = &self.accs[worker];
+        var res = blk: {
+            const z = perf.zone("synth.sample_doc");
+            defer z.end();
+            break :blk sampler.sampleDoc(self.src, &rng, b, l, acc);
+        };
+        var nll_doc: ?[]f32 = null;
+        if (self.nll) |v| {
+            nll_doc = v[i * N ..][0..N];
+            res.bits_marginal = self.fws[worker].run(b, nll_doc).bits;
+        }
+        self.results[i] = res;
+        acc.addDoc(res, N, nll_doc);
+    }
+};
+
+fn seconds(io: Io, since: Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(since.durationTo(Io.Clock.awake.now(io)).toNanoseconds())) * 1e-9;
+}
+
+pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) !void {
+    const t_start = Io.Clock.awake.now(io);
+    var src = blk: {
+        const z = perf.zone("synth.build_source");
+        defer z.end();
+        break :blk try Source.build(gpa, opts.cfg, opts.model_seed);
+    };
+    defer src.deinit();
+    var lay = try forward.Layout.init(gpa, &src);
+    defer lay.deinit();
+
+    const n_threads = @max(1, opts.threads);
+    try log.print("source '{s}' (model seed {d}): {d} syllables, {d} motifs, max motif length {d} B, {d} motif positions\n", .{
+        opts.preset_name, opts.model_seed, src.cfg.n_syllables, src.cfg.n_motifs, src.max_motif_len, lay.n_pos,
+    });
+    try log.print("doc length {d} B, {d} threads, output '{s}'\n", .{ opts.doc_len, n_threads, opts.out_dir });
+    try log.flush();
+
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, opts.out_dir);
+    var dir = try cwd.openDir(io, opts.out_dir, .{});
+    defer dir.close(io);
+
+    try writeSourceJson(io, dir, &src, opts);
+
+    // per-thread state
+    const fws = try gpa.alloc(forward.Forward, n_threads);
+    defer gpa.free(fws);
+    var n_fw: usize = 0;
+    defer for (fws[0..n_fw]) |*f| f.deinit();
+    while (n_fw < n_threads) : (n_fw += 1) fws[n_fw] = try forward.Forward.init(gpa, &lay);
+
+    var results: std.ArrayList(SplitResult) = .empty;
+    defer {
+        for (results.items) |*r| {
+            r.acc.deinit(gpa);
+            gpa.free(r.docs);
+        }
+        results.deinit(gpa);
+    }
+
+    for (opts.splits) |spec| {
+        if (spec.docs == 0) continue;
+        const t_split = Io.Clock.awake.now(io);
+        const total = spec.docs * opts.doc_len;
+        const bytes = try gpa.alloc(u8, total);
+        defer gpa.free(bytes);
+        const labels = try gpa.alloc(sampler.Label, total);
+        defer gpa.free(labels);
+        const nll: ?[]f32 = if (spec.score) try gpa.alloc(f32, total) else null;
+        defer if (nll) |v| gpa.free(v);
+        const docs = try gpa.alloc(stats.DocResult, spec.docs);
+        errdefer gpa.free(docs);
+
+        const accs = try gpa.alloc(stats.Accum, n_threads);
+        defer gpa.free(accs);
+        var n_acc: usize = 0;
+        defer for (accs[0..n_acc]) |*a| a.deinit(gpa);
+        while (n_acc < n_threads) : (n_acc += 1) accs[n_acc] = try stats.Accum.init(gpa, &src, opts.doc_len, n_pos_bins);
+
+        const ctx: Worker = .{
+            .src = &src,
+            .data_seed = opts.data_seed,
+            .split_id = spec.id,
+            .doc_len = opts.doc_len,
+            .bytes = bytes,
+            .labels = labels,
+            .nll = nll,
+            .results = docs,
+            .accs = accs,
+            .fws = fws,
+        };
+        {
+            const z = perf.zone("synth.split_parallel");
+            defer z.end();
+            try parallel.forEach(n_threads, spec.docs, &ctx, Worker.run);
+        }
+        const t_compute = seconds(io, t_split);
+
+        var merged = try stats.Accum.init(gpa, &src, opts.doc_len, n_pos_bins);
+        errdefer merged.deinit(gpa);
+        for (accs) |*a| merged.merge(a);
+
+        {
+            const z = perf.zone("synth.write_split");
+            defer z.end();
+            try writeSplitFiles(gpa, io, dir, spec, bytes, labels, nll, docs);
+        }
+
+        const secs = seconds(io, t_split);
+        try log.print("  {s:<6} {d:>6} docs  {d:>10} B  compute {d:>7.2} s ({d:>7.2} MB/s)", .{
+            spec.name, spec.docs, total, t_compute, @as(f64, @floatFromInt(total)) / t_compute * 1e-6,
+        });
+        if (spec.score) {
+            try log.print("  true BPB {d:.5}", .{merged.bits_marginal / @as(f64, @floatFromInt(merged.scoredBytes(opts.doc_len)))});
+        }
+        try log.print("  joint BPB {d:.5}\n", .{sumBits(merged.choice_bits) / @as(f64, @floatFromInt(merged.bytes))});
+        try log.flush();
+
+        try results.append(gpa, .{ .spec = spec, .acc = merged, .docs = docs, .seconds_sample = t_compute, .seconds_total = secs });
+    }
+
+    try writeSummaryJson(io, dir, &src, &lay, opts, results.items, seconds(io, t_start));
+    try log.print("wrote {s}/summary.json\n", .{opts.out_dir});
+}
+
+fn sumBits(b: [stats.n_levels]f64) f64 {
+    var s: f64 = 0;
+    for (b) |x| s += x;
+    return s;
+}
+
+fn createFile(io: Io, dir: Io.Dir, comptime fmt: []const u8, args: anytype) !Io.File {
+    var name_buf: [256]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, fmt, args);
+    return dir.createFile(io, name, .{});
+}
+
+fn writeSplitFiles(
+    gpa: std.mem.Allocator,
+    io: Io,
+    dir: Io.Dir,
+    spec: SplitSpec,
+    bytes: []const u8,
+    labels: []const sampler.Label,
+    nll: ?[]const f32,
+    docs: []const stats.DocResult,
+) !void {
+    _ = gpa;
+    var buf: [1 << 16]u8 = undefined;
+    {
+        var f = try createFile(io, dir, "{s}.bytes", .{spec.name});
+        defer f.close(io);
+        var w = f.writer(io, &buf);
+        try w.interface.writeAll(bytes);
+        try w.interface.flush();
+    }
+    {
+        var f = try createFile(io, dir, "{s}.labels", .{spec.name});
+        defer f.close(io);
+        var w = f.writer(io, &buf);
+        try w.interface.writeAll(std.mem.sliceAsBytes(labels));
+        try w.interface.flush();
+    }
+    if (nll) |v| {
+        var f = try createFile(io, dir, "{s}.nll", .{spec.name});
+        defer f.close(io);
+        var w = f.writer(io, &buf);
+        try w.interface.writeAll(std.mem.sliceAsBytes(v));
+        try w.interface.flush();
+    }
+    {
+        var f = try createFile(io, dir, "{s}.docs.csv", .{spec.name});
+        defer f.close(io);
+        var w = f.writer(io, &buf);
+        const o = &w.interface;
+        try o.writeAll("doc,bits_marginal,bits_joint,bits_l0_bytes,bits_l1_syllable,bits_l2_motif,bits_l3_regime,segments_l1,segments_l2,segments_l3\n");
+        for (docs, 0..) |d, i| {
+            try o.print("{d},", .{i});
+            if (std.math.isFinite(d.bits_marginal)) try o.print("{d:.6}", .{d.bits_marginal});
+            try o.print(",{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d},{d},{d}\n", .{
+                d.bitsJoint(), d.choice_bits[0], d.choice_bits[1], d.choice_bits[2], d.choice_bits[3],
+                d.segments[1], d.segments[2],    d.segments[3],
+            });
+        }
+        try o.flush();
+    }
+}
+
+fn writeSourceJson(io: Io, dir: Io.Dir, src: *const Source, opts: Options) !void {
+    var f = try dir.createFile(io, "source.json", .{});
+    defer f.close(io);
+    var buf: [1 << 16]u8 = undefined;
+    var fw = f.writer(io, &buf);
+    var j: Json = .{ .w = &fw.interface };
+    const cfg = src.cfg;
+
+    try j.beginObject();
+    try j.fieldStr("benchmark", "ahlm-synth-hsmm");
+    try j.fieldInt("format_version", format_version);
+    try j.fieldStr("preset", opts.preset_name);
+    try j.fieldInt("model_seed", opts.model_seed);
+    try j.key("config");
+    try j.beginObject();
+    try j.fieldStr("alphabet", cfg.alphabet);
+    const info = @typeInfo(Config).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        switch (@typeInfo(T)) {
+            .int => try j.fieldInt(name, @field(cfg, name)),
+            .float => try j.fieldFloat(name, @field(cfg, name)),
+            else => {},
+        }
+    }
+    try j.endObject();
+    try j.fieldInt("max_motif_len", src.max_motif_len);
+
+    try j.key("syllables");
+    try j.beginArray();
+    var sb: [64]u8 = undefined;
+    for (0..cfg.n_syllables) |s| {
+        const chars = src.syllableChars(@intCast(s));
+        for (chars, 0..) |c, i| sb[i] = cfg.alphabet[c];
+        try j.str(sb[0..chars.len]);
+    }
+    try j.endArray();
+
+    try j.key("motifs");
+    try j.beginArray();
+    for (0..cfg.n_motifs) |m| {
+        try j.beginObject();
+        try j.key("slots");
+        try j.beginArray();
+        for (src.motifSlots(@intCast(m))) |slot| {
+            try j.beginArray();
+            for (src.slotVariants(slot)) |v| {
+                try j.beginObject();
+                try j.fieldInt("syllable", v.syllable);
+                try j.fieldFloat("p", v.weight);
+                try j.endObject();
+            }
+            try j.endArray();
+        }
+        try j.endArray();
+        try j.endObject();
+    }
+    try j.endArray();
+
+    try j.key("regimes");
+    try j.beginArray();
+    const R = cfg.n_regimes;
+    const Lx = cfg.lexicon_size;
+    for (0..R) |r| {
+        try j.beginObject();
+        try j.fieldFloat("p_init", src.regime_init[r]);
+        try j.key("p_next_regime");
+        try j.floatArray(src.regime_trans[r * R ..][0..R]);
+        try j.fieldFloat("len_mean_motifs", src.regime_len_mean[r]);
+        try j.key("hazard");
+        try j.floatArray(src.hazard[r * (cfg.regime_len_max + 1) + 1 ..][0..cfg.regime_len_max]);
+        try j.key("lexicon_motifs");
+        try j.intArray(src.lexicon[r * Lx ..][0..Lx]);
+        try j.key("lexicon_p");
+        try j.floatArray(src.lexicon_prob[r * Lx ..][0..Lx]);
+        try j.endObject();
+    }
+    try j.endArray();
+    try j.endObject();
+    try fw.interface.flush();
+}
+
+fn writeSummaryJson(
+    io: Io,
+    dir: Io.Dir,
+    src: *const Source,
+    lay: *const forward.Layout,
+    opts: Options,
+    results: []const SplitResult,
+    total_seconds: f64,
+) !void {
+    var f = try dir.createFile(io, "summary.json", .{});
+    defer f.close(io);
+    var buf: [1 << 16]u8 = undefined;
+    var fw = f.writer(io, &buf);
+    var j: Json = .{ .w = &fw.interface };
+    const N = opts.doc_len;
+
+    try j.beginObject();
+    try j.fieldStr("benchmark", "ahlm-synth-hsmm");
+    try j.fieldInt("format_version", format_version);
+    try j.fieldStr("preset", opts.preset_name);
+    try j.fieldInt("model_seed", opts.model_seed);
+    try j.fieldInt("data_seed", opts.data_seed);
+    try j.fieldInt("doc_len", N);
+    try j.fieldInt("label_record_bytes", @sizeOf(sampler.Label));
+    try j.key("label_flags");
+    try j.beginObject();
+    try j.fieldInt("end_l1_syllable", sampler.flag_end_l1);
+    try j.fieldInt("end_l2_motif", sampler.flag_end_l2);
+    try j.fieldInt("end_l3_regime", sampler.flag_end_l3);
+    try j.fieldInt("noise", sampler.flag_noise);
+    try j.fieldInt("repeat", sampler.flag_repeat);
+    try j.fieldInt("regime_start", sampler.flag_regime_start);
+    try j.endObject();
+    try j.fieldInt("max_motif_len", src.max_motif_len);
+    try j.fieldInt("forward_motif_positions", lay.n_pos);
+    try j.fieldFloat("seconds_total", total_seconds);
+
+    try j.key("splits");
+    try j.beginObject();
+    for (results) |res| {
+        const a = &res.acc;
+        const bytes_f: f64 = @floatFromInt(a.bytes);
+        try j.key(res.spec.name);
+        try j.beginObject();
+        try j.fieldInt("docs", a.docs);
+        try j.fieldInt("bytes", a.bytes);
+        try j.fieldBool("scored", res.spec.score);
+        try j.fieldFloat("seconds_compute", res.seconds_sample);
+        try j.fieldFloat("seconds_total", res.seconds_total);
+
+        const joint_bpb = sumBits(a.choice_bits) / bytes_f;
+        try j.fieldFloat("joint_bpb", joint_bpb);
+        if (res.spec.score and a.scored_docs > 0) {
+            const nd: f64 = @floatFromInt(a.scored_docs);
+            const mean = a.bits_marginal / (nd * @as(f64, @floatFromInt(N)));
+            const variance = @max(0, a.bits_marginal_sq_per_doc / nd - mean * mean) * nd / @max(1, nd - 1);
+            try j.fieldFloat("true_bpb", mean);
+            try j.fieldFloat("true_bpb_stderr", @sqrt(variance / nd));
+            try j.fieldFloat("true_bpb_second_half", a.bits_second_half / @as(f64, @floatFromInt(a.bytes_second_half)));
+            try j.fieldFloat("posterior_entropy_bpb", joint_bpb - mean);
+            try j.key("true_bits_by_position");
+            try j.beginObject();
+            try j.fieldInt("bin_width", a.pos_bin_width);
+            try j.key("mean_bits");
+            try j.beginArray();
+            for (a.pos_bins, 0..) |s, bi| {
+                const lo = bi * a.pos_bin_width;
+                const w = @min(a.pos_bin_width, N - lo);
+                try j.float(s / (nd * @as(f64, @floatFromInt(w))));
+            }
+            try j.endArray();
+            try j.endObject();
+        }
+
+        try j.key("choice_bits_per_byte");
+        try j.beginObject();
+        try j.fieldFloat("l0_bytes", a.choice_bits[0] / bytes_f);
+        try j.fieldFloat("l1_syllable", a.choice_bits[1] / bytes_f);
+        try j.fieldFloat("l2_motif", a.choice_bits[2] / bytes_f);
+        try j.fieldFloat("l3_regime", a.choice_bits[3] / bytes_f);
+        try j.endObject();
+
+        try j.key("levels");
+        try j.beginArray();
+        const level_names = [_][]const u8{ "bytes", "syllable", "motif", "regime" };
+        for (1..stats.n_levels) |l| {
+            const segs: f64 = @floatFromInt(a.segments[l]);
+            try j.beginObject();
+            try j.fieldInt("level", l);
+            try j.fieldStr("name", level_names[l]);
+            try j.fieldInt("segments", a.segments[l]);
+            try j.fieldFloat("tau_bytes", bytes_f / segs);
+            try j.fieldFloat("choice_bits_per_segment", a.choice_bits[l] / segs);
+            try j.fieldFloat("mean_children_complete", histMean(a.hist_children[l]));
+            try j.fieldFloat("mean_bytes_complete", histMean(a.hist_bytes[l]));
+            try j.key("hist_children");
+            try j.intArray(a.hist_children[l]);
+            try j.key("hist_bytes");
+            try j.intArray(trimmed(a.hist_bytes[l]));
+            try j.endObject();
+        }
+        try j.endArray();
+        try j.endObject();
+    }
+    try j.endObject();
+    try j.endObject();
+    try fw.interface.flush();
+}
+
+fn histMean(h: []const u64) f64 {
+    var n: f64 = 0;
+    var s: f64 = 0;
+    for (h, 0..) |c, i| {
+        n += @floatFromInt(c);
+        s += @as(f64, @floatFromInt(c)) * @as(f64, @floatFromInt(i));
+    }
+    return if (n > 0) s / n else std.math.nan(f64);
+}
+
+fn trimmed(h: []const u64) []const u64 {
+    var n = h.len;
+    while (n > 1 and h[n - 1] == 0) n -= 1;
+    return h[0..n];
+}

@@ -1,0 +1,494 @@
+//! Synthetic hierarchical semi-Markov source with a known three-level hierarchy
+//! (HPGM v0.2, Section 8.1).
+//!
+//! Levels (bytes are level 0):
+//!   level 3  regime   - slow "topic" states. A regime lasts a content-independent,
+//!                       semi-Markov number of motifs (shifted-Poisson duration, capped at
+//!                       `regime_len_max`, expressed as a hazard). At regime start a *key
+//!                       motif* is drawn from the regime lexicon; later motif slots repeat
+//!                       the key with probability `repeat_prob` (long-range dependency).
+//!   level 2  motif    - drawn from a regime-dependent Zipf lexicon. Lexicons of different
+//!                       regimes overlap, so a motif alone does not identify the regime.
+//!                       A motif is a fixed sequence of 2..4 syllable *slots*.
+//!   level 1  syllable - each slot has 1..3 alternative syllables (variants); the variant
+//!                       is a stochastic level-1 choice. Syllables are short fixed strings.
+//!   level 0  byte     - each syllable character is emitted with substitution noise:
+//!                       e(b|c) = (1-eps)[b=c] + eps/|alphabet|.
+//!
+//! Durations at levels 1 and 2 are content-dependent (they follow from the chosen
+//! syllable/motif), the level-3 duration is an explicit hazard. Segments are strictly
+//! nested. There are no separators: boundaries must be inferred from statistics.
+//!
+//! Every probability used by the sampler (sampler.zig) and the exact forward algorithm
+//! (forward.zig) is defined in this file, so both always describe the same distribution.
+
+const std = @import("std");
+const Rng = @import("../core/rng.zig").Rng;
+
+pub const Config = struct {
+    /// Byte values the source can emit. Noise substitutes within this alphabet only.
+    alphabet: []const u8 = "abcdefghijklmnop",
+
+    n_regimes: u32 = 4,
+    /// Global motif pool; each regime draws `lexicon_size` distinct motifs from it.
+    n_motifs: u32 = 48,
+    lexicon_size: u32 = 12,
+    /// Zipf exponent of the in-lexicon motif distribution.
+    lexicon_zipf: f64 = 1.0,
+    /// Probability that a motif slot repeats the regime's key motif.
+    repeat_prob: f64 = 0.25,
+
+    n_syllables: u32 = 40,
+    syllable_len_min: u32 = 1,
+    syllable_len_max: u32 = 4,
+
+    motif_slots_min: u32 = 2,
+    motif_slots_max: u32 = 4,
+    /// Probability that a slot has more than one variant syllable.
+    slot_variant_prob: f64 = 0.35,
+    slot_variants_max: u32 = 3,
+    /// Probability of the first (main) variant in a multi-variant slot.
+    main_variant_prob: f64 = 0.7,
+
+    /// Mean regime durations (in motifs) are spread linearly over [min, max] across regimes.
+    regime_len_mean_min: f64 = 6,
+    regime_len_mean_max: f64 = 14,
+    /// Hard cap n_max on motifs per regime (forced boundary).
+    regime_len_max: u32 = 24,
+
+    /// Byte substitution noise probability.
+    noise_prob: f64 = 0.03,
+
+    pub const default: Config = .{};
+
+    /// Small instance for exhaustive verification tests.
+    pub const tiny: Config = .{
+        .alphabet = "ab",
+        .n_regimes = 2,
+        .n_motifs = 3,
+        .lexicon_size = 2,
+        .repeat_prob = 0.3,
+        .n_syllables = 3,
+        .syllable_len_min = 1,
+        .syllable_len_max = 2,
+        .motif_slots_min = 1,
+        .motif_slots_max = 2,
+        .slot_variant_prob = 0.5,
+        .slot_variants_max = 2,
+        .main_variant_prob = 0.6,
+        .regime_len_mean_min = 1.5,
+        .regime_len_mean_max = 2.5,
+        .regime_len_max = 3,
+        .noise_prob = 0.1,
+    };
+
+    pub const presets = [_]struct { name: []const u8, cfg: Config }{
+        .{ .name = "default", .cfg = default },
+        .{ .name = "tiny", .cfg = tiny },
+    };
+
+    pub fn preset(name: []const u8) ?Config {
+        for (presets) |p| if (std.mem.eql(u8, p.name, name)) return p.cfg;
+        return null;
+    }
+
+    pub fn validate(c: Config) error{InvalidConfig}!void {
+        const ok = c.alphabet.len >= 2 and c.alphabet.len <= 255 and
+            c.n_regimes >= 1 and c.n_regimes <= 255 and
+            c.n_motifs >= 1 and c.n_motifs <= 65535 and
+            c.lexicon_size >= 1 and c.lexicon_size <= c.n_motifs and
+            c.n_syllables >= 1 and c.n_syllables <= 65535 and
+            c.syllable_len_min >= 1 and c.syllable_len_min <= c.syllable_len_max and c.syllable_len_max <= 64 and
+            c.motif_slots_min >= 1 and c.motif_slots_min <= c.motif_slots_max and c.motif_slots_max <= 64 and
+            c.slot_variants_max >= 1 and c.slot_variants_max <= c.n_syllables and
+            // Kernel limits of forward.zig: duration counters and live rows are SIMD registers.
+            c.regime_len_max >= 1 and c.regime_len_max <= 128 and
+            c.motif_slots_max * c.syllable_len_max <= 64 and
+            c.regime_len_mean_min >= 1 and c.regime_len_mean_min <= c.regime_len_mean_max and
+            inUnit(c.repeat_prob) and inUnit(c.slot_variant_prob) and inUnit(c.main_variant_prob) and
+            inUnit(c.noise_prob) and c.lexicon_zipf >= 0;
+        if (!ok) return error.InvalidConfig;
+        // Alphabet bytes must be distinct.
+        var seen: [256]bool = @splat(false);
+        for (c.alphabet) |ch| {
+            if (seen[ch]) return error.InvalidConfig;
+            seen[ch] = true;
+        }
+    }
+
+    fn inUnit(p: f64) bool {
+        return p >= 0 and p <= 1;
+    }
+};
+
+pub const Syllable = struct {
+    /// Offset into `Source.syllable_chars` (alphabet indices, not bytes).
+    off: u32,
+    len: u32,
+};
+
+pub const Variant = struct {
+    syllable: u32,
+    weight: f64,
+};
+
+pub const Slot = struct {
+    var_off: u32,
+    n_var: u32,
+};
+
+pub const Motif = struct {
+    slot_off: u32,
+    n_slots: u32,
+    /// Maximum length in bytes over all variant choices.
+    max_len: u32,
+};
+
+pub const not_in_alphabet: u8 = 0xFF;
+
+pub const Source = struct {
+    cfg: Config,
+    model_seed: u64,
+    arena: std.heap.ArenaAllocator,
+
+    /// byte -> alphabet index, or `not_in_alphabet`.
+    alpha_index: [256]u8,
+
+    syllables: []Syllable,
+    syllable_chars: []u8,
+    motifs: []Motif,
+    slots: []Slot,
+    variants: []Variant,
+
+    /// [n_regimes * lexicon_size] motif ids of each regime's lexicon.
+    lexicon: []u32,
+    /// [n_regimes * lexicon_size] in-lexicon probabilities (also the key distribution).
+    lexicon_prob: []f64,
+    /// [n_regimes * n_motifs] dense P_r(m) (zero outside the lexicon).
+    motif_prob: []f64,
+    /// [n_regimes] initial regime distribution.
+    regime_init: []f64,
+    /// [n_regimes * n_regimes] regime transition matrix (row = previous regime).
+    regime_trans: []f64,
+    /// [n_regimes] mean regime duration in motifs (before truncation at the cap).
+    regime_len_mean: []f64,
+    /// [n_regimes * (regime_len_max + 1)] hazard h_r(n): probability that the regime ends
+    /// after its n-th completed motif (n = 1..regime_len_max; index 0 unused; h(max) = 1).
+    hazard: []f64,
+
+    max_motif_len: u32,
+
+    pub fn deinit(self: *Source) void {
+        self.arena.deinit();
+    }
+
+    pub fn alphabetSize(self: *const Source) u32 {
+        return @intCast(self.cfg.alphabet.len);
+    }
+
+    pub fn nRegimes(self: *const Source) u32 {
+        return self.cfg.n_regimes;
+    }
+
+    pub fn lexiconSize(self: *const Source) u32 {
+        return self.cfg.lexicon_size;
+    }
+
+    pub fn regimeLenMax(self: *const Source) u32 {
+        return self.cfg.regime_len_max;
+    }
+
+    pub fn motifSlots(self: *const Source, m: u32) []const Slot {
+        const mo = self.motifs[m];
+        return self.slots[mo.slot_off..][0..mo.n_slots];
+    }
+
+    pub fn slotVariants(self: *const Source, slot: Slot) []const Variant {
+        return self.variants[slot.var_off..][0..slot.n_var];
+    }
+
+    pub fn syllableChars(self: *const Source, s: u32) []const u8 {
+        const sy = self.syllables[s];
+        return self.syllable_chars[sy.off..][0..sy.len];
+    }
+
+    pub fn hazardAt(self: *const Source, r: u32, completed: u32) f64 {
+        return self.hazard[r * (self.cfg.regime_len_max + 1) + completed];
+    }
+
+    pub fn keyMotif(self: *const Source, r: u32, k: u32) u32 {
+        return self.lexicon[r * self.cfg.lexicon_size + k];
+    }
+
+    pub fn keyProb(self: *const Source, r: u32, k: u32) f64 {
+        return self.lexicon_prob[r * self.cfg.lexicon_size + k];
+    }
+
+    /// P(motif m | regime r, key slot k) = repeat*[m = key] + (1-repeat)*P_r(m).
+    pub fn motifChoiceProb(self: *const Source, r: u32, k: u32, m: u32) f64 {
+        const rep = self.cfg.repeat_prob;
+        const is_key: f64 = if (self.keyMotif(r, k) == m) 1 else 0;
+        return rep * is_key + (1 - rep) * self.motif_prob[r * self.cfg.n_motifs + m];
+    }
+
+    /// Emission probability e(byte | intended alphabet char c).
+    pub fn emission(self: *const Source, byte: u8, c: u8) f64 {
+        const a = self.alpha_index[byte];
+        if (a == not_in_alphabet) return 0;
+        const eps = self.cfg.noise_prob;
+        const base = eps / @as(f64, @floatFromInt(self.cfg.alphabet.len));
+        return if (a == c) (1 - eps) + base else base;
+    }
+
+    pub fn build(gpa: std.mem.Allocator, cfg: Config, model_seed: u64) !Source {
+        try cfg.validate();
+        var self: Source = .{
+            .cfg = cfg,
+            .model_seed = model_seed,
+            .arena = .init(gpa),
+            .alpha_index = @splat(not_in_alphabet),
+            .syllables = undefined,
+            .syllable_chars = undefined,
+            .motifs = undefined,
+            .slots = undefined,
+            .variants = undefined,
+            .lexicon = undefined,
+            .lexicon_prob = undefined,
+            .motif_prob = undefined,
+            .regime_init = undefined,
+            .regime_trans = undefined,
+            .regime_len_mean = undefined,
+            .hazard = undefined,
+            .max_motif_len = 0,
+        };
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        for (cfg.alphabet, 0..) |ch, i| self.alpha_index[ch] = @intCast(i);
+
+        // Independent sub-streams so that changing one part of the config does not
+        // reshuffle unrelated parts of the source.
+        var rng_syl = Rng.derive(model_seed, 0x5359, 0);
+        var rng_mot = Rng.derive(model_seed, 0x4D4F, 0);
+        var rng_lex = Rng.derive(model_seed, 0x4C45, 0);
+        var rng_reg = Rng.derive(model_seed, 0x5245, 0);
+
+        // --- syllables: distinct random strings over the alphabet ---
+        const A: u64 = cfg.alphabet.len;
+        self.syllables = try a.alloc(Syllable, cfg.n_syllables);
+        var chars: std.ArrayList(u8) = .empty;
+        {
+            var attempts: usize = 0;
+            var i: u32 = 0;
+            while (i < cfg.n_syllables) {
+                attempts += 1;
+                if (attempts > 1000 * @as(usize, cfg.n_syllables) + 10_000) return error.CannotGenerateDistinctSyllables;
+                const len: u32 = cfg.syllable_len_min + @as(u32, @intCast(rng_syl.below(cfg.syllable_len_max - cfg.syllable_len_min + 1)));
+                const off: u32 = @intCast(chars.items.len);
+                for (0..len) |_| try chars.append(a, @intCast(rng_syl.below(A)));
+                const cand = chars.items[off..];
+                var dup = false;
+                for (self.syllables[0..i]) |s| {
+                    if (std.mem.eql(u8, chars.items[s.off..][0..s.len], cand)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    chars.shrinkRetainingCapacity(off);
+                    continue;
+                }
+                self.syllables[i] = .{ .off = off, .len = len };
+                i += 1;
+            }
+        }
+        self.syllable_chars = chars.items;
+
+        // --- motifs: sequences of slots with 1..V variant syllables, distinct structures ---
+        self.motifs = try a.alloc(Motif, cfg.n_motifs);
+        var slots: std.ArrayList(Slot) = .empty;
+        var variants: std.ArrayList(Variant) = .empty;
+        {
+            var attempts: usize = 0;
+            var m: u32 = 0;
+            const pick = try a.alloc(u32, cfg.n_syllables);
+            while (m < cfg.n_motifs) {
+                attempts += 1;
+                if (attempts > 1000 * @as(usize, cfg.n_motifs) + 10_000) return error.CannotGenerateDistinctMotifs;
+                const slot_off: u32 = @intCast(slots.items.len);
+                const var_off0: u32 = @intCast(variants.items.len);
+                const n_slots: u32 = cfg.motif_slots_min + @as(u32, @intCast(rng_mot.below(cfg.motif_slots_max - cfg.motif_slots_min + 1)));
+                var max_len: u32 = 0;
+                for (0..n_slots) |_| {
+                    var n_var: u32 = 1;
+                    if (cfg.slot_variants_max >= 2 and rng_mot.bernoulli(cfg.slot_variant_prob)) {
+                        n_var = 2 + @as(u32, @intCast(rng_mot.below(cfg.slot_variants_max - 1)));
+                    }
+                    // distinct syllables via partial Fisher-Yates
+                    for (pick, 0..) |*p, j| p.* = @intCast(j);
+                    const var_off: u32 = @intCast(variants.items.len);
+                    var slot_max: u32 = 0;
+                    for (0..n_var) |j| {
+                        const r: usize = j + @as(usize, @intCast(rng_mot.below(pick.len - j)));
+                        std.mem.swap(u32, &pick[j], &pick[r]);
+                        const w: f64 = if (n_var == 1) 1.0 else if (j == 0) cfg.main_variant_prob else (1 - cfg.main_variant_prob) / @as(f64, @floatFromInt(n_var - 1));
+                        try variants.append(a, .{ .syllable = pick[j], .weight = w });
+                        slot_max = @max(slot_max, self.syllables[pick[j]].len);
+                    }
+                    try slots.append(a, .{ .var_off = var_off, .n_var = n_var });
+                    max_len += slot_max;
+                }
+                const cand: Motif = .{ .slot_off = slot_off, .n_slots = n_slots, .max_len = max_len };
+                var dup = false;
+                for (self.motifs[0..m]) |other| {
+                    if (sameMotif(slots.items, variants.items, other, cand)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    slots.shrinkRetainingCapacity(slot_off);
+                    variants.shrinkRetainingCapacity(var_off0);
+                    continue;
+                }
+                self.motifs[m] = cand;
+                self.max_motif_len = @max(self.max_motif_len, max_len);
+                m += 1;
+            }
+        }
+        self.slots = slots.items;
+        self.variants = variants.items;
+
+        // --- lexicons: distinct motifs per regime with Zipf weights ---
+        const R = cfg.n_regimes;
+        const Lx = cfg.lexicon_size;
+        const M = cfg.n_motifs;
+        self.lexicon = try a.alloc(u32, R * Lx);
+        self.lexicon_prob = try a.alloc(f64, R * Lx);
+        self.motif_prob = try a.alloc(f64, R * M);
+        @memset(self.motif_prob, 0);
+        {
+            const pool = try a.alloc(u32, M);
+            var zsum: f64 = 0;
+            for (0..Lx) |k| zsum += zipf(k, cfg.lexicon_zipf);
+            for (0..R) |r| {
+                for (pool, 0..) |*p, j| p.* = @intCast(j);
+                for (0..Lx) |k| {
+                    const j: usize = k + @as(usize, @intCast(rng_lex.below(M - k)));
+                    std.mem.swap(u32, &pool[k], &pool[j]);
+                    const p = zipf(k, cfg.lexicon_zipf) / zsum;
+                    self.lexicon[r * Lx + k] = pool[k];
+                    self.lexicon_prob[r * Lx + k] = p;
+                    self.motif_prob[r * M + pool[k]] = p;
+                }
+            }
+        }
+
+        // --- regimes: uniform start, uniform switch to a different regime, durations ---
+        self.regime_init = try a.alloc(f64, R);
+        self.regime_trans = try a.alloc(f64, R * R);
+        self.regime_len_mean = try a.alloc(f64, R);
+        for (0..R) |r| {
+            self.regime_init[r] = 1.0 / @as(f64, @floatFromInt(R));
+            for (0..R) |r2| {
+                self.regime_trans[r * R + r2] = if (R == 1) 1.0 else if (r == r2) 0.0 else 1.0 / @as(f64, @floatFromInt(R - 1));
+            }
+        }
+        {
+            const perm = try a.alloc(u32, R);
+            for (perm, 0..) |*p, j| p.* = @intCast(j);
+            rng_reg.shuffle(u32, perm);
+            for (0..R) |r| {
+                const frac: f64 = if (R == 1) 0.5 else @as(f64, @floatFromInt(perm[r])) / @as(f64, @floatFromInt(R - 1));
+                self.regime_len_mean[r] = cfg.regime_len_mean_min + frac * (cfg.regime_len_mean_max - cfg.regime_len_mean_min);
+            }
+        }
+        const NM = cfg.regime_len_max;
+        self.hazard = try a.alloc(f64, R * (NM + 1));
+        for (0..R) |r| hazardFromShiftedPoisson(self.hazard[r * (NM + 1) ..][0 .. NM + 1], self.regime_len_mean[r]);
+
+        return self;
+    }
+};
+
+fn zipf(rank: usize, s: f64) f64 {
+    return 1.0 / std.math.pow(f64, @floatFromInt(rank + 1), s);
+}
+
+fn sameMotif(slots: []const Slot, variants: []const Variant, x: Motif, y: Motif) bool {
+    if (x.n_slots != y.n_slots) return false;
+    for (0..x.n_slots) |i| {
+        const sx = slots[x.slot_off + i];
+        const sy = slots[y.slot_off + i];
+        if (sx.n_var != sy.n_var) return false;
+        for (0..sx.n_var) |j| {
+            if (variants[sx.var_off + j].syllable != variants[sy.var_off + j].syllable) return false;
+        }
+    }
+    return true;
+}
+
+/// Duration pmf P(n) = Poisson(n-1; mean-1) for n = 1..max-1, remaining mass at n = max,
+/// converted to the hazard h(n) = P(n) / P(N >= n). h[0] is unused, h[max] = 1.
+fn hazardFromShiftedPoisson(h: []f64, mean: f64) void {
+    const max = h.len - 1;
+    h[0] = 0;
+    const lam = mean - 1;
+    var survival: f64 = 1; // P(N >= n)
+    var pmf: f64 = @exp(-lam); // Poisson(0; lam)
+    var n: usize = 1;
+    while (n < max) : (n += 1) {
+        const hz = if (survival > 0) @min(1.0, pmf / survival) else 1.0;
+        h[n] = hz;
+        survival -= pmf;
+        pmf *= lam / @as(f64, @floatFromInt(n));
+    }
+    h[max] = 1;
+}
+
+/// Duration pmf implied by a hazard vector (index n = 1..max).
+pub fn durationPmf(h: []const f64, out: []f64) void {
+    var surv: f64 = 1;
+    out[0] = 0;
+    for (1..h.len) |n| {
+        out[n] = surv * h[n];
+        surv *= 1 - h[n];
+    }
+}
+
+test "hazard induces a normalised duration pmf with the requested mean" {
+    var h: [25]f64 = undefined;
+    hazardFromShiftedPoisson(&h, 10);
+    var pmf: [25]f64 = undefined;
+    durationPmf(&h, &pmf);
+    var sum: f64 = 0;
+    var mean: f64 = 0;
+    for (pmf, 0..) |p, n| {
+        sum += p;
+        mean += p * @as(f64, @floatFromInt(n));
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 1), sum, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 10), mean, 0.05); // cap truncates a little tail
+}
+
+test "source build is deterministic and consistent" {
+    const gpa = std.testing.allocator;
+    var s1 = try Source.build(gpa, .default, 1);
+    defer s1.deinit();
+    var s2 = try Source.build(gpa, .default, 1);
+    defer s2.deinit();
+    try std.testing.expectEqualSlices(u8, s1.syllable_chars, s2.syllable_chars);
+    try std.testing.expectEqualSlices(u32, s1.lexicon, s2.lexicon);
+
+    // P(m | r, k) sums to one for every (r, k).
+    for (0..s1.nRegimes()) |r| for (0..s1.lexiconSize()) |k| {
+        var sum: f64 = 0;
+        for (0..s1.cfg.n_motifs) |m| sum += s1.motifChoiceProb(@intCast(r), @intCast(k), @intCast(m));
+        try std.testing.expectApproxEqAbs(@as(f64, 1), sum, 1e-12);
+    };
+    // Emission sums to one over the alphabet.
+    for (0..s1.alphabetSize()) |c| {
+        var sum: f64 = 0;
+        for (s1.cfg.alphabet) |b| sum += s1.emission(b, @intCast(c));
+        try std.testing.expectApproxEqAbs(@as(f64, 1), sum, 1e-12);
+    }
+}
