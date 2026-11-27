@@ -581,7 +581,7 @@ test "posterior marginals match brute-force enumeration on the tiny source" {
 
 test "posterior marginals on long documents: block boundaries, consistency, range" {
     const gpa = testing.allocator;
-    var src = try Source.build(gpa, .default, 2);
+    var src = try Source.build(gpa, .ambiguous, 2);
     defer src.deinit();
     var lay = try Layout.init(gpa, &src);
     defer lay.deinit();

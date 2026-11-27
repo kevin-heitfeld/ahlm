@@ -22,7 +22,7 @@ const usage =
     \\  help     show this text
     \\
     \\common options:
-    \\  --preset NAME       source preset, see `presets`         (default: default)
+    \\  --preset NAME       source preset, see `presets`         (default: ambiguous)
     \\  --model-seed N      seed of the source definition        (default: 1)
     \\  --data-seed N       seed of the sampled documents        (default: 1)
     \\  --doc-len N         bytes per document                   (default: 4096)
@@ -42,7 +42,7 @@ const usage =
 
 const Args = struct {
     command: []const u8 = "help",
-    preset: []const u8 = "default",
+    preset: []const u8 = "ambiguous",
     model_seed: u64 = 1,
     data_seed: u64 = 1,
     doc_len: ?usize = null,

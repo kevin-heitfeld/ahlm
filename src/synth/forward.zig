@@ -726,7 +726,7 @@ test "forward distribution is normalised over all strings of length N" {
 
 test "per-byte predictive is causal and sums to the total" {
     const gpa = testing.allocator;
-    var src = try Source.build(gpa, .default, 11);
+    var src = try Source.build(gpa, .ambiguous, 11);
     defer src.deinit();
     var lay = try Layout.init(gpa, &src);
     defer lay.deinit();
@@ -755,7 +755,7 @@ test "per-byte predictive is causal and sums to the total" {
 
 test "joint code length along the true path upper-bounds the marginal" {
     const gpa = testing.allocator;
-    var src = try Source.build(gpa, .default, 5);
+    var src = try Source.build(gpa, .distinct, 5);
     defer src.deinit();
     var lay = try Layout.init(gpa, &src);
     defer lay.deinit();

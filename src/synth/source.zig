@@ -26,8 +26,12 @@ const std = @import("std");
 const Rng = @import("../core/rng.zig").Rng;
 
 pub const Config = struct {
+    // Field defaults define the primary E0 source, `ambiguous`: a small alphabet and a small
+    // inventory of short, overlapping syllables, so that segmentations genuinely compete at
+    // every level. All study variants below derive from it.
+
     /// Byte values the source can emit. Noise substitutes within this alphabet only.
-    alphabet: []const u8 = "abcdefghijklmnop",
+    alphabet: []const u8 = "abcd",
 
     n_regimes: u32 = 4,
     /// Global motif pool; each regime draws `lexicon_size` distinct motifs from it.
@@ -38,9 +42,9 @@ pub const Config = struct {
     /// Probability that a motif slot repeats the regime's key motif.
     repeat_prob: f64 = 0.25,
 
-    n_syllables: u32 = 40,
+    n_syllables: u32 = 10,
     syllable_len_min: u32 = 1,
-    syllable_len_max: u32 = 4,
+    syllable_len_max: u32 = 2,
 
     motif_slots_min: u32 = 2,
     motif_slots_max: u32 = 4,
@@ -57,9 +61,21 @@ pub const Config = struct {
     regime_len_max: u32 = 24,
 
     /// Byte substitution noise probability.
-    noise_prob: f64 = 0.03,
+    noise_prob: f64 = 0.05,
 
-    pub const default: Config = .{};
+    /// Primary E0 source: genuinely ambiguous boundaries at every level.
+    pub const ambiguous: Config = .{};
+
+    /// The original reference source: 16-letter alphabet, 40 distinct syllables of 1-4 bytes.
+    /// Syllable and motif boundaries are almost deterministic given the bytes; only the regime
+    /// level is uncertain.
+    pub const distinct: Config = .{
+        .alphabet = "abcdefghijklmnop",
+        .n_syllables = 40,
+        .syllable_len_min = 1,
+        .syllable_len_max = 4,
+        .noise_prob = 0.03,
+    };
 
     /// Small instance for exhaustive verification tests.
     pub const tiny: Config = .{
@@ -83,8 +99,8 @@ pub const Config = struct {
     };
 
     /// Stronger and longer-range top level: more regimes with larger, more overlapping
-    /// lexicons, frequent key repeats and long regimes (tau_3 ~ 150 B). Most regime
-    /// information lies far beyond a small decoder window (experiment E7, W sweep).
+    /// lexicons, frequent key repeats and long regimes. Most regime information lies far
+    /// beyond a small decoder window (experiment E7, W sweep).
     pub const long_range: Config = .{
         .n_regimes = 6,
         .lexicon_size = 16,
@@ -108,38 +124,26 @@ pub const Config = struct {
         .repeat_prob = 0,
     };
 
-    /// Longer units at every level (syllables 2-6 B, motifs 3-6 slots, max motif 36 B):
-    /// larger timescales and a 3x larger forward window.
+    /// Longer units at every level (syllables 2-4 B, motifs 3-6 slots): larger timescales and
+    /// a larger forward window.
     pub const wide: Config = .{
-        .n_syllables = 60,
+        .n_syllables = 16,
         .syllable_len_min = 2,
-        .syllable_len_max = 6,
+        .syllable_len_max = 4,
         .motif_slots_min = 3,
         .motif_slots_max = 6,
         .regime_len_max = 32,
     };
 
-    /// Genuinely ambiguous low levels: a 4-letter alphabet and a small inventory of 10 short,
-    /// overlapping syllables from which all motifs are built, plus more noise. Many
-    /// segmentations compete, so the oracle itself cannot recover all syllable and
-    /// motif boundaries (in the default source they are almost deterministic).
-    pub const ambiguous: Config = .{
-        .alphabet = "abcd",
-        .n_syllables = 10,
-        .syllable_len_min = 1,
-        .syllable_len_max = 2,
-        .noise_prob = 0.05,
-    };
-
     pub const Preset = struct { name: []const u8, cfg: Config, description: []const u8 };
 
     pub const presets = [_]Preset{
-        .{ .name = "default", .cfg = default, .description = "reference source (README)" },
-        .{ .name = "long-range", .cfg = long_range, .description = "long regimes, strong key repeats, 6 overlapping regimes" },
-        .{ .name = "clean", .cfg = clean, .description = "default without byte noise" },
+        .{ .name = "ambiguous", .cfg = ambiguous, .description = "primary E0 source: 4 letters, 10 short overlapping syllables" },
+        .{ .name = "distinct", .cfg = distinct, .description = "16 letters, distinct syllables: near-deterministic low levels" },
+        .{ .name = "long-range", .cfg = long_range, .description = "ambiguous + long regimes, strong key repeats, 6 regimes" },
+        .{ .name = "clean", .cfg = clean, .description = "ambiguous without byte noise" },
         .{ .name = "no-regime", .cfg = no_regime, .description = "control: uninformative level 3 (1 regime, no repeats)" },
-        .{ .name = "ambiguous", .cfg = ambiguous, .description = "small alphabet, short syllables: ambiguous low levels" },
-        .{ .name = "wide", .cfg = wide, .description = "longer syllables and motifs (window up to 36 B)" },
+        .{ .name = "wide", .cfg = wide, .description = "ambiguous with longer syllables and motifs" },
         .{ .name = "tiny", .cfg = tiny, .description = "exhaustive-verification source for unit tests" },
     };
 
@@ -535,9 +539,9 @@ test "hazard induces a normalised duration pmf with the requested mean" {
 
 test "source build is deterministic and consistent" {
     const gpa = std.testing.allocator;
-    var s1 = try Source.build(gpa, .default, 1);
+    var s1 = try Source.build(gpa, .ambiguous, 1);
     defer s1.deinit();
-    var s2 = try Source.build(gpa, .default, 1);
+    var s2 = try Source.build(gpa, .ambiguous, 1);
     defer s2.deinit();
     try std.testing.expectEqualSlices(u8, s1.syllable_chars, s2.syllable_chars);
     try std.testing.expectEqualSlices(u32, s1.lexicon, s2.lexicon);

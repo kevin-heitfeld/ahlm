@@ -30,7 +30,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 | Milestone | Content | Status |
 |---|---|---|
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
-| **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **implemented; pending review** |
+| **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
 | M3 | Baselines: flat and windowed byte models, B-det (E1, E2) | — |
 | M4 | HPGM with one latent level (E0, E3, E4; gates G0, G1) | — |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
@@ -93,10 +93,14 @@ boundary), and the bytes contain no separators.
 |---|---|---|---|
 | 3 | **regime** | next regime (no self-transition); a *key motif* from the regime lexicon | semi-Markov: shifted-Poisson number of motifs per regime (mean 6–14 by regime), capped at `regime_len_max` = 24 and expressed as a hazard |
 | 2 | **motif** | key motif with probability `repeat_prob` = 0.25 (long-range repeat within the regime), otherwise Zipf draw from the regime lexicon (12 of 48 motifs; lexicons overlap) | content-dependent: 2–4 syllable slots |
-| 1 | **syllable** | variant per slot (35 % of slots have 2–3 alternatives) | content-dependent: 1–4 bytes |
-| 0 | **byte** | substitution noise, `noise_prob` = 0.03, uniform over the 16-letter alphabet | — |
+| 1 | **syllable** | variant per slot (35 % of slots have 2–3 alternatives) from an inventory of 10 short, overlapping syllables | content-dependent: 1–2 bytes |
+| 0 | **byte** | substitution noise, `noise_prob` = 0.05, uniform over the 4-letter alphabet `abcd` | — |
 
-The table shows the `default` preset; see [Presets](#presets) for the other sources.
+The table shows the **primary E0 source, `ambiguous`** (the CLI default). Because every motif
+is built from the same few short syllables over 4 letters, many segmentations compete at every
+level, and even the exact posterior cannot recover all boundaries (oracle F1 < 1 at all levels).
+See [Presets](#presets) for the study variants, which all derive from it, and for `distinct`,
+the original 16-letter source with near-deterministic low-level boundaries.
 
 The source tables (syllable inventory, motifs, lexicons, hazards) are derived from
 `--model-seed`. The documents are derived from `--data-seed`, and each document `i` of split
@@ -111,11 +115,11 @@ taken, so Σ_z p(b, z) = p(b₁:N) holds exactly.
 predictive code lengths −log₂ p(b_t | b_<t). The algorithm is a semi-Markov forward recursion
 over motif boundaries:
 
-- The context is (regime, key, motifs completed in the regime): 1,152 values.
+- The context is (regime, key, motifs completed in the regime): 4 · 12 · 24 = 1,152 values.
 - Motif-internal progress is tracked in "rows", one per possible motif start. Rows do not depend
   on the context, because the motif choice factorises:
   P(m | r, k) = rep·[m = key] + (1−rep)·P_r(m).
-- At most 13 rows (the maximum motif length) are alive. The rows are the SIMD lanes of a
+- At most W rows are alive, where W is the maximum motif length (8 bytes for `ambiguous`). The rows are the SIMD lanes of a
   transposed state (`state[position][row]`), so every shift, slot transition and motif sum is a
   single vector operation.
 - The context contraction and the duration hazard are fused and register-blocked.
@@ -160,33 +164,34 @@ Verification:
 - all presets run.
 - **At scale, the marginals are calibrated:** in every 0.1-wide probability bin, the observed
   boundary frequency matches the mean posterior within sampling noise. Expected boundary counts
-  match true counts to ~0.01 % (e.g. 331,791 vs. 331,774 syllable boundaries in the `ambiguous`
-  preset).
+  match true counts to ~0.01 % (e.g. 331,791 vs. 331,774 syllable boundaries on 128 `ambiguous`
+  documents).
 
 ### Presets
 
-`ahlm-bench presets` lists them. All share the structure above; the variants support the
-constraint and control studies (E0, E5–E7). The values below are the val split (128 docs of
-4 KiB; `default`: 256 docs) at model seed 1, with F1 at threshold 0.5.
+`ahlm-bench presets` lists them. `ambiguous` is the primary E0 source; the study variants derive
+from it and change one aspect each (constraint and control studies E5–E7). `distinct` is the
+original 16-letter source. The values below are the val split at model seed 1 (`ambiguous`: 256
+documents of 4 KiB, others: 128), with F1 at threshold 0.5.
 
 | Preset | Purpose | true BPB | H(z\|b) bits/B | τ₁ / τ₂ / τ₃ (bytes) | oracle F1 syllable / motif / regime |
 |---|---|---|---|---|---|
-| `default` | reference source | 0.929 | 0.023 | 2.6 / 7.1 / 70 | 1.000 / 1.000 / 0.926 |
-| `long-range` | 6 regimes, larger overlapping lexicons, key repeat 0.5, regimes of 15–30 motifs | 0.805 | 0.003 | 2.7 / 7.6 / 168 | 1.000 / 1.000 / 0.905 |
-| `clean` | default without byte noise | 0.640 | 0.023 | 2.6 / 7.1 / 70 | 1.000 / 1.000 / 0.929 |
-| `no-regime` | control: 1 regime, no key repeats, so level 3 does not affect the bytes | 0.826 | 0.046 | 2.6 / 7.8 / 78 | 1.000 / 1.000 / 0.000 |
-| `ambiguous` | 4-letter alphabet, 10 short overlapping syllables, noise 0.05 | 1.276 | 0.082 | 1.6 / 4.4 / 44 | 0.989 / 0.983 / 0.835 |
-| `wide` | syllables 2–6 B, motifs 3–6 slots (window up to 36 B) | 0.566 | 0.009 | 4.3 / 19 / 188 | 1.000 / 1.000 / 0.929 |
+| **`ambiguous`** | **primary E0 source** (table above) | 1.275 | 0.082 | 1.6 / 4.4 / 44 | 0.989 / 0.983 / 0.835 |
+| `long-range` | + 6 regimes, larger overlapping lexicons, key repeat 0.5, regimes of 15–30 motifs | 1.150 | 0.052 | 1.5 / 4.3 / 96 | 0.992 / 0.992 / 0.825 |
+| `clean` | without byte noise | 1.031 | 0.040 | 1.6 / 4.4 / 44 | 0.998 / 0.997 / 0.905 |
+| `no-regime` | control: 1 regime, no key repeats, so level 3 does not affect the bytes | 1.196 | 0.128 | 1.5 / 4.4 / 44 | 0.994 / 0.994 / 0.000 |
+| `wide` | syllables 2–4 B (16 of them), motifs 3–6 slots, window 24 B | 0.651 | 0.013 | 3.3 / 15 / 145 | 1.000 / 1.000 / 0.924 |
+| `distinct` | original source: 16 letters, 40 distinct syllables of 1–4 B, noise 0.03 | 0.926 | 0.023 | 2.6 / 7.1 / 71 | 1.000 / 1.000 / 0.925 |
 | `tiny` | exhaustive verification in unit tests only | — | — | — | — |
 
 Observations:
 
-- In all presets except `ambiguous`, syllable and motif boundaries are almost deterministic given
-  the bytes. Distinct multi-letter syllables and motifs make the parse essentially unique; only
-  the regime level is uncertain. `ambiguous` is the preset to use when low-level boundary
-  inference itself should be hard.
+- With distinct multi-letter syllables (`distinct`, and also `wide`), syllable and motif
+  boundaries are almost deterministic given the bytes; only the regime level is uncertain. This
+  is why `ambiguous` is the primary E0 source: there, low-level boundary inference itself is
+  non-trivial, and the oracle F1 is below 1 at every level.
 - In `no-regime`, the regime boundaries are a renewal process with no effect on the bytes. They
-  are not identifiable (oracle F1 0) and their duration bits show up entirely as posterior
+  are not identifiable (oracle F1 0), and their duration bits show up entirely as posterior
   entropy. A learned hierarchy should not need, or should prune, a third level here.
 - When `repeat_prob` = 0 the key motif is not drawn at all (`key_p` in `source.json`), so it adds
   no unidentifiable choice bits.
@@ -195,8 +200,8 @@ Observations:
 
 ```sh
 zig build -Doptimize=ReleaseFast
-./zig-out/bin/ahlm-bench gen                          # default preset -> data/synth-default/
-./zig-out/bin/ahlm-bench gen --preset ambiguous             # -> data/synth-ambiguous/
+./zig-out/bin/ahlm-bench gen                          # primary source (ambiguous) -> data/synth-ambiguous/
+./zig-out/bin/ahlm-bench gen --preset long-range      # -> data/synth-long-range/
 ./zig-out/bin/ahlm-bench gen --train-docs 16384 --score-train --out data/synth-big
 ./zig-out/bin/ahlm-bench gen --no-posterior           # skip oracle posteriors (faster)
 ./zig-out/bin/ahlm-bench presets                      # list source presets
@@ -244,21 +249,21 @@ Known answers in `summary.json` (per split):
   threshold 0.5, log loss and Brier score of the marginals, expected vs. true boundary counts,
   and a 10-bin calibration table.
 
-### Reference values (default preset, model seed 1, data seed 1, val split)
+### Reference values (`ambiguous`, model seed 1, data seed 1, val split)
 
 Measured with this implementation. These are known answers of the synthetic source, not model
 results.
 
 | Quantity | Value |
 |---|---|
-| true BPB | 0.9291 ± 0.0020 |
-| joint BPB along the true path | 0.9525 |
-| posterior entropy H(z \| b) | 0.0234 bits/byte |
-| choice bits/byte: bytes (noise) / syllable / motif / regime | 0.292 / 0.147 / 0.397 / 0.117 |
-| τ₁ syllable / τ₂ motif / τ₃ regime | 2.56 / 7.09 / 70.1 bytes |
-| information per event ι₁ / ι₂ / ι₃ | 0.38 / 2.82 / 8.20 bits |
-| mean children per segment (levels 1/2/3) | 2.56 bytes / 2.77 syllables / 9.95 motifs |
-| oracle boundary F1 syllable / motif / regime | 1.0000 / 1.0000 / 0.926 |
+| true BPB | 1.2752 ± 0.0015 (test split: 1.2768) |
+| joint BPB along the true path | 1.3573 |
+| posterior entropy H(z \| b) | 0.0821 bits/byte |
+| choice bits/byte: bytes (noise) / syllable / motif / regime | 0.289 / 0.237 / 0.643 / 0.189 |
+| τ₁ syllable / τ₂ motif / τ₃ regime | 1.6 / 4.4 / 43.5 bytes |
+| information per event ι₁ / ι₂ / ι₃ | 0.37 / 2.82 / 8.20 bits |
+| mean children per segment (levels 1/2/3) | 1.58 bytes / 2.77 syllables / 9.96 motifs |
+| oracle boundary F1 syllable / motif / regime | 0.989 / 0.983 / 0.835 |
 
 ## Performance
 
@@ -276,20 +281,23 @@ Development machine: Intel Alder Lake laptop, 20 logical CPUs, AVX2; ReleaseFast
 
 | Component | Throughput |
 |---|---|
-| sampler, 1 thread | ~40 MB/s |
-| exact forward algorithm, 1 thread | 3.7 µs/byte (0.27 MB/s) |
-| exact forward algorithm, 20 threads | ~1.5 MB/s |
-| oracle posterior backward pass, 1 thread (default preset) | ~18 µs/byte (72 ms per 4 KiB document) |
-| `gen` with defaults (2048 train docs + scored 256 val + 256 test docs of 4 KiB, incl. posteriors) | ~8 s in total (~1.5 s with `--no-posterior`) |
+| Component | `ambiguous` (W = 8) | `distinct` (W = 13) |
+|---|---|---|
+| sampler, 1 thread | ~35 MB/s | ~40 MB/s |
+| exact forward algorithm, 1 thread | 1.7 µs/byte | 3.7 µs/byte |
+| exact forward algorithm, 20 threads | ~3.3 MB/s | ~1.5 MB/s |
+| oracle posterior backward pass, 1 thread | ~9 µs/byte (37 ms per 4 KiB doc) | ~18 µs/byte (72 ms per doc) |
+| `gen` with defaults (2048 train docs + scored 256 val + 256 test docs of 4 KiB) | ~5 s (~0.8 s with `--no-posterior`) | ~8 s (~1.5 s) |
 
 The posterior backward pass costs about 4× the forward pass. Its cost grows with the window
-squared (`wide`: ~10× the default) and with the number of contexts (`long-range`: ~4×). Two
+squared (`wide`, W = 24, is several times slower) and with the number of contexts (`long-range`:
+~4×). Two
 VTune-guided changes made it scale to 20 threads: dropping one full context pass (motif and regime
 posteriors reuse the segment-weight dot products), and halving the block of recomputed rows.
 Together they reduced the per-document time under full load from 760 ms to 240 ms, because
 before them the per-thread working set overflowed L2/L3.
 
-History of the forward kernel, measured with VTune hotspots:
+History of the forward kernel (`distinct` source), measured with VTune hotspots:
 
 1. Row-per-start layout: 10.9 µs/byte. About half the time was scalar and indirect work done
    once per row.
@@ -323,17 +331,10 @@ zig-out\bin\ahlm-bench.exe gen
 
 ## Next steps
 
-Before closing M2:
+M2 is complete. What remains from it:
 
-- Review the source design and the presets against the preregistered gate thresholds (M1). In
-  particular, decide whether `ambiguous` (rather than `default`) should be the primary E0 source.
-- An evaluation command that checks a model's IWAE-BPB, boundary posteriors (F1 against the
-  oracle), τℓ and depth against `summary.json`. This is most useful once M3/M4 produce model
-  outputs.
+- The preregistered gate thresholds (M1) still have to be fixed against these known answers.
+- Model-vs-benchmark evaluation (IWAE-BPB, boundary F1 against the oracle, τℓ, depth) is built
+  together with the first models in M3.
 
-For M3 onwards:
-
-- Byte-model baselines (E1, E2) with training kernels on CUDA (CUDA 13.2 / RTX 3050 Laptop,
-  4 GB on the development machine).
-- If scoring throughput ever becomes a bottleneck, batch the forward algorithm across documents
-  on the GPU.
+M3 (baselines E1, E2) is next: see [M3 plan](#m3-baselines) once it exists.

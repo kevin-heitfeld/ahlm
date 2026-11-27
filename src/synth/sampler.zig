@@ -138,7 +138,7 @@ pub fn sampleDoc(src: *const Source, rng: *Rng, bytes: []u8, labels: []Label, ac
 
 test "sampler is deterministic and labels are nested" {
     const gpa = std.testing.allocator;
-    var src = try Source.build(gpa, .default, 3);
+    var src = try Source.build(gpa, .ambiguous, 3);
     defer src.deinit();
     var b1: [2048]u8 = undefined;
     var b2: [2048]u8 = undefined;
