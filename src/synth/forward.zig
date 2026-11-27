@@ -45,6 +45,14 @@ const SlotTransition = struct {
     entries_len: u32,
 };
 
+pub const PosInfo = struct {
+    motif: u32 = 0,
+    off_min: u16 = 0,
+    off_max: u16 = 0,
+    rem_min: u16 = 0,
+    rem_max: u16 = 0,
+};
+
 /// Static, source-dependent tables for the forward pass (shared read-only by all threads).
 pub const Layout = struct {
     arena: std.heap.ArenaAllocator,
@@ -74,6 +82,11 @@ pub const Layout = struct {
     haz_v: []f64,
     /// [R * n_cnt] survival into counter c, 1 - h_r(c), for 1 <= c < n_max, else zero.
     surv_v: []f64,
+    /// Per position (index 0 unused): owning motif, min/max bytes of the motif consumed up to
+    /// and including the position, min/max bytes remaining until the motif ends.
+    pos_info: []PosInfo,
+    /// All positions that end a syllable (level-1 boundary candidates).
+    syl_ends: []u32,
 
     pub fn init(gpa: std.mem.Allocator, src: *const Source) !Layout {
         var self: Layout = undefined;
@@ -188,6 +201,48 @@ pub const Layout = struct {
                 self.surv_v[r * NC + c] = if (c >= 1 and c < n_max) 1 - src.hazardAt(@intCast(r), @intCast(c)) else 0;
             }
         }
+
+        // Position metadata, in the same order as the position assignment above.
+        self.pos_info = try a.alloc(PosInfo, self.stride);
+        @memset(self.pos_info, .{});
+        var syl_ends: std.ArrayList(u32) = .empty;
+        {
+            var p: u32 = 1;
+            for (0..M) |mi| {
+                const slots = src.motifSlots(@intCast(mi));
+                for (slots, 0..) |slot, i| {
+                    var pmin: u16 = 0;
+                    var pmax: u16 = 0;
+                    for (slots[0..i]) |sl| {
+                        pmin += slotLen(src, sl, .min);
+                        pmax += slotLen(src, sl, .max);
+                    }
+                    var smin: u16 = 0;
+                    var smax: u16 = 0;
+                    for (slots[i + 1 ..]) |sl| {
+                        smin += slotLen(src, sl, .min);
+                        smax += slotLen(src, sl, .max);
+                    }
+                    for (src.slotVariants(slot)) |v| {
+                        const len: u16 = @intCast(src.syllables[v.syllable].len);
+                        for (0..len) |jj| {
+                            const ci: u16 = @intCast(jj);
+                            self.pos_info[p] = .{
+                                .motif = @intCast(mi),
+                                .off_min = pmin + ci + 1,
+                                .off_max = pmax + ci + 1,
+                                .rem_min = len - ci - 1 + smin,
+                                .rem_max = len - ci - 1 + smax,
+                            };
+                            if (ci + 1 == len) try syl_ends.append(a, p);
+                            p += 1;
+                        }
+                    }
+                }
+            }
+            std.debug.assert(p == n_pos + 1);
+        }
+        self.syl_ends = syl_ends.items;
         return self;
     }
 
@@ -195,6 +250,15 @@ pub const Layout = struct {
         self.arena.deinit();
     }
 };
+
+fn slotLen(src: *const Source, slot: source.Slot, comptime which: enum { min, max }) u16 {
+    var r: u16 = if (which == .min) std.math.maxInt(u16) else 0;
+    for (src.slotVariants(slot)) |v| {
+        const len: u16 = @intCast(src.syllables[v.syllable].len);
+        r = if (which == .min) @min(r, len) else @max(r, len);
+    }
+    return r;
+}
 
 pub const Result = struct {
     /// -log2 p(b_1:N); +inf if the string is impossible under the source.
@@ -277,22 +341,141 @@ pub const Forward = struct {
     /// Compute -log2 p(bytes). If `nll` is given (same length as `bytes`), it receives the
     /// exact per-byte predictive code lengths -log2 p(b_t | b_<t) in bits.
     pub fn run(self: *Forward, bytes: []const u8, nll: ?[]f32) Result {
+        return self.runRecord(bytes, nll, null);
+    }
+
+    /// Quantities of the forward pass kept for the backward pass (posterior.zig).
+    pub const Record = struct {
+        /// [N * R*Lx*n_cnt] normalised start masses S~_s for s = 0..N-1.
+        s_tilde: []f64,
+        /// [N + 1] predictive probabilities q_t = p(b_t | b_<t) (index 0 unused).
+        q: []f64,
+    };
+
+    pub fn runRecord(self: *Forward, bytes: []const u8, nll: ?[]f32, rec: ?Record) Result {
         const z = perf.zone("synth.forward_doc");
         defer z.end();
         perf.count("synth.forward_bytes", bytes.len);
         if (nll) |v| std.debug.assert(v.len == bytes.len);
         if (bytes.len == 0) return .{ .bits = 0 };
         return switch (self.nv) {
-            inline 1...max_window / vlen => |n| self.runLanes(n, bytes, nll),
+            inline 1...max_window / vlen => |n| self.runLanes(n, bytes, nll, rec),
             else => unreachable,
         };
     }
 
-    inline fn vecs(buf: []f64) [*]V {
+    pub inline fn vecs(buf: []f64) [*]V {
         return @ptrCast(@alignCast(buf.ptr));
     }
 
-    fn runLanes(self: *Forward, comptime n: usize, bytes: []const u8, nll: ?[]f32) Result {
+    /// Clear the motif-internal rows (used before recomputing rows from an arbitrary time).
+    pub fn resetRows(self: *Forward) void {
+        @memset(self.st, 0);
+    }
+
+    /// Step 1 of the forward recursion: advance all motif-internal rows by the byte with
+    /// alphabet index `ai` at time t. Rows hold masses normalised up to t-1 afterwards
+    /// (`inv_q_prev` = 1 / q_{t-1}); the lane of start s = t-1 is (re)initialised.
+    pub fn stepRows(self: *Forward, comptime n: usize, t: usize, ai: u8, inv_q_prev: f64) void {
+        const lay = self.lay;
+        const lanes = n * vlen;
+        const zero: V = @splat(0);
+        const kshift = lay.kshift[@as(usize, ai) * lay.stride ..][0..lay.stride];
+        const emis = lay.emis[@as(usize, ai) * lay.stride ..][0..lay.stride];
+        const st = vecs(self.st);
+        const xt = vecs(self.xt);
+
+        // The lane of start s = t-1 held the expired row s = t-1-W: clear it via the
+        // scale vector and initialise it with the first-slot entries below.
+        const lane_f = (t - 1) % lay.window;
+        var sc: [n]V = @splat(@as(V, @splat(inv_q_prev)));
+        @as(*[lanes]f64, @ptrCast(&sc))[lane_f] = 0;
+
+        for (lay.transitions, 0..) |tr, ti| {
+            var x: [n]V = @splat(zero);
+            for (lay.trans_ends[tr.ends_off..][0..tr.ends_len]) |p| {
+                inline for (0..n) |i| x[i] += st[p * n + i];
+            }
+            inline for (0..n) |i| xt[ti * n + i] = x[i] * sc[i];
+        }
+        {
+            var p: usize = lay.n_pos;
+            while (p >= 1) : (p -= 1) {
+                const k: V = @splat(kshift[p]);
+                inline for (0..n) |i| st[p * n + i] = st[(p - 1) * n + i] * sc[i] * k;
+            }
+        }
+        for (lay.transitions, 0..) |tr, ti| {
+            for (lay.trans_entries[tr.entries_off..][0..tr.entries_len]) |e| {
+                const f: V = @splat(e.weight * emis[e.pos]);
+                inline for (0..n) |i| st[e.pos * n + i] = xt[ti * n + i] * f;
+            }
+        }
+        for (lay.first_entries) |e| self.st[e.pos * lanes + lane_f] = e.weight * emis[e.pos];
+    }
+
+    /// Steps 2 and 3: per-motif prefix/complete masses, contracted with P(m | r, k) into
+    /// `acmp` (complete) and, if requested, `apre_out` (prefix). Returns the unnormalised
+    /// predictive Sum_s Sum_rk ssum * apre (= q_t during a normal forward pass).
+    pub fn contractRows(self: *Forward, comptime n: usize, apre_out: ?[]f64) f64 {
+        const lay = self.lay;
+        const src = lay.src;
+        const R = src.cfg.n_regimes;
+        const Lx = src.cfg.lexicon_size;
+        const zero: V = @splat(0);
+        const rep: V = @splat(src.cfg.repeat_prob);
+        const not_rep: V = @splat(1 - src.cfg.repeat_prob);
+        const st = vecs(self.st);
+        const ssum = vecs(self.ssum);
+        const pre = vecs(self.pre);
+        const cmp = vecs(self.cmp);
+        const acmp = vecs(self.acmp);
+        const apre: ?[*]V = if (apre_out) |a| vecs(a) else null;
+
+        for (lay.motif_range, 0..) |rg, m| {
+            var acc: [n]V = @splat(zero);
+            for (rg[0]..rg[1]) |p| {
+                inline for (0..n) |i| acc[i] += st[p * n + i];
+            }
+            var c: [n]V = @splat(zero);
+            for (lay.final_ends[lay.final_off[m]..lay.final_off[m + 1]]) |p| {
+                inline for (0..n) |i| c[i] += st[p * n + i];
+            }
+            inline for (0..n) |i| {
+                pre[m * n + i] = acc[i];
+                cmp[m * n + i] = c[i];
+            }
+        }
+
+        var qv: [n]V = @splat(zero);
+        for (0..R) |r| {
+            var pr: [n]V = @splat(zero);
+            var cr: [n]V = @splat(zero);
+            for (0..Lx) |k| {
+                const m = src.lexicon[r * Lx + k];
+                const w: V = @splat(src.lexicon_prob[r * Lx + k]);
+                inline for (0..n) |i| {
+                    pr[i] += w * pre[m * n + i];
+                    cr[i] += w * cmp[m * n + i];
+                }
+            }
+            for (0..Lx) |k| {
+                const rk = r * Lx + k;
+                const key = src.lexicon[rk];
+                inline for (0..n) |i| {
+                    const ap = rep * pre[key * n + i] + not_rep * pr[i];
+                    qv[i] += ssum[rk * n + i] * ap;
+                    acmp[rk * n + i] = rep * cmp[key * n + i] + not_rep * cr[i];
+                    if (apre) |a| a[rk * n + i] = ap;
+                }
+            }
+        }
+        var q: f64 = 0;
+        inline for (0..n) |i| q += @reduce(.Add, qv[i]);
+        return q;
+    }
+
+    fn runLanes(self: *Forward, comptime n: usize, bytes: []const u8, nll: ?[]f32, rec: ?Record) Result {
         const lay = self.lay;
         const src = lay.src;
         const cfg = src.cfg;
@@ -302,19 +485,8 @@ pub const Forward = struct {
         const NC = lay.n_cnt;
         const W = lay.window;
         const lanes = n * vlen;
-        const stride = lay.stride;
-        const n_pos = lay.n_pos;
         const N = bytes.len;
-        const zero: V = @splat(0);
-        const rep: V = @splat(cfg.repeat_prob);
-        const not_rep: V = @splat(1 - cfg.repeat_prob);
-
-        const st = vecs(self.st);
-        const ssum = vecs(self.ssum);
-        const pre = vecs(self.pre);
-        const cmp = vecs(self.cmp);
-        const xt = vecs(self.xt);
-        const acmp = vecs(self.acmp);
+        const ctx_len = RK * NC;
 
         @memset(self.st, 0);
         @memset(self.ssum, 0);
@@ -322,9 +494,14 @@ pub const Forward = struct {
 
         // S_0 (lane 0): a regime and its key are drawn, then the first motif starts at byte 1.
         for (0..RK) |rk| {
-            const v = src.regime_init[rk / Lx] * src.lexicon_prob[rk];
+            const v = src.regime_init[rk / Lx] * src.key_prob[rk];
             self.s_ring[rk * NC] = v;
             self.ssum[rk * lanes] = v;
+        }
+        if (rec) |r| {
+            std.debug.assert(r.s_tilde.len >= N * ctx_len and r.q.len >= N + 1);
+            @memcpy(r.s_tilde[0..ctx_len], self.s_ring[0..ctx_len]);
+            r.q[0] = 1;
         }
 
         var inv_q_prev: f64 = 1;
@@ -333,82 +510,16 @@ pub const Forward = struct {
         for (1..N + 1) |t| {
             const ai = src.alpha_index[bytes[t - 1]];
             if (ai == source.not_in_alphabet) return impossible(nll, t);
-            const kshift = lay.kshift[@as(usize, ai) * stride ..][0..stride];
-            const emis = lay.emis[@as(usize, ai) * stride ..][0..stride];
-
-            // The lane of start s = t-1 held the expired row s = t-1-W: clear it via the
-            // scale vector and initialise it with the first-slot entries below.
-            const lane_f = (t - 1) % W;
-            var sc: [n]V = @splat(@as(V, @splat(inv_q_prev)));
-            @as(*[lanes]f64, @ptrCast(&sc))[lane_f] = 0;
 
             // ---- 1. advance all rows by byte b_t ----
-            for (lay.transitions, 0..) |tr, ti| {
-                var x: [n]V = @splat(zero);
-                for (lay.trans_ends[tr.ends_off..][0..tr.ends_len]) |p| {
-                    inline for (0..n) |i| x[i] += st[p * n + i];
-                }
-                inline for (0..n) |i| xt[ti * n + i] = x[i] * sc[i];
-            }
-            {
-                var p: usize = n_pos;
-                while (p >= 1) : (p -= 1) {
-                    const k: V = @splat(kshift[p]);
-                    inline for (0..n) |i| st[p * n + i] = st[(p - 1) * n + i] * sc[i] * k;
-                }
-            }
-            for (lay.transitions, 0..) |tr, ti| {
-                for (lay.trans_entries[tr.entries_off..][0..tr.entries_len]) |e| {
-                    const f: V = @splat(e.weight * emis[e.pos]);
-                    inline for (0..n) |i| st[e.pos * n + i] = xt[ti * n + i] * f;
-                }
-            }
-            for (lay.first_entries) |e| self.st[e.pos * lanes + lane_f] = e.weight * emis[e.pos];
-
-            // ---- 2. per-motif prefix and complete masses ----
-            for (lay.motif_range, 0..) |rg, m| {
-                var acc: [n]V = @splat(zero);
-                for (rg[0]..rg[1]) |p| {
-                    inline for (0..n) |i| acc[i] += st[p * n + i];
-                }
-                var c: [n]V = @splat(zero);
-                for (lay.final_ends[lay.final_off[m]..lay.final_off[m + 1]]) |p| {
-                    inline for (0..n) |i| c[i] += st[p * n + i];
-                }
-                inline for (0..n) |i| {
-                    pre[m * n + i] = acc[i];
-                    cmp[m * n + i] = c[i];
-                }
-            }
-
-            // ---- 3. contract with P(m | r, k): predictive q_t and per-context completion ----
-            var qv: [n]V = @splat(zero);
-            for (0..R) |r| {
-                var pr: [n]V = @splat(zero);
-                var cr: [n]V = @splat(zero);
-                for (0..Lx) |k| {
-                    const m = src.lexicon[r * Lx + k];
-                    const w: V = @splat(src.lexicon_prob[r * Lx + k]);
-                    inline for (0..n) |i| {
-                        pr[i] += w * pre[m * n + i];
-                        cr[i] += w * cmp[m * n + i];
-                    }
-                }
-                for (0..Lx) |k| {
-                    const rk = r * Lx + k;
-                    const key = src.lexicon[rk];
-                    inline for (0..n) |i| {
-                        qv[i] += ssum[rk * n + i] * (rep * pre[key * n + i] + not_rep * pr[i]);
-                        acmp[rk * n + i] = rep * cmp[key * n + i] + not_rep * cr[i];
-                    }
-                }
-            }
-            var q: f64 = 0;
-            inline for (0..n) |i| q += @reduce(.Add, qv[i]);
+            self.stepRows(n, t, ai, inv_q_prev);
+            // ---- 2.+3. contract with P(m | r, k): predictive q_t, per-context completion ----
+            const q = self.contractRows(n, null);
             if (!(q > 0)) return impossible(nll, t);
             const inv_q = 1.0 / q;
             total_ln += @log(q);
             if (nll) |v| v[t - 1] = @floatCast(-@log2(q));
+            if (rec) |r| r.q[t] = q;
             inv_q_prev = inv_q;
             if (t == N) break;
 
@@ -417,6 +528,7 @@ pub const Forward = struct {
                 inline 1...max_cnt / vlen => |ncv| self.contextStep(ncv, t % W, inv_q),
                 else => unreachable,
             }
+            if (rec) |r| @memcpy(r.s_tilde[t * ctx_len ..][0..ctx_len], self.s_ring[(t % W) * ctx_len ..][0..ctx_len]);
         }
         return .{ .bits = -total_ln / std.math.ln2 };
     }
@@ -474,7 +586,7 @@ pub const Forward = struct {
             for (0..R) |r| into += self.regime_end[r] * src.regime_trans[r * R + r2];
             for (0..Lx) |k| {
                 const rk = r2 * Lx + k;
-                const v = into * src.lexicon_prob[rk];
+                const v = into * src.key_prob[rk];
                 snew[rk * NC] = v;
                 self.ssum[rk * lanes + lane_n] += v;
             }

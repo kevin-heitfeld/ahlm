@@ -8,6 +8,8 @@
 //!   <split>.bytes      raw bytes, docs concatenated, each exactly doc_len bytes
 //!   <split>.labels     6-byte records per byte, see sampler.Label
 //!   <split>.nll        f32 per byte: exact -log2 p(b_t | b_<t) (scored splits only)
+//!   <split>.post       3 x f32 per byte: exact posterior P(level-1/2/3 segment ends at t | b)
+//!                      (scored splits, unless disabled)
 //!   <split>.docs.csv   per-document exact and joint code lengths, segment counts
 
 const std = @import("std");
@@ -21,6 +23,7 @@ const Source = source.Source;
 const Config = source.Config;
 const sampler = @import("sampler.zig");
 const forward = @import("forward.zig");
+const posterior = @import("posterior.zig");
 const stats = @import("stats.zig");
 
 pub const format_version = 1;
@@ -43,6 +46,8 @@ pub const Options = struct {
     splits: []const SplitSpec,
     threads: usize,
     out_dir: []const u8,
+    /// Compute exact posterior boundary marginals for scored splits.
+    posterior: bool = true,
 };
 
 const SplitResult = struct {
@@ -63,7 +68,9 @@ const Worker = struct {
     nll: ?[]f32,
     results: []stats.DocResult,
     accs: []stats.Accum,
-    fws: []forward.Forward,
+    posts: []posterior.Posterior,
+    post: ?[]posterior.Marginals,
+    failed: *std.atomic.Value(bool),
 
     fn run(self: *const Worker, i: usize, worker: usize) void {
         const N = self.doc_len;
@@ -79,7 +86,17 @@ const Worker = struct {
         var nll_doc: ?[]f32 = null;
         if (self.nll) |v| {
             nll_doc = v[i * N ..][0..N];
-            res.bits_marginal = self.fws[worker].run(b, nll_doc).bits;
+            const pw = &self.posts[worker];
+            if (self.post) |all| {
+                const out = all[i * N ..][0..N];
+                res.bits_marginal = (pw.run(b, nll_doc, out) catch {
+                    self.failed.store(true, .monotonic);
+                    return;
+                }).bits;
+                acc.addOracle(out, l);
+            } else {
+                res.bits_marginal = pw.fw.run(b, nll_doc).bits;
+            }
         }
         self.results[i] = res;
         acc.addDoc(res, N, nll_doc);
@@ -115,12 +132,12 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
 
     try writeSourceJson(io, dir, &src, opts);
 
-    // per-thread state
-    const fws = try gpa.alloc(forward.Forward, n_threads);
-    defer gpa.free(fws);
-    var n_fw: usize = 0;
-    defer for (fws[0..n_fw]) |*f| f.deinit();
-    while (n_fw < n_threads) : (n_fw += 1) fws[n_fw] = try forward.Forward.init(gpa, &lay);
+    // per-thread state (the posterior workspace contains the forward workspace)
+    const posts = try gpa.alloc(posterior.Posterior, n_threads);
+    defer gpa.free(posts);
+    var n_post: usize = 0;
+    defer for (posts[0..n_post]) |*p| p.deinit();
+    while (n_post < n_threads) : (n_post += 1) posts[n_post] = try posterior.Posterior.init(gpa, &lay);
 
     var results: std.ArrayList(SplitResult) = .empty;
     defer {
@@ -141,6 +158,10 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
         defer gpa.free(labels);
         const nll: ?[]f32 = if (spec.score) try gpa.alloc(f32, total) else null;
         defer if (nll) |v| gpa.free(v);
+        const post: ?[]posterior.Marginals = if (spec.score and opts.posterior) try gpa.alloc(posterior.Marginals, total) else null;
+        defer if (post) |v| gpa.free(v);
+        if (post != null) for (posts) |*p| try p.ensureCapacity(opts.doc_len);
+        var failed: std.atomic.Value(bool) = .init(false);
         const docs = try gpa.alloc(stats.DocResult, spec.docs);
         errdefer gpa.free(docs);
 
@@ -160,13 +181,16 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
             .nll = nll,
             .results = docs,
             .accs = accs,
-            .fws = fws,
+            .posts = posts,
+            .post = post,
+            .failed = &failed,
         };
         {
             const z = perf.zone("synth.split_parallel");
             defer z.end();
             try parallel.forEach(n_threads, spec.docs, &ctx, Worker.run);
         }
+        if (failed.load(.monotonic)) return error.OutOfMemory;
         const t_compute = seconds(io, t_split);
 
         var merged = try stats.Accum.init(gpa, &src, opts.doc_len, n_pos_bins);
@@ -176,7 +200,7 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
         {
             const z = perf.zone("synth.write_split");
             defer z.end();
-            try writeSplitFiles(gpa, io, dir, spec, bytes, labels, nll, docs);
+            try writeSplitFiles(io, dir, spec, bytes, labels, nll, post, docs);
         }
 
         const secs = seconds(io, t_split);
@@ -187,6 +211,11 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
             try log.print("  true BPB {d:.5}", .{merged.bits_marginal / @as(f64, @floatFromInt(merged.scoredBytes(opts.doc_len)))});
         }
         try log.print("  joint BPB {d:.5}\n", .{sumBits(merged.choice_bits) / @as(f64, @floatFromInt(merged.bytes))});
+        if (post != null) {
+            try log.writeAll("         oracle boundary F1 (syllable / motif / regime):");
+            for (&merged.oracle) |*o| try log.print(" {d:.4}", .{o.f1()});
+            try log.writeAll("\n");
+        }
         try log.flush();
 
         try results.append(gpa, .{ .spec = spec, .acc = merged, .docs = docs, .seconds_sample = t_compute, .seconds_total = secs });
@@ -209,16 +238,15 @@ fn createFile(io: Io, dir: Io.Dir, comptime fmt: []const u8, args: anytype) !Io.
 }
 
 fn writeSplitFiles(
-    gpa: std.mem.Allocator,
     io: Io,
     dir: Io.Dir,
     spec: SplitSpec,
     bytes: []const u8,
     labels: []const sampler.Label,
     nll: ?[]const f32,
+    post: ?[]const posterior.Marginals,
     docs: []const stats.DocResult,
 ) !void {
-    _ = gpa;
     var buf: [1 << 16]u8 = undefined;
     {
         var f = try createFile(io, dir, "{s}.bytes", .{spec.name});
@@ -236,6 +264,13 @@ fn writeSplitFiles(
     }
     if (nll) |v| {
         var f = try createFile(io, dir, "{s}.nll", .{spec.name});
+        defer f.close(io);
+        var w = f.writer(io, &buf);
+        try w.interface.writeAll(std.mem.sliceAsBytes(v));
+        try w.interface.flush();
+    }
+    if (post) |v| {
+        var f = try createFile(io, dir, "{s}.post", .{spec.name});
         defer f.close(io);
         var w = f.writer(io, &buf);
         try w.interface.writeAll(std.mem.sliceAsBytes(v));
@@ -333,6 +368,8 @@ fn writeSourceJson(io: Io, dir: Io.Dir, src: *const Source, opts: Options) !void
         try j.intArray(src.lexicon[r * Lx ..][0..Lx]);
         try j.key("lexicon_p");
         try j.floatArray(src.lexicon_prob[r * Lx ..][0..Lx]);
+        try j.key("key_p");
+        try j.floatArray(src.key_prob[r * Lx ..][0..Lx]);
         try j.endObject();
     }
     try j.endArray();
@@ -413,6 +450,7 @@ fn writeSummaryJson(
             try j.endArray();
             try j.endObject();
         }
+        if (a.oracle[0].positions > 0) try writeOracleJson(&j, &a.oracle);
 
         try j.key("choice_bits_per_byte");
         try j.beginObject();
@@ -447,6 +485,41 @@ fn writeSummaryJson(
     try j.endObject();
     try j.endObject();
     try fw.interface.flush();
+}
+
+/// Oracle boundary recovery: exact posterior marginals vs. sampled true boundaries.
+fn writeOracleJson(j: *Json, oracle: *const [3]stats.OracleLevel) !void {
+    const names = [_][]const u8{ "syllable", "motif", "regime" };
+    try j.key("oracle_boundaries");
+    try j.beginArray();
+    for (oracle, 0..) |*o, l| {
+        const n: f64 = @floatFromInt(o.positions);
+        try j.beginObject();
+        try j.fieldInt("level", l + 1);
+        try j.fieldStr("name", names[l]);
+        try j.fieldInt("positions", o.positions);
+        try j.fieldInt("true_boundaries", o.true_boundaries);
+        try j.fieldFloat("expected_boundaries", o.expected_boundaries);
+        try j.fieldFloat("precision_at_0_5", o.precision());
+        try j.fieldFloat("recall_at_0_5", o.recall());
+        try j.fieldFloat("f1_at_0_5", o.f1());
+        try j.fieldFloat("log_loss_bits_per_position", o.log_loss_bits / n);
+        try j.fieldFloat("brier", o.brier / n);
+        try j.key("calibration");
+        try j.beginArray();
+        for (0..stats.n_calib_bins) |i| {
+            const bn: f64 = @floatFromInt(o.bin_n[i]);
+            try j.beginObject();
+            try j.fieldFloat("p_lo", @as(f64, @floatFromInt(i)) / stats.n_calib_bins);
+            try j.fieldInt("n", o.bin_n[i]);
+            try j.fieldFloat("mean_p", if (o.bin_n[i] > 0) o.bin_p[i] / bn else std.math.nan(f64));
+            try j.fieldFloat("freq", if (o.bin_n[i] > 0) o.bin_y[i] / bn else std.math.nan(f64));
+            try j.endObject();
+        }
+        try j.endArray();
+        try j.endObject();
+    }
+    try j.endArray();
 }
 
 fn histMean(h: []const u64) f64 {

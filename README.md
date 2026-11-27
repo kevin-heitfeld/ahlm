@@ -30,7 +30,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 | Milestone | Content | Status |
 |---|---|---|
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
-| **M2** | **Synthetic HSMM benchmark: generator, exact forward algorithm, ground truth** | **first implementation (this branch)** |
+| **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **implemented; pending review** |
 | M3 | Baselines: flat and windowed byte models, B-det (E1, E2) | — |
 | M4 | HPGM with one latent level (E0, E3, E4; gates G0, G1) | — |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
@@ -60,7 +60,7 @@ Build options:
 ```
 build.zig
 src/
-  main.zig              CLI (ahlm-bench): gen | sample | score | perf
+  main.zig              CLI (ahlm-bench): gen | sample | score | perf | presets
   core/
     rng.zig             SplitMix64 + xoshiro256**, deterministic stream derivation
     parallel.zig        parallel-for over items with dynamic scheduling
@@ -70,7 +70,8 @@ src/
     source.zig          source definition (single source of truth for all probabilities)
     sampler.zig         ancestral sampler + per-byte ground-truth labels
     forward.zig         exact likelihood (semi-Markov forward), brute-force verifier
-    stats.zig           per-level statistics and histograms
+    posterior.zig       exact posterior boundary marginals (forward-backward), brute-force verifier
+    stats.zig           per-level statistics, histograms, oracle boundary metrics
     bench.zig           split generation, scoring and file output
 docs/planning/          research planning documents
 ```
@@ -94,6 +95,8 @@ boundary), and the bytes contain no separators.
 | 2 | **motif** | key motif with probability `repeat_prob` = 0.25 (long-range repeat within the regime), otherwise Zipf draw from the regime lexicon (12 of 48 motifs; lexicons overlap) | content-dependent: 2–4 syllable slots |
 | 1 | **syllable** | variant per slot (35 % of slots have 2–3 alternatives) | content-dependent: 1–4 bytes |
 | 0 | **byte** | substitution noise, `noise_prob` = 0.03, uniform over the 16-letter alphabet | — |
+
+The table shows the `default` preset; see [Presets](#presets) for the other sources.
 
 The source tables (syllable inventory, motifs, lexicons, hazards) are derived from
 `--model-seed`. The documents are derived from `--data-seed`, and each document `i` of split
@@ -128,12 +131,75 @@ Verification in `zig build test`:
 
 A deliberately injected 10 % error in one probability is caught by the brute-force tests.
 
+### Oracle boundary posteriors
+
+[src/synth/posterior.zig](src/synth/posterior.zig) computes, for every byte t, the exact
+posterior probabilities P(a syllable / motif / regime ends with b_t | b₁:N). An exact posterior
+is the Bayes-optimal boundary detector given the bytes, so these marginals are the *oracle*
+targets for boundary recovery in E0 (gate G0). A model's boundary F1 should be compared with the
+oracle's F1, not with 1.
+
+Method: forward-backward in the same factorised form as the forward pass.
+
+- **Segment level:** a backward recursion B̂_e(context) over motif ends gives the motif and
+  regime boundary posteriors directly.
+- **Syllable level:** syllable boundaries need motif-internal posteriors. Inner backward rows
+  (one per motif end, lane-transposed) are combined with the forward rows through a
+  context-contracted segment weight G_{s,m}(e).
+- **Memory:** the inner forward rows do not depend on the context, so they are recomputed
+  block-wise during the backward sweep. Only the start masses and normalisers are stored per
+  document (≈ 38 MB per thread for 4 KiB documents).
+- **At the last byte,** the regime posterior is the probability that the not-yet-decided hazard
+  fires. The oracle metrics exclude that position.
+
+Verification:
+
+- equality with brute-force path enumeration on the tiny source;
+- two independent routes to P(motif boundary) agree to 1e-9;
+- nesting P(L3) ≤ P(L2) ≤ P(L1);
+- all presets run.
+- **At scale, the marginals are calibrated:** in every 0.1-wide probability bin, the observed
+  boundary frequency matches the mean posterior within sampling noise. Expected boundary counts
+  match true counts to ~0.01 % (e.g. 331,791 vs. 331,774 syllable boundaries in the `ambiguous`
+  preset).
+
+### Presets
+
+`ahlm-bench presets` lists them. All share the structure above; the variants support the
+constraint and control studies (E0, E5–E7). The values below are the val split (128 docs of
+4 KiB; `default`: 256 docs) at model seed 1, with F1 at threshold 0.5.
+
+| Preset | Purpose | true BPB | H(z\|b) bits/B | τ₁ / τ₂ / τ₃ (bytes) | oracle F1 syllable / motif / regime |
+|---|---|---|---|---|---|
+| `default` | reference source | 0.929 | 0.023 | 2.6 / 7.1 / 70 | 1.000 / 1.000 / 0.926 |
+| `long-range` | 6 regimes, larger overlapping lexicons, key repeat 0.5, regimes of 15–30 motifs | 0.805 | 0.003 | 2.7 / 7.6 / 168 | 1.000 / 1.000 / 0.905 |
+| `clean` | default without byte noise | 0.640 | 0.023 | 2.6 / 7.1 / 70 | 1.000 / 1.000 / 0.929 |
+| `no-regime` | control: 1 regime, no key repeats, so level 3 does not affect the bytes | 0.826 | 0.046 | 2.6 / 7.8 / 78 | 1.000 / 1.000 / 0.000 |
+| `ambiguous` | 4-letter alphabet, 10 short overlapping syllables, noise 0.05 | 1.276 | 0.082 | 1.6 / 4.4 / 44 | 0.989 / 0.983 / 0.835 |
+| `wide` | syllables 2–6 B, motifs 3–6 slots (window up to 36 B) | 0.566 | 0.009 | 4.3 / 19 / 188 | 1.000 / 1.000 / 0.929 |
+| `tiny` | exhaustive verification in unit tests only | — | — | — | — |
+
+Observations:
+
+- In all presets except `ambiguous`, syllable and motif boundaries are almost deterministic given
+  the bytes. Distinct multi-letter syllables and motifs make the parse essentially unique; only
+  the regime level is uncertain. `ambiguous` is the preset to use when low-level boundary
+  inference itself should be hard.
+- In `no-regime`, the regime boundaries are a renewal process with no effect on the bytes. They
+  are not identifiable (oracle F1 0) and their duration bits show up entirely as posterior
+  entropy. A learned hierarchy should not need, or should prune, a third level here.
+- When `repeat_prob` = 0 the key motif is not drawn at all (`key_p` in `source.json`), so it adds
+  no unidentifiable choice bits.
+
 ### Usage
 
 ```sh
 zig build -Doptimize=ReleaseFast
 ./zig-out/bin/ahlm-bench gen                          # default preset -> data/synth-default/
+./zig-out/bin/ahlm-bench gen --preset ambiguous             # -> data/synth-ambiguous/
 ./zig-out/bin/ahlm-bench gen --train-docs 16384 --score-train --out data/synth-big
+./zig-out/bin/ahlm-bench gen --no-posterior           # skip oracle posteriors (faster)
+./zig-out/bin/ahlm-bench presets                      # list source presets
 ./zig-out/bin/ahlm-bench sample --docs 2              # show documents with true segmentation
 ./zig-out/bin/ahlm-bench score --bytes samples.bin    # exact BPB of any byte file (e.g. model samples)
 ./zig-out/bin/ahlm-bench perf --docs 200              # throughput microbenchmark
@@ -156,6 +222,7 @@ All files go to `--out` (default `data/synth-<preset>/`, ignored by git) and are
 | `<split>.bytes` | raw bytes, documents concatenated, each exactly `doc_len` bytes |
 | `<split>.labels` | 6 bytes per byte: `u16 syllable, u16 motif, u8 regime, u8 flags` |
 | `<split>.nll` | `f32` per byte: exact −log₂ p(b_t \| b_<t) (scored splits: val, test; train with `--score-train`) |
+| `<split>.post` | 3 × `f32` per byte: exact posterior P(syllable / motif / regime ends at t \| document) (scored splits, unless `--no-posterior`) |
 | `<split>.docs.csv` | per document: exact bits, joint bits per level, segment counts |
 
 Label flags: `1` syllable ends, `2` motif ends, `4` regime ends, `8` noise byte, `16` repeated
@@ -173,6 +240,9 @@ Known answers in `summary.json` (per split):
   given the bytes.
 - `levels[]`: segment counts, timescale τℓ = bytes / segments, `choice_bits_per_segment` (the
   event information ιℓ), and histograms of children per segment and bytes per segment.
+- `oracle_boundaries[]` (scored splits): per level, the oracle's precision / recall / F1 at
+  threshold 0.5, log loss and Brier score of the marginals, expected vs. true boundary counts,
+  and a 10-bin calibration table.
 
 ### Reference values (default preset, model seed 1, data seed 1, val split)
 
@@ -188,6 +258,7 @@ results.
 | τ₁ syllable / τ₂ motif / τ₃ regime | 2.56 / 7.09 / 70.1 bytes |
 | information per event ι₁ / ι₂ / ι₃ | 0.38 / 2.82 / 8.20 bits |
 | mean children per segment (levels 1/2/3) | 2.56 bytes / 2.77 syllables / 9.95 motifs |
+| oracle boundary F1 syllable / motif / regime | 1.0000 / 1.0000 / 0.926 |
 
 ## Performance
 
@@ -208,7 +279,15 @@ Development machine: Intel Alder Lake laptop, 20 logical CPUs, AVX2; ReleaseFast
 | sampler, 1 thread | ~40 MB/s |
 | exact forward algorithm, 1 thread | 3.7 µs/byte (0.27 MB/s) |
 | exact forward algorithm, 20 threads | ~1.5 MB/s |
-| `gen` with defaults (2048 train docs + scored 256 val + 256 test docs of 4 KiB) | ~1.5 s in total |
+| oracle posterior backward pass, 1 thread (default preset) | ~18 µs/byte (72 ms per 4 KiB document) |
+| `gen` with defaults (2048 train docs + scored 256 val + 256 test docs of 4 KiB, incl. posteriors) | ~8 s in total (~1.5 s with `--no-posterior`) |
+
+The posterior backward pass costs about 4× the forward pass. Its cost grows with the window
+squared (`wide`: ~10× the default) and with the number of contexts (`long-range`: ~4×). Two
+VTune-guided changes made it scale to 20 threads: dropping one full context pass (motif and regime
+posteriors reuse the segment-weight dot products), and halving the block of recomputed rows.
+Together they reduced the per-document time under full load from 760 ms to 240 ms, because
+before them the per-thread working set overflowed L2/L3.
 
 History of the forward kernel, measured with VTune hotspots:
 
@@ -244,14 +323,13 @@ zig-out\bin\ahlm-bench.exe gen
 
 ## Next steps
 
-To complete M2:
+Before closing M2:
 
-- Posterior boundary marginals p(m_t^(ℓ) = 1 | b) via a backward pass, giving an *oracle*
-  boundary F1 and calibration target for E0 (currently only the true sampled boundaries are
-  provided).
-- Additional presets for the constraint studies, e.g. longer regimes, a stronger long-range key
-  dependency, and a no-noise variant.
-- A small analysis script that checks a model's IWAE-BPB, τℓ and depth against `summary.json`.
+- Review the source design and the presets against the preregistered gate thresholds (M1). In
+  particular, decide whether `ambiguous` (rather than `default`) should be the primary E0 source.
+- An evaluation command that checks a model's IWAE-BPB, boundary posteriors (F1 against the
+  oracle), τℓ and depth against `summary.json`. This is most useful once M3/M4 produce model
+  outputs.
 
 For M3 onwards:
 

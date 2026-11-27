@@ -82,9 +82,65 @@ pub const Config = struct {
         .noise_prob = 0.1,
     };
 
-    pub const presets = [_]struct { name: []const u8, cfg: Config }{
-        .{ .name = "default", .cfg = default },
-        .{ .name = "tiny", .cfg = tiny },
+    /// Stronger and longer-range top level: more regimes with larger, more overlapping
+    /// lexicons, frequent key repeats and long regimes (tau_3 ~ 150 B). Most regime
+    /// information lies far beyond a small decoder window (experiment E7, W sweep).
+    pub const long_range: Config = .{
+        .n_regimes = 6,
+        .lexicon_size = 16,
+        .repeat_prob = 0.5,
+        .regime_len_mean_min = 15,
+        .regime_len_mean_max = 30,
+        .regime_len_max = 48,
+    };
+
+    /// No byte noise: the posterior over the hierarchy is limited only by genuine
+    /// segmentation ambiguity. Byte strings outside the support have probability zero.
+    pub const clean: Config = .{
+        .noise_prob = 0,
+    };
+
+    /// Control without an informative top level: a single regime and no key repeats. Level-3
+    /// boundaries are a renewal process that does not influence the bytes, so they are not
+    /// identifiable; a learned hierarchy should not need (or should prune) a third level.
+    pub const no_regime: Config = .{
+        .n_regimes = 1,
+        .repeat_prob = 0,
+    };
+
+    /// Longer units at every level (syllables 2-6 B, motifs 3-6 slots, max motif 36 B):
+    /// larger timescales and a 3x larger forward window.
+    pub const wide: Config = .{
+        .n_syllables = 60,
+        .syllable_len_min = 2,
+        .syllable_len_max = 6,
+        .motif_slots_min = 3,
+        .motif_slots_max = 6,
+        .regime_len_max = 32,
+    };
+
+    /// Genuinely ambiguous low levels: a 4-letter alphabet and a small inventory of 10 short,
+    /// overlapping syllables from which all motifs are built, plus more noise. Many
+    /// segmentations compete, so the oracle itself cannot recover all syllable and
+    /// motif boundaries (in the default source they are almost deterministic).
+    pub const ambiguous: Config = .{
+        .alphabet = "abcd",
+        .n_syllables = 10,
+        .syllable_len_min = 1,
+        .syllable_len_max = 2,
+        .noise_prob = 0.05,
+    };
+
+    pub const Preset = struct { name: []const u8, cfg: Config, description: []const u8 };
+
+    pub const presets = [_]Preset{
+        .{ .name = "default", .cfg = default, .description = "reference source (README)" },
+        .{ .name = "long-range", .cfg = long_range, .description = "long regimes, strong key repeats, 6 overlapping regimes" },
+        .{ .name = "clean", .cfg = clean, .description = "default without byte noise" },
+        .{ .name = "no-regime", .cfg = no_regime, .description = "control: uninformative level 3 (1 regime, no repeats)" },
+        .{ .name = "ambiguous", .cfg = ambiguous, .description = "small alphabet, short syllables: ambiguous low levels" },
+        .{ .name = "wide", .cfg = wide, .description = "longer syllables and motifs (window up to 36 B)" },
+        .{ .name = "tiny", .cfg = tiny, .description = "exhaustive-verification source for unit tests" },
     };
 
     pub fn preset(name: []const u8) ?Config {
@@ -162,8 +218,12 @@ pub const Source = struct {
 
     /// [n_regimes * lexicon_size] motif ids of each regime's lexicon.
     lexicon: []u32,
-    /// [n_regimes * lexicon_size] in-lexicon probabilities (also the key distribution).
+    /// [n_regimes * lexicon_size] in-lexicon probabilities.
     lexicon_prob: []f64,
+    /// [n_regimes * lexicon_size] key-motif distribution: the lexicon distribution, or the
+    /// point mass on slot 0 when `repeat_prob` = 0 (the key is then never used, so drawing
+    /// it would only add unidentifiable choice bits).
+    key_prob: []f64,
     /// [n_regimes * n_motifs] dense P_r(m) (zero outside the lexicon).
     motif_prob: []f64,
     /// [n_regimes] initial regime distribution.
@@ -221,7 +281,7 @@ pub const Source = struct {
     }
 
     pub fn keyProb(self: *const Source, r: u32, k: u32) f64 {
-        return self.lexicon_prob[r * self.cfg.lexicon_size + k];
+        return self.key_prob[r * self.cfg.lexicon_size + k];
     }
 
     /// P(motif m | regime r, key slot k) = repeat*[m = key] + (1-repeat)*P_r(m).
@@ -254,6 +314,7 @@ pub const Source = struct {
             .variants = undefined,
             .lexicon = undefined,
             .lexicon_prob = undefined,
+            .key_prob = undefined,
             .motif_prob = undefined,
             .regime_init = undefined,
             .regime_trans = undefined,
@@ -364,6 +425,7 @@ pub const Source = struct {
         const M = cfg.n_motifs;
         self.lexicon = try a.alloc(u32, R * Lx);
         self.lexicon_prob = try a.alloc(f64, R * Lx);
+        self.key_prob = try a.alloc(f64, R * Lx);
         self.motif_prob = try a.alloc(f64, R * M);
         @memset(self.motif_prob, 0);
         {
@@ -379,6 +441,7 @@ pub const Source = struct {
                     self.lexicon[r * Lx + k] = pool[k];
                     self.lexicon_prob[r * Lx + k] = p;
                     self.motif_prob[r * M + pool[k]] = p;
+                    self.key_prob[r * Lx + k] = if (cfg.repeat_prob > 0) p else @as(f64, if (k == 0) 1 else 0);
                 }
             }
         }

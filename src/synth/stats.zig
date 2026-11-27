@@ -4,8 +4,80 @@
 
 const std = @import("std");
 const Source = @import("source.zig").Source;
+const sampler = @import("sampler.zig");
 
 pub const n_levels = 4; // index 0 = bytes, 1 = syllable, 2 = motif, 3 = regime
+pub const n_calib_bins = 10;
+
+/// Quality of the exact posterior boundary marginals against the sampled true boundaries
+/// for one level. The exact posterior is the Bayes-optimal boundary detector given the
+/// bytes; these numbers are the oracle targets for boundary recovery (E0, gate G0).
+pub const OracleLevel = struct {
+    positions: u64 = 0,
+    true_boundaries: u64 = 0,
+    expected_boundaries: f64 = 0,
+    /// Decisions at threshold 0.5.
+    tp: u64 = 0,
+    fp: u64 = 0,
+    fn_: u64 = 0,
+    log_loss_bits: f64 = 0,
+    brier: f64 = 0,
+    /// Calibration: per bin of predicted probability, count, sum of p and sum of labels.
+    bin_n: [n_calib_bins]u64 = @splat(0),
+    bin_p: [n_calib_bins]f64 = @splat(0),
+    bin_y: [n_calib_bins]f64 = @splat(0),
+
+    pub fn add(o: *OracleLevel, p_raw: f32, y: bool) void {
+        const p: f64 = std.math.clamp(@as(f64, p_raw), 0, 1);
+        const yf: f64 = if (y) 1 else 0;
+        o.positions += 1;
+        if (y) o.true_boundaries += 1;
+        o.expected_boundaries += p;
+        const pred = p >= 0.5;
+        if (pred and y) o.tp += 1;
+        if (pred and !y) o.fp += 1;
+        if (!pred and y) o.fn_ += 1;
+        const pc = std.math.clamp(p, 1e-12, 1 - 1e-12);
+        o.log_loss_bits -= if (y) @log2(pc) else @log2(1 - pc);
+        o.brier += (p - yf) * (p - yf);
+        const bin: usize = @min(n_calib_bins - 1, @as(usize, @intFromFloat(p * n_calib_bins)));
+        o.bin_n[bin] += 1;
+        o.bin_p[bin] += p;
+        o.bin_y[bin] += yf;
+    }
+
+    pub fn merge(o: *OracleLevel, x: *const OracleLevel) void {
+        o.positions += x.positions;
+        o.true_boundaries += x.true_boundaries;
+        o.expected_boundaries += x.expected_boundaries;
+        o.tp += x.tp;
+        o.fp += x.fp;
+        o.fn_ += x.fn_;
+        o.log_loss_bits += x.log_loss_bits;
+        o.brier += x.brier;
+        for (0..n_calib_bins) |i| {
+            o.bin_n[i] += x.bin_n[i];
+            o.bin_p[i] += x.bin_p[i];
+            o.bin_y[i] += x.bin_y[i];
+        }
+    }
+
+    pub fn precision(o: *const OracleLevel) f64 {
+        return ratio(o.tp, o.tp + o.fp);
+    }
+
+    pub fn recall(o: *const OracleLevel) f64 {
+        return ratio(o.tp, o.tp + o.fn_);
+    }
+
+    pub fn f1(o: *const OracleLevel) f64 {
+        return ratio(2 * o.tp, 2 * o.tp + o.fp + o.fn_);
+    }
+
+    fn ratio(a: u64, b: u64) f64 {
+        return if (b == 0) std.math.nan(f64) else @as(f64, @floatFromInt(a)) / @as(f64, @floatFromInt(b));
+    }
+};
 
 /// Result for a single document.
 pub const DocResult = struct {
@@ -42,6 +114,9 @@ pub const Accum = struct {
     /// Exact per-byte predictive bits averaged into position bins.
     pos_bins: []f64,
     pos_bin_width: usize,
+
+    /// Oracle boundary quality per level (index 0 = syllable, 1 = motif, 2 = regime).
+    oracle: [3]OracleLevel = @splat(.{}),
 
     pub fn init(gpa: std.mem.Allocator, src: *const Source, doc_len: usize, n_pos_bins: usize) !Accum {
         const cfg = src.cfg;
@@ -115,6 +190,20 @@ pub const Accum = struct {
         self.bits_second_half += o.bits_second_half;
         self.bytes_second_half += o.bytes_second_half;
         for (self.pos_bins, o.pos_bins) |*a, b| a.* += b;
+        for (&self.oracle, &o.oracle) |*a, *b| a.merge(b);
+    }
+
+    /// Compare posterior boundary marginals of one document with its true labels. The
+    /// level-3 decision after the last byte lies beyond the horizon (label 0), so the last
+    /// byte is excluded at level 3.
+    pub fn addOracle(self: *Accum, post: []const [3]f32, labels: []const sampler.Label) void {
+        const flags = [3]u8{ sampler.flag_end_l1, sampler.flag_end_l2, sampler.flag_end_l3 };
+        for (post, labels, 0..) |p, lab, t| {
+            for (0..3) |l| {
+                if (l == 2 and t + 1 == post.len) continue;
+                self.oracle[l].add(p[l], lab.flags & flags[l] != 0);
+            }
+        }
     }
 
     pub fn scoredBytes(self: *const Accum, doc_len: usize) u64 {

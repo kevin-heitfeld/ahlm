@@ -18,10 +18,11 @@ const usage =
     \\  sample   print a few documents with their true segmentation
     \\  score    exact -log2 p of a byte file under the source (e.g. model samples)
     \\  perf     throughput microbenchmark of sampler and forward algorithm
+    \\  presets  list the source presets with their main parameters
     \\  help     show this text
     \\
     \\common options:
-    \\  --preset NAME       source preset: default | tiny        (default: default)
+    \\  --preset NAME       source preset, see `presets`         (default: default)
     \\  --model-seed N      seed of the source definition        (default: 1)
     \\  --data-seed N       seed of the sampled documents        (default: 1)
     \\  --doc-len N         bytes per document                   (default: 4096)
@@ -31,6 +32,7 @@ const usage =
     \\  --out DIR           output directory                     (default: data/synth-<preset>)
     \\  --train-docs N      (default: 2048)   --val-docs N (default: 256)   --test-docs N (default: 256)
     \\  --score-train       also run the exact forward algorithm on the training split
+    \\  --no-posterior      skip the exact posterior boundary marginals (<split>.post)
     \\
     \\sample options:      --docs N (default: 3), --doc-len defaults to 400 here
     \\score options:       --bytes FILE (required); the file is split into --doc-len chunks
@@ -50,6 +52,7 @@ const Args = struct {
     val_docs: usize = 256,
     test_docs: usize = 256,
     score_train: bool = false,
+    posterior: bool = true,
     docs: ?usize = null,
     bytes_path: ?[]const u8 = null,
 };
@@ -63,6 +66,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         const opt = argv[i];
         if (std.mem.eql(u8, opt, "--score-train")) {
             a.score_train = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--no-posterior")) {
+            a.posterior = false;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -150,7 +157,11 @@ pub fn main(init: std.process.Init) !u8 {
             .splits = &splits,
             .threads = threads,
             .out_dir = out_dir,
+            .posterior = args.posterior,
         }, out);
+    } else if (std.mem.eql(u8, args.command, "presets")) {
+        try cmdPresets(gpa, out);
+        return 0;
     } else if (std.mem.eql(u8, args.command, "sample")) {
         try cmdSample(gpa, out, cfg, args);
     } else if (std.mem.eql(u8, args.command, "score")) {
@@ -164,6 +175,34 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try perf.report(io, out);
     return 0;
+}
+
+fn cmdPresets(gpa: std.mem.Allocator, out: *Io.Writer) !void {
+    try out.print("{s:<11} {s:>3} {s:>4} {s:>5} {s:>6} {s:>7} {s:>8} {s:>6} {s:>6}  {s}\n", .{
+        "preset", "R", "lex", "rep", "noise", "len3", "syl len", "slots", "window", "description",
+    });
+    for (source.Config.presets) |p| {
+        const c = p.cfg;
+        var src = try source.Source.build(gpa, c, 1);
+        defer src.deinit();
+        var len3_buf: [16]u8 = undefined;
+        var syl_buf: [16]u8 = undefined;
+        var slot_buf: [16]u8 = undefined;
+        try out.print("{s:<11} {d:>3} {d:>4} {d:>5.2} {d:>6.2} {s:>7} {s:>8} {s:>6} {d:>6}  {s}\n", .{
+            p.name,
+            c.n_regimes,
+            c.lexicon_size,
+            c.repeat_prob,
+            c.noise_prob,
+            try std.fmt.bufPrint(&len3_buf, "{d}-{d}", .{ @as(u32, @intFromFloat(c.regime_len_mean_min)), @as(u32, @intFromFloat(c.regime_len_mean_max)) }),
+            try std.fmt.bufPrint(&syl_buf, "{d}-{d}", .{ c.syllable_len_min, c.syllable_len_max }),
+            try std.fmt.bufPrint(&slot_buf, "{d}-{d}", .{ c.motif_slots_min, c.motif_slots_max }),
+            src.max_motif_len,
+            p.description,
+        });
+    }
+    try out.writeAll("\nR = regimes, lex = lexicon size, rep = key repeat probability, len3 = mean regime length\n" ++
+        "range in motifs, window = max motif length in bytes (model seed 1).\n");
 }
 
 /// Print documents with the true hierarchy: '.' syllable boundary, ' ' motif boundary,
@@ -317,4 +356,5 @@ test {
     _ = @import("synth/source.zig");
     _ = @import("synth/sampler.zig");
     _ = @import("synth/forward.zig");
+    _ = @import("synth/posterior.zig");
 }

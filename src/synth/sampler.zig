@@ -67,7 +67,7 @@ pub fn sampleDoc(src: *const Source, rng: *Rng, bytes: []u8, labels: []Label, ac
             r = @intCast(rng.categorical(row, 1.0));
             res.choice_bits[3] += nlog2(row[r]);
         }
-        const k: u32 = @intCast(rng.categorical(src.lexicon_prob[r * Lx ..][0..Lx], 1.0));
+        const k: u32 = @intCast(rng.categorical(src.key_prob[r * Lx ..][0..Lx], 1.0));
         res.choice_bits[3] += nlog2(src.keyProb(r, k));
         res.segments[3] += 1;
         const regime_start = t;
