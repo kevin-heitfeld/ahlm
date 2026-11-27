@@ -9,7 +9,7 @@ const api = @import("api.zig");
 
 extern "kernel32" fn GetEnvironmentVariableW(name: [*:0]const u16, buf: ?[*]u16, size: u32) callconv(.winapi) u32;
 
-pub const Error = error{ CudaError, NvrtcError, CublasError, NoDevice, CompileFailed };
+pub const Error = error{ CudaError, NvrtcError, CublasError, NoDevice, CompileFailed, OutOfMemory };
 
 pub fn Buffer(comptime T: type) type {
     return struct {
@@ -65,6 +65,8 @@ pub const Device = struct {
     total_mem: usize,
     cuda_path: []u8,
     cache_dir: []const u8 = ".kcache",
+    /// When set, every launch and GEMM is bracketed by CUDA events (see GpuProfiler).
+    prof: ?*GpuProfiler = null,
 
     /// Load the CUDA libraries, create the context on device 0 and a cuBLAS handle with TF32
     /// tensor-core math enabled. Returns error.NoDevice if no CUDA GPU is usable.
@@ -73,6 +75,7 @@ pub const Device = struct {
         self.gpa = gpa;
         self.io = io;
         self.cache_dir = ".kcache";
+        self.prof = null;
 
         self.lib_cuda = api.Library.open(gpa, "nvcuda.dll") catch return error.NoDevice;
         errdefer self.lib_cuda.close();
@@ -277,9 +280,11 @@ pub const Device = struct {
             @memcpy(storage[i][0..@sizeOf(FT)], std.mem.asBytes(&v));
             ptrs[i] = @ptrCast(&storage[i]);
         }
+        const ev = try self.profBegin();
         const r = self.cu.cuLaunchKernel(k.f, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared, null, if (fields.len > 0) &ptrs else null, null);
         if (r != 0) std.log.err("launch of {s} failed", .{k.name});
         try self.check(r);
+        try self.profEnd(ev, k.name);
     }
 
     /// Allow more than 48 KiB of dynamic shared memory for `k`.
@@ -313,6 +318,22 @@ pub const Device = struct {
         return ms;
     }
 
+    fn profBegin(self: *Device) Error!api.CUevent {
+        if (self.prof == null) return null;
+        var e: api.CUevent = null;
+        try self.check(self.cu.cuEventCreate(&e, 0));
+        try self.check(self.cu.cuEventRecord(e, null));
+        return e;
+    }
+
+    fn profEnd(self: *Device, start: api.CUevent, name: []const u8) !void {
+        const p = self.prof orelse return;
+        var e: api.CUevent = null;
+        try self.check(self.cu.cuEventCreate(&e, 0));
+        try self.check(self.cu.cuEventRecord(e, null));
+        try p.pending.append(p.gpa, .{ .name = name, .start = start, .stop = e });
+    }
+
     // ---------------------------------------------------------------- GEMM (row-major)
 
     /// C[M,N] = alpha * op(A) * op(B) + beta * C with row-major storage.
@@ -344,6 +365,8 @@ pub const Device = struct {
         const ldb: c_int = @intCast(if (tb) K else N);
         const op_a = if (ta) api.CUBLAS_OP_T else api.CUBLAS_OP_N;
         const op_b = if (tb) api.CUBLAS_OP_T else api.CUBLAS_OP_N;
+        const ev = try self.profBegin();
+        defer self.profEnd(ev, if (ta) "gemm_tn (weight grad)" else if (tb) "gemm_nt (input grad)" else "gemm_nn (forward)") catch {};
         try self.checkBlas(self.blas.cublasSgemmStridedBatched(
             self.blas_handle,
             op_b,
@@ -364,6 +387,71 @@ pub const Device = struct {
             @intCast(stride_c),
             @intCast(batch),
         ));
+    }
+};
+
+/// Per-operation GPU time, measured with CUDA events around every launch and GEMM. Events do
+/// not serialise the stream, so the measured times are the real kernel times (plus small
+/// gaps). Enable by pointing `Device.prof` at an instance; call `collect` after a sync point.
+pub const GpuProfiler = struct {
+    gpa: std.mem.Allocator,
+    pending: std.ArrayList(Pending) = .empty,
+    names: std.ArrayList([]const u8) = .empty,
+    total_ms: std.ArrayList(f64) = .empty,
+    calls: std.ArrayList(u64) = .empty,
+
+    const Pending = struct { name: []const u8, start: api.CUevent, stop: api.CUevent };
+
+    pub fn deinit(self: *GpuProfiler) void {
+        self.pending.deinit(self.gpa);
+        self.names.deinit(self.gpa);
+        self.total_ms.deinit(self.gpa);
+        self.calls.deinit(self.gpa);
+    }
+
+    /// Resolve all recorded events (synchronises with the last one).
+    pub fn collect(self: *GpuProfiler, dev: *Device) !void {
+        for (self.pending.items) |p| {
+            try dev.check(dev.cu.cuEventSynchronize(p.stop));
+            var ms: f32 = 0;
+            try dev.check(dev.cu.cuEventElapsedTime(&ms, p.start, p.stop));
+            _ = dev.cu.cuEventDestroy_v2(p.start);
+            _ = dev.cu.cuEventDestroy_v2(p.stop);
+            const idx = for (self.names.items, 0..) |n, i| {
+                if (std.mem.eql(u8, n, p.name)) break i;
+            } else blk: {
+                try self.names.append(self.gpa, p.name);
+                try self.total_ms.append(self.gpa, 0);
+                try self.calls.append(self.gpa, 0);
+                break :blk self.names.items.len - 1;
+            };
+            self.total_ms.items[idx] += ms;
+            self.calls.items[idx] += 1;
+        }
+        self.pending.clearRetainingCapacity();
+    }
+
+    pub fn report(self: *GpuProfiler, w: *std.Io.Writer, per: u64) !void {
+        var total: f64 = 0;
+        for (self.total_ms.items) |t| total += t;
+        const order = try self.gpa.alloc(usize, self.names.items.len);
+        defer self.gpa.free(order);
+        for (order, 0..) |*o, i| o.* = i;
+        std.mem.sort(usize, order, self, struct {
+            fn lt(s: *GpuProfiler, a: usize, b: usize) bool {
+                return s.total_ms.items[a] > s.total_ms.items[b];
+            }
+        }.lt);
+        try w.print("\n== GPU time per step ({d} steps) ==\n{s:<26} {s:>8} {s:>10} {s:>7}\n", .{ per, "operation", "calls", "ms/step", "share" });
+        for (order) |i| {
+            try w.print("{s:<26} {d:>8} {d:>10.3} {d:>6.1}%\n", .{
+                self.names.items[i],
+                self.calls.items[i] / @max(1, per),
+                self.total_ms.items[i] / @as(f64, @floatFromInt(@max(1, per))),
+                100 * self.total_ms.items[i] / total,
+            });
+        }
+        try w.print("{s:<26} {s:>8} {d:>10.3}\n", .{ "total", "", total / @as(f64, @floatFromInt(@max(1, per))) });
     }
 };
 

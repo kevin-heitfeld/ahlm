@@ -1,4 +1,5 @@
-//! ahlm-bench: command-line entry point for the AHLM synthetic HSMM benchmark (M2).
+//! ahlm-bench: command-line entry point for the AHLM synthetic HSMM benchmark (M2) and the
+//! byte-model baselines (M3).
 
 const std = @import("std");
 const Io = std.Io;
@@ -9,6 +10,7 @@ const source = @import("synth/source.zig");
 const sampler = @import("synth/sampler.zig");
 const forward = @import("synth/forward.zig");
 const bench = @import("synth/bench.zig");
+const train = @import("model/train.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -19,6 +21,7 @@ const usage =
     \\  score    exact -log2 p of a byte file under the source (e.g. model samples)
     \\  perf     throughput microbenchmark of sampler and forward algorithm
     \\  presets  list the source presets with their main parameters
+    \\  train    train a byte Transformer baseline on a benchmark package (GPU)
     \\  help     show this text
     \\
     \\common options:
@@ -38,6 +41,16 @@ const usage =
     \\score options:       --bytes FILE (required); the file is split into --doc-len chunks
     \\perf options:        --docs N (default: 64)
     \\
+    \\train options:
+    \\  --data DIR          benchmark package                    (default: data/synth-ambiguous)
+    \\  --run NAME          output in runs/NAME                  (default: e1)
+    \\  --d-model N --layers N --heads N --d-ff N                (default: 256 4 8 1024)
+    \\  --context W         prediction may only use the last W bytes (default: unlimited)
+    \\  --batch N           documents per step                   (default: 4)
+    \\  --steps N --warmup N --lr X --wd X --clip X               (default: 2000 100 1e-3 0.1 1.0)
+    \\  --eval-every N --log-every N --seed N                    (default: 250 25 1)
+    \\  --no-tf32           strict f32 GEMMs instead of TF32 tensor cores
+    \\
 ;
 
 const Args = struct {
@@ -55,6 +68,25 @@ const Args = struct {
     posterior: bool = true,
     docs: ?usize = null,
     bytes_path: ?[]const u8 = null,
+    // train
+    data: []const u8 = "data/synth-ambiguous",
+    run: []const u8 = "e1",
+    d_model: u32 = 256,
+    layers: u32 = 4,
+    heads: u32 = 8,
+    d_ff: u32 = 1024,
+    context: ?u32 = null,
+    batch: usize = 4,
+    steps: usize = 2000,
+    warmup: usize = 100,
+    lr: f32 = 1e-3,
+    wd: f32 = 0.1,
+    clip: f32 = 1.0,
+    eval_every: usize = 250,
+    log_every: usize = 25,
+    seed: u64 = 1,
+    tf32: bool = true,
+    profile: usize = 0,
 };
 
 fn parseArgs(argv: []const [:0]const u8) !Args {
@@ -70,6 +102,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--no-posterior")) {
             a.posterior = false;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--no-tf32")) {
+            a.tf32 = false;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -100,12 +136,53 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.docs = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--bytes")) {
             a.bytes_path = val;
+        } else if (std.mem.eql(u8, opt, "--data")) {
+            a.data = val;
+        } else if (std.mem.eql(u8, opt, "--run")) {
+            a.run = val;
+        } else if (std.mem.eql(u8, opt, "--d-model")) {
+            a.d_model = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--layers")) {
+            a.layers = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--heads")) {
+            a.heads = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--d-ff")) {
+            a.d_ff = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--context")) {
+            a.context = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--batch")) {
+            a.batch = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--steps")) {
+            a.steps = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--warmup")) {
+            a.warmup = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--lr")) {
+            a.lr = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--wd")) {
+            a.wd = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--clip")) {
+            a.clip = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--eval-every")) {
+            a.eval_every = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--log-every")) {
+            a.log_every = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--profile")) {
+            a.profile = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--seed")) {
+            a.seed = try parseInt(u64, opt, val);
         } else {
             std.log.err("unknown option '{s}'", .{opt});
             return error.InvalidArgs;
         }
     }
     return a;
+}
+
+fn parseFloat(opt: []const u8, val: []const u8) !f32 {
+    return std.fmt.parseFloat(f32, val) catch {
+        std.log.err("invalid number '{s}' for option '{s}'", .{ val, opt });
+        return error.InvalidArgs;
+    };
 }
 
 fn parseInt(comptime T: type, opt: []const u8, val: []const u8) !T {
@@ -158,6 +235,27 @@ pub fn main(init: std.process.Init) !u8 {
             .threads = threads,
             .out_dir = out_dir,
             .posterior = args.posterior,
+        }, out);
+    } else if (std.mem.eql(u8, args.command, "train")) {
+        if (args.context) |w| if (w == 0) {
+            std.log.err("--context must be at least 1", .{});
+            return 2;
+        };
+        try train.run(gpa, io, .{
+            .data_dir = args.data,
+            .run_name = args.run,
+            .model = .{ .d_model = args.d_model, .n_layers = args.layers, .n_heads = args.heads, .d_ff = args.d_ff, .context = args.context },
+            .batch = args.batch,
+            .steps = args.steps,
+            .warmup = args.warmup,
+            .lr = args.lr,
+            .weight_decay = args.wd,
+            .clip = args.clip,
+            .eval_every = args.eval_every,
+            .log_every = args.log_every,
+            .seed = args.seed,
+            .tf32 = args.tf32,
+            .profile_steps = args.profile,
         }, out);
     } else if (std.mem.eql(u8, args.command, "presets")) {
         try cmdPresets(gpa, out);
@@ -361,4 +459,5 @@ test {
     _ = @import("model/config.zig");
     _ = @import("model/ref.zig");
     _ = @import("model/gpt.zig");
+    _ = @import("model/train.zig");
 }

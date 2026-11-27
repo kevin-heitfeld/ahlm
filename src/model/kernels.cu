@@ -113,12 +113,22 @@ extern "C" __global__ void rope(float* qkv, int N, int T, int H, int D, float ba
 // ---------------------------------------------------------------- attention
 
 #define ATT_BLOCK 64
+// Keys of the forward kernel are processed in chunks: ATT_CHUNK independent dot products give
+// instruction-level parallelism, and the online-softmax rescale happens once per chunk.
+// Shared tiles have ATT_CHUNK extra rows; rows that are not loaded are zero-filled, so a
+// chunk may run past the last valid row without clamping (masked entries contribute 0).
+#define ATT_CHUNK 8
+#define ATT_ROWS (ATT_BLOCK + ATT_CHUNK)
 
 // grid (ceil(T/64), H, B), block 64: one thread per query row, online softmax over key tiles.
 template <int D>
 __device__ void attn_fwd_impl(const float* qkv, float* o, float* lse, int T, int H, int window) {
-    __shared__ float Ks[ATT_BLOCK][D];
-    __shared__ float Vs[ATT_BLOCK][D];
+    __shared__ float Ks[ATT_ROWS][D];
+    __shared__ float Vs[ATT_ROWS][D];
+    for (int e = threadIdx.x; e < ATT_CHUNK * D; e += ATT_BLOCK) {
+        Ks[ATT_BLOCK + e / D][e % D] = 0.f;
+        Vs[ATT_BLOCK + e / D][e % D] = 0.f;
+    }
     int b = blockIdx.z, h = blockIdx.y;
     int q0 = blockIdx.x * ATT_BLOCK;
     int t = q0 + threadIdx.x;
@@ -142,27 +152,52 @@ __device__ void attn_fwd_impl(const float* qkv, float* o, float* lse, int T, int
                 const float* kr = base + (long)j * 3 * d + d + h * D;
                 Ks[r][c] = kr[c];
                 Vs[r][c] = kr[d + c];
+            } else {
+                Ks[r][c] = 0.f;
+                Vs[r][c] = 0.f;
             }
         }
         __syncthreads();
         if (!active) continue;
         int jlo = max(k0, t - window), jhi = min(min(k0 + ATT_BLOCK - 1, kmax), t);
-        for (int j = jlo; j <= jhi; j++) {
+        int rmax = jhi - k0;
+        for (int j = jlo; j <= jhi; j += ATT_CHUNK) {
             int r = j - k0;
-            float s = 0.f;
+            float sc[ATT_CHUNK];
 #pragma unroll
-            for (int i = 0; i < D; i++) s += q[i] * Ks[r][i];
-            if (s > m) {
-                float corr = __expf(m - s);
+            for (int c = 0; c < ATT_CHUNK; c++) sc[c] = 0.f;
+#pragma unroll
+            for (int i = 0; i < D; i++) {
+                float qi = q[i];
+#pragma unroll
+                for (int c = 0; c < ATT_CHUNK; c++) sc[c] += qi * Ks[r + c][i];
+            }
+            float mc = m;
+#pragma unroll
+            for (int c = 0; c < ATT_CHUNK; c++) {
+                if (r + c > rmax) sc[c] = NEG_INF;
+                mc = fmaxf(mc, sc[c]);
+            }
+            if (mc > m) {
+                float corr = __expf(m - mc);
                 l *= corr;
 #pragma unroll
                 for (int i = 0; i < D; i++) acc[i] *= corr;
-                m = s;
+                m = mc;
             }
-            float p = __expf(s - m);
-            l += p;
+            float pc[ATT_CHUNK];
 #pragma unroll
-            for (int i = 0; i < D; i++) acc[i] += p * Vs[r][i];
+            for (int c = 0; c < ATT_CHUNK; c++) {
+                pc[c] = __expf(sc[c] - m);
+                l += pc[c];
+            }
+#pragma unroll
+            for (int i = 0; i < D; i++) {
+                float a = acc[i];
+#pragma unroll
+                for (int c = 0; c < ATT_CHUNK; c++) a += pc[c] * Vs[r + c][i];
+                acc[i] = a;
+            }
         }
     }
     if (active) {
@@ -191,8 +226,12 @@ extern "C" __global__ void attn_bwd_pre(const float* o, const float* dO, float* 
 template <int D>
 __device__ void attn_bwd_dq_impl(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,
                                  int T, int H, int window) {
-    __shared__ float Ks[ATT_BLOCK][D];
-    __shared__ float Vs[ATT_BLOCK][D];
+    __shared__ float Ks[ATT_ROWS][D];
+    __shared__ float Vs[ATT_ROWS][D];
+    for (int e = threadIdx.x; e < ATT_CHUNK * D; e += ATT_BLOCK) {
+        Ks[ATT_BLOCK + e / D][e % D] = 0.f;
+        Vs[ATT_BLOCK + e / D][e % D] = 0.f;
+    }
     int b = blockIdx.z, h = blockIdx.y;
     int q0 = blockIdx.x * ATT_BLOCK;
     int t = q0 + threadIdx.x;
@@ -219,6 +258,9 @@ __device__ void attn_bwd_dq_impl(const float* qkv, const float* dO, const float*
                 const float* kr = base + (long)j * 3 * d + d + h * D;
                 Ks[r][c] = kr[c];
                 Vs[r][c] = kr[d + c];
+            } else {
+                Ks[r][c] = 0.f;
+                Vs[r][c] = 0.f;
             }
         }
         __syncthreads();
@@ -281,14 +323,16 @@ __device__ void attn_bwd_dkv_impl(const float* qkv, const float* dO, const float
         }
         __syncthreads();
         if (!active) continue;
-        long thi_l = min((long)min(t0 + ATT_BLOCK - 1, tmax), (long)j + window);
-        int tlo = max(t0, j), thi = (int)thi_l;
+        // All threads walk the same query rows (shared-memory broadcast instead of 32-way bank
+        // conflicts from per-thread start rows); invalid (t, j) pairs are masked.
+        int tlo = max(t0, j0), thi = min(t0 + ATT_BLOCK - 1, tmax);
         for (int t = tlo; t <= thi; t++) {
             int r = t - t0;
+            bool ok = t >= j && t - j <= window;
             float s = 0.f, dp = 0.f;
 #pragma unroll
             for (int i = 0; i < D; i++) { s += Qs[r][i] * k[i]; dp += Gs[r][i] * v[i]; }
-            float p = __expf(s - Ls[r]);
+            float p = ok ? __expf(s - Ls[r]) : 0.f;
             float ds = p * (dp - Ds[r]);
 #pragma unroll
             for (int i = 0; i < D; i++) { dv[i] += p * Gs[r][i]; dk[i] += ds * Qs[r][i]; }

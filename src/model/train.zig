@@ -1,0 +1,372 @@
+//! Training driver for the byte Transformer baselines (M3, experiments E1/E2) on a benchmark
+//! package produced by `ahlm-bench gen`.
+//!
+//! Each training sequence is one whole document: inputs [BOS, b_1..b_{N-1}], targets
+//! [b_1..b_N]. Validation BPB is therefore directly comparable with the source's exact
+//! `true_bpb` from summary.json (same documents, same bytes scored).
+//!
+//! Outputs in runs/<name>/: log.csv (per log interval), summary.json, params.bin (f32).
+
+const std = @import("std");
+const Io = std.Io;
+const gpu = @import("../gpu/device.zig");
+const cfgmod = @import("config.zig");
+const gpt = @import("gpt.zig");
+const perf = @import("../core/perf.zig");
+const Json = @import("../core/json.zig").Writer;
+const Rng = @import("../core/rng.zig").Rng;
+const Config = cfgmod.Config;
+
+pub const Options = struct {
+    data_dir: []const u8,
+    run_name: []const u8,
+    model: Config,
+    batch: usize = 4,
+    steps: usize = 2000,
+    lr: f32 = 1e-3,
+    min_lr_frac: f32 = 0.1,
+    warmup: usize = 100,
+    weight_decay: f32 = 0.1,
+    clip: f32 = 1.0,
+    eval_every: usize = 250,
+    log_every: usize = 25,
+    seed: u64 = 1,
+    tf32: bool = true,
+    /// Profile GPU time per operation for this many steps (starting at step 5); 0 = off.
+    profile_steps: usize = 0,
+};
+
+const BenchSummary = struct {
+    preset: []const u8,
+    doc_len: usize,
+    splits: struct {
+        val: struct { true_bpb: f64, docs: usize },
+    },
+};
+
+const Data = struct {
+    bytes: []u8,
+    docs: usize,
+};
+
+fn loadSplit(gpa: std.mem.Allocator, io: Io, dir: []const u8, split: []const u8, doc_len: usize) !Data {
+    var buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/{s}.bytes", .{ dir, split });
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+    if (bytes.len % doc_len != 0) return error.BadDataFile;
+    return .{ .bytes = bytes, .docs = bytes.len / doc_len };
+}
+
+/// Fill inputs/targets for documents `doc_ids` (one sequence of length T per document).
+fn makeBatch(data: Data, doc_ids: []const usize, T: usize, inputs: []i32, targets: []i32) void {
+    for (doc_ids, 0..) |doc, b| {
+        const src = data.bytes[doc * T ..][0..T];
+        inputs[b * T] = @intCast(cfgmod.bos);
+        for (0..T) |t| {
+            targets[b * T + t] = src[t];
+            if (t + 1 < T) inputs[b * T + t + 1] = src[t];
+        }
+    }
+}
+
+/// Analytic FLOPs per predicted byte for one forward pass (matmuls + attention scores and
+/// weighted values); training costs ~3x. Embedding lookups and elementwise ops are ignored.
+pub fn forwardFlopsPerByte(c: Config) f64 {
+    const d: f64 = @floatFromInt(c.d_model);
+    const ff: f64 = @floatFromInt(c.d_ff);
+    const L: f64 = @floatFromInt(c.n_layers);
+    const T: usize = c.seq_len;
+    var attn: f64 = 0;
+    for (0..c.n_layers) |l| {
+        const w: u64 = c.layerWindow(@intCast(l));
+        var keys: f64 = 0; // average number of keys per query
+        for (0..T) |t| keys += @floatFromInt(@min(@as(u64, t), w) + 1);
+        attn += 4 * d * keys / @as(f64, @floatFromInt(T));
+    }
+    const mat = L * 2 * (d * 3 * d + d * d + 2 * d * ff) + 2 * d * @as(f64, @floatFromInt(c.vocab_out));
+    return mat + attn;
+}
+
+pub fn lrAt(o: Options, step: usize) f32 {
+    if (step < o.warmup) return o.lr * @as(f32, @floatFromInt(step + 1)) / @as(f32, @floatFromInt(o.warmup));
+    const span = @max(1, o.steps - o.warmup);
+    const prog: f32 = @as(f32, @floatFromInt(step - o.warmup)) / @as(f32, @floatFromInt(span));
+    const cos = 0.5 * (1 + @cos(std.math.pi * @min(prog, 1)));
+    return o.lr * (o.min_lr_frac + (1 - o.min_lr_frac) * cos);
+}
+
+const EvalResult = struct {
+    bpb: f64,
+    /// Mean bits per byte in 64 position bins.
+    by_pos: [64]f64,
+};
+
+fn evaluate(gpa: std.mem.Allocator, model: *gpt.Model, data: Data, T: usize) !EvalResult {
+    const z = perf.zone("train.evaluate");
+    defer z.end();
+    const B = model.B;
+    const inputs = try gpa.alloc(i32, B * T);
+    defer gpa.free(inputs);
+    const targets = try gpa.alloc(i32, B * T);
+    defer gpa.free(targets);
+    const losses = try gpa.alloc(f32, B * T);
+    defer gpa.free(losses);
+    var ids: [64]usize = undefined;
+    var total: f64 = 0;
+    var by_pos: [64]f64 = @splat(0);
+    const bin = (T + 63) / 64;
+    var doc: usize = 0;
+    while (doc < data.docs) {
+        const n = @min(B, data.docs - doc);
+        for (0..B) |b| ids[b] = doc + @min(b, n - 1); // pad a short last batch by repetition
+        makeBatch(data, ids[0..B], T, inputs, targets);
+        try model.setBatch(inputs, targets);
+        try model.forward(false);
+        try model.getLosses(losses);
+        for (0..n) |b| {
+            for (losses[b * T ..][0..T], 0..) |x, t| {
+                total += x;
+                by_pos[t / bin] += x;
+            }
+        }
+        doc += n;
+    }
+    const ln2 = std.math.ln2;
+    var res: EvalResult = .{ .bpb = total / (@as(f64, @floatFromInt(data.docs * T)) * ln2), .by_pos = undefined };
+    for (0..64) |i| {
+        const w = @min(bin, T -| i * bin);
+        res.by_pos[i] = if (w > 0) by_pos[i] / (@as(f64, @floatFromInt(data.docs * w)) * ln2) else std.math.nan(f64);
+    }
+    return res;
+}
+
+fn seconds(io: Io, since: Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(since.durationTo(Io.Clock.awake.now(io)).toNanoseconds())) * 1e-9;
+}
+
+pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
+    // ---- data and known answers ----
+    var sum_path_buf: [512]u8 = undefined;
+    const sum_path = try std.fmt.bufPrint(&sum_path_buf, "{s}/summary.json", .{o.data_dir});
+    const sum_text = try Io.Dir.cwd().readFileAlloc(io, sum_path, gpa, .limited(16 << 20));
+    defer gpa.free(sum_text);
+    const parsed = try std.json.parseFromSlice(BenchSummary, gpa, sum_text, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const bench = parsed.value;
+    const T = bench.doc_len;
+    var c = o.model;
+    c.seq_len = @intCast(T);
+    try c.validate();
+
+    const train = try loadSplit(gpa, io, o.data_dir, "train", T);
+    defer gpa.free(train.bytes);
+    const val = try loadSplit(gpa, io, o.data_dir, "val", T);
+    defer gpa.free(val.bytes);
+
+    // ---- device and model ----
+    var dev = try gpu.Device.init(gpa, io);
+    defer dev.deinit();
+    if (!o.tf32) try dev.checkBlas(dev.blas.cublasSetMathMode(dev.blas_handle, @import("../gpu/api.zig").CUBLAS_DEFAULT_MATH));
+    var model = try gpt.Model.init(gpa, &dev, c, o.batch);
+    defer model.deinit();
+    const params = try gpa.alloc(f32, model.lay.total);
+    defer gpa.free(params);
+    cfgmod.initParams(&model.lay, c, params, o.seed);
+    try model.setParams(params);
+
+    const n_params = model.lay.count();
+    const fwd_flops = forwardFlopsPerByte(c);
+    const mem = try dev.memInfo();
+    try log.print("device: {s} (sm_{d}{d}, {d} SMs), model memory {d:.0} MiB, free {d:.0} MiB\n", .{
+        dev.name, dev.cc_major, dev.cc_minor, dev.sm_count, @as(f64, @floatFromInt(model.deviceBytes())) / (1 << 20), @as(f64, @floatFromInt(mem.free)) / (1 << 20),
+    });
+    try log.print("data: {s} (preset {s}), {d} train / {d} val docs of {d} B, true val BPB {d:.4}\n", .{ o.data_dir, bench.preset, train.docs, val.docs, T, bench.splits.val.true_bpb });
+    const ctx_str = if (c.context) |w| try std.fmt.allocPrint(gpa, "{d}", .{w}) else try gpa.dupe(u8, "full");
+    defer gpa.free(ctx_str);
+    try log.print("model: d={d} L={d} H={d} ff={d} context={s}, {d} params, {d:.2} MFLOP/byte fwd\n", .{ c.d_model, c.n_layers, c.n_heads, c.d_ff, ctx_str, n_params, fwd_flops * 1e-6 });
+    try log.flush();
+
+    // ---- output directory ----
+    var run_dir_buf: [512]u8 = undefined;
+    const run_dir = try std.fmt.bufPrint(&run_dir_buf, "runs/{s}", .{o.run_name});
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, run_dir);
+    var dir = try cwd.openDir(io, run_dir, .{});
+    defer dir.close(io);
+    var csv_file = try dir.createFile(io, "log.csv", .{});
+    defer csv_file.close(io);
+    var csv_buf: [4096]u8 = undefined;
+    var csv_w = csv_file.writer(io, &csv_buf);
+    const csv = &csv_w.interface;
+    try csv.writeAll("step,bytes_seen,lr,train_bpb,grad_norm,step_ms,bytes_per_s,val_bpb\n");
+
+    // ---- training loop ----
+    const B = o.batch;
+    const inputs = try gpa.alloc(i32, B * T);
+    defer gpa.free(inputs);
+    const targets = try gpa.alloc(i32, B * T);
+    defer gpa.free(targets);
+    const losses = try gpa.alloc(f32, B * T);
+    defer gpa.free(losses);
+    const perm = try gpa.alloc(usize, train.docs);
+    defer gpa.free(perm);
+    for (perm, 0..) |*p, i| p.* = i;
+    var rng = Rng.derive(o.seed, 0x7472, 0);
+    rng.shuffle(usize, perm);
+    var cursor: usize = 0;
+    var ids: [64]usize = undefined;
+    if (B > ids.len) return error.BatchTooLarge;
+
+    const hp_base: gpt.AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
+    const t_start = Io.Clock.awake.now(io);
+    var t_log = t_start;
+    var acc_loss: f64 = 0;
+    var acc_n: usize = 0;
+    var acc_gn: f64 = 0;
+    var last_val: f64 = std.math.nan(f64);
+    var best_val: f64 = std.math.inf(f64);
+
+    var profiler: gpu.GpuProfiler = .{ .gpa = gpa };
+    defer profiler.deinit();
+    const prof_first: usize = 5;
+
+    for (0..o.steps) |step| {
+        if (o.profile_steps > 0 and step == prof_first) dev.prof = &profiler;
+        for (0..B) |b| {
+            if (cursor == train.docs) {
+                rng.shuffle(usize, perm);
+                cursor = 0;
+            }
+            ids[b] = perm[cursor];
+            cursor += 1;
+        }
+        makeBatch(train, ids[0..B], T, inputs, targets);
+        try model.setBatch(inputs, targets);
+        try model.forward(true);
+        try model.backward();
+        var hp = hp_base;
+        hp.lr = lrAt(o, step);
+        const gn = try model.optimizerStep(hp);
+        acc_gn += gn;
+        if (dev.prof != null) {
+            try profiler.collect(&dev);
+            if (step + 1 == prof_first + o.profile_steps) {
+                dev.prof = null;
+                try profiler.report(log, o.profile_steps);
+                try log.flush();
+            }
+        }
+
+        const do_log = (step + 1) % o.log_every == 0 or step + 1 == o.steps;
+        const do_eval = (step + 1) % o.eval_every == 0 or step + 1 == o.steps;
+        if (do_log or do_eval) {
+            try model.getLosses(losses);
+            var s: f64 = 0;
+            for (losses) |x| s += x;
+            acc_loss += s;
+            acc_n += losses.len;
+        }
+        if (do_eval) {
+            const ev = try evaluate(gpa, &model, val, T);
+            last_val = ev.bpb;
+            best_val = @min(best_val, ev.bpb);
+        }
+        if (do_log or do_eval) {
+            const dt = seconds(io, t_log);
+            t_log = Io.Clock.awake.now(io);
+            const steps_in = if (do_log) o.log_every else 1;
+            const train_bpb = acc_loss / (@as(f64, @floatFromInt(acc_n)) * std.math.ln2);
+            const bytes_seen = (step + 1) * B * T;
+            const bps = @as(f64, @floatFromInt(steps_in * B * T)) / dt;
+            try csv.print("{d},{d},{e:.4},{d:.5},{d:.4},{d:.2},{d:.0},", .{ step + 1, bytes_seen, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), dt * 1e3 / @as(f64, @floatFromInt(steps_in)), bps });
+            if (do_eval) try csv.print("{d:.5}\n", .{last_val}) else try csv.writeAll("\n");
+            try csv.flush();
+            try log.print("step {d:>6}  lr {e:.2}  train {d:.4}  |g| {d:.3}  {d:>7.0} B/s", .{ step + 1, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), bps });
+            if (do_eval) try log.print("  val {d:.4} (true {d:.4}, gap {d:.4})", .{ last_val, bench.splits.val.true_bpb, last_val - bench.splits.val.true_bpb });
+            try log.writeAll("\n");
+            try log.flush();
+            acc_loss = 0;
+            acc_n = 0;
+            acc_gn = 0;
+        }
+    }
+    const train_secs = seconds(io, t_start);
+
+    // ---- final evaluation and outputs ----
+    const ev = try evaluate(gpa, &model, val, T);
+    try model.getParams(params);
+    try dir.writeFile(io, .{ .sub_path = "params.bin", .data = std.mem.sliceAsBytes(params) });
+
+    var sf = try dir.createFile(io, "summary.json", .{});
+    defer sf.close(io);
+    var sbuf: [8192]u8 = undefined;
+    var sw = sf.writer(io, &sbuf);
+    var j: Json = .{ .w = &sw.interface };
+    try j.beginObject();
+    try j.fieldStr("run", o.run_name);
+    try j.fieldStr("data_dir", o.data_dir);
+    try j.fieldStr("preset", bench.preset);
+    try j.key("model");
+    try j.beginObject();
+    try j.fieldInt("d_model", c.d_model);
+    try j.fieldInt("n_layers", c.n_layers);
+    try j.fieldInt("n_heads", c.n_heads);
+    try j.fieldInt("d_ff", c.d_ff);
+    try j.fieldInt("seq_len", c.seq_len);
+    if (c.context) |w| try j.fieldInt("context", w) else {
+        try j.key("context");
+        try j.str("full");
+    }
+    try j.key("layer_windows");
+    try j.beginArray();
+    for (0..c.n_layers) |l| {
+        const w = c.layerWindow(@intCast(l));
+        if (w == std.math.maxInt(u32)) try j.int(-1) else try j.int(w);
+    }
+    try j.endArray();
+    try j.fieldInt("params", n_params);
+    try j.fieldFloat("forward_flops_per_byte", fwd_flops);
+    try j.fieldFloat("train_flops_per_byte", 3 * fwd_flops);
+    try j.endObject();
+    try j.key("training");
+    try j.beginObject();
+    try j.fieldInt("batch_docs", B);
+    try j.fieldInt("steps", o.steps);
+    try j.fieldInt("bytes_seen", o.steps * B * T);
+    try j.fieldFloat("epochs", @as(f64, @floatFromInt(o.steps * B)) / @as(f64, @floatFromInt(train.docs)));
+    try j.fieldFloat("lr", o.lr);
+    try j.fieldInt("warmup", o.warmup);
+    try j.fieldFloat("weight_decay", o.weight_decay);
+    try j.fieldFloat("clip", o.clip);
+    try j.fieldInt("seed", o.seed);
+    try j.fieldBool("tf32", o.tf32);
+    try j.fieldFloat("seconds", train_secs);
+    try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * T)) / train_secs);
+    try j.endObject();
+    try j.key("result");
+    try j.beginObject();
+    try j.fieldFloat("val_bpb", ev.bpb);
+    try j.fieldFloat("best_val_bpb", @min(best_val, ev.bpb));
+    try j.fieldFloat("true_val_bpb", bench.splits.val.true_bpb);
+    try j.fieldFloat("gap_bpb", ev.bpb - bench.splits.val.true_bpb);
+    try j.key("val_bits_by_position");
+    try j.floatArray(&ev.by_pos);
+    try j.endObject();
+    try j.endObject();
+    try sw.interface.flush();
+    try log.print("final val BPB {d:.5} (true {d:.5}, gap {d:.5}); {d:.1} s, wrote {s}/summary.json\n", .{ ev.bpb, bench.splits.val.true_bpb, ev.bpb - bench.splits.val.true_bpb, train_secs, run_dir });
+}
+
+test "learning-rate schedule" {
+    const o: Options = .{ .data_dir = "", .run_name = "", .model = .{}, .steps = 1000, .warmup = 100, .lr = 1e-3, .min_lr_frac = 0.1 };
+    try std.testing.expectApproxEqAbs(@as(f32, 1e-5), lrAt(o, 0), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f32, 1e-3), lrAt(o, 100), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f32, 1e-4), lrAt(o, 1000), 1e-9);
+}
+
+test "flops count grows with context" {
+    const full: Config = .{ .seq_len = 4096 };
+    var w: Config = full;
+    w.context = 64;
+    try std.testing.expect(forwardFlopsPerByte(full) > forwardFlopsPerByte(w));
+}

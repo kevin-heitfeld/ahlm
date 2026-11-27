@@ -10,3 +10,6 @@ data/
 
 # NVRTC kernel cache
 .kcache/
+
+# Training runs
+runs/
