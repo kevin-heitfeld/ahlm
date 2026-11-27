@@ -7,3 +7,6 @@ temp/
 
 # Generated benchmark data (reproducible from seeds)
 data/
+
+# NVRTC kernel cache
+.kcache/

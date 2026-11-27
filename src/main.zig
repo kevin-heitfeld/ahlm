@@ -357,4 +357,8 @@ test {
     _ = @import("synth/sampler.zig");
     _ = @import("synth/forward.zig");
     _ = @import("synth/posterior.zig");
+    _ = @import("gpu/device.zig");
+    _ = @import("model/config.zig");
+    _ = @import("model/ref.zig");
+    _ = @import("model/gpt.zig");
 }

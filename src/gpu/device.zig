@@ -1,0 +1,467 @@
+//! GPU device: context, memory, NVRTC kernel compilation with an on-disk cubin cache,
+//! typed kernel launches, event timing and row-major GEMMs via cuBLAS.
+//!
+//! Single device, single (default) stream. All operations are asynchronous with respect to
+//! the host except explicit downloads and `sync`.
+
+const std = @import("std");
+const api = @import("api.zig");
+
+extern "kernel32" fn GetEnvironmentVariableW(name: [*:0]const u16, buf: ?[*]u16, size: u32) callconv(.winapi) u32;
+
+pub const Error = error{ CudaError, NvrtcError, CublasError, NoDevice, CompileFailed };
+
+pub fn Buffer(comptime T: type) type {
+    return struct {
+        ptr: api.CUdeviceptr = 0,
+        len: usize = 0,
+
+        pub const Elem = T;
+
+        pub fn bytes(self: @This()) usize {
+            return self.len * @sizeOf(T);
+        }
+
+        /// Sub-range view (no ownership).
+        pub fn slice(self: @This(), off: usize, n: usize) @This() {
+            std.debug.assert(off + n <= self.len);
+            return .{ .ptr = self.ptr + off * @sizeOf(T), .len = n };
+        }
+    };
+}
+
+pub const Kernel = struct {
+    f: api.CUfunction,
+    name: []const u8,
+};
+
+pub const Module = struct {
+    m: api.CUmodule,
+
+    pub fn get(self: Module, dev: *Device, comptime name: [:0]const u8) Error!Kernel {
+        var f: api.CUfunction = null;
+        try dev.check(dev.cu.cuModuleGetFunction(&f, self.m, name.ptr));
+        return .{ .f = f, .name = name };
+    }
+};
+
+pub const Device = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    lib_cuda: api.Library,
+    lib_nvrtc: api.Library,
+    lib_cublas: api.Library,
+    cu: api.Driver,
+    rtc: api.Nvrtc,
+    blas: api.Cublas,
+    dev: api.CUdevice,
+    ctx: api.CUcontext,
+    blas_handle: api.cublasHandle,
+    name_buf: [256]u8,
+    name: []const u8,
+    cc_major: u32,
+    cc_minor: u32,
+    sm_count: u32,
+    total_mem: usize,
+    cuda_path: []u8,
+    cache_dir: []const u8 = ".kcache",
+
+    /// Load the CUDA libraries, create the context on device 0 and a cuBLAS handle with TF32
+    /// tensor-core math enabled. Returns error.NoDevice if no CUDA GPU is usable.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io) !Device {
+        var self: Device = undefined;
+        self.gpa = gpa;
+        self.io = io;
+        self.cache_dir = ".kcache";
+
+        self.lib_cuda = api.Library.open(gpa, "nvcuda.dll") catch return error.NoDevice;
+        errdefer self.lib_cuda.close();
+        self.cu = try self.lib_cuda.bind(api.Driver);
+
+        self.cuda_path = try getEnv(gpa, "CUDA_PATH");
+        errdefer gpa.free(self.cuda_path);
+        const bin = try std.fs.path.join(gpa, &.{ self.cuda_path, "bin", "x64" });
+        defer gpa.free(bin);
+        const nvrtc_path = try findDll(gpa, io, bin, "nvrtc64_");
+        defer gpa.free(nvrtc_path);
+        const cublas_path = try findDll(gpa, io, bin, "cublas64_");
+        defer gpa.free(cublas_path);
+        self.lib_nvrtc = try api.Library.open(gpa, nvrtc_path);
+        errdefer self.lib_nvrtc.close();
+        self.rtc = try self.lib_nvrtc.bind(api.Nvrtc);
+        self.lib_cublas = try api.Library.open(gpa, cublas_path);
+        errdefer self.lib_cublas.close();
+        self.blas = try self.lib_cublas.bind(api.Cublas);
+
+        try self.check(self.cu.cuInit(0));
+        var count: c_int = 0;
+        try self.check(self.cu.cuDeviceGetCount(&count));
+        if (count < 1) return error.NoDevice;
+        try self.check(self.cu.cuDeviceGet(&self.dev, 0));
+        try self.check(self.cu.cuDeviceGetName(&self.name_buf, self.name_buf.len, self.dev));
+        self.name = std.mem.sliceTo(&self.name_buf, 0);
+        self.cc_major = try self.attr(api.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
+        self.cc_minor = try self.attr(api.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
+        self.sm_count = try self.attr(api.CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
+        try self.check(self.cu.cuDeviceTotalMem_v2(&self.total_mem, self.dev));
+        try self.check(self.cu.cuDevicePrimaryCtxRetain(&self.ctx, self.dev));
+        errdefer _ = self.cu.cuDevicePrimaryCtxRelease_v2(self.dev);
+        try self.check(self.cu.cuCtxSetCurrent(self.ctx));
+
+        try self.checkBlas(self.blas.cublasCreate_v2(&self.blas_handle));
+        try self.checkBlas(self.blas.cublasSetMathMode(self.blas_handle, api.CUBLAS_TF32_TENSOR_OP_MATH));
+        return self;
+    }
+
+    pub fn deinit(self: *Device) void {
+        _ = self.blas.cublasDestroy_v2(self.blas_handle);
+        _ = self.cu.cuDevicePrimaryCtxRelease_v2(self.dev);
+        self.lib_cublas.close();
+        self.lib_nvrtc.close();
+        self.lib_cuda.close();
+        self.gpa.free(self.cuda_path);
+    }
+
+    fn attr(self: *Device, a: c_int) Error!u32 {
+        var v: c_int = 0;
+        try self.check(self.cu.cuDeviceGetAttribute(&v, a, self.dev));
+        return @intCast(v);
+    }
+
+    pub fn check(self: *Device, r: api.CUresult) Error!void {
+        if (r == 0) return;
+        var s: ?[*:0]const u8 = null;
+        _ = self.cu.cuGetErrorName(r, &s);
+        std.log.err("CUDA error {d}: {s}", .{ r, if (s) |p| std.mem.sliceTo(p, 0) else "?" });
+        return error.CudaError;
+    }
+
+    pub fn checkBlas(_: *Device, r: api.cublasStatus) Error!void {
+        if (r == 0) return;
+        std.log.err("cuBLAS error {d}", .{r});
+        return error.CublasError;
+    }
+
+    fn checkRtc(self: *Device, r: api.nvrtcResult) Error!void {
+        if (r == 0) return;
+        std.log.err("NVRTC error {d}: {s}", .{ r, std.mem.sliceTo(self.rtc.nvrtcGetErrorString(r), 0) });
+        return error.NvrtcError;
+    }
+
+    pub fn sync(self: *Device) Error!void {
+        try self.check(self.cu.cuCtxSynchronize());
+    }
+
+    pub fn memInfo(self: *Device) Error!struct { free: usize, total: usize } {
+        var f: usize = 0;
+        var t: usize = 0;
+        try self.check(self.cu.cuMemGetInfo_v2(&f, &t));
+        return .{ .free = f, .total = t };
+    }
+
+    // ---------------------------------------------------------------- memory
+
+    pub fn alloc(self: *Device, comptime T: type, n: usize) Error!Buffer(T) {
+        var p: api.CUdeviceptr = 0;
+        try self.check(self.cu.cuMemAlloc_v2(&p, @max(1, n) * @sizeOf(T)));
+        return .{ .ptr = p, .len = n };
+    }
+
+    pub fn allocZero(self: *Device, comptime T: type, n: usize) Error!Buffer(T) {
+        const b = try self.alloc(T, n);
+        try self.zero(T, b);
+        return b;
+    }
+
+    pub fn free(self: *Device, buf: anytype) void {
+        if (buf.ptr != 0) _ = self.cu.cuMemFree_v2(buf.ptr);
+    }
+
+    pub fn zero(self: *Device, comptime T: type, buf: Buffer(T)) Error!void {
+        comptime std.debug.assert(@sizeOf(T) % 4 == 0);
+        if (buf.len == 0) return;
+        try self.check(self.cu.cuMemsetD32_v2(buf.ptr, 0, buf.bytes() / 4));
+    }
+
+    pub fn upload(self: *Device, comptime T: type, dst: Buffer(T), src: []const T) Error!void {
+        std.debug.assert(src.len <= dst.len);
+        if (src.len == 0) return;
+        try self.check(self.cu.cuMemcpyHtoD_v2(dst.ptr, src.ptr, src.len * @sizeOf(T)));
+    }
+
+    pub fn download(self: *Device, comptime T: type, dst: []T, src: Buffer(T)) Error!void {
+        std.debug.assert(dst.len <= src.len);
+        if (dst.len == 0) return;
+        try self.check(self.cu.cuMemcpyDtoH_v2(dst.ptr, src.ptr, dst.len * @sizeOf(T)));
+    }
+
+    pub fn copy(self: *Device, comptime T: type, dst: Buffer(T), src: Buffer(T)) Error!void {
+        std.debug.assert(src.len <= dst.len);
+        if (src.len == 0) return;
+        try self.check(self.cu.cuMemcpyDtoD_v2(dst.ptr, src.ptr, src.bytes()));
+    }
+
+    // ---------------------------------------------------------------- kernels
+
+    /// Compile CUDA C source with NVRTC for this device (or load the cached cubin) and load it.
+    pub fn compile(self: *Device, name: []const u8, source: []const u8) !Module {
+        var arch_buf: [64]u8 = undefined;
+        const arch = try std.fmt.bufPrintSentinel(&arch_buf, "--gpu-architecture=sm_{d}{d}", .{ self.cc_major, self.cc_minor }, 0);
+        const inc = try std.fmt.allocPrintSentinel(self.gpa, "-I{s}\\include", .{self.cuda_path}, 0);
+        defer self.gpa.free(inc);
+        const opts = [_][*:0]const u8{ arch.ptr, "-std=c++17", "-default-device", "-lineinfo", inc.ptr };
+
+        var major: c_int = 0;
+        var minor: c_int = 0;
+        try self.checkRtc(self.rtc.nvrtcVersion(&major, &minor));
+        var h = std.hash.Wyhash.init(0x41484C4D);
+        h.update(source);
+        for (opts) |o| h.update(std.mem.sliceTo(o, 0));
+        h.update(std.mem.asBytes(&major));
+        h.update(std.mem.asBytes(&minor));
+        var path_buf: [512]u8 = undefined;
+        const cache_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}-{x:0>16}.cubin", .{ self.cache_dir, name, h.final() });
+
+        const cwd = std.Io.Dir.cwd();
+        const cubin = cwd.readFileAlloc(self.io, cache_path, self.gpa, .limited(64 << 20)) catch |e| switch (e) {
+            error.FileNotFound => try self.nvrtcCompile(name, source, &opts, cache_path),
+            else => return e,
+        };
+        defer self.gpa.free(cubin);
+
+        var m: api.CUmodule = null;
+        try self.check(self.cu.cuModuleLoadData(&m, cubin.ptr));
+        return .{ .m = m };
+    }
+
+    fn nvrtcCompile(self: *Device, name: []const u8, source: []const u8, opts: []const [*:0]const u8, cache_path: []const u8) ![]u8 {
+        const src_z = try self.gpa.dupeSentinel(u8, source, 0);
+        defer self.gpa.free(src_z);
+        const name_z = try self.gpa.dupeSentinel(u8, name, 0);
+        defer self.gpa.free(name_z);
+        var prog: api.nvrtcProgram = null;
+        try self.checkRtc(self.rtc.nvrtcCreateProgram(&prog, src_z.ptr, name_z.ptr, 0, null, null));
+        defer _ = self.rtc.nvrtcDestroyProgram(&prog);
+        const res = self.rtc.nvrtcCompileProgram(prog, @intCast(opts.len), opts.ptr);
+        var log_len: usize = 0;
+        _ = self.rtc.nvrtcGetProgramLogSize(prog, &log_len);
+        if (log_len > 1) {
+            const log = try self.gpa.alloc(u8, log_len);
+            defer self.gpa.free(log);
+            _ = self.rtc.nvrtcGetProgramLog(prog, log.ptr);
+            if (res != 0) std.log.err("NVRTC compile log for {s}:\n{s}", .{ name, log }) else std.log.debug("NVRTC log for {s}:\n{s}", .{ name, log });
+        }
+        if (res != 0) return error.CompileFailed;
+        var n: usize = 0;
+        try self.checkRtc(self.rtc.nvrtcGetCUBINSize(prog, &n));
+        const cubin = try self.gpa.alloc(u8, n);
+        errdefer self.gpa.free(cubin);
+        try self.checkRtc(self.rtc.nvrtcGetCUBIN(prog, cubin.ptr));
+
+        const cwd = std.Io.Dir.cwd();
+        cwd.createDirPath(self.io, self.cache_dir) catch {};
+        cwd.writeFile(self.io, .{ .sub_path = cache_path, .data = cubin }) catch |e| std.log.warn("kernel cache write failed: {t}", .{e});
+        return cubin;
+    }
+
+    /// Launch `k` with the given argument tuple (each argument passed by value, like a C call).
+    pub fn launch(self: *Device, k: Kernel, grid: [3]u32, block: [3]u32, shared: u32, args: anytype) Error!void {
+        const info = @typeInfo(@TypeOf(args)).@"struct";
+        const fields = info.field_names;
+        // Copy every argument into runtime storage (tuple fields may be comptime-known).
+        var storage: [fields.len][16]u8 align(16) = undefined;
+        var ptrs: [fields.len]?*anyopaque = undefined;
+        inline for (fields, info.field_types, 0..) |f, FT, i| {
+            comptime std.debug.assert(@sizeOf(FT) <= 16);
+            const v: FT = @field(args, f);
+            @memcpy(storage[i][0..@sizeOf(FT)], std.mem.asBytes(&v));
+            ptrs[i] = @ptrCast(&storage[i]);
+        }
+        const r = self.cu.cuLaunchKernel(k.f, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared, null, if (fields.len > 0) &ptrs else null, null);
+        if (r != 0) std.log.err("launch of {s} failed", .{k.name});
+        try self.check(r);
+    }
+
+    /// Allow more than 48 KiB of dynamic shared memory for `k`.
+    pub fn setMaxDynamicShared(self: *Device, k: Kernel, bytes: u32) Error!void {
+        try self.check(self.cu.cuFuncSetAttribute(k.f, api.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, @intCast(bytes)));
+    }
+
+    // ---------------------------------------------------------------- timing
+
+    pub const Timer = struct {
+        start: api.CUevent,
+        stop: api.CUevent,
+    };
+
+    pub fn timerStart(self: *Device) Error!Timer {
+        var t: Timer = .{ .start = null, .stop = null };
+        try self.check(self.cu.cuEventCreate(&t.start, 0));
+        try self.check(self.cu.cuEventCreate(&t.stop, 0));
+        try self.check(self.cu.cuEventRecord(t.start, null));
+        return t;
+    }
+
+    /// Elapsed GPU time in milliseconds (synchronises on the stop event).
+    pub fn timerStop(self: *Device, t: Timer) Error!f32 {
+        defer _ = self.cu.cuEventDestroy_v2(t.start);
+        defer _ = self.cu.cuEventDestroy_v2(t.stop);
+        try self.check(self.cu.cuEventRecord(t.stop, null));
+        try self.check(self.cu.cuEventSynchronize(t.stop));
+        var ms: f32 = 0;
+        try self.check(self.cu.cuEventElapsedTime(&ms, t.start, t.stop));
+        return ms;
+    }
+
+    // ---------------------------------------------------------------- GEMM (row-major)
+
+    /// C[M,N] = alpha * op(A) * op(B) + beta * C with row-major storage.
+    /// A is stored [M,K] (ta = false) or [K,M] (ta = true); B is [K,N] or [N,K].
+    /// cuBLAS is column-major, so this computes C^T = op(B)^T op(A)^T.
+    pub fn gemm(self: *Device, ta: bool, tb: bool, M: usize, N: usize, K: usize, alpha: f32, A: Buffer(f32), B: Buffer(f32), beta: f32, C: Buffer(f32)) Error!void {
+        try self.gemmBatched(ta, tb, M, N, K, alpha, A, 0, B, 0, beta, C, 0, 1);
+    }
+
+    /// Strided batched version of `gemm` (strides in elements).
+    pub fn gemmBatched(
+        self: *Device,
+        ta: bool,
+        tb: bool,
+        M: usize,
+        N: usize,
+        K: usize,
+        alpha: f32,
+        A: Buffer(f32),
+        stride_a: usize,
+        B: Buffer(f32),
+        stride_b: usize,
+        beta: f32,
+        C: Buffer(f32),
+        stride_c: usize,
+        batch: usize,
+    ) Error!void {
+        const lda: c_int = @intCast(if (ta) M else K);
+        const ldb: c_int = @intCast(if (tb) K else N);
+        const op_a = if (ta) api.CUBLAS_OP_T else api.CUBLAS_OP_N;
+        const op_b = if (tb) api.CUBLAS_OP_T else api.CUBLAS_OP_N;
+        try self.checkBlas(self.blas.cublasSgemmStridedBatched(
+            self.blas_handle,
+            op_b,
+            op_a,
+            @intCast(N),
+            @intCast(M),
+            @intCast(K),
+            &alpha,
+            B.ptr,
+            ldb,
+            @intCast(stride_b),
+            A.ptr,
+            lda,
+            @intCast(stride_a),
+            &beta,
+            C.ptr,
+            @intCast(N),
+            @intCast(stride_c),
+            @intCast(batch),
+        ));
+    }
+};
+
+fn getEnv(gpa: std.mem.Allocator, name: []const u8) ![]u8 {
+    const wname = try std.unicode.wtf8ToWtf16LeAllocZ(gpa, name);
+    defer gpa.free(wname);
+    var buf: [1024]u16 = undefined;
+    const n = GetEnvironmentVariableW(wname.ptr, &buf, buf.len);
+    if (n == 0 or n >= buf.len) return error.EnvironmentVariableNotFound;
+    return std.unicode.wtf16LeToWtf8Alloc(gpa, buf[0..n]);
+}
+
+/// Find the first file in `dir` whose name starts with `prefix` and ends with ".dll".
+fn findDll(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, prefix: []const u8) ![]u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        if (std.mem.startsWith(u8, e.name, prefix) and std.mem.endsWith(u8, e.name, ".dll")) {
+            return std.fs.path.join(gpa, &.{ dir_path, e.name });
+        }
+    }
+    std.log.err("no {s}*.dll in {s}", .{ prefix, dir_path });
+    return error.LibraryNotFound;
+}
+
+// ------------------------------------------------------------------------------------
+// Tests (skipped without a CUDA device)
+// ------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+pub fn testDevice() !Device {
+    return Device.init(testing.allocator, testing.io) catch |e| switch (e) {
+        error.NoDevice, error.LibraryNotFound, error.EnvironmentVariableNotFound => return error.SkipZigTest,
+        else => return e,
+    };
+}
+
+test "nvrtc kernel compile, cache and launch" {
+    var dev = try testDevice();
+    defer dev.deinit();
+    const src =
+        \\extern "C" __global__ void axpb(float* x, float a, float b, int n) {
+        \\    int i = blockIdx.x * blockDim.x + threadIdx.x;
+        \\    if (i < n) x[i] = a * x[i] + b;
+        \\}
+    ;
+    const mod = try dev.compile("test_axpb", src);
+    const k = try mod.get(&dev, "axpb");
+    const n = 1000;
+    var host: [n]f32 = undefined;
+    for (&host, 0..) |*x, i| x.* = @floatFromInt(i);
+    const buf = try dev.alloc(f32, n);
+    defer dev.free(buf);
+    try dev.upload(f32, buf, &host);
+    try dev.launch(k, .{ (n + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, .{ buf.ptr, @as(f32, 2), @as(f32, 1), @as(c_int, n) });
+    var out: [n]f32 = undefined;
+    try dev.download(f32, &out, buf);
+    for (out, 0..) |x, i| try testing.expectEqual(2 * @as(f32, @floatFromInt(i)) + 1, x);
+}
+
+test "row-major gemm with all transpose combinations matches CPU" {
+    var dev = try testDevice();
+    defer dev.deinit();
+    const M = 37;
+    const N = 23;
+    const K = 51;
+    var a: [M * K]f32 = undefined;
+    var b: [K * N]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(1);
+    for (&a) |*x| x.* = prng.random().float(f32) - 0.5;
+    for (&b) |*x| x.* = prng.random().float(f32) - 0.5;
+    const da = try dev.alloc(f32, M * K);
+    defer dev.free(da);
+    const db = try dev.alloc(f32, K * N);
+    defer dev.free(db);
+    const dc = try dev.alloc(f32, M * N);
+    defer dev.free(dc);
+    for ([_]bool{ false, true }) |ta| for ([_]bool{ false, true }) |tb| {
+        // Store A as [M,K] or its transpose [K,M]; same for B.
+        var as: [M * K]f32 = undefined;
+        var bs: [K * N]f32 = undefined;
+        for (0..M) |i| for (0..K) |k| {
+            if (ta) as[k * M + i] = a[i * K + k] else as[i * K + k] = a[i * K + k];
+        };
+        for (0..K) |k| for (0..N) |j| {
+            if (tb) bs[j * K + k] = b[k * N + j] else bs[k * N + j] = b[k * N + j];
+        };
+        try dev.upload(f32, da, &as);
+        try dev.upload(f32, db, &bs);
+        try dev.gemm(ta, tb, M, N, K, 1, da, db, 0, dc);
+        var c: [M * N]f32 = undefined;
+        try dev.download(f32, &c, dc);
+        for (0..M) |i| for (0..N) |j| {
+            var ref: f32 = 0;
+            for (0..K) |k| ref += a[i * K + k] * b[k * N + j];
+            try testing.expectApproxEqAbs(ref, c[i * N + j], 2e-2); // TF32 tensor cores
+        };
+    };
+}
