@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Research roadmap and mathematical foundation for Adaptive Hierarchical Language Modeling from raw bytes.">
+<title>AHLM — Research Roadmap & Mathematical Foundation</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink:#172033; --muted:#5c667a; --line:#dce2ec; --paper:#ffffff;
+  --bg:#f3f5f9; --accent:#3157a4; --accent-soft:#eaf0fc;
+  --green:#176b50; --green-soft:#e8f5ef; --amber:#875b13; --amber-soft:#fff5df;
+  --code:#f1f3f7;
+}
+* { box-sizing:border-box; }
+html { scroll-behavior:smooth; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.65 system-ui,-apple-system,"Segoe UI",sans-serif; }
+.page { max-width:1100px; margin:0 auto; padding:32px 22px 72px; }
+header { background:linear-gradient(135deg,#18294c,#3157a4); color:white; padding:42px 44px; border-radius:18px; }
+.eyebrow { text-transform:uppercase; letter-spacing:.13em; font-size:.76rem; font-weight:700; opacity:.8; }
+h1 { font-size:clamp(2rem,5vw,3.2rem); line-height:1.12; margin:.5rem 0 1rem; }
+header p { max-width:780px; color:#e7edfb; font-size:1.08rem; margin:0; }
+.meta { display:flex; flex-wrap:wrap; gap:9px; margin-top:22px; }
+.meta span { border:1px solid #ffffff55; border-radius:999px; padding:4px 11px; font-size:.82rem; }
+.layout { display:grid; grid-template-columns:245px minmax(0,1fr); gap:28px; margin-top:28px; align-items:start; }
+nav { position:sticky; top:18px; background:var(--paper); border:1px solid var(--line); border-radius:14px; padding:18px; }
+nav strong { display:block; margin-bottom:9px; }
+nav a { display:block; text-decoration:none; color:var(--muted); font-size:.91rem; padding:5px 0; }
+nav a:hover { color:var(--accent); }
+main { min-width:0; }
+section { background:var(--paper); border:1px solid var(--line); border-radius:16px; padding:28px 32px; margin-bottom:22px; }
+h2 { font-size:1.55rem; margin:0 0 15px; line-height:1.25; }
+h3 { font-size:1.12rem; margin:24px 0 8px; }
+p { margin:10px 0; }
+.lead { font-size:1.08rem; color:#35415a; }
+.small, .caption { color:var(--muted); font-size:.9rem; }
+.callout { border-left:4px solid var(--accent); background:var(--accent-soft); padding:14px 17px; border-radius:0 10px 10px 0; margin:17px 0; }
+.warning { border-left-color:#c18a28; background:var(--amber-soft); }
+.success { border-left-color:var(--green); background:var(--green-soft); }
+.grid2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+.card { border:1px solid var(--line); border-radius:12px; padding:16px; background:#fff; }
+.card h3 { margin:0 0 7px; }
+table { width:100%; border-collapse:collapse; margin:14px 0; font-size:.94rem; }
+th,td { text-align:left; vertical-align:top; border-bottom:1px solid var(--line); padding:10px 11px; }
+th { background:#f6f8fb; font-weight:700; }
+.math { overflow-x:auto; background:#f8f9fc; border:1px solid var(--line); padding:14px; border-radius:10px; margin:13px 0; text-align:center; }
+math { font-size:1.05rem; }
+code, pre { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+code { background:var(--code); border-radius:4px; padding:2px 5px; font-size:.92em; }
+pre { background:#172033; color:#eef3ff; border-radius:10px; padding:16px; overflow-x:auto; font-size:.9rem; line-height:1.5; }
+ul,ol { padding-left:1.35rem; }
+li { margin:6px 0; }
+.pill { display:inline-block; border-radius:999px; background:var(--accent-soft); color:var(--accent); font-size:.78rem; font-weight:700; padding:3px 9px; margin-right:5px; }
+.pill.green { background:var(--green-soft); color:var(--green); }
+.phase { border-left:3px solid #9aafd9; padding:0 0 18px 18px; margin-left:8px; }
+.phase:last-child { padding-bottom:0; }
+.phase h3 { margin-top:0; }
+.kpi { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin:15px 0; }
+.kpi div { background:#f6f8fb; padding:13px; border-radius:10px; }
+.kpi b { display:block; font-size:1.2rem; }
+footer { text-align:center; color:var(--muted); font-size:.85rem; padding:12px; }
+a { color:var(--accent); }
+@media (max-width:800px) {
+  .layout { grid-template-columns:1fr; }
+  nav { position:static; }
+  nav div { columns:2; }
+  section { padding:22px 19px; }
+  header { padding:30px 24px; }
+}
+@media (max-width:540px) {
+  .grid2,.kpi { grid-template-columns:1fr; }
+  nav div { columns:1; }
+  table { display:block; overflow-x:auto; white-space:normal; }
+}
+@media print {
+  body { background:white; }
+  .page { max-width:none; padding:0; }
+  header { border-radius:0; print-color-adjust:exact; -webkit-print-color-adjust:exact; }
+  nav { display:none; }
+  .layout { display:block; }
+  section { break-inside:avoid; box-shadow:none; }
+  a { color:inherit; text-decoration:none; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+<header>
+  <div class="eyebrow">Research concept · version 0.1 · 27 November 2026</div>
+  <h1>Adaptive Hierarchical Language Modeling</h1>
+  <p>A research roadmap and mathematical starting point for language models that begin with raw bytes and learn their own variable-length, multilevel representations jointly with next-byte prediction.</p>
+  <div class="meta">
+    <span>Working title: AHLM</span>
+    <span>Architecture prototype: AHRN</span>
+    <span>Tokenizer-free input</span>
+    <span>Research proposal, not validated results</span>
+  </div>
+</header>
+
+<div class="layout">
+<nav aria-label="Contents">
+  <strong>Contents</strong>
+  <div>
+    <a href="#summary">Executive summary</a>
+    <a href="#scope">1. Problem and scope</a>
+    <a href="#landscape">2. Research positioning</a>
+    <a href="#architecture">3. Proposed architecture</a>
+    <a href="#math">4. Mathematical foundation</a>
+    <a href="#causality">5. Causality and decoding</a>
+    <a href="#objectives">6. Objective functions</a>
+    <a href="#experiments">7. Experimental plan</a>
+    <a href="#roadmap">8. Project roadmap</a>
+    <a href="#risks">9. Risks and decision gates</a>
+    <a href="#references">10. References</a>
+  </div>
+</nav>
+
+<main>
+<section id="summary">
+  <h2>Executive summary</h2>
+  <p class="lead">The project asks whether a language model can discover useful representational units and hierarchies directly from byte sequences, instead of receiving a fixed vocabulary from an external tokenizer.</p>
+  <div class="callout success">
+    <b>Core research hypothesis.</b> A learned hierarchy may be advantageous when it reduces the total cost of representing, processing and predicting a byte sequence, while preserving the information needed for exact generation and strong next-byte prediction. The hierarchy should emerge only when it provides a measurable benefit.
+  </div>
+  <div class="grid2">
+    <div class="card"><h3>Input</h3><p>UTF-8 byte stream, represented as integers in <code>{0,…,255}</code>. No word or subword vocabulary.</p></div>
+    <div class="card"><h3>Learned structure</h3><p>Context-sensitive boundaries, variable-length units and multiple abstraction levels.</p></div>
+    <div class="card"><h3>Training signal</h3><p>Autoregressive next-byte likelihood, with carefully designed representation and compute costs.</p></div>
+    <div class="card"><h3>Primary test</h3><p>Better quality/compute trade-off than strong byte-level and learned-chunking baselines.</p></div>
+  </div>
+  <p class="small"><b>Terminology:</b> AHLM is the project name. AHRN (Adaptive Hierarchical Representation Network) is the provisional name for the model architecture. These names are working labels, not claims of novelty.</p>
+</section>
+
+<section id="scope">
+  <h2>1. Problem definition and scope</h2>
+  <p>Given a byte sequence</p>
+  <div class="math"><math display="block">
+    <mrow><mi>B</mi><mo>=</mo><mo>(</mo><msub><mi>b</mi><mn>1</mn></msub><mo>,</mo><mo>…</mo><mo>,</mo><msub><mi>b</mi><mi>N</mi></msub><mo>)</mo><mo>,</mo><mspace width="1em"/><msub><mi>b</mi><mi>i</mi></msub><mo>∈</mo><mo>{</mo><mn>0</mn><mo>,</mo><mo>…</mo><mo>,</mo><mn>255</mn><mo>}</mo>
+    </mrow>
+  </math></div>
+  <p>learn a causal probability model <code>pθ(B)</code> and a hierarchy of latent representations that is useful for predicting the sequence. The model must generate bytes autoregressively and must not rely on future bytes to determine a representation used to predict an earlier byte.</p>
+  <h3>Research objectives</h3>
+  <table>
+    <thead><tr><th>Objective</th><th>Operational meaning</th></tr></thead>
+    <tbody>
+      <tr><td>Tokenizer independence</td><td>Raw bytes are the only discrete input symbols.</td></tr>
+      <tr><td>Adaptive segmentation</td><td>Boundary locations and segment lengths are learned, not prescribed.</td></tr>
+      <tr><td>Hierarchical abstraction</td><td>Representations may be composed recursively across multiple scales.</td></tr>
+      <tr><td>Joint learning</td><td>Segmentation and representation parameters are optimized through the language-model objective.</td></tr>
+      <tr><td>Efficiency</td><td>The hierarchy should improve predictive quality per unit of compute or memory.</td></tr>
+      <tr><td>Generativity</td><td>The model can emit valid byte streams; any claimed lossless path must reconstruct bytes exactly.</td></tr>
+    </tbody>
+  </table>
+  <div class="callout warning"><b>Scope distinction.</b> Exact reconstruction of an observed input is not automatically required of every high-level latent. It is required only if the architecture claims that the relevant latent path is lossless. A practical design can retain a byte-level residual or skip path while allowing upper levels to be lossy abstractions.</div>
+</section>
+
+<section id="landscape">
+  <h2>2. Research positioning</h2>
+  <p>Several existing lines of work already cover parts of this problem. The project should build on them and identify a specific gap rather than claim that learned chunking or byte-level modeling is new.</p>
+  <table>
+    <thead><tr><th>Work</th><th>Relevant idea</th><th>How to use it</th></tr></thead>
+    <tbody>
+      <tr><td>ByT5</td><td>Byte-level sequence-to-sequence modeling.</td><td>Tokenizer-free modeling reference; useful for understanding the sequence-length cost.</td></tr>
+      <tr><td>CANINE</td><td>Character-level modeling with downsampling and upsampling.</td><td>Reference for reducing character/byte sequence length.</td></tr>
+      <tr><td>MEGABYTE</td><td>Multiscale byte modeling with local and global processing.</td><td>Reference for hierarchical computation.</td></tr>
+      <tr><td>BLT</td><td>Byte Latent Transformer with dynamic patches informed by entropy.</td><td>Strong comparison for adaptive byte patching.</td></tr>
+      <tr><td>H-Net</td><td>End-to-end learned, context-dependent chunking in hierarchical sequence modeling.</td><td>Essential baseline and related-work comparison.</td></tr>
+      <tr><td>MAGNET</td><td>Gradient-based learned tokenization.</td><td>Relevant to differentiable segmentation and discrete boundary learning.</td></tr>
+      <tr><td>ByteFlow</td><td>Adaptive byte segmentation with compression-oriented ideas.</td><td>Relevant to rate/compute objectives; verify the exact method and publication status during the literature review.</td></tr>
+    </tbody>
+  </table>
+  <div class="callout"><b>Provisional research gap.</b> Investigate whether a model can jointly choose (i) segmentation, (ii) the number and structure of abstraction levels, and (iii) the allocation of computation across those levels, under a single predictive objective with explicit compute accounting. The novelty of this combination must be established by a systematic literature review and direct baseline reproduction.</div>
+</section>
+
+<section id="architecture">
+  <h2>3. Proposed architecture: AHRN</h2>
+  <p>The initial architecture is modular so that each component can be ablated independently.</p>
+  <pre>UTF-8 bytes
+    │
+    ▼
+Byte embedding + causal local encoder
+    │
+    ▼
+Adaptive boundary / grouping module
+    │
+    ▼
+Level 1 latent units
+    │
+    ▼
+Learned composition and contextual abstraction
+    │
+    ▼
+Level 2 … Level L (variable number / variable lengths)
+    │
+    ▼
+Multiscale causal prediction network
+    │
+    ├──► next-byte distribution
+    │
+    └──► optional hierarchical latent predictions
+
+Byte-level residual / detail pathway ───────────────┘</pre>
+  <h3>3.1 Byte encoder</h3>
+  <div class="math"><math display="block">
+    <msubsup><mi>h</mi><mi>i</mi><mn>0</mn></msubsup><mo>=</mo><mi>E</mi><mo>(</mo><msub><mi>b</mi><mi>i</mi></msub><mo>)</mo><mo>+</mo><mi>P</mi><mo>(</mo><mi>i</mi><mo>)</mo>
+  </math></div>
+  <p><code>E</code> is a learned 256-entry byte embedding table; <code>P</code> is a positional or relative-position representation. A small causal Transformer or state-space encoder is a reasonable initial choice.</p>
+
+  <h3>3.2 Adaptive segmentation</h3>
+  <p>At each eligible boundary after byte <code>i</code>, compute a boundary logit from causal state:</p>
+  <div class="math"><math display="block">
+    <msub><mi>p</mi><mi>i</mi></msub><mo>=</mo><mi>σ</mi><mo>(</mo><msup><mi>w</mi><mi>⊤</mi></msup><msubsup><mi>h</mi><mi>i</mi><mn>0</mn></msubsup><mo>+</mo><mi>c</mi><mo>)</mo>
+  </math></div>
+  <p>For a hard segmentation, <code>zᵢ ∈ {0,1}</code> indicates whether a segment ends after byte <code>i</code>. During training, compare relaxed Bernoulli, straight-through estimators, and soft pooling. Enforce a maximum segment length or provide a forced boundary to avoid unbounded chunks.</p>
+  <h3>3.3 Hierarchical composition</h3>
+  <p>Let <code>H⁽⁰⁾</code> denote byte-level states. At level <code>ℓ</code>, a grouping function forms units from contiguous lower-level states:</p>
+  <div class="math"><math display="block">
+    <msup><mi>H</mi><mrow><mo>(</mo><mi>ℓ</mi><mo>)</mo></mrow></msup>
+    <mo>=</mo><msub><mi>G</mi><mi>ℓ</mi></msub><mo>(</mo><msup><mi>H</mi><mrow><mo>(</mo><mi>ℓ</mi><mo>−</mo><mn>1</mn><mo>)</mo></mrow></msup><mo>,</mo><msup><mi>C</mi><mrow><mo>(</mo><mi>ℓ</mi><mo>)</mo></mrow></msup><mo>)</mo>
+  </math></div>
+  <p><code>Gℓ</code> composes contiguous units; <code>C⁽ℓ⁾</code> supplies causal context. Do not prescribe that a particular level corresponds to characters, morphemes, words, phrases or sentences. Those are diagnostic interpretations, not architectural labels.</p>
+  <h3>3.4 Multiscale causal predictor</h3>
+  <p>Use a causal interaction pattern across levels. Lower levels preserve local detail; higher levels provide a shorter path for long-range information. Test both top-down conditioning and lateral cross-level connections. Avoid giving the predictor access to latent states computed from future bytes.</p>
+  <h3>3.5 Output and reconstruction paths</h3>
+  <p>The model ultimately emits a distribution over the next byte. An optional decoder can reconstruct observed bytes from a latent path, but the experiment must state whether that path is lossless or lossy. A byte-level residual path is a straightforward way to preserve details that upper-level abstractions discard.</p>
+</section>
+
+<section id="math">
+  <h2>4. Mathematical foundation</h2>
+  <p>This section defines a starting formalism. It is a proposal to test, not a theorem that hierarchical representations are always optimal.</p>
+
+  <h3>4.1 Autoregressive modeling in bits per byte</h3>
+  <p>The model defines a distribution over byte sequences by the chain rule:</p>
+  <div class="math"><math display="block">
+    <mi>p</mi><msub><mi>θ</mi><mrow><mo>(</mo><mi>B</mi><mo>)</mo></mrow></msub>
+    <mo>=</mo><munderover><mo>∏</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>N</mi></munderover>
+    <mi>p</mi><msub><mi>θ</mi><mrow><mo>(</mo><msub><mi>b</mi><mi>i</mi></msub><mo>|</mo><msub><mi>b</mi><mrow><mo>&lt;</mo><mi>i</mi></mrow></msub><mo>)</mo></mrow></msub>
+  </math></div>
+  <p>The negative log-likelihood in bits per byte is:</p>
+  <div class="math"><math display="block">
+    <mtext>BPB</mtext><mo>=</mo><mfrac><mn>1</mn><mrow><mi>N</mi><mo>·</mo><mi>ln</mi><mn>2</mn></mrow></mfrac>
+    <mo>(</mo><mo>−</mo><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>N</mi></munderover>
+    <mi>ln</mi><mi>p</mi><msub><mi>θ</mi><mrow><mo>(</mo><msub><mi>b</mi><mi>i</mi></msub><mo>|</mo><msub><mi>b</mi><mrow><mo>&lt;</mo><mi>i</mi></mrow></msub><mo>)</mo></mrow></msub><mo>)</mo>
+  </math></div>
+  <p>BPB is the primary language-model metric because it is independent of the number of tokens chosen by a tokenizer. All byte-level comparisons must use the same data, byte normalization and evaluation protocol.</p>
+
+  <h3>4.2 Latent hierarchy and segmentation variables</h3>
+  <p>Let <code>Z = {Z⁽¹⁾,…,Z⁽ᴸ⁾}</code> denote the hierarchy. Each level contains contiguous spans and their learned representations. Let <code>S⁽ˡ⁾</code> denote the segmentation at level <code>ℓ</code>. The segmentation is a latent, input-dependent variable, not a fixed vocabulary lookup.</p>
+  <p>A useful probabilistic formulation is:</p>
+  <div class="math"><math display="block">
+    <mi>p</mi><msub><mi>θ</mi><mrow><mo>(</mo><mi>B</mi><mo>)</mo></mrow></msub>
+    <mo>=</mo><munderover><mo>∑</mo><mi>Z</mi><mo></mo></munderover>
+    <mi>p</mi><msub><mi>θ</mi><mrow><mo>(</mo><mi>B</mi><mo>,</mo><mi>Z</mi><mo>)</mo></mrow></msub>
+    <mo>=</mo><munderover><mo>∑</mo><mi>Z</mi><mo></mo></munderover>
+    <mi>p</mi><msub><mi>θ</mi><mrow><mo>(</mo><mi>B</mi><mo>|</mo><mi>Z</mi><mo>)</mo></mrow></msub>
+    <mi>p</mi><msub><mi>θ</mi><mrow><mo>(</mo><mi>Z</mi><mo>)</mo></mrow></msub>
+  </math></div>
+  <p>In practice, exact marginalization over all possible hierarchies is generally intractable. Candidate methods include variational inference, local relaxation, straight-through estimators, or structured dynamic programming where feasible.</p>
+
+  <h3>4.3 Predictive rate-distortion perspective</h3>
+  <p>Classical rate-distortion theory trades representation rate against reconstruction distortion. For language modeling, ordinary reconstruction distortion is not enough: a representation should preserve information useful for predicting future bytes.</p>
+  <p>Let <code>Z</code> be the learned hierarchy and <code>B₍future₎</code> the future bytes relative to a causal cut. A conceptual predictive-information objective is:</p>
+  <div class="math"><math display="block">
+    <msub><mi>J</mi><mtext>pred</mtext></msub>
+    <mo>=</mo><mi>I</mi><mo>(</mo><mi>Z</mi><mo>;</mo><msub><mi>B</mi><mtext>future</mtext></msub><mo>|</mo><msub><mi>B</mi><mtext>past</mtext></msub><mo>)</mo>
+  </math></div>
+  <p>This quantity describes how much the representation contributes to predicting the future, conditional on the observed past. It is a theoretical diagnostic, not necessarily a tractable training loss. A practical model can instead optimize next-byte negative log-likelihood and compare it with representation cost.</p>
+  <div class="callout warning"><b>Important caveat.</b> If <code>Z</code> is a deterministic function of the entire observed prefix, it cannot contain more information about the future than that prefix already contains. The useful question is not whether the latent creates information, but whether it makes predictive information accessible to a constrained model at lower computational cost.</div>
+
+  <h3>4.4 Representation and computation cost</h3>
+  <p>Let <code>Kℓ</code> be the number of units at level <code>ℓ</code>, <code>dℓ</code> its width, and <code>Cℓ</code> the measured or estimated compute used at that level. For full self-attention, a rough attention-cost term scales as:</p>
+  <div class="math"><math display="block">
+    <msub><mi>C</mi><mi>ℓ</mi></msub><mo>∝</mo><msubsup><mi>K</mi><mi>ℓ</mi><mn>2</mn></msubsup><msub><mi>d</mi><mi>ℓ</mi></msub>
+  </math></div>
+  <p>This is only an approximation: projections, MLPs, cross-level attention, memory movement, padding and kernel efficiency also matter. The final compute penalty should be calibrated against measured FLOPs, wall-clock time and memory.</p>
+
+  <h3>4.5 Candidate joint objective</h3>
+  <p>A practical first objective is:</p>
+  <div class="math"><math display="block">
+    <msub><mi>ℒ</mi><mtext>total</mtext></msub><mo>=</mo>
+    <msub><mi>ℒ</mi><mtext>LM</mtext></msub>
+    <mo>+</mo><msub><mi>λ</mi><mi>c</mi></msub><msub><mi>ℒ</mi><mtext>compute</mtext></msub>
+    <mo>+</mo><msub><mi>λ</mi><mi>r</mi></msub><msub><mi>ℒ</mi><mtext>recon</mtext></msub>
+    <mo>+</mo><msub><mi>λ</mi><mi>h</mi></msub><msub><mi>ℒ</mi><mtext>hierarchy</mtext></msub>
+  </math></div>
+  <ul>
+    <li><b>Language-model loss:</b> next-byte negative log-likelihood.</li>
+    <li><b>Compute loss:</b> estimated or measured cost of processing the hierarchy.</li>
+    <li><b>Reconstruction loss:</b> included only for a specified reconstruction path; use exact byte cross-entropy if exact decoding is required.</li>
+    <li><b>Hierarchy loss:</b> optional constraints against demonstrated degeneracies, not an arbitrary preference for a particular number of levels.</li>
+  </ul>
+  <p>Start with <code>ℒLM + λc ℒcompute</code>. Add other terms only when a controlled experiment shows a concrete failure that the term addresses. This reduces the risk of regularizers determining the answer in advance.</p>
+
+  <h3>4.6 A stronger compute-aware formulation</h3>
+  <p>A useful way to express the research target is a constrained optimization problem:</p>
+  <div class="math"><math display="block">
+    <munder><mi>min</mi><mrow><mi>θ</mi><mo>,</mo><mi>φ</mi></mrow></munder>
+    <mspace width=".4em"/>
+    <msub><mi>ℒ</mi><mtext>LM</mtext></msub><mo>(</mo><mi>θ</mi><mo>,</mo><mi>φ</mi><mo>)</mo>
+    <mspace width="1em"/>
+    <mtext>subject to</mtext><mspace width=".5em"/>
+    <msub><mi>C</mi><mtext>total</mtext></msub><mo>(</mo><mi>φ</mi><mo>)</mo><mo>≤</mo><mi>𝒞</mi>
+  </math></div>
+  <p>Here <code>θ</code> parameterizes prediction and representation networks, <code>φ</code> parameterizes segmentation and hierarchy decisions, and <code>𝒞</code> is a compute budget. This is often easier to interpret experimentally than a weighted sum whose coefficients have arbitrary units.</p>
+
+  <h3>4.7 Conditions under which hierarchy can help</h3>
+  <p>A hierarchy is not automatically better. It is useful only relative to a specified model class, compute budget and data distribution.</p>
+  <p>Suppose a flat predictor has restricted capacity or a limited attention budget. A hierarchy may help if it creates a shorter computational path for dependencies spanning many bytes, while retaining enough lower-level detail to predict local structure. The relevant claim is therefore conditional:</p>
+  <div class="callout"><b>Testable proposition.</b> Under a fixed compute budget, there may exist data distributions and model-capacity regimes for which a learned multilevel representation achieves lower next-byte risk than a flat byte-level architecture. Establishing this requires either a formal result under explicit assumptions or empirical evidence; it does not follow from compression alone.</div>
+  <p>Initial theory work should define a simple synthetic distribution with recurring variable-length motifs and long-range dependencies. Compare flat and hierarchical predictors under equal compute. This gives a tractable setting in which to derive or test conditions for a hierarchy to be beneficial.</p>
+</section>
+
+<section id="causality">
+  <h2>5. Causality, segmentation and generation</h2>
+  <p>Causality is a central architectural constraint. A segmentation decision used to predict byte <code>bᵢ</code> must not depend on <code>bᵢ</code> or any later byte unless the model is explicitly using a separate teacher-forced training pathway whose inference-time equivalence is demonstrated.</p>
+  <h3>Recommended causal convention</h3>
+  <ul>
+    <li>Define a boundary decision after position <code>i</code> using only bytes up to and including <code>i</code>.</li>
+    <li>Use the resulting completed segment to summarize the prefix for predictions at later positions.</li>
+    <li>For the current unfinished segment, retain a causal byte-level state so next-byte prediction does not require waiting for a future boundary.</li>
+    <li>At generation time, sample or predict the next byte, update the active segment state, and make boundary decisions using the updated prefix only.</li>
+    <li>Use maximum segment length or forced boundaries to guarantee progress and bound latency.</li>
+  </ul>
+  <div class="callout warning"><b>Potential leakage trap.</b> A common offline chunking procedure first sees a complete sequence and then pools bytes into segments. If those segment assignments are fed into a causal language model, they can leak future information. Training and evaluation must use a segmentation procedure that is causal at every prediction position.</div>
+  <h3>Generation loop (conceptual)</h3>
+  <pre>initialize causal byte and hierarchy states
+repeat:
+    compute distribution p(next_byte | generated_prefix)
+    sample or select next byte
+    append byte to output
+    update local encoder state
+    update active segment representation
+    evaluate causal boundary / merge decisions
+    update affected higher-level states
+until stop condition</pre>
+  <p>Measure not only tokens or bytes per second, but also boundary-decision overhead, incremental update cost and latency for long active segments.</p>
+</section>
+
+<section id="objectives">
+  <h2>6. Objective-function experiments</h2>
+  <table>
+    <thead><tr><th>Variant</th><th>Training objective</th><th>Question answered</th></tr></thead>
+    <tbody>
+      <tr><td>V0: byte baseline</td><td>Next-byte NLL only</td><td>Reference performance without learned hierarchy.</td></tr>
+      <tr><td>V1: latent grouping</td><td>Next-byte NLL through learned grouping</td><td>Can prediction alone learn useful boundaries?</td></tr>
+      <tr><td>V2: compute-aware</td><td>Next-byte NLL + compute constraint</td><td>Does explicit compute pressure prevent unhelpful fine-grained processing?</td></tr>
+      <tr><td>V3: reconstruction</td><td>V2 + optional reconstruction loss</td><td>Does preserving details improve robustness or generation?</td></tr>
+      <tr><td>V4: hierarchy regularization</td><td>V2/V3 + targeted anti-collapse term</td><td>Does a specific observed degeneracy require a regularizer?</td></tr>
+    </tbody>
+  </table>
+  <p>Do not tune all terms simultaneously at the start. Run ablations and report sensitivity to coefficients. A model that achieves lower loss only because its compute penalty is weak has not demonstrated an efficiency advantage.</p>
+</section>
+
+<section id="experiments">
+  <h2>7. Experimental plan and evaluation</h2>
+  <h3>7.1 Baselines</h3>
+  <ul>
+    <li>Flat byte-level autoregressive Transformer.</li>
+    <li>Fixed-size byte patches.</li>
+    <li>Entropy-based dynamic patches, where practical.</li>
+    <li>One-level learned segmentation.</li>
+    <li>Published hierarchical byte models, especially BLT and H-Net, using their published or reproducible configurations where feasible.</li>
+  </ul>
+  <h3>7.2 Metrics</h3>
+  <table>
+    <thead><tr><th>Category</th><th>Metrics</th></tr></thead>
+    <tbody>
+      <tr><td>Prediction</td><td>Bits per byte, byte-level NLL, calibration and held-out loss.</td></tr>
+      <tr><td>Compute</td><td>Measured FLOPs per byte, throughput, latency, peak memory and energy if measurable.</td></tr>
+      <tr><td>Hierarchy</td><td>Units per level, segment-length distribution, hierarchy depth, boundary entropy and stability.</td></tr>
+      <tr><td>Robustness</td><td>Unusual strings, misspellings, multilingual text, code and unseen character combinations.</td></tr>
+      <tr><td>Generation</td><td>Validity of byte output, UTF-8 validity where expected, sample quality and incremental decoding cost.</td></tr>
+    </tbody>
+  </table>
+  <h3>7.3 Data and controls</h3>
+  <ul>
+    <li>Start with a small, well-documented corpus and a fixed train/validation/test split.</li>
+    <li>Include English, German, multilingual text and source code in later experiments.</li>
+    <li>Document normalization, encoding, deduplication and data contamination controls.</li>
+    <li>Compare at equal training compute and also report equal-parameter comparisons.</li>
+    <li>Use multiple random seeds for small-scale experiments where feasible.</li>
+  </ul>
+  <h3>7.4 Essential ablations</h3>
+  <ol>
+    <li>Remove the hierarchy while keeping the segmentation module.</li>
+    <li>Freeze boundaries after initialization.</li>
+    <li>Replace learned boundaries with fixed-size or entropy-based boundaries.</li>
+    <li>Remove cross-level information flow.</li>
+    <li>Remove the compute penalty.</li>
+    <li>Fix the number of levels versus learning or dynamically selecting it.</li>
+    <li>Disable context-dependent higher-level restructuring.</li>
+  </ol>
+  <div class="callout success"><b>Success criterion.</b> A credible result is a reproducible improvement in the quality/compute Pareto frontier, not merely lower BPB at substantially higher compute or visually plausible segmentations.</div>
+</section>
+
+<section id="roadmap">
+  <h2>8. Project roadmap</h2>
+  <p>The sequence below prioritizes falsifiable milestones. Time estimates should be assigned only after hardware, team size and implementation constraints are known.</p>
+  <div class="phase">
+    <h3>Milestone 1 — Literature review and formal specification</h3>
+    <span class="pill">Research</span><span class="pill">No large training run</span>
+    <ul>
+      <li>Read and compare ByT5, CANINE, MEGABYTE, BLT, H-Net, MAGNET and ByteFlow.</li>
+      <li>Specify exactly what is causal, what is latent, and what is optimized.</li>
+      <li>Choose a narrow differentiating hypothesis.</li>
+      <li>Write down the baseline and evaluation protocol before implementation.</li>
+    </ul>
+    <b>Deliverable:</b> architecture specification, literature matrix and experiment preregistration.
+  </div>
+  <div class="phase">
+    <h3>Milestone 2 — Flat byte-level baseline</h3>
+    <span class="pill">Implementation</span>
+    <ul>
+      <li>Implement byte embeddings and a causal language model.</li>
+      <li>Establish BPB, throughput, memory and scaling behavior.</li>
+      <li>Validate the data pipeline and exact byte accounting.</li>
+    </ul>
+    <b>Deliverable:</b> reproducible baseline and benchmark scripts.
+  </div>
+  <div class="phase">
+    <h3>Milestone 3 — One-level learned segmentation</h3>
+    <span class="pill">Core mechanism</span>
+    <ul>
+      <li>Implement causal boundary probabilities.</li>
+      <li>Compare relaxed Bernoulli, straight-through and soft pooling.</li>
+      <li>Ensure incremental generation is causal and bounded.</li>
+      <li>Measure collapse modes and boundary behavior.</li>
+    </ul>
+    <b>Deliverable:</b> trainable learned-segmentation model and ablation results.
+  </div>
+  <div class="phase">
+    <h3>Milestone 4 — Multilevel hierarchy</h3>
+    <span class="pill">Architecture</span>
+    <ul>
+      <li>Add a second and third grouping level.</li>
+      <li>Test top-down, bottom-up and lateral cross-level communication.</li>
+      <li>Compare fixed depth with adaptive depth.</li>
+    </ul>
+    <b>Deliverable:</b> AHRN prototype and hierarchy diagnostics.
+  </div>
+  <div class="phase">
+    <h3>Milestone 5 — Compute-aware joint objective</h3>
+    <span class="pill">Mathematics + experiments</span>
+    <ul>
+      <li>Implement a compute-budget constraint or calibrated cost penalty.</li>
+      <li>Test whether prediction alone discovers useful grouping.</li>
+      <li>Add reconstruction or anti-collapse terms only in response to observed failures.</li>
+      <li>Run coefficient sensitivity and ablation studies.</li>
+    </ul>
+    <b>Deliverable:</b> objective comparison and compute/quality Pareto curves.
+  </div>
+  <div class="phase">
+    <h3>Milestone 6 — Context-dependent abstraction</h3>
+    <span class="pill">Potential differentiator</span>
+    <ul>
+      <li>Allow higher-level representations to depend on causal context.</li>
+      <li>Compare stable lower-level segmentation with context-adaptive upper levels.</li>
+      <li>Test ambiguous words, recurring motifs and long-range dependencies.</li>
+    </ul>
+    <b>Deliverable:</b> evidence for or against dynamic higher-level restructuring.
+  </div>
+  <div class="phase">
+    <h3>Milestone 7 — Comparative evaluation and scaling</h3>
+    <span class="pill">Validation</span>
+    <ul>
+      <li>Compare with strong byte and hierarchical baselines.</li>
+      <li>Scale data, context and model size only after small-scale evidence is positive.</li>
+      <li>Report equal-compute and equal-parameter results separately.</li>
+    </ul>
+    <b>Deliverable:</b> reproducible benchmark suite and final ablation study.
+  </div>
+  <div class="phase">
+    <h3>Milestone 8 — Research publication</h3>
+    <span class="pill">Dissemination</span>
+    <ul>
+      <li>State the contribution narrowly and compare against contemporaneous work.</li>
+      <li>Publish architecture, training details, evaluation code and limitations.</li>
+      <li>Release checkpoints and data-processing scripts where licensing permits.</li>
+    </ul>
+    <b>Deliverable:</b> paper and reproducible implementation.
+  </div>
+</section>
+
+<section id="risks">
+  <h2>9. Risks, decision gates and immediate next steps</h2>
+  <table>
+    <thead><tr><th>Risk</th><th>Diagnostic</th><th>Response</th></tr></thead>
+    <tbody>
+      <tr><td>All boundaries selected</td><td>Average segment length approaches one byte.</td><td>Check whether grouping actually reduces measured cost; tune compute constraint rather than force arbitrary chunk sizes.</td></tr>
+      <tr><td>No boundaries selected</td><td>Segments hit maximum length or collapse to one unit.</td><td>Inspect causal state, boundary gradients and latency; add a maximum length as a safety constraint.</td></tr>
+      <tr><td>Upper levels duplicate lower levels</td><td>Representations are redundant; upper levels do not improve long-range prediction.</td><td>Test cross-level ablations and whether upper levels receive useful predictive roles.</td></tr>
+      <tr><td>Training instability</td><td>Boundary distribution oscillates or gradients vanish.</td><td>Warm-start from a stable byte model; anneal relaxation temperature; compare estimators.</td></tr>
+      <tr><td>Offline/online mismatch</td><td>Training uses future-informed chunks.</td><td>Enforce causal segmentation in the training loss and test incremental decoding equivalence.</td></tr>
+      <tr><td>No advantage over H-Net/BLT</td><td>Quality/compute frontier is not improved.</td><td>Reassess the research hypothesis; a negative result may still clarify when adaptive hierarchies do not help.</td></tr>
+    </tbody>
+  </table>
+  <h3>Immediate next steps</h3>
+  <ol>
+    <li>Complete a current literature review, including the latest versions and publication status of the relevant work.</li>
+    <li>Choose one precise novelty hypothesis: compute-optimal hierarchy, adaptive depth, or context-dependent restructuring. Do not try to establish all three at once.</li>
+    <li>Write a causal formal specification for a single segmentation level, including the generation-time update rule.</li>
+    <li>Implement the flat byte baseline before implementing learned segmentation.</li>
+    <li>Use a small synthetic task to test whether the proposed objective can recover useful variable-length motifs under a known compute constraint.</li>
+  </ol>
+  <div class="callout success"><b>Recommended first experiment.</b> Construct a synthetic sequence distribution with recurring variable-length motifs and dependencies between distant motif occurrences. Compare a flat byte predictor, fixed chunks and a learned one-level segmenter under the same measured compute budget. This isolates whether adaptive grouping has a real advantage before the full hierarchy is built.</div>
+</section>
+
+<section id="references">
+  <h2>10. Selected references</h2>
+  <ol>
+    <li><b>ByT5: Towards a Token-Free Future with Pre-trained Byte-to-Byte Models.</b> Xue et al., 2022. <a href="https://arxiv.org/abs/2105.13626">arXiv:2105.13626</a>.</li>
+    <li><b>CANINE: Pre-training an Efficient Tokenization-Free Encoder for Language Representation.</b> Clark et al., 2021. <a href="https://arxiv.org/abs/2103.06874">arXiv:2103.06874</a>.</li>
+    <li><b>MEGABYTE: Predicting Million-byte Sequences with Multiscale Transformers.</b> Yu et al., 2023. <a href="https://arxiv.org/abs/2305.07185">arXiv:2305.07185</a>.</li>
+    <li><b>Byte Latent Transformer: Patches Scale Better Than Tokens.</b> Pagnoni et al., 2024/2025. <a href="https://arxiv.org/abs/2412.09871">arXiv:2412.09871</a>.</li>
+    <li><b>H-Net: Dynamic Chunking for End-to-End Hierarchical Sequence Modeling.</b> <a href="https://openreview.net/pdf?id=ZbfLR9NbNF">OpenReview paper</a>.</li>
+    <li><b>MAGNET: Improving the Expressivity of ...</b> Verify the exact title, version and publication details during the literature review. <a href="https://arxiv.org/search/?query=MAGNET+tokenization&searchtype=all">Search arXiv</a>.</li>
+    <li><b>ByteFlow.</b> Verify the latest title, method and publication status before using it as a baseline. <a href="https://arxiv.org/abs/2603.03583">arXiv:2603.03583</a>.</li>
+  </ol>
+  <p class="small">This document is a research planning artifact. Literature descriptions are intentionally concise; bibliographic details, current versions, code availability and benchmark comparability should be checked before experimental claims or publication.</p>
+</section>
+</main>
+</div>
+<footer>AHLM · Research planning document · Version 0.1 · 27 November 2026</footer>
+</div>
+</body>
+</html>
