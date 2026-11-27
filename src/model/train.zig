@@ -357,6 +357,80 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     try log.print("final val BPB {d:.5} (true {d:.5}, gap {d:.5}); {d:.1} s, wrote {s}/summary.json\n", .{ ev.bpb, bench.splits.val.true_bpb, ev.bpb - bench.splits.val.true_bpb, train_secs, run_dir });
 }
 
+const RunSummary = struct {
+    run: []const u8,
+    preset: []const u8,
+    model: struct {
+        n_layers: u32,
+        d_model: u32,
+        context: std.json.Value,
+        params: u64,
+        forward_flops_per_byte: f64,
+    },
+    training: struct {
+        bytes_seen: u64,
+        train_bytes_per_second: f64,
+        seconds: f64,
+    },
+    result: struct {
+        val_bpb: f64,
+        best_val_bpb: f64,
+        true_val_bpb: f64,
+        gap_bpb: f64,
+    },
+};
+
+/// Print one table row per runs/*/summary.json, sorted by context (full context last).
+pub fn listRuns(gpa: std.mem.Allocator, io: Io, w: *Io.Writer) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = Io.Dir.cwd().openDir(io, "runs", .{ .iterate = true }) catch {
+        try w.writeAll("no runs/ directory\n");
+        return;
+    };
+    defer dir.close(io);
+    var rows: std.ArrayList(RunSummary) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        if (e.kind != .directory) continue;
+        const path = try std.fmt.allocPrint(arena, "runs/{s}/summary.json", .{e.name});
+        const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch continue;
+        const parsed = std.json.parseFromSliceLeaky(RunSummary, arena, text, .{ .ignore_unknown_fields = true }) catch continue;
+        try rows.append(arena, parsed);
+    }
+    const key = struct {
+        fn ctx(r: RunSummary) u64 {
+            return switch (r.model.context) {
+                .integer => |i| @intCast(i),
+                else => std.math.maxInt(u64),
+            };
+        }
+        fn lt(_: void, a: RunSummary, b: RunSummary) bool {
+            if (ctx(a) != ctx(b)) return ctx(a) < ctx(b);
+            return std.mem.lessThan(u8, a.run, b.run);
+        }
+    };
+    std.mem.sort(RunSummary, rows.items, {}, key.lt);
+    try w.print("{s:<18} {s:<10} {s:>7} {s:>3} {s:>4} {s:>9} {s:>10} {s:>9} {s:>8} {s:>8} {s:>8} {s:>9}\n", .{
+        "run", "preset", "context", "L", "d", "params", "MFLOP/B", "MB seen", "val BPB", "best", "gap", "train B/s",
+    });
+    for (rows.items) |r| {
+        var cbuf: [16]u8 = undefined;
+        const cs = switch (r.model.context) {
+            .integer => |i| try std.fmt.bufPrint(&cbuf, "{d}", .{i}),
+            else => "full",
+        };
+        try w.print("{s:<18} {s:<10} {s:>7} {d:>3} {d:>4} {d:>9} {d:>10.2} {d:>9.1} {d:>8.4} {d:>8.4} {d:>8.4} {d:>9.0}\n", .{
+            r.run,                                 r.preset,                                              cs,
+            r.model.n_layers,                      r.model.d_model,                                       r.model.params,
+            r.model.forward_flops_per_byte * 1e-6, @as(f64, @floatFromInt(r.training.bytes_seen)) * 1e-6, r.result.val_bpb,
+            r.result.best_val_bpb,                 r.result.gap_bpb,                                      r.training.train_bytes_per_second,
+        });
+    }
+    if (rows.items.len > 0) try w.print("true val BPB of the source: {d:.4}\n", .{rows.items[0].result.true_val_bpb});
+}
+
 test "learning-rate schedule" {
     const o: Options = .{ .data_dir = "", .run_name = "", .model = .{}, .steps = 1000, .warmup = 100, .lr = 1e-3, .min_lr_frac = 0.1 };
     try std.testing.expectApproxEqAbs(@as(f32, 1e-5), lrAt(o, 0), 1e-9);

@@ -22,6 +22,7 @@ const usage =
     \\  perf     throughput microbenchmark of sampler and forward algorithm
     \\  presets  list the source presets with their main parameters
     \\  train    train a byte Transformer baseline on a benchmark package (GPU)
+    \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  help     show this text
     \\
     \\common options:
@@ -257,6 +258,9 @@ pub fn main(init: std.process.Init) !u8 {
             .tf32 = args.tf32,
             .profile_steps = args.profile,
         }, out);
+    } else if (std.mem.eql(u8, args.command, "runs")) {
+        try train.listRuns(gpa, io, out);
+        return 0;
     } else if (std.mem.eql(u8, args.command, "presets")) {
         try cmdPresets(gpa, out);
         return 0;

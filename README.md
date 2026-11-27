@@ -16,10 +16,11 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 ## Engineering constraints
 
 - Everything is implemented from scratch in **Zig 0.17.1** (see [.zigversion](.zigversion)).
-  The only external dependency allowed is **CUDA** for GPU acceleration. There are no other
+  The only external dependency allowed is **CUDA** for GPU acceleration (driver API, NVRTC and
+  cuBLAS; all loaded at runtime, so the build itself needs no CUDA SDK). There are no other
   libraries; only the Zig standard library is used.
 - Performance is considered from the start. CPU code uses SIMD (`@Vector`) and multithreading,
-  GPU code will use CUDA, and the code is instrumented
+  GPU code uses CUDA kernels and cuBLAS, and the code is instrumented
   ([src/core/perf.zig](src/core/perf.zig)) and profiled with VTune / WPR+WPA.
 - Results must be reproducible. All randomness comes from our own seeded generators
   ([src/core/rng.zig](src/core/rng.zig)), not from `std.Random`, so data stays identical
@@ -31,7 +32,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 |---|---|---|
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
 | **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
-| M3 | Baselines: flat and windowed byte models, B-det (E1, E2) | — |
+| **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack and E1 model done, see [M3](#m3-byte-model-baselines) |
 | M4 | HPGM with one latent level (E0, E3, E4; gates G0, G1) | — |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
 | M6 | Constraint study: decoder window, B-strict/B-res, compute price (E7) | — |
@@ -42,7 +43,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 ## Build and test
 
 ```sh
-zig build test                          # unit tests (incl. exact verification of the forward algorithm)
+zig build test                          # unit tests (CPU; GPU tests run when a CUDA device is present)
 zig build -Doptimize=ReleaseFast        # optimised binary: zig-out/bin/ahlm-bench(.exe)
 zig build run -Doptimize=ReleaseFast -- help
 ```
@@ -55,12 +56,17 @@ Build options:
 | `-Dperf=` | `true` | Compile the instrumentation zones in or out |
 | `-Dtarget=` / `-Dcpu=` | native | Defaults to the host CPU (AVX2 on the development machine) |
 
+GPU code needs an NVIDIA driver and the CUDA toolkit at runtime (`CUDA_PATH` must point to it;
+NVRTC and cuBLAS are loaded from `%CUDA_PATH%\bin\x64`). Kernels are compiled on first use with
+NVRTC and cached as cubins in `.kcache/` (ignored by git). `nvcc` is not used: on the
+development machine its MSVC host compiler is too new for CUDA 13.2.
+
 ## Repository layout
 
 ```
 build.zig
 src/
-  main.zig              CLI (ahlm-bench): gen | sample | score | perf | presets
+  main.zig              CLI (ahlm-bench): gen | sample | score | perf | presets | train
   core/
     rng.zig             SplitMix64 + xoshiro256**, deterministic stream derivation
     parallel.zig        parallel-for over items with dynamic scheduling
@@ -73,6 +79,15 @@ src/
     posterior.zig       exact posterior boundary marginals (forward-backward), brute-force verifier
     stats.zig           per-level statistics, histograms, oracle boundary metrics
     bench.zig           split generation, scoring and file output
+  gpu/                  CUDA runtime layer
+    api.zig             dynamic bindings: driver API, NVRTC, cuBLAS (Windows LoadLibrary)
+    device.zig          context, memory, NVRTC compile + cubin cache, launches, GEMM, GPU profiler
+  model/                M3 byte-model baselines
+    config.zig          architecture config, flat parameter layout, initialisation
+    ref.zig             f64 CPU reference (forward + manual backward), finite-difference test
+    kernels.cu          CUDA kernels (attention, RMSNorm, RoPE, GELU, cross-entropy, AdamW, ...)
+    gpt.zig             GPU model: forward, backward, optimiser; checked against ref.zig
+    train.zig           training driver and evaluation against the true BPB
 docs/planning/          research planning documents
 ```
 
@@ -265,6 +280,78 @@ results.
 | mean children per segment (levels 1/2/3) | 1.58 bytes / 2.77 syllables / 9.96 motifs |
 | oracle boundary F1 syllable / motif / regime | 0.989 / 0.983 / 0.835 |
 
+## M3: byte-model baselines
+
+M3 provides the reference points HPGM has to beat (E1, E2): flat and context-limited byte
+Transformers, and later B-det (the deterministic learned hierarchy).
+
+### E1 model
+
+A pre-norm decoder-only byte Transformer ([src/model/config.zig](src/model/config.zig)):
+
+- **Inputs and loss:** 256 byte symbols plus BOS. A document of N bytes is the sequence
+  [BOS, b₁ … b_{N−1}] with targets [b₁ … b_N]. Every byte is scored, exactly as in the source's
+  `true_bpb`, so the gap to the entropy is measured directly.
+- **Blocks:** `x += Wo·Attn(RoPE(Wqkv·RMSNorm(x)))`, `x += W2·GELU(W1·RMSNorm(x))`. The output
+  head is untied and there are no biases. Defaults: d = 256, 4 layers, 8 heads of 32, FFN 1024
+  (3.3 M parameters).
+- **Context-limited variant (for the BPB(W) curve):** with `--context W` a prediction may depend
+  only on the last W bytes. Stacked sliding windows add up, so the per-layer windows w_ℓ satisfy
+  Σ w_ℓ = W − 1. A per-layer window of W would leak up to L·W bytes.
+
+### GPU implementation and verification
+
+- **Matrix products:** cuBLAS with TF32 tensor cores; residual additions are fused as `beta = 1`.
+- **Everything else:** custom kernels ([src/model/kernels.cu](src/model/kernels.cu)). Attention
+  is a fused flash-style kernel with online softmax (one thread per query row, K/V tiles in
+  shared memory, chunked key processing), a separate dQ / dK-dV backward, and causal and window
+  masking that only visits tiles inside the window.
+- **Verification:**
+  - an f64 CPU reference implementation ([src/model/ref.zig](src/model/ref.zig)), itself checked
+    against finite differences;
+  - the GPU loss and **all parameter gradients** agree with the reference (strict f32 GEMMs) for
+    full and windowed attention, head dims 32 and 64, and sequences spanning several attention
+    tiles. At the real initialisation scale the error is ≤ 4·10⁻⁷ of each tensor's largest
+    gradient;
+  - an injected off-by-one in the attention window is caught.
+
+### Training
+
+```sh
+./zig-out/bin/ahlm-bench gen --train-docs 8192         # primary source with 32 MB of training data
+./zig-out/bin/ahlm-bench train --run e1-full --steps 3000
+./zig-out/bin/ahlm-bench train --run e1-w64 --context 64 --steps 3000
+./zig-out/bin/ahlm-bench train --run prof --steps 16 --profile 10   # GPU time per operation
+```
+
+- **Training loop:** one whole document per sequence, epoch-shuffled batches, AdamW (β = 0.9 /
+  0.95, weight decay 0.1 on matrices only), linear warmup then cosine decay to 10 %, global-norm
+  clipping at 1.0. The full validation split is evaluated periodically.
+- **Outputs** in `runs/<name>/` (ignored by git):
+  - `log.csv` with train BPB, gradient norm, throughput and val BPB;
+  - `summary.json` with the config, parameter count, analytic forward FLOPs per byte, training
+    time, final and best val BPB, true val BPB, the gap, and val bits by position;
+  - `params.bin`.
+
+### GPU performance (E1 default, batch 4 × 4096 bytes, RTX 3050 Ti Laptop)
+
+Per training step (16,384 predicted bytes), from `--profile`:
+
+| Operation | ms/step | Share |
+|---|---|---|
+| attention backward dK/dV | 96 | 31 % |
+| attention backward dQ | 71 | 23 % |
+| attention forward | 58 | 19 % |
+| GEMMs (cuBLAS TF32; forward, input and weight grads) | 57 | 19 % |
+| norms, RoPE, GELU, embedding, loss, AdamW | 27 | 8 % |
+| **total** | **309** | ≈ 53k bytes/s |
+
+The full-context (4096-byte) attention dominates and still runs on the f32 CUDA cores at about a
+quarter of their peak. Chunked key processing helped the forward kernel (70 → 58 ms). The same
+change made the backward kernels 3–4× slower (likely register spilling; not yet diagnosed with
+Nsight Compute), so they keep the plain loop. The next step is tensor-core (mma, TF32/bf16)
+attention. Context-limited models only visit tiles inside their window and are much cheaper.
+
 ## Performance
 
 ### Instrumentation
@@ -337,4 +424,9 @@ M2 is complete. What remains from it:
 - Model-vs-benchmark evaluation (IWAE-BPB, boundary F1 against the oracle, τℓ, depth) is built
   together with the first models in M3.
 
-M3 (baselines E1, E2) is next: see [M3 plan](#m3-baselines) once it exists.
+M3, still open:
+
+- E1 results: full-context baseline and the BPB(W) curve (W = 1 … 4096).
+- Model-size sweep for the first quality/compute Pareto points.
+- E2: B-det (deterministic learned hierarchy, H-Net-like) in the same codebase.
+- Tensor-core attention kernels.
