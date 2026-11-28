@@ -48,6 +48,14 @@ pub const HpgmTraining = struct {
     tau_end: f32 = 0.3,
     /// Weight of the boundary KL (1 = the bound).
     beta_m: f32 = 1,
+    /// Final weight of the latent KL (1 = the bound; 0 = diagnostic: latents are free).
+    beta_z: f32 = 1,
+    /// Fraction of the steps over which beta_m rises linearly from 0 to beta_m (boundary
+    /// warm-up: early on the boundaries move only by the straight-through usefulness signal).
+    boundary_warmup: f32 = 0,
+    /// Fraction of the steps during which the posterior boundaries are frozen at their initial
+    /// rate (warm start, v0.2 Section 3.4); boundary_warmup counts from its end.
+    boundary_freeze: f32 = 0,
 
     pub fn at(h: HpgmTraining, step: usize, steps: usize) hc.Schedule {
         const s: f32 = @floatFromInt(step);
@@ -55,9 +63,13 @@ pub const HpgmTraining = struct {
         const warm = h.kl_warmup * n;
         const in_warmup = warm > 0 and s < warm;
         const prog = @min(s / n, 1);
+        const freeze = h.boundary_freeze * n;
+        const bwarm = h.boundary_warmup * n;
+        const sb = @max(0, s - freeze); // boundary warm-up starts when the freeze ends
         return .{
-            .beta_m = h.beta_m,
-            .beta_z = if (in_warmup) (s + 1) / warm else 1,
+            .freeze_boundaries = s < freeze,
+            .beta_m = if (bwarm > 0 and sb < bwarm) h.beta_m * (sb + 1) / bwarm else h.beta_m,
+            .beta_z = h.beta_z * (if (in_warmup) (s + 1) / warm else 1),
             .free_bits = if (in_warmup) h.free_bits else 0,
             .tau = h.tau_start * std.math.pow(f32, h.tau_end / h.tau_start, prog),
         };
@@ -304,8 +316,8 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
         try log.print("model: flat, d={d} L={d} H={d} ff={d} context={s}, {d} params, {d:.2} MFLOP/byte fwd\n", .{ c.d_model, c.n_layers, c.n_heads, c.d_ff, ctx_str, n_params, forwardFlopsPerByte(c) * 1e-6 });
     } else if (@TypeOf(cfg) == hc.HpgmConfig) {
         const c = cfg;
-        try log.print("model: HPGM (L=1, B-res), d={d} H={d} ff={d} layers enc/post/main/dec {d}/{d}/{d}/{d}, windows {d}/{d}/{d}, d_z {d}, n_max {d}, lookahead {d}, z lookahead {d}, {d} params\n", .{
-            c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.post_layers, c.main_layers, c.dec_layers, c.enc_window, c.post_window, c.dec_window, c.d_z, c.n_max, c.lookahead, c.z_lookahead, n_params,
+        try log.print("model: HPGM (L=1, {s}), d={d} H={d} ff={d} layers enc/post/main/dec {d}/{d}/{d}/{d}, windows {d}/{d}/{d}, d_z {d}, n_max {d}, lookahead {d}, z lookahead {d}, {d} params\n", .{
+            if (c.strict) "B-strict" else "B-res", c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.post_layers, c.main_layers, c.dec_layers, c.enc_window, c.post_window, c.dec_window, c.d_z, c.n_max, c.lookahead, c.z_lookahead, n_params,
         });
     } else {
         const c = cfg;
@@ -524,6 +536,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldInt("lookahead", c.lookahead);
         try j.fieldInt("z_lookahead", c.z_lookahead);
         try j.fieldFloat("init_boundary_prob", c.init_boundary_prob);
+        try j.fieldBool("strict", c.strict);
         try j.fieldInt("posterior_params", model.lay.countPosterior());
         try j.key("context");
         try j.str("full");
@@ -594,6 +607,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("tau_start", o.hpgm.tau_start);
         try j.fieldFloat("tau_end", o.hpgm.tau_end);
         try j.fieldFloat("beta_m", o.hpgm.beta_m);
+        try j.fieldFloat("beta_z", o.hpgm.beta_z);
+        try j.fieldFloat("boundary_warmup", o.hpgm.boundary_warmup);
+        try j.fieldFloat("boundary_freeze", o.hpgm.boundary_freeze);
     }
     try j.fieldFloat("seconds", train_secs);
     try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * T)) / train_secs);

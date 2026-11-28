@@ -11,11 +11,15 @@
 //! Generative model p (theta):
 //!   h        = Enc(Emb(x))                         local causal layers, h_t sees b_<t
 //!   main     X_j = h_{a_j} + W_zm z_{j-1}           a_j = first byte of segment j, z_{-1} = 0
+//!            (B-strict, `strict`: X_j = W_zm z_{j-1}; the past beyond the local windows then
+//!            reaches the main network only through the latents)
 //!            u_j = Main(X_0..X_j)                   causal over segments: u_j uses bytes < a_j
 //!   latent   z_j ~ N(mu_p, sigma_p | u_j)            (mu_p, log sigma_p) = W_pz RMSNorm(u_j) + b_pz
-//!   decoder  g_t = Dec(h_t + u_{k_t} + W_zd zbar_t) -> RMSNorm -> logits; zbar_t = z_{k_t}
-//!   hazard   lambda_t = sigmoid(w_h2 . GELU(W_h1 RMSNorm(h_{t+1} + u_{k_t} + W_zh zbar_t)) + b_p[c_t])
+//!   decoder  g_t = Dec(h_t + u_{k_t} + W_zd zbar_t + E_d[c_t]) -> RMSNorm -> logits; zbar_t = z_{k_t}
+//!   hazard   lambda_t = sigmoid(w_h2 . GELU(W_h1 RMSNorm(h_{t+1} + u_{k_t} + W_zh zbar_t + E_h[c_t])) + b_p[c_t])
 //!            c_t = bytes of the current segment up to and including t; h_{t+1} has seen b_t.
+//!            E_d, E_h: learned position-in-segment embeddings (the v0.2 decoder sees "the current
+//!            segment plus W earlier bytes", which tells it the offset; ours sees a plain window).
 //!
 //! Posterior q (phi), segment-causal with lookahead:
 //!   xi       = RMSNorm(Post(h))                    extra local causal layers on top of h
@@ -74,6 +78,8 @@ pub const HpgmConfig = struct {
     lookahead: u32 = 1,
     /// Bytes from the segment start that q(z_j) may see (>= 1).
     z_lookahead: u32 = 8,
+    /// B-strict (v0.2 Section 2.5): no deterministic byte summary in the main network input.
+    strict: bool = false,
     /// Initial boundary probability of the count biases (prior and posterior).
     init_boundary_prob: f32 = 0.25,
     seq_len: u32 = 4096,
@@ -106,6 +112,9 @@ pub const Schedule = struct {
     free_bits: f32 = 0,
     /// Concrete temperature of the straight-through boundary gradient.
     tau: f32 = 1,
+    /// Warm start: no gradient into the posterior boundary logits (they stay at their initial
+    /// near-constant rate) while the rest of the model adapts.
+    freeze_boundaries: bool = false,
 };
 
 pub const Layout = struct {
@@ -122,6 +131,8 @@ pub const Layout = struct {
     gf: Tensor,
     wout: Tensor,
     w_zh: Tensor, // [d_z, d]
+    e_dpos: Tensor, // [n_max, d] decoder position-in-segment embedding (index c_t - 1)
+    e_hpos: Tensor, // [n_max, d] hazard position-in-segment embedding
     g_h: Tensor, // [d]
     w_h1: Tensor, // [d, d_hazard]
     w_h2: Tensor, // [d_hazard, 1]
@@ -178,6 +189,8 @@ pub const Layout = struct {
         self.gf = try T.t(&off, &list, gpa, 1, d, false);
         self.wout = try T.t(&off, &list, gpa, d, 256, true);
         self.w_zh = try T.t(&off, &list, gpa, dz, d, true);
+        self.e_dpos = try T.t(&off, &list, gpa, c.n_max, d, false);
+        self.e_hpos = try T.t(&off, &list, gpa, c.n_max, d, false);
         self.g_h = try T.t(&off, &list, gpa, 1, d, false);
         self.w_h1 = try T.t(&off, &list, gpa, d, c.d_hazard, true);
         self.w_h2 = try T.t(&off, &list, gpa, c.d_hazard, 1, true);

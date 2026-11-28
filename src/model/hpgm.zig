@@ -407,7 +407,7 @@ pub const Model = struct {
         try dev.launch(k.hpgm_zhat_fwd, grid1(N * dz, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.eps.ptr, self.zhat.ptr, ci(N), ci(dz) });
         try dev.launch(k.hpgm_zbar_fwd, grid1(B * dz, 64), .{ 64, 1, 1 }, 0, .{ self.zhat.ptr, self.start.ptr, self.zbar.ptr, self.zprev.ptr, ci(B), ci(T), ci(dz) });
         // main network over segments
-        try dev.copy(f32, self.hm, h);
+        if (c.strict) try dev.zero(f32, self.hm) else try dev.copy(f32, self.hm, h);
         try dev.gemm(false, false, N, d, dz, 1, self.zprev, t(P, lay.w_zm), 1, self.hm);
         self.main.dims.T = Tc;
         try dev.launch(k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.hm.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
@@ -420,6 +420,7 @@ pub const Model = struct {
         // decoder
         try dev.launch(k.hpgm_add_shift, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.u_bc.ptr, h.ptr, self.dec.input().ptr, ci(B), ci(T), ci(d), ci(0) });
         try dev.gemm(false, false, N, d, dz, 1, self.zbar, t(P, lay.w_zd), 1, self.dec.input());
+        try dev.launch(k.hpgm_pos_add, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.dec.input().ptr, t(P, lay.e_dpos).ptr, self.cnt.ptr, ci(N), ci(d) });
         try self.dec.forward(dev, k, P);
         try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.dec.output().ptr, t(P, lay.gf).ptr, self.hf.ptr, self.rf.ptr, ci(N), ci(d), c.eps });
         try dev.gemm(false, false, N, 256, d, 1, self.hf, t(P, lay.wout), 0, self.logits);
@@ -428,6 +429,7 @@ pub const Model = struct {
         // hazard
         try dev.launch(k.hpgm_add_shift, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.u_bc.ptr, h.ptr, self.v.ptr, ci(B), ci(T), ci(d), ci(1) });
         try dev.gemm(false, false, N, d, dz, 1, self.zbar, t(P, lay.w_zh), 1, self.v);
+        try dev.launch(k.hpgm_pos_add, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.v.ptr, t(P, lay.e_hpos).ptr, self.cnt.ptr, ci(N), ci(d) });
         try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.v.ptr, t(P, lay.g_h).ptr, self.vn.ptr, self.rv.ptr, ci(N), ci(d), c.eps });
         try dev.gemm(false, false, N, dh, d, 1, self.vn, t(P, lay.w_h1), 0, self.ha);
         try dev.launch(k.gelu_fwd, grid1(N * dh, 256), .{ 256, 1, 1 }, 0, .{ self.ha.ptr, self.hg.ptr, @as(i64, @intCast(N * dh)) });
@@ -474,6 +476,8 @@ pub const Model = struct {
         try dev.copy(f32, self.du, self.dx);
         try dev.gemm(false, true, N, dz, d, 1, self.dx, t(P, lay.w_zd), 0, self.dzb);
         try dev.gemm(true, false, dz, d, N, 1, self.zbar, self.dx, 0, t(G, lay.w_zd));
+        const pos_blocks = [3]u32{ c.n_max, @intCast((d + 127) / 128), 1 };
+        try dev.launch(k.hpgm_pos_bwd, pos_blocks, .{ 128, 1, 1 }, 0, .{ self.dx.ptr, self.cnt.ptr, t(G, lay.e_dpos).ptr, ci(N), ci(d) });
         // hazard
         const dhg = self.dtmp.slice(0, N * dh);
         try dev.gemm(true, false, dh, 1, N, 1, self.hg, self.dlp, 0, t(G, lay.w_h2));
@@ -487,6 +491,7 @@ pub const Model = struct {
         try dev.launch(k.hpgm_add_inplace, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.du.ptr, self.dv.ptr, ci(N * d) });
         try dev.gemm(false, true, N, dz, d, 1, self.dv, t(P, lay.w_zh), 1, self.dzb);
         try dev.gemm(true, false, dz, d, N, 1, self.zbar, self.dv, 0, t(G, lay.w_zh));
+        try dev.launch(k.hpgm_pos_bwd, pos_blocks, .{ 128, 1, 1 }, 0, .{ self.dv.ptr, self.cnt.ptr, t(G, lay.e_hpos).ptr, ci(N), ci(d) });
         // latent KL: dqz (KL part), dpz, dys
         try dev.launch(k.hpgm_kl_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
             self.qz.ptr, self.pz.ptr, t(P, lay.b_qz).ptr, t(P, lay.b_pz).ptr, self.kl.ptr, self.start.ptr,
@@ -501,14 +506,17 @@ pub const Model = struct {
         const dmain = self.dseg.slice(0, B * Tc * d);
         try dev.launch(k.hpgm_seg_sum, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.du.ptr, self.cstart.ptr, self.ccount.ptr, dmain.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try self.main.backward(dev, k, P, G, self.ws, dmain);
-        try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+        if (!c.strict) try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try dev.zero(f32, tmp);
         try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, tmp.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try dev.gemm(false, true, N, dz, d, 1, tmp, t(P, lay.w_zm), 0, self.dzprev);
         try dev.gemm(true, false, dz, d, N, 1, self.zprev, tmp, 0, t(G, lay.w_zm));
         // copy/update recursion, straight-through into the boundary logits
         try dev.launch(k.hpgm_zbar_bwd, grid1(B * 32, 64), .{ 64, 1, 1 }, 0, .{ self.dzb.ptr, self.dzprev.ptr, self.zhat.ptr, self.zbar.ptr, self.start.ptr, self.dzhat.ptr, self.dys.ptr, ci(B), ci(T), ci(dz) });
-        try dev.launch(k.hpgm_st_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.dys.ptr, self.y.ptr, self.valid.ptr, 1.0 / self.sched.tau, self.dlq.ptr, ci(B), ci(T) });
+        if (self.sched.freeze_boundaries)
+            try dev.zero(f32, self.dlq)
+        else
+            try dev.launch(k.hpgm_st_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.dys.ptr, self.y.ptr, self.valid.ptr, 1.0 / self.sched.tau, self.dlq.ptr, ci(B), ci(T) });
         // posterior heads
         try dev.launch(k.hpgm_zhat_bwd, grid1(N * dz, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.eps.ptr, self.dzhat.ptr, self.dqz.ptr, ci(N), ci(dz) });
         try dev.gemm(true, false, 1, 2 * dz, N, 1, self.ones, self.dqz, 0, t(G, lay.b_qz));
@@ -548,14 +556,23 @@ const ref = @import("ref.zig");
 const ref_hpgm = @import("ref_hpgm.zig");
 const Rng = @import("../core/rng.zig").Rng;
 
-test "HPGM GPU loss and gradients match the CPU reference (straight-through)" {
+test "HPGM GPU loss and gradients match the CPU reference (straight-through, B-res)" {
+    try gpuCheck(false, false);
+}
+
+test "HPGM GPU loss and gradients match the CPU reference (B-strict, frozen boundaries)" {
+    try gpuCheck(true, true);
+}
+
+fn gpuCheck(strict: bool, freeze: bool) !void {
     const gpa = testing.allocator;
     var dev = try gpu.testDevice();
     defer dev.deinit();
     try dev.setTf32(false);
-    const c = ref_hpgm.test_config;
+    var c = ref_hpgm.test_config;
+    c.strict = strict;
     const B = 2;
-    const T = c.seq_len;
+    const T = ref_hpgm.test_config.seq_len;
     const N = B * T;
     const dz: usize = c.d_z;
     var model = try Model.init(gpa, &dev, c, B);
@@ -590,7 +607,7 @@ test "HPGM GPU loss and gradients match the CPU reference (straight-through)" {
         a.* = @floatCast(b.*);
         b.* = a.*;
     }
-    const sched: hc.Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7 };
+    const sched: hc.Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7, .freeze_boundaries = freeze };
 
     var r = ref_hpgm.RefHpgm.init(gpa, c, lay, B, T);
     defer r.deinit();
@@ -662,7 +679,6 @@ test "HPGM GPU noise is reproducible and has the right moments" {
         m2 += x * x;
     }
     const n: f64 = @floatFromInt(out.len);
-    std.debug.print("eps mean {d} second moment {d}\n", .{ m1 / n, m2 / n });
     // tolerances ~4 standard errors (n = 65536: sd of the mean 0.004, of the second moment 0.0055)
     try testing.expect(@abs(m1 / n) < 0.016 and @abs(m2 / n - 1) < 0.022);
     // logistic: mean 0, variance pi^2 / 3

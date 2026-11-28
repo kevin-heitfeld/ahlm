@@ -1312,3 +1312,22 @@ extern "C" __global__ void hpgm_code_len(const float* ce, const float* klb, cons
     int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n < N) out[n] = ce[n] + klb[n] + (start[n] ? kl[n] : 0.f);
 }
+
+// dst[n] += table[cnt[n] - 1] (position-in-segment embedding).
+extern "C" __global__ void hpgm_pos_add(float* dst, const float* table, const int* cnt, int N, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N * d) return;
+    int n = i / d, f = i % d;
+    dst[i] += table[(long)(cnt[n] - 1) * d + f];
+}
+
+// dtable[c - 1] += sum of dsrc over positions with cnt == c. Grid (n_max, ceil(d / blockDim.x)).
+extern "C" __global__ void hpgm_pos_bwd(const float* dsrc, const int* cnt, float* dtable, int N, int d) {
+    int c = blockIdx.x + 1;
+    int f = blockIdx.y * blockDim.x + threadIdx.x;
+    if (f >= d) return;
+    float acc = 0.f;
+    for (int n = 0; n < N; n++)
+        if (cnt[n] == c) acc += dsrc[(long)n * d + f];
+    dtable[(long)(c - 1) * d + f] += acc;
+}

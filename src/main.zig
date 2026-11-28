@@ -14,6 +14,7 @@ const train = @import("model/train.zig");
 const window = @import("synth/window.zig");
 const chunks = @import("model/chunks.zig");
 const lagoracle = @import("synth/lagoracle.zig");
+const segments = @import("model/segments.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -32,6 +33,10 @@ const usage =
     \\           options: --lags 0,1,2,3,4,8,16,64  --docs N (default 64)  --stride S (default 16)  --out DIR
     \\  chunks   B-det run: learned chunk boundaries vs. true syllable/motif/regime ends (GPU)
     \\           options: --run NAME  --batch N; writes runs/NAME/chunks.json
+    \\  segments HPGM run: learned segment ends (posterior and prior hazard) vs. true ends (GPU)
+    \\           options: --run NAME  --batch N; writes runs/NAME/segments.json
+    \\  iwae     HPGM run: importance-weighted bounds BPB_IWAE(K) on val (GPU)
+    \\           options: --run NAME  --samples 1,16,128 (each must divide the largest)  --docs N
     \\  eval     re-evaluate a trained flat run on val with another window (how far back does it look?)
     \\           options: --run NAME  --context W (total, split over layers) | --layer-window W (each layer)
     \\  help     show this text
@@ -74,7 +79,10 @@ const usage =
     \\         --d-z N (latent dimension, 32) --d-hazard N (hazard MLP width, 256)
     \\         --lookahead K (boundary posterior lookahead, 1) --z-lookahead K (latent posterior, 8)
     \\         --kl-warmup F (fraction of steps, 0.1) --free-bits X (nats per segment in warm-up, 0)
-    \\         --tau-start X --tau-end X (Concrete temperature, 1.0 -> 0.3) --beta-m X (1)
+    \\         --tau-start X --tau-end X (Concrete temperature, 1.0 -> 0.3) --beta-m X (1) --beta-z X (1)
+    \\         --boundary-warmup F (fraction of steps over which beta_m rises from 0, default 0)
+    \\         --boundary-freeze F (warm start: posterior boundaries frozen for this fraction, 0)
+    \\         --strict (B-strict: the main network sees the past only through the latents)
     \\
 ;
 
@@ -133,8 +141,13 @@ const Args = struct {
     tau_start: f32 = 1.0,
     tau_end: f32 = 0.3,
     beta_m: f32 = 1,
+    beta_z: f32 = 1,
+    boundary_warmup: f32 = 0,
+    boundary_freeze: f32 = 0,
+    strict: bool = false,
     contexts: []const u8 = "1,4,16,64,256,1024",
     lags: []const u8 = "0,1,2,3,4,8,16,64",
+    samples: []const u8 = "1,16,128",
     stride: ?usize = null,
 };
 
@@ -167,6 +180,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--no-tf32")) {
             a.tf32 = false;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--strict")) {
+            a.strict = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -269,8 +286,16 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.tau_end = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--beta-m")) {
             a.beta_m = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--beta-z")) {
+            a.beta_z = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--boundary-warmup")) {
+            a.boundary_warmup = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--boundary-freeze")) {
+            a.boundary_freeze = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--contexts")) {
             a.contexts = val;
+        } else if (std.mem.eql(u8, opt, "--samples")) {
+            a.samples = val;
         } else if (std.mem.eql(u8, opt, "--lags")) {
             a.lags = val;
         } else if (std.mem.eql(u8, opt, "--stride")) {
@@ -387,6 +412,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .n_max = args.n_max,
                 .lookahead = args.lookahead,
                 .z_lookahead = args.z_lookahead,
+                .strict = args.strict,
             } } else if (std.mem.eql(u8, args.arch, "flat")) .{ .flat = .{
                 .d_model = args.d_model,
                 .n_layers = args.layers,
@@ -414,6 +440,9 @@ pub fn main(init: std.process.Init) !u8 {
                 .tau_start = args.tau_start,
                 .tau_end = args.tau_end,
                 .beta_m = args.beta_m,
+                .boundary_warmup = args.boundary_warmup,
+                .boundary_freeze = args.boundary_freeze,
+                .beta_z = args.beta_z,
             },
         }, out);
     } else if (std.mem.eql(u8, args.command, "bpbw")) {
@@ -462,6 +491,14 @@ pub fn main(init: std.process.Init) !u8 {
         }, out);
     } else if (std.mem.eql(u8, args.command, "chunks")) {
         try chunks.run(gpa, io, args.run, args.batch, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "segments")) {
+        try segments.segments(gpa, io, args.run, args.batch, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "iwae")) {
+        var list: [16]usize = undefined;
+        const ks = parseList("--samples", args.samples, &list) catch return 2;
+        try segments.iwae(gpa, io, args.run, ks, args.docs, args.batch, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "eval")) {
         try train.evalRun(gpa, io, args.run, args.context, args.layer_window, args.batch, out);
@@ -728,5 +765,6 @@ test {
     _ = @import("model/hpgm_config.zig");
     _ = @import("model/ref_hpgm.zig");
     _ = @import("model/hpgm.zig");
+    _ = @import("model/segments.zig");
     _ = @import("model/train.zig");
 }

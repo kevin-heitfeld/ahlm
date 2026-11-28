@@ -215,7 +215,7 @@ pub const RefHpgm = struct {
             for (0..K) |j| {
                 const ai = b * T + starts[b * T + j];
                 for (0..d) |f| {
-                    var s: f64 = h[ai * d + f];
+                    var s: f64 = if (c.strict) 0 else h[ai * d + f];
                     for (0..dz) |e| s += zprev[ai * dz + e] * p(params, lay.w_zm)[e * d + f];
                     X[j * d + f] = s;
                 }
@@ -255,6 +255,9 @@ pub const RefHpgm = struct {
             yin[i * d + f] = h[i * d + f] + U[i * d + f];
         };
         ref.matmulAcc(zbar, p(params, lay.w_zd), yin, N, dz, d);
+        for (0..N) |i| for (0..d) |f| {
+            yin[i * d + f] += p(params, lay.e_dpos)[(cnt[i] - 1) * d + f];
+        };
         const dec = try ref.stackForward(a, params, lay.dec, w_dec[0..lay.dec.len], dm, yin, B, T);
         const hf = try self.zeros(N * d);
         const rf = try self.zeros(N);
@@ -283,6 +286,9 @@ pub const RefHpgm = struct {
             for (0..d) |f| v[i * d + f] = h[hi * d + f] + U[i * d + f];
         };
         ref.matmulAcc(zbar, p(params, lay.w_zh), v, N, dz, d);
+        for (0..N) |i| for (0..d) |f| {
+            v[i * d + f] += p(params, lay.e_hpos)[(cnt[i] - 1) * d + f];
+        };
         const vn = try self.zeros(N * d);
         const rv = try self.zeros(N);
         ref.rmsnorm(v, p(params, lay.g_h), vn, rv, N, d, c.eps);
@@ -332,6 +338,9 @@ pub const RefHpgm = struct {
         const dzb = try self.zeros(N * dz);
         ref.matmulTB(dyin, p(params, lay.w_zd), dzb, N, d, dz);
         ref.matmulTA(zbar, dyin, g(gr, lay.w_zd), N, dz, d);
+        for (0..N) |i| for (0..d) |f| {
+            g(gr, lay.e_dpos)[(cnt[i] - 1) * d + f] += dyin[i * d + f];
+        };
 
         // hazard
         const dlp = try self.zeros(N);
@@ -366,6 +375,9 @@ pub const RefHpgm = struct {
         ref.matmulTB(dv, p(params, lay.w_zh), tmpz, N, d, dz);
         for (dzb, tmpz) |*u, w| u.* += w;
         ref.matmulTA(zbar, dv, g(gr, lay.w_zh), N, dz, d);
+        for (0..N) |i| for (0..d) |f| {
+            g(gr, lay.e_hpos)[(cnt[i] - 1) * d + f] += dv[i * d + f];
+        };
 
         // latent KL
         const dmu_q = try self.zeros(N * dz);
@@ -413,7 +425,9 @@ pub const RefHpgm = struct {
             const dX = try ref.stackBackward(a, params, gr, lay.main, dm, mains[b], du);
             for (0..K) |j| {
                 const ai = b * T + starts[b * T + j];
-                for (0..d) |f| dh_[ai * d + f] += dX[j * d + f];
+                if (!c.strict) for (0..d) |f| {
+                    dh_[ai * d + f] += dX[j * d + f];
+                };
                 for (0..dz) |e| {
                     var s: f64 = 0;
                     for (0..d) |f| {
@@ -446,7 +460,8 @@ pub const RefHpgm = struct {
             }
         }
         // straight-through into the boundary logits: s_t = m_{t-1}
-        for (0..B) |b| for (1..T) |t| {
+        if (sched.freeze_boundaries) @memset(dlq, 0);
+        if (!sched.freeze_boundaries) for (0..B) |b| for (1..T) |t| {
             const i = b * T + t;
             if (!valid[i - 1]) continue;
             dlq[i - 1] += dys[i] * y[i - 1] * (1 - y[i - 1]) / tau;
@@ -549,11 +564,20 @@ pub fn testNoise(rng: anytype, logi: []f64, eps: []f64) void {
 
 const test_sched: Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7 };
 
-test "HPGM reference gradients match finite differences (relaxed mode)" {
+test "HPGM reference gradients match finite differences (relaxed mode, B-res)" {
+    try fdCheck(false);
+}
+
+test "HPGM reference gradients match finite differences (relaxed mode, B-strict)" {
+    try fdCheck(true);
+}
+
+fn fdCheck(strict: bool) !void {
     const gpa = std.testing.allocator;
     const Rng = @import("../core/rng.zig").Rng;
     var c = test_config;
     c.relaxed = true;
+    c.strict = strict;
     var lay = try Layout.init(gpa, c);
     defer lay.deinit(gpa);
     const B = 2;

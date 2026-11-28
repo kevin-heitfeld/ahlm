@@ -90,6 +90,36 @@ pub const Stats = struct {
         s.closeChunk(len, n_max);
     }
 
+    /// Add one document given segment-end flags directly (HPGM convention): `ends[j] != 0`
+    /// means a segment ends with byte j. The last byte (a forced end) is not scored.
+    pub fn addEnds(s: *Stats, ends: []const i32, labels: []const sampler.Label, n_max: u32) void {
+        const T = ends.len;
+        std.debug.assert(labels.len == T and T >= 2);
+        for (0..T - 1) |j| {
+            const pred = ends[j] != 0;
+            s.positions += 1;
+            if (pred) s.predicted += 1;
+            for (0..n_levels) |l| {
+                if (labels[j].flags & level_flags[l] != 0) s.true_ends[l] += 1;
+                for (0..n_offsets) |oi| {
+                    const jj = @as(isize, @intCast(j)) + @as(isize, @intCast(oi)) - max_offset;
+                    if (jj < 0 or jj >= T - 1) continue;
+                    const truth = labels[@intCast(jj)].flags & level_flags[l] != 0;
+                    const c = &s.counts[l][oi];
+                    if (pred and truth) c.tp += 1 else if (pred) c.fp += 1 else if (truth) c.fn_ += 1;
+                }
+            }
+        }
+        var len: usize = 0;
+        for (ends, 0..) |x, t| {
+            len += 1;
+            if (x != 0 or t == T - 1) {
+                s.closeChunk(len, n_max);
+                len = 0;
+            }
+        }
+    }
+
     fn closeChunk(s: *Stats, len: usize, n_max: u32) void {
         s.chunks += 1;
         s.chunk_len[@min(len, s.chunk_len.len - 1)] += 1;
@@ -308,6 +338,28 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
     try j.endObject();
     try fw.interface.writeAll("\n");
     try fw.interface.flush();
+}
+
+test "boundary stats from segment ends (HPGM convention)" {
+    const T = 8;
+    var labels: [T]sampler.Label = @splat(.{ .syllable = 0, .motif = 0, .regime = 0, .flags = 0 });
+    labels[2].flags = sampler.flag_end_l2;
+    labels[5].flags = sampler.flag_end_l2;
+    var ends: [T]i32 = @splat(0);
+    ends[2] = 1; // hit
+    ends[4] = 1; // one byte early
+    ends[7] = 1; // last byte: not scored
+    var s: Stats = .{};
+    s.addEnds(&ends, &labels, 16);
+    const c0 = s.counts[1][max_offset];
+    try std.testing.expectEqual(@as(u64, 1), c0.tp);
+    try std.testing.expectEqual(@as(u64, 1), c0.fp);
+    try std.testing.expectEqual(@as(u64, 1), c0.fn_);
+    try std.testing.expectEqual(@as(u64, 1), s.counts[1][max_offset + 1].tp); // byte 4 vs label 5
+    try std.testing.expectEqual(@as(u64, 7), s.positions);
+    try std.testing.expectEqual(@as(u64, 2), s.predicted);
+    try std.testing.expectEqual(@as(u64, 3), s.chunks); // lengths 3, 2, 3
+    try std.testing.expectEqual(@as(u64, 2), s.chunk_len[3]);
 }
 
 test "boundary stats: alignment, offsets and chance baseline" {
