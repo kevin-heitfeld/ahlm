@@ -492,9 +492,9 @@ The 3000-step run gives almost the same picture (motif F1 0.236, chance 0.239).
   are at chance level, even though the target rate (4 bytes/chunk) is close to the true motif
   rate (1 end per 4.4 bytes). Syllable F1 is only slightly above chance. Longer training does not
   move the boundaries towards the true segments.
-- **The only signal above chance is shifted:** comparing with labels two bytes earlier gives motif
-  F1 0.315. This fits a router that opens a chunk a few bytes *after* a motif starts, once
-  enough of it has been seen. That reading is a hypothesis.
+- **Shifted labels give only weak signal:** comparing with labels two bytes earlier gives motif
+  F1 0.315 here. In the variants below, however, the best shift is mostly +1, and shifted F1 stays
+  only 0.03–0.08 above chance. There is no consistent lagged alignment with the motifs.
 - **The gap is real, not a causality artefact.** The oracle column uses the whole document, while
   the router decides after seeing one byte past the predicted end (lag 1). The fair bound is the
   fixed-lag oracle below: at lag 1 it reaches motif F1 0.895, against B-det's 0.210.
@@ -533,6 +533,27 @@ Reading:
 - **Regime boundaries need look-ahead:** F1 is 0.08 at lag 1 and reaches 0.6 only at lag 4. A
   causal chunker cannot place regime boundaries in time even in principle, so a top level has to
   revise or delay its boundaries (or infer them retrospectively) to recover them.
+
+**B-det variants** (3000 steps each, compared with `bdet-r4`; `chunks` for every run):
+
+| Run | change | val BPB | bytes/chunk | motif F1 | chance | best shifted motif F1 | syllable F1 (chance) | wall-clock |
+|---|---|---|---|---|---|---|---|---|
+| bdet-r4 | default | 1.3428 | 3.99 | 0.236 | 0.239 | 0.316 (−2) | 0.399 (0.359) | 282 s |
+| bdet-r2 | target 2 B/chunk | 1.3301 | 2.06 | 0.288 | 0.310 | 0.389 (+1) | 0.513 (0.550) | 407 s |
+| bdet-r8 | target 8 B/chunk | 1.3459 | 7.99 | 0.158 | 0.161 | 0.264 (+1) | 0.168 (0.209) | 281 s |
+| bdet-r4-rw0.3 | ratio weight 0.3 | 1.3407 | 3.90 | 0.134 | 0.241 | 0.284 (+1) | 0.331 (0.365) | 334 s |
+| bdet-r4-L242 | layers 2/4/2 (6.6 M params) | **1.3136** | 4.10 | 0.118 | 0.236 | 0.316 (+1) | 0.317 (0.352) | 618 s |
+| bdet-r4-w8 | encoder/decoder window 8 | 1.3438 | 4.01 | 0.212 | 0.238 | 0.307 (+1) | 0.329 (0.358) | 309 s |
+
+- **No setting finds the motifs:** in every variant, motif F1 at offset 0 is at or below chance,
+  syllable F1 too. The fixed-lag bound is 0.895. A stronger ratio loss and more capacity even
+  push motif F1 *below* chance (0.13 and 0.12): the boundaries actively avoid motif ends.
+- **Quality comes from capacity and chunk rate, not from structure:** more chunks (r2) and more
+  layers (L242) lower BPB. L242 matches flat W = 256 at equal steps (1.3136 vs 1.3138), but with
+  33 % more FLOPs and 1.3× the wall-clock, so it is still off the compute/quality front.
+- **Conclusion for E2:** with the cosine router and the ratio loss, B-det learns *some*
+  compression-friendly segmentation, but not the source's hierarchy. That is the baseline the
+  latent-segmentation model of M4 has to beat on boundary F1, not only on BPB.
 
 ### GPU performance (E1 default, batch 4 × 4096 bytes, RTX 3050 Ti Laptop)
 
@@ -633,9 +654,7 @@ M3, still open:
 - Done: boundary analysis of the learned chunks (`chunks`): motif/regime F1 at chance level.
 - Done: fixed-lag oracle (`lagoracle`): motif F1 0.895 is attainable at lag 1, so B-det's
   chance-level boundaries are a real failure to find the structure.
-- Next for B-det: small sweep over target ratio and layer split, to check whether any setting
-  moves boundary F1 above chance.
 - Done: model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first compute/quality front.
-- Running: B-det variants (target ratio 2 and 8, ratio weight 0.3, layers 2/4/2, window 8) with boundary analysis.
+- Done: B-det variants (target ratio 2/8, ratio weight 0.3, layers 2/4/2, window 8): no setting finds the motifs.
 - Seeds: 3 per point once the configurations are fixed.
 - Tensor-core (mma) attention kernels.
