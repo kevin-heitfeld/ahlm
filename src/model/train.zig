@@ -5,7 +5,13 @@
 //! [b_1..b_N]. Validation BPB is therefore directly comparable with the source's exact
 //! `true_bpb` from summary.json (same documents, same bytes scored).
 //!
-//! Outputs in runs/<name>/: log.csv (per log interval), summary.json, params.bin (f32).
+//! Outputs in runs/<name>/: log.csv (per log interval), summary.json, params.bin (f32),
+//! val_nll.f32 (final per-byte code lengths in bits, same layout as <data>/val.nll).
+//!
+//! Besides the plain average, validation reports the average over the first `near_bytes`
+//! bytes after each true regime start (from val.labels), next to the source's exact value on
+//! the same bytes (val.nll). On the `topics` preset most of the long-range information is
+//! there.
 
 const std = @import("std");
 const Io = std.Io;
@@ -59,6 +65,52 @@ const Data = struct {
     docs: usize,
 };
 
+/// Bytes after a regime start that count as "near" (as in `bpbw`).
+pub const near_bytes = 16;
+
+/// Positions near a true regime start, and the source's exact bits on them.
+const Near = struct {
+    mask: []bool,
+    count: usize,
+    /// Sum of exact -log2 p(b_t | b_<t) over the masked positions (NaN without val.nll).
+    true_bits: f64,
+
+    fn deinit(self: *Near, gpa: std.mem.Allocator) void {
+        gpa.free(self.mask);
+    }
+};
+
+fn loadNear(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize) !?Near {
+    const sampler = @import("../synth/sampler.zig");
+    var buf: [512]u8 = undefined;
+    const lpath = try std.fmt.bufPrint(&buf, "{s}/val.labels", .{dir});
+    const lab_bytes = Io.Dir.cwd().readFileAlloc(io, lpath, gpa, .unlimited) catch return null;
+    defer gpa.free(lab_bytes);
+    if (lab_bytes.len != n_bytes * @sizeOf(sampler.Label)) return error.BadDataFile;
+    const mask = try gpa.alloc(bool, n_bytes);
+    errdefer gpa.free(mask);
+    var count: usize = 0;
+    var since: usize = std.math.maxInt(usize);
+    for (0..n_bytes) |i| {
+        const flags = lab_bytes[i * @sizeOf(sampler.Label) + 5];
+        if (flags & sampler.flag_regime_start != 0) since = 0 else if (since != std.math.maxInt(usize)) since += 1;
+        mask[i] = since < near_bytes;
+        count += @intFromBool(mask[i]);
+    }
+    var true_bits: f64 = std.math.nan(f64);
+    const npath = try std.fmt.bufPrint(&buf, "{s}/val.nll", .{dir});
+    if (Io.Dir.cwd().readFileAlloc(io, npath, gpa, .unlimited)) |nll_bytes| {
+        defer gpa.free(nll_bytes);
+        if (nll_bytes.len == n_bytes * 4) {
+            true_bits = 0;
+            for (0..n_bytes) |i| {
+                if (mask[i]) true_bits += @as(f32, @bitCast(nll_bytes[i * 4 ..][0..4].*));
+            }
+        }
+    } else |_| {}
+    return .{ .mask = mask, .count = count, .true_bits = true_bits };
+}
+
 fn loadSplit(gpa: std.mem.Allocator, io: Io, dir: []const u8, split: []const u8, doc_len: usize) !Data {
     var buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, "{s}/{s}.bytes", .{ dir, split });
@@ -109,9 +161,12 @@ const EvalResult = struct {
     bpb: f64,
     /// Mean bits per byte in 64 position bins.
     by_pos: [64]f64,
+    /// Mean bits per byte near regime starts (NaN without labels).
+    near_bpb: f64 = std.math.nan(f64),
 };
 
-fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize) !EvalResult {
+/// Validation BPB. `nll_out` (optional, one entry per byte) receives per-byte bits.
+fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: ?Near, nll_out: ?[]f32) !EvalResult {
     const z = perf.zone("train.evaluate");
     defer z.end();
     const B = model.B;
@@ -123,6 +178,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize) !EvalR
     defer gpa.free(losses);
     var ids: [64]usize = undefined;
     var total: f64 = 0;
+    var near_total: f64 = 0;
     var by_pos: [64]f64 = @splat(0);
     const bin = (T + 63) / 64;
     var doc: usize = 0;
@@ -134,15 +190,21 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize) !EvalR
         try model.forward(false);
         try model.getLosses(losses);
         for (0..n) |b| {
+            const base = (doc + b) * T;
             for (losses[b * T ..][0..T], 0..) |x, t| {
                 total += x;
                 by_pos[t / bin] += x;
+                if (near) |nr| {
+                    if (nr.mask[base + t]) near_total += x;
+                }
+                if (nll_out) |o| o[base + t] = @floatCast(x / std.math.ln2);
             }
         }
         doc += n;
     }
     const ln2 = std.math.ln2;
     var res: EvalResult = .{ .bpb = total / (@as(f64, @floatFromInt(data.docs * T)) * ln2), .by_pos = undefined };
+    if (near) |nr| res.near_bpb = near_total / (@as(f64, @floatFromInt(nr.count)) * ln2);
     for (0..64) |i| {
         const w = @min(bin, T -| i * bin);
         res.by_pos[i] = if (w > 0) by_pos[i] / (@as(f64, @floatFromInt(data.docs * w)) * ln2) else std.math.nan(f64);
@@ -194,6 +256,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     defer gpa.free(train.bytes);
     const val = try loadSplit(gpa, io, o.data_dir, "val", T);
     defer gpa.free(val.bytes);
+    var near = try loadNear(gpa, io, o.data_dir, val.bytes.len);
+    defer if (near) |*nr| nr.deinit(gpa);
+    const true_near: f64 = if (near) |nr| nr.true_bits / @as(f64, @floatFromInt(nr.count)) else std.math.nan(f64);
 
     // ---- device and model ----
     var dev = try gpu.Device.init(gpa, io);
@@ -295,9 +360,11 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             acc_loss += s;
             acc_n += losses.len;
         }
+        var last_near: f64 = std.math.nan(f64);
         if (do_eval) {
-            const ev = try evaluate(gpa, &model, val, T);
+            const ev = try evaluate(gpa, &model, val, T, near, null);
             last_val = ev.bpb;
+            last_near = ev.near_bpb;
             best_val = @min(best_val, ev.bpb);
         }
         if (do_log or do_eval) {
@@ -314,6 +381,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try log.print("step {d:>6}  lr {e:.2}  train {d:.4}  |g| {d:.3}  {d:>7.0} B/s", .{ step + 1, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), bps });
             if (is_bdet) try log.print("  B/chunk {d:.2}", .{model.bytesPerChunk()});
             if (do_eval) try log.print("  val {d:.4} (true {d:.4}, gap {d:.4})", .{ last_val, bench.splits.val.true_bpb, last_val - bench.splits.val.true_bpb });
+            if (do_eval and near != null) try log.print("  near-start gap {d:.4}", .{last_near - true_near});
             try log.writeAll("\n");
             try log.flush();
             acc_loss = 0;
@@ -324,7 +392,10 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     const train_secs = seconds(io, t_start);
 
     // ---- final evaluation and outputs ----
-    const ev = try evaluate(gpa, &model, val, T);
+    const val_nll = try gpa.alloc(f32, val.bytes.len);
+    defer gpa.free(val_nll);
+    const ev = try evaluate(gpa, &model, val, T, near, val_nll);
+    try dir.writeFile(io, .{ .sub_path = "val_nll.f32", .data = std.mem.sliceAsBytes(val_nll) });
     try model.getParams(params);
     try dir.writeFile(io, .{ .sub_path = "params.bin", .data = std.mem.sliceAsBytes(params) });
 
@@ -402,6 +473,13 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     try j.fieldFloat("best_val_bpb", @min(best_val, ev.bpb));
     try j.fieldFloat("true_val_bpb", bench.splits.val.true_bpb);
     try j.fieldFloat("gap_bpb", ev.bpb - bench.splits.val.true_bpb);
+    if (near) |nr| {
+        try j.fieldInt("near_bytes", near_bytes);
+        try j.fieldInt("near_positions", nr.count);
+        try j.fieldFloat("val_near_bpb", ev.near_bpb);
+        try j.fieldFloat("true_val_near_bpb", true_near);
+        try j.fieldFloat("near_gap_bpb", ev.near_bpb - true_near);
+    }
     try j.key("val_bits_by_position");
     try j.floatArray(&ev.by_pos);
     try j.endObject();
@@ -434,6 +512,7 @@ const RunSummary = struct {
         best_val_bpb: f64,
         true_val_bpb: f64,
         gap_bpb: f64,
+        near_gap_bpb: f64 = std.math.nan(f64),
     },
 };
 
@@ -469,8 +548,8 @@ pub fn listRuns(gpa: std.mem.Allocator, io: Io, w: *Io.Writer) !void {
         }
     };
     std.mem.sort(RunSummary, rows.items, {}, key.lt);
-    try w.print("{s:<18} {s:<10} {s:>7} {s:>3} {s:>4} {s:>9} {s:>10} {s:>9} {s:>8} {s:>8} {s:>8} {s:>9}\n", .{
-        "run", "preset", "context", "L", "d", "params", "MFLOP/B", "MB seen", "val BPB", "best", "gap", "train B/s",
+    try w.print("{s:<18} {s:<10} {s:>7} {s:>3} {s:>4} {s:>9} {s:>10} {s:>9} {s:>8} {s:>8} {s:>8} {s:>9} {s:>9}\n", .{
+        "run", "preset", "context", "L", "d", "params", "MFLOP/B", "MB seen", "val BPB", "best", "gap", "near gap", "train B/s",
     });
     for (rows.items) |r| {
         var cbuf: [16]u8 = undefined;
@@ -478,14 +557,25 @@ pub fn listRuns(gpa: std.mem.Allocator, io: Io, w: *Io.Writer) !void {
             .integer => |i| try std.fmt.bufPrint(&cbuf, "{d}", .{i}),
             else => "full",
         };
-        try w.print("{s:<18} {s:<10} {s:>7} {d:>3} {d:>4} {d:>9} {d:>10.2} {d:>9.1} {d:>8.4} {d:>8.4} {d:>8.4} {d:>9.0}\n", .{
+        var nbuf: [16]u8 = undefined;
+        const ng = if (std.math.isNan(r.result.near_gap_bpb)) "-" else try std.fmt.bufPrint(&nbuf, "{d:.4}", .{r.result.near_gap_bpb});
+        try w.print("{s:<18} {s:<10} {s:>7} {d:>3} {d:>4} {d:>9} {d:>10.2} {d:>9.1} {d:>8.4} {d:>8.4} {d:>8.4} {s:>9} {d:>9.0}\n", .{
             r.run,                                 r.preset,                                              cs,
             r.model.n_layers,                      r.model.d_model,                                       r.model.params,
             r.model.forward_flops_per_byte * 1e-6, @as(f64, @floatFromInt(r.training.bytes_seen)) * 1e-6, r.result.val_bpb,
-            r.result.best_val_bpb,                 r.result.gap_bpb,                                      r.training.train_bytes_per_second,
+            r.result.best_val_bpb,                 r.result.gap_bpb,                                      ng,
+            r.training.train_bytes_per_second,
         });
     }
-    if (rows.items.len > 0) try w.print("true val BPB of the source: {d:.4}\n", .{rows.items[0].result.true_val_bpb});
+    // true val BPB per preset (gaps are relative to the run's own source)
+    var seen: std.ArrayList([]const u8) = .empty;
+    for (rows.items) |r| {
+        var dup = false;
+        for (seen.items) |p| dup = dup or std.mem.eql(u8, p, r.preset);
+        if (dup) continue;
+        try seen.append(arena, r.preset);
+        try w.print("true val BPB of '{s}': {d:.4}\n", .{ r.preset, r.result.true_val_bpb });
+    }
 }
 
 test "learning-rate schedule" {
