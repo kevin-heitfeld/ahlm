@@ -410,8 +410,37 @@ Reading:
 - **Training time is the main lever:** 4× the steps halves every gap (W = 256: 0.035 → 0.017),
   and the models are still improving at 12,000 steps. The ranking is unchanged: W = 256 is best,
   full context worst among W ≥ 64, now at 2.5× lower throughput as well.
-- A model-size sweep (context 256, 6000 steps) is running to separate capacity from training
-  time.
+
+### Model-size sweep and first compute/quality points (`ambiguous`, context 256)
+
+The size sweep uses 6000 steps (98 MB seen) at context W = 256, with exact BPB(256) = 1.278. Training
+FLOPs are 3 × the forward FLOPs per byte × the bytes seen. All runs use f32 attention (the
+tensor-core kernels came later) and a single seed.
+
+| Run | d | layers | params | steps | train FLOP | val BPB | gap to BPB(256) | wall-clock |
+|---|---|---|---|---|---|---|---|---|
+| size-d128-L2 | 128 | 2 | 0.46 M | 6000 | 2.9e14 | 1.3639 | 0.086 | 210 s |
+| size-d128-L4 | 128 | 4 | 0.85 M | 6000 | 5.2e14 | 1.3153 | 0.037 | 387 s |
+| e1-w256 | 256 | 4 | 3.3 M | 3000 | 9.9e14 | 1.3138 | 0.036 | 461 s |
+| size-d256-L2 | 256 | 2 | 1.7 M | 6000 | 1.0e15 | 1.3364 | 0.058 | 506 s |
+| size-d256-L4 | 256 | 4 | 3.3 M | 6000 | 2.0e15 | 1.3019 | 0.024 | 909 s |
+| e1-w256-long | 256 | 4 | 3.3 M | 12,000 | 3.9e15 | **1.2952** | **0.017** | 2110 s |
+| size-d384-L4 | 384 | 4 | 7.3 M | 6000 | 4.4e15 | 1.2968 | 0.019 | 1658 s |
+| *B-det (r4)* | 256 | 1/2/1 | 3.4 M | 3000 / 12,000 | 6.9e14 / 2.7e15 | 1.3428 / 1.3169 | 0.065 / 0.039 | 282 / 1317 s |
+| *flat full context* | 256 | 4 | 3.3 M | 3000 / 12,000 | 2.2e15 / 8.7e15 | 1.3302 / 1.3006 | 0.052 / 0.023 | 1291 / 5128 s |
+
+Reading:
+
+- **Depth matters more than width:** at equal steps, 4 layers of d = 128 (0.85 M parameters)
+  beat 2 layers of d = 256 (1.7 M) by 0.021 bits/byte at half the FLOPs. Going from 2 to 4 layers
+  helps at both widths (0.049 at d = 128, 0.035 at d = 256).
+- **Width saturates early:** d = 384 gains only 0.005 over d = 256 for 2.2× the FLOPs. At equal
+  FLOPs, training d = 256 for longer is better (1.2952 vs 1.2968).
+- **First compute/quality front** (single seed): d128-L4 → e1-w256 → d256-L4 → e1-w256-long.
+  Both B-det runs and the full-context runs are clearly behind it: the B-det at 2.7e15 FLOP
+  (1.3169) is worse than d256-L4 at 2.0e15 (1.3019).
+- **All remaining gaps are optimisation and capacity:** the best model is still 0.017 above the
+  exact BPB(256) and is still improving.
 
 ### E2 B-det results, first pass (same data and training as E1)
 
@@ -606,6 +635,7 @@ M3, still open:
   chance-level boundaries are a real failure to find the structure.
 - Next for B-det: small sweep over target ratio and layer split, to check whether any setting
   moves boundary F1 above chance.
-- Running: a model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first Pareto points.
+- Done: model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first compute/quality front.
+- Running: B-det variants (target ratio 2 and 8, ratio weight 0.3, layers 2/4/2, window 8) with boundary analysis.
 - Seeds: 3 per point once the configurations are fixed.
 - Tensor-core (mma) attention kernels.
