@@ -14,3 +14,4 @@ data/
 # Training runs
 runs/
 runs_*.log
+zig-dev/

@@ -11,6 +11,7 @@ const sampler = @import("synth/sampler.zig");
 const forward = @import("synth/forward.zig");
 const bench = @import("synth/bench.zig");
 const train = @import("model/train.zig");
+const window = @import("synth/window.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -23,6 +24,8 @@ const usage =
     \\  presets  list the source presets with their main parameters
     \\  train    train a byte Transformer baseline on a benchmark package (GPU)
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
+    \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
+    \\           options: --contexts 1,4,16,64,256,1024  --docs N (default 64)  --out DIR
     \\  help     show this text
     \\
     \\common options:
@@ -88,6 +91,7 @@ const Args = struct {
     seed: u64 = 1,
     tf32: bool = true,
     profile: usize = 0,
+    contexts: []const u8 = "1,4,16,64,256,1024",
 };
 
 fn parseArgs(argv: []const [:0]const u8) !Args {
@@ -167,6 +171,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.eval_every = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--log-every")) {
             a.log_every = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--contexts")) {
+            a.contexts = val;
         } else if (std.mem.eql(u8, opt, "--profile")) {
             a.profile = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--seed")) {
@@ -257,6 +263,32 @@ pub fn main(init: std.process.Init) !u8 {
             .seed = args.seed,
             .tf32 = args.tf32,
             .profile_steps = args.profile,
+        }, out);
+    } else if (std.mem.eql(u8, args.command, "bpbw")) {
+        var list: [32]usize = undefined;
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, args.contexts, ',');
+        while (it.next()) |tok| {
+            if (n == list.len) return error.TooManyContexts;
+            list[n] = parseInt(usize, "--contexts", std.mem.trim(u8, tok, " ")) catch return 2;
+            if (list[n] == 0) {
+                std.log.err("contexts must be >= 1", .{});
+                return 2;
+            }
+            n += 1;
+        }
+        var out_name_buf: [256]u8 = undefined;
+        const out_dir = args.out orelse try std.fmt.bufPrint(&out_name_buf, "data/synth-{s}", .{args.preset});
+        try window.report(gpa, io, .{
+            .preset_name = args.preset,
+            .cfg = cfg,
+            .model_seed = args.model_seed,
+            .data_seed = args.data_seed,
+            .doc_len = args.doc_len orelse 4096,
+            .docs = args.docs orelse 64,
+            .contexts = list[0..n],
+            .threads = threads,
+            .out_dir = out_dir,
         }, out);
     } else if (std.mem.eql(u8, args.command, "runs")) {
         try train.listRuns(gpa, io, out);
@@ -459,6 +491,7 @@ test {
     _ = @import("synth/sampler.zig");
     _ = @import("synth/forward.zig");
     _ = @import("synth/posterior.zig");
+    _ = @import("synth/window.zig");
     _ = @import("gpu/device.zig");
     _ = @import("model/config.zig");
     _ = @import("model/ref.zig");

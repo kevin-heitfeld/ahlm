@@ -178,13 +178,14 @@ pub const Layout = struct {
         self.trans_entries = trans_entries.items;
         self.first_entries = first_entries.items;
 
-        self.kshift = try a.alloc(f64, A * self.stride);
-        self.emis = try a.alloc(f64, A * self.stride);
-        for (0..A) |ai| {
-            const byte = src.cfg.alphabet[ai];
+        // Row A (one past the alphabet) is the "unobserved byte": emissions summed over all
+        // bytes, i.e. 1. Stepping with it propagates the prior state marginal.
+        self.kshift = try a.alloc(f64, (A + 1) * self.stride);
+        self.emis = try a.alloc(f64, (A + 1) * self.stride);
+        for (0..A + 1) |ai| {
             for (0..self.stride) |p| {
                 const real = p >= 1 and p <= n_pos;
-                const e = if (real) src.emission(byte, char_at[p]) else 0;
+                const e = if (!real) 0 else if (ai == A) 1 else src.emission(src.cfg.alphabet[ai], char_at[p]);
                 self.emis[ai * self.stride + p] = e;
                 self.kshift[ai * self.stride + p] = if (real and cont[p]) e else 0;
             }
@@ -299,6 +300,9 @@ pub const Forward = struct {
     /// [R*Lx][lanes] motif-complete mass contracted with P(m | r, k).
     acmp: []f64,
     regime_end: []f64,
+    /// Streaming state (see begin/step): current time and 1 / q_{t}.
+    t: usize = 0,
+    inv_q_prev: f64 = 1,
 
     const line = 64 / @sizeOf(f64);
 
@@ -323,6 +327,8 @@ pub const Forward = struct {
         self.gpa = gpa;
         self.lay = lay;
         self.nv = lanes / vlen;
+        self.t = 0;
+        self.inv_q_prev = 1;
         self.block = try gpa.alignedAlloc(f64, .@"64", total);
         @memset(self.block, 0);
         var off: usize = 0;
@@ -473,6 +479,65 @@ pub const Forward = struct {
         var q: f64 = 0;
         inline for (0..n) |i| q += @reduce(.Add, qv[i]);
         return q;
+    }
+
+    // ------------------------------------------------------------ streaming interface
+    // begin() followed by step() per byte. step(unobserved()) advances without observing a
+    // byte (prior propagation). copyFrom() clones the complete state, so a prefix can be
+    // shared by several continuations.
+
+    /// Alphabet index of the "unobserved byte" for `step`.
+    pub fn unobserved(self: *const Forward) u8 {
+        return @intCast(self.lay.src.alphabetSize());
+    }
+
+    pub fn begin(self: *Forward) void {
+        const src = self.lay.src;
+        const Lx = src.cfg.lexicon_size;
+        const RK = src.cfg.n_regimes * Lx;
+        const NC = self.lay.n_cnt;
+        const lanes = self.nv * vlen;
+        @memset(self.st, 0);
+        @memset(self.ssum, 0);
+        @memset(self.s_ring, 0);
+        for (0..RK) |rk| {
+            const v = src.regime_init[rk / Lx] * src.key_prob[rk];
+            self.s_ring[rk * NC] = v;
+            self.ssum[rk * lanes] = v;
+        }
+        self.t = 0;
+        self.inv_q_prev = 1;
+    }
+
+    /// Advance by one byte (alphabet index, or `unobserved()`); returns q_t = p(b_t | past),
+    /// which is 1 for an unobserved byte and 0 for an impossible one.
+    pub fn step(self: *Forward, ai: u8) f64 {
+        return switch (self.nv) {
+            inline 1...max_window / vlen => |n| self.stepLanes(n, ai),
+            else => unreachable,
+        };
+    }
+
+    fn stepLanes(self: *Forward, comptime n: usize, ai: u8) f64 {
+        const lay = self.lay;
+        self.t += 1;
+        self.stepRows(n, self.t, ai, self.inv_q_prev);
+        const q = self.contractRows(n, null);
+        if (!(q > 0)) return 0;
+        const inv_q = 1.0 / q;
+        switch (lay.n_cnt / vlen) {
+            inline 1...max_cnt / vlen => |ncv| self.contextStep(ncv, self.t % lay.window, inv_q),
+            else => unreachable,
+        }
+        self.inv_q_prev = inv_q;
+        return q;
+    }
+
+    /// Copy the complete state of `other` (same layout).
+    pub fn copyFrom(self: *Forward, other: *const Forward) void {
+        @memcpy(self.block, other.block);
+        self.t = other.t;
+        self.inv_q_prev = other.inv_q_prev;
     }
 
     fn runLanes(self: *Forward, comptime n: usize, bytes: []const u8, nll: ?[]f32, rec: ?Record) Result {
