@@ -82,6 +82,9 @@ pub const Layout = struct {
     haz_v: []f64,
     /// [R * n_cnt] survival into counter c, 1 - h_r(c), for 1 <= c < n_max, else zero.
     surv_v: []f64,
+    /// [R] self-loop of the last counter, 1 - h_r(n_max): zero for a capped duration (the
+    /// regime must end at the cap), 1 - 1/mean for geometric durations.
+    loop_v: []f64,
     /// Per position (index 0 unused): owning motif, min/max bytes of the motif consumed up to
     /// and including the position, min/max bytes remaining until the motif ends.
     pos_info: []PosInfo,
@@ -196,7 +199,9 @@ pub const Layout = struct {
         const n_max = src.cfg.regime_len_max;
         self.haz_v = try a.alloc(f64, R * NC);
         self.surv_v = try a.alloc(f64, R * NC);
+        self.loop_v = try a.alloc(f64, R);
         for (0..R) |r| {
+            self.loop_v[r] = 1 - src.hazardAt(@intCast(r), n_max);
             for (0..NC) |c| {
                 self.haz_v[r * NC + c] = if (c < n_max) src.hazardAt(@intCast(r), @intCast(c + 1)) else 0;
                 self.surv_v[r * NC + c] = if (c >= 1 and c < n_max) 1 - src.hazardAt(@intCast(r), @intCast(c)) else 0;
@@ -453,8 +458,13 @@ pub const Forward = struct {
             }
         }
 
+        // The lexicon tables of a state are those of its regime: contract once per regime and
+        // reuse the result for every topic.
+        const Rb = src.cfg.n_regimes;
+        const T = src.cfg.n_topics;
+        std.debug.assert(R == Rb * T);
         var qv: [n]V = @splat(zero);
-        for (0..R) |r| {
+        for (0..Rb) |r| {
             var pr: [n]V = @splat(zero);
             var cr: [n]V = @splat(zero);
             for (0..Lx) |k| {
@@ -466,13 +476,20 @@ pub const Forward = struct {
                 }
             }
             for (0..Lx) |k| {
-                const rk = r * Lx + k;
-                const key = src.lexicon[rk];
+                const key = src.lexicon[r * Lx + k];
+                var ap: [n]V = undefined;
+                var ac: [n]V = undefined;
                 inline for (0..n) |i| {
-                    const ap = rep * pre[key * n + i] + not_rep * pr[i];
-                    qv[i] += ssum[rk * n + i] * ap;
-                    acmp[rk * n + i] = rep * cmp[key * n + i] + not_rep * cr[i];
-                    if (apre) |a| a[rk * n + i] = ap;
+                    ap[i] = rep * pre[key * n + i] + not_rep * pr[i];
+                    ac[i] = rep * cmp[key * n + i] + not_rep * cr[i];
+                }
+                for (0..T) |tp| {
+                    const rk = (tp * Rb + r) * Lx + k;
+                    inline for (0..n) |i| {
+                        qv[i] += ssum[rk * n + i] * ap[i];
+                        acmp[rk * n + i] = ac[i];
+                        if (apre) |a| a[rk * n + i] = ap[i];
+                    }
                 }
             }
         }
@@ -641,18 +658,28 @@ pub const Forward = struct {
                     sum += o;
                     prev = ej;
                 }
-                self.ssum[rk * lanes + lane_n] = @reduce(.Add, sum);
+                var total = @reduce(.Add, sum);
+                const loop = lay.loop_v[r];
+                if (loop != 0) {
+                    // saturating last counter: stay there with 1 - h(n_max)
+                    const last = lay.src.cfg.regime_len_max - 1;
+                    const add = loop * @as([NC]f64, @bitCast(e))[last] * inv_q;
+                    out[last] += add;
+                    total += add;
+                }
+                self.ssum[rk * lanes + lane_n] = total;
             }
             self.regime_end[r] = @reduce(.Add, re);
         }
-        // Regime ended: switch regime, draw a new key, counter 0.
+        // Regime ended: switch regime (and possibly topic), draw a new key, counter 0.
+        var into_buf: [256]f64 = undefined;
+        src.transInto(self.regime_end, into_buf[0..R]);
         for (0..R) |r2| {
-            var into: f64 = 0;
-            for (0..R) |r| into += self.regime_end[r] * src.regime_trans[r * R + r2];
+            const into = into_buf[r2];
             for (0..Lx) |k| {
                 const rk = r2 * Lx + k;
                 const v = into * src.key_prob[rk];
-                snew[rk * NC] = v;
+                snew[rk * NC] += v; // counter 0 may hold the saturating self-loop (n_max = 1)
                 self.ssum[rk * lanes + lane_n] += v;
             }
         }
@@ -750,10 +777,11 @@ const sampler = @import("sampler.zig");
 
 test "forward matches brute-force enumeration on the tiny sources" {
     const gpa = testing.allocator;
-    for ([_]u64{ 1, 2, 3, 4, 5, 6 }) |seed| {
+    for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 }) |seed| {
         // seeds 4 to 6: tiny source with a topic level (3x the states, so shorter strings
-        // keep the enumeration small)
-        var src = try Source.build(gpa, if (seed <= 3) source.Config.tiny else source.Config.tiny_topics, seed);
+        // keep the enumeration small); 7 and 8: topics with geometric regime durations
+        const cfg: source.Config = if (seed <= 3) .tiny else if (seed <= 6) .tiny_topics else .tiny_geometric;
+        var src = try Source.build(gpa, cfg, seed);
         defer src.deinit();
         var lay = try Layout.init(gpa, &src);
         defer lay.deinit();
@@ -774,7 +802,7 @@ test "forward matches brute-force enumeration on the tiny sources" {
 
 test "forward distribution is normalised over all strings of length N" {
     const gpa = testing.allocator;
-    for ([_]source.Config{ .tiny, .tiny_topics }) |cfg| {
+    for ([_]source.Config{ .tiny, .tiny_topics, .tiny_geometric }) |cfg| {
         var src = try Source.build(gpa, cfg, 7);
         defer src.deinit();
         var lay = try Layout.init(gpa, &src);
@@ -798,7 +826,7 @@ test "sampler and forward describe the same distribution (tiny sources, empirica
     // probabilities within sampling noise; this ties the sampler's topic/regime draws to the
     // transition matrix used by the forward pass.
     const gpa = testing.allocator;
-    for ([_]source.Config{ .tiny, .tiny_topics }) |cfg| {
+    for ([_]source.Config{ .tiny, .tiny_topics, .tiny_geometric }) |cfg| {
         var src = try Source.build(gpa, cfg, 2);
         defer src.deinit();
         var lay = try Layout.init(gpa, &src);

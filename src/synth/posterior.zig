@@ -333,20 +333,14 @@ pub const Posterior = struct {
                     axpy(self.that[rk * NC ..][0..NC], bh[rk * NC ..][0..NC], c0);
                 }
             }
-            for (0..R) |r| {
-                var v: f64 = 0;
-                var v4: f64 = 0;
-                for (0..R) |r2| {
-                    const tr = src.regime_trans[r * R + r2];
-                    if (tr == 0) continue;
-                    var s: f64 = 0;
-                    for (0..Lx) |k| s += src.key_prob[r2 * Lx + k] * self.that[(r2 * Lx + k) * NC];
-                    v += tr * s;
-                    if (src.topicOf(@intCast(r2)) != src.topicOf(@intCast(r))) v4 += tr * s;
-                }
-                self.rnew[r] = v;
-                self.rnew4[r] = v4;
+            // new-regime value of every state: Sum_k key(r2, k) T^_t(r2, k, 0)
+            var sval: [256]f64 = undefined;
+            for (0..R) |r2| {
+                var s: f64 = 0;
+                for (0..Lx) |k| s += src.key_prob[r2 * Lx + k] * self.that[(r2 * Lx + k) * NC];
+                sval[r2] = s;
             }
+            src.transBack(sval[0..R], self.rnew, self.rnew4);
             // B^_t(rk, c) = (1 - h(c+1)) T^_t(rk, c+1) + h(c+1) Rnew(r); zero for c >= n_max
             // (haz_v and cont_v are zero there). T^ is read shifted by one counter.
             for (0..RK) |rk| {
@@ -360,6 +354,12 @@ pub const Posterior = struct {
                 while (c < NC) : (c += vlen) {
                     const shifted: V = th[c + 1 ..][0..vlen].*;
                     o[c..][0..vlen].* = @as(V, cv[c..][0..vlen].*) * shifted + @as(V, hz[c..][0..vlen].*) * rn;
+                }
+                // saturating last counter (geometric durations): stay with 1 - h(n_max)
+                const loop = lay.loop_v[r];
+                if (loop != 0) {
+                    const last = cfg.regime_len_max - 1;
+                    o[last] += loop * th[last];
                 }
             }
         }
@@ -587,9 +587,10 @@ const sampler = @import("sampler.zig");
 
 test "posterior marginals match brute-force enumeration on the tiny sources" {
     const gpa = testing.allocator;
-    for ([_]u64{ 1, 2, 3, 4, 5, 6 }) |seed| {
-        // seeds 5 and 6: tiny source with a topic level
-        var src = try Source.build(gpa, if (seed <= 4) source.Config.tiny else source.Config.tiny_topics, seed);
+    for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 }) |seed| {
+        // seeds 5 and 6: tiny source with a topic level; 7 and 8: plus geometric durations
+        const cfg: source.Config = if (seed <= 4) .tiny else if (seed <= 6) .tiny_topics else .tiny_geometric;
+        var src = try Source.build(gpa, cfg, seed);
         defer src.deinit();
         var lay = try Layout.init(gpa, &src);
         defer lay.deinit();

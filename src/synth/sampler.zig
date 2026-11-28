@@ -167,7 +167,7 @@ pub fn sampleDoc(src: *const Source, rng: *Rng, bytes: []u8, labels: []Label, ac
 
 test "sampler is deterministic and labels are nested" {
     const gpa = std.testing.allocator;
-    for ([_]source.Config{ .ambiguous, .tiny_topics }) |cfg| try checkNested(gpa, cfg);
+    for ([_]source.Config{ .ambiguous, .tiny_topics, .tiny_geometric }) |cfg| try checkNested(gpa, cfg);
 }
 
 fn checkNested(gpa: std.mem.Allocator, cfg: source.Config) !void {

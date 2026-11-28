@@ -320,6 +320,7 @@ fn writeSourceJson(io: Io, dir: Io.Dir, src: *const Source, opts: Options) !void
         switch (@typeInfo(T)) {
             .int => try j.fieldInt(name, @field(cfg, name)),
             .float => try j.fieldFloat(name, @field(cfg, name)),
+            .bool => try j.fieldInt(name, @intFromBool(@field(cfg, name))),
             else => {},
         }
     }

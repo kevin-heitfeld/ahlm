@@ -433,6 +433,14 @@ fn applyOverrides(cfg: *source.Config, text: []const u8) !void {
                     @field(cfg, fname) = try parseInt(T, "--set", val);
                     continue :outer;
                 },
+                .bool => if (std.mem.eql(u8, name, fname)) {
+                    @field(cfg, fname) = std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "true");
+                    if (!@field(cfg, fname) and !std.mem.eql(u8, val, "0") and !std.mem.eql(u8, val, "false")) {
+                        std.log.err("--set: {s} expects true/false", .{fname});
+                        return error.InvalidArgs;
+                    }
+                    continue :outer;
+                },
                 .float => if (std.mem.eql(u8, name, fname)) {
                     @field(cfg, fname) = std.fmt.parseFloat(T, val) catch {
                         std.log.err("--set: invalid number '{s}' for {s}", .{ val, fname });

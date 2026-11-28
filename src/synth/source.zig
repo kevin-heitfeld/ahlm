@@ -59,6 +59,10 @@ pub const Config = struct {
     regime_len_mean_max: f64 = 14,
     /// Hard cap n_max on motifs per regime (forced boundary).
     regime_len_max: u32 = 24,
+    /// Geometric regime durations (hazard 1 / mean after every motif, no cap) instead of the
+    /// capped shifted Poisson. Needs no duration counter (requires regime_len_max = 1, the
+    /// single counter then saturates), which makes the exact algorithms much cheaper.
+    regime_geometric: bool = false,
 
     /// Byte substitution noise probability.
     noise_prob: f64 = 0.05,
@@ -106,6 +110,14 @@ pub const Config = struct {
         .regime_len_mean_max = 2.5,
         .regime_len_max = 3,
         .noise_prob = 0.1,
+    };
+
+    /// tiny_topics with geometric regime durations (saturating counter), for verification.
+    pub const tiny_geometric: Config = blk: {
+        var c = tiny_topics;
+        c.regime_geometric = true;
+        c.regime_len_max = 1;
+        break :blk c;
     };
 
     /// Tiny source with a topic level (3 regimes, 2 topics) for exhaustive verification.
@@ -166,6 +178,7 @@ pub const Config = struct {
         .{ .name = "wide", .cfg = wide, .description = "ambiguous with longer syllables and motifs" },
         .{ .name = "tiny", .cfg = tiny, .description = "exhaustive-verification source for unit tests" },
         .{ .name = "tiny-topics", .cfg = tiny_topics, .description = "tiny with a topic level (unit tests)" },
+        .{ .name = "tiny-geometric", .cfg = tiny_geometric, .description = "tiny-topics, geometric regime durations (unit tests)" },
     };
 
     pub fn preset(name: []const u8) ?Config {
@@ -184,6 +197,7 @@ pub const Config = struct {
             c.slot_variants_max >= 1 and c.slot_variants_max <= c.n_syllables and
             // Kernel limits of forward.zig: duration counters and live rows are SIMD registers.
             c.regime_len_max >= 1 and c.regime_len_max <= 128 and
+            (!c.regime_geometric or c.regime_len_max == 1) and
             c.motif_slots_max * c.syllable_len_max <= 64 and
             c.regime_len_mean_min >= 1 and c.regime_len_mean_min <= c.regime_len_mean_max and
             inUnit(c.repeat_prob) and inUnit(c.slot_variant_prob) and inUnit(c.main_variant_prob) and
@@ -323,8 +337,73 @@ pub const Source = struct {
         return self.syllable_chars[sy.off..][0..sy.len];
     }
 
+    /// Hazard after the `completed`-th motif. Counts beyond the cap use the hazard at the cap
+    /// (1 unless durations are geometric, where the single counter saturates).
     pub fn hazardAt(self: *const Source, r: u32, completed: u32) f64 {
-        return self.hazard[r * (self.cfg.regime_len_max + 1) + completed];
+        return self.hazard[r * (self.cfg.regime_len_max + 1) + @min(completed, self.cfg.regime_len_max)];
+    }
+
+    /// Topic part of a state transition: stay in the topic, or move to one specific other one.
+    pub fn topicStay(self: *const Source) f64 {
+        return if (self.cfg.n_topics == 1) 1 else 1 - self.cfg.topic_switch_prob;
+    }
+
+    pub fn topicMove(self: *const Source) f64 {
+        const T = self.cfg.n_topics;
+        return if (T == 1) 0 else self.cfg.topic_switch_prob / @as(f64, @floatFromInt(T - 1));
+    }
+
+    /// into[e'] = Sum_e end[e] * regime_trans[e, e'] in O(T R^2) instead of O((T R)^2), using
+    /// regime_trans[(t, r), (t', r')] = P(t -> t') P_t'(r -> r').
+    pub fn transInto(self: *const Source, end: []const f64, into: []f64) void {
+        const R = self.cfg.n_regimes;
+        const T = self.cfg.n_topics;
+        const stay = self.topicStay();
+        const move = self.topicMove();
+        var tot: [256]f64 = undefined;
+        @memset(tot[0..R], 0);
+        for (0..T) |tp| for (0..R) |r| {
+            tot[r] += end[tp * R + r];
+        };
+        for (0..T) |tp2| {
+            const tt = self.topic_trans[tp2 * R * R ..][0 .. R * R];
+            const out = into[tp2 * R ..][0..R];
+            @memset(out, 0);
+            for (0..R) |r| {
+                const e = end[tp2 * R + r];
+                const a = stay * e + move * (tot[r] - e); // mass ending in regime r, now in topic tp2
+                if (a == 0) continue;
+                for (out, tt[r * R ..][0..R]) |*o, p| o.* += a * p;
+            }
+        }
+    }
+
+    /// back[e] = Sum_e' regime_trans[e, e'] * s[e'], and back4[e] = the part of it with a topic
+    /// change, in O(T R^2).
+    pub fn transBack(self: *const Source, s: []const f64, back: []f64, back4: []f64) void {
+        const R = self.cfg.n_regimes;
+        const T = self.cfg.n_topics;
+        const stay = self.topicStay();
+        const move = self.topicMove();
+        var tot: [256]f64 = undefined;
+        @memset(tot[0..R], 0);
+        // u(t', r) = Sum_r' P_t'(r -> r') s(t', r'), stored in back4 temporarily
+        for (0..T) |tp| {
+            const tt = self.topic_trans[tp * R * R ..][0 .. R * R];
+            const sv = s[tp * R ..][0..R];
+            for (0..R) |r| {
+                var u: f64 = 0;
+                for (tt[r * R ..][0..R], sv) |p, x| u += p * x;
+                back4[tp * R + r] = u;
+                tot[r] += u;
+            }
+        }
+        for (0..T) |tp| for (0..R) |r| {
+            const u = back4[tp * R + r];
+            const other = move * (tot[r] - u);
+            back[tp * R + r] = stay * u + other;
+            back4[tp * R + r] = other;
+        };
     }
 
     pub fn keyMotif(self: *const Source, r: u32, k: u32) u32 {
@@ -514,7 +593,13 @@ pub const Source = struct {
         }
         const NM = cfg.regime_len_max;
         self.hazard = try a.alloc(f64, S * (NM + 1));
-        for (0..R) |r| hazardFromShiftedPoisson(self.hazard[r * (NM + 1) ..][0 .. NM + 1], self.regime_len_mean[r]);
+        for (0..R) |r| {
+            const h = self.hazard[r * (NM + 1) ..][0 .. NM + 1];
+            if (cfg.regime_geometric) {
+                h[0] = 0;
+                h[1] = 1.0 / self.regime_len_mean[r];
+            } else hazardFromShiftedPoisson(h, self.regime_len_mean[r]);
+        }
 
         // --- topics: preferred successors and per-topic regime transitions. With one topic
         // and topic_succ_prob = 0 this is the uniform switch to a different regime. ---

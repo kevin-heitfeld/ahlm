@@ -123,8 +123,10 @@ pub const Accum = struct {
     pub fn init(gpa: std.mem.Allocator, src: *const Source, doc_len: usize, n_pos_bins: usize) !Accum {
         const cfg = src.cfg;
         // Topic durations are unbounded (geometric in regimes); their histograms are capped.
-        const max_children = [n_levels]usize{ 0, cfg.syllable_len_max, cfg.motif_slots_max, cfg.regime_len_max, 256 };
-        const max_bytes = [n_levels]usize{ 0, cfg.syllable_len_max, src.max_motif_len, @as(usize, cfg.regime_len_max) * src.max_motif_len, doc_len };
+        // Geometric regime and topic durations are unbounded; their histograms are capped.
+        const n3: usize = if (cfg.regime_geometric) 256 else cfg.regime_len_max;
+        const max_children = [n_levels]usize{ 0, cfg.syllable_len_max, cfg.motif_slots_max, n3, 256 };
+        const max_bytes = [n_levels]usize{ 0, cfg.syllable_len_max, src.max_motif_len, n3 * src.max_motif_len, doc_len };
         var self: Accum = .{
             .hist_children = undefined,
             .hist_bytes = undefined,
