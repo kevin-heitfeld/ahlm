@@ -295,6 +295,21 @@ A pre-norm decoder-only byte Transformer ([src/model/config.zig](src/model/confi
 - **Blocks:** `x += Wo·Attn(RoPE(Wqkv·RMSNorm(x)))`, `x += W2·GELU(W1·RMSNorm(x))`. The output
   head is untied and there are no biases. Defaults: d = 256, 4 layers, 8 heads of 32, FFN 1024
   (3.3 M parameters).
+- **E2, B-det** (`--arch bdet`, [src/model/bdet_config.zig](src/model/bdet_config.zig)): the
+  deterministic learned-chunking control of HPGM, H-Net-like.
+  - *Pipeline:* local causal encoder → cosine routing p_t = ½(1 − cos(W_q h_t, W_k h_{t−1})) →
+    chunk starts where p_t ≥ 0.5 (forced at t = 0 and after `n_max` bytes) → causal main
+    Transformer over chunk vectors (the state at each chunk's first byte) → EMA smoothing over
+    chunks → dechunk with a straight-through confidence factor → local decoder → head.
+  - *Loss:* H-Net's ratio loss steers the chunk rate to `--target-ratio` bytes per chunk.
+  - *Causality:* boundaries use bytes ≤ t only, and a chunk's vector comes from its first byte.
+  - *Defaults:* 1 encoder / 2 main / 1 decoder layer, windows 31, n_max 16, target 4 B/chunk
+    (3.4 M parameters).
+  - *Verification:* an f64 reference ([src/model/ref_bdet.zig](src/model/ref_bdet.zig)) is
+    checked by finite differences in an exact-confidence mode (all parameters, including the
+    routing). The GPU loss, chunk count and all gradients match the reference in
+    straight-through mode. Injected errors in the EMA gradient and the straight-through sign are
+    caught.
 - **Context-limited variant (for the BPB(W) curve):** with `--context W` a prediction may depend
   only on the last W bytes. Stacked sliding windows add up, so the per-layer windows w_ℓ satisfy
   Σ w_ℓ = W − 1. A per-layer window of W would leak up to L·W bytes.
@@ -333,37 +348,64 @@ A pre-norm decoder-only byte Transformer ([src/model/config.zig](src/model/confi
     time, final and best val BPB, true val BPB, the gap, and val bits by position;
   - `params.bin`.
 
+### Exact BPB(W) reference
+
+`ahlm-bench bpbw` computes the source's exact code length for a predictor that sees only the last
+W bytes ([src/synth/window.zig](src/synth/window.zig)):
+
+- **Windows reaching the document start:** the reference is the ordinary exact predictive, since
+  such a model also sees BOS.
+- **All other windows:** the latent state at the window start is drawn from its prior marginal,
+  obtained by running the forward recursion with "unobserved" bytes (emissions summed over all
+  bytes). The window is then observed and the next byte scored.
+- **Verification:** against brute force over all unobserved prefixes on the tiny source.
+- **Cost:** N·(W+1) forward steps per document.
+
+Results on 64 validation documents (standard error ≈ 0.003):
+
+| W | `ambiguous` BPB(W) | excess over full context | `long-range` BPB(W) | excess over full context |
+|---|---|---|---|---|
+| 1 | 1.776 | 0.498 | 1.806 | 0.659 |
+| 4 | 1.587 | 0.308 | — | — |
+| 16 | 1.314 | 0.035 | 1.245 | 0.097 |
+| 64 | 1.279 | **0.001** | 1.156 | 0.009 |
+| 256 | 1.278 | 0.000 | 1.147 | 0.000 |
+| 1024 / full | 1.278 | — | 1.147 | — |
+
+**Finding (relevant for M1/E7):** in both sources practically all predictive information lies
+within 64 (`ambiguous`) or 256 (`long-range`) bytes. Beyond a 16-byte window there are only 0.035
+(`ambiguous`) or 0.097 (`long-range`) bits/byte to carry. A hierarchy can therefore win on these
+sources only through *efficiency* (cheaper access to context within ~64–256 bytes), not through
+information beyond a few hundred bytes. Testing claims about long-range planning would need a
+source with dependencies at the kilobyte scale, e.g. a fourth level or regimes of hundreds of
+motifs.
+
 ### E1 results, first pass (`ambiguous`, 8192 train docs, single seed)
 
 All runs use the default model (d = 256, 4 layers, 3.3 M parameters) and identical training: 3000
 steps of 4 documents (49 MB seen, ≈ 1.5 epochs), lr 1e-3. `ahlm-bench runs` regenerates this table.
 
-| Context W (bytes) | val BPB | gap to true BPB (1.2752) | fwd MFLOP/byte | train bytes/s |
-|---|---|---|---|---|
-| 1 (bigram) | 1.7765 | 0.501 | 6.4 | 135k |
-| 4 | 1.5855 | 0.310 | 6.4 | 124k |
-| 16 | 1.3354 | 0.060 | 6.4 | 118k |
-| 64 | 1.3210 | 0.046 | 6.5 | 118k |
-| 256 | **1.3138** | **0.039** | 6.7 | 107k |
-| full (4096) | 1.3302 | 0.055 | 14.8 | 38k |
+| Context W (bytes) | val BPB | exact BPB(W) | model gap to BPB(W) | fwd MFLOP/byte | train bytes/s |
+|---|---|---|---|---|---|
+| 1 (bigram) | 1.7765 | 1.776 | ≈ 0 | 6.4 | 135k |
+| 4 | 1.5855 | 1.587 | ≈ 0 | 6.4 | 124k |
+| 16 | 1.3354 | 1.314 | 0.022 | 6.4 | 118k |
+| 64 | 1.3210 | 1.279 | 0.042 | 6.5 | 118k |
+| 256 | **1.3138** | 1.278 | **0.035** | 6.7 | 107k |
+| full (4096) | 1.3302 | 1.278 | 0.052 | 14.8 | 38k |
+
+(The exact column is on 64 val documents, the model column on all 256. On all 256 documents the
+true full-context BPB is 1.2752.)
 
 Reading:
 
-- **Shape of the curve:** most of the predictable structure lies within about 16 bytes, i.e.
-  within a few motifs (τ₂ = 4.4 B). Beyond that the gains are small but real (W = 16 → 256:
-  −0.022 BPB). That is the regime and key-motif information at τ₃ ≈ 44 B and beyond, which a
-  hierarchy would have to carry past a small decoder window.
-- **These are not converged BPB(W) values.** Full context does *worse* than W = 256 at the same
-  budget. Information-theoretically this is impossible (a model with more context can ignore it),
-  so the curve mixes "information beyond W" with "how fast each model trains". All runs were
-  still improving at the end, and the full-context model learns slowest. The numbers are
-  baseline points at a fixed training budget, not estimates of the source's BPB(W).
-- **Every model stays above the true entropy:** the best has a 0.039 bits/byte (3 %) gap. The
-  synthetic source thus leaves measurable headroom for better models, including hierarchical
-  ones.
-
-To be done before these numbers enter any comparison: an exact, model-free BPB(W) reference
-(next steps), longer training to convergence, and several seeds.
+- **Short contexts are solved:** with W ≤ 4 the models match the exact BPB(W).
+- **For W ≥ 16 the remaining gap is a model gap, not missing context:** capacity and
+  optimisation. The exact curve is flat beyond 64 bytes, so the full-context model's worse
+  number (1.330 vs 1.314 for W = 256) is purely an optimisation effect: full attention over
+  4096 bytes trains slower. A higher learning rate helps only slightly (lr 2e-3: 1.3256).
+- Longer runs (12,000 steps) and a model-size sweep are running to separate capacity from
+  training time.
 
 ### GPU performance (E1 default, batch 4 × 4096 bytes, RTX 3050 Ti Laptop)
 
@@ -458,10 +500,8 @@ M2 is complete. What remains from it:
 
 M3, still open:
 
-- **Exact BPB(W) reference:** extend the source's forward algorithm to score each byte from only
-  its last W bytes, starting from the prior state marginal at the window start. This gives the
-  model-free BPB(W) curve the trained models should approach.
-- E1 to convergence: longer runs, learning-rate check for full context, 3 seeds per point.
-- Model-size sweep for the first quality/compute Pareto points.
-- E2: B-det (deterministic learned hierarchy, H-Net-like) in the same codebase.
-- Tensor-core attention kernels.
+- Done: exact BPB(W) reference (`bpbw`), E2 B-det model.
+- Running: E1 long runs (12,000 steps; W = 16, 64, 256, full), B-det (3000 and 12,000 steps), and
+  a model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first Pareto points.
+- Seeds: 3 per point once the configurations are fixed.
+- Tensor-core (mma) attention kernels.
