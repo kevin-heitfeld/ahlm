@@ -437,11 +437,39 @@ Reading:
   helps at both widths (0.049 at d = 128, 0.035 at d = 256).
 - **Width saturates early:** d = 384 gains only 0.005 over d = 256 for 2.2× the FLOPs. At equal
   FLOPs, training d = 256 for longer is better (1.2952 vs 1.2968).
-- **First compute/quality front** (single seed): d128-L4 → e1-w256 → d256-L4 → e1-w256-long.
+- **First compute/quality front** (confirmed over 3 seeds below): d128-L4 → e1-w256 → d256-L4 → e1-w256-long.
   Both B-det runs and the full-context runs are clearly behind it: the B-det at 2.7e15 FLOP
   (1.3169) is worse than d256-L4 at 2.0e15 (1.3019).
 - **All remaining gaps are optimisation and capacity:** the best model is still 0.020 above the
   exact BPB(256) and is still improving.
+
+### Seed variation (3 model seeds, same data)
+
+Seeds 2 and 3 of the configurations on or near the front. Seed 1 used f32 attention and seeds 2–3
+tensor-core attention; that changes val BPB by about 0.001 (see the TF32 check). Gaps are to the
+exact BPB(256) = 1.2752 on the same 256 val docs; sd is the sample standard deviation over the 3 seeds.
+
+| Config | steps | train FLOP | seed 1 | seed 2 | seed 3 | mean ± sd | gap (mean) |
+|---|---|---|---|---|---|---|---|
+| size-d128-L4 | 6000 | 5.2e14 | 1.3153 | 1.3167 | 1.3136 | 1.3152 ± 0.0016 | 0.040 |
+| size-d256-L4 | 6000 | 2.0e15 | 1.3019 | 1.2999 | 1.3001 | 1.3006 ± 0.0011 | 0.025 |
+| e1-w256-long | 12,000 | 3.9e15 | 1.2952 | 1.2958 | 1.2950 | **1.2953 ± 0.0004** | **0.020** |
+| bdet-r4-long | 12,000 | 2.7e15 | 1.3169 | 1.3148 | 1.3171 | 1.3163 ± 0.0013 | 0.041 |
+
+B-det boundaries per seed (`chunks`, motif level, offset 0): F1 0.210 / 0.240 / 0.174 against
+chance 0.237 / 0.238 / 0.237; the best F1 at any offset −2..+2 is 0.315 / 0.280 / 0.302. The
+fixed-lag oracle reaches 0.895 at lag 1.
+
+Reading:
+
+- **Seed noise is small:** sd 0.0004–0.0016 bits/byte. Every step along the front is larger than
+  the seed spread, and the seed ranges do not overlap. The smallest step, d256-L4 → e1-w256-long,
+  is 0.0053; the ranges are 1.2999–1.3019 and 1.2950–1.2958.
+- **The front holds:** d128-L4 → d256-L4 → e1-w256-long, with e1-w256 (3000 steps, single seed)
+  between the first two.
+- **B-det stays behind it:** the 12,000-step B-det (1.3163) is 0.016 worse than d256-L4 at less
+  FLOPs (2.0e15 vs 2.7e15). It is level with d128-L4, which needs 5× fewer FLOPs.
+- **The boundary failure is not a seed artefact:** motif F1 is at or below chance in all three seeds.
 
 ### E2 B-det results, first pass (same data and training as E1)
 
@@ -664,7 +692,7 @@ M2 is complete. What remains from it:
 - Model-vs-benchmark evaluation (IWAE-BPB, boundary F1 against the oracle, τℓ, depth) is built
   together with the first models in M3.
 
-M3, still open:
+M3 is complete:
 
 - Done: exact BPB(W) reference (`bpbw`), E2 B-det model.
 - Done: E1 long runs (12,000 steps; W = 16, 64, 256, full).
@@ -674,5 +702,13 @@ M3, still open:
   chance-level boundaries are a real failure to find the structure.
 - Done: model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first compute/quality front.
 - Done: B-det variants (target ratio 2/8, ratio weight 0.3, layers 2/4/2, window 8): no setting finds the motifs.
-- Seeds: 3 per point once the configurations are fixed.
+- Done: 3 seeds for d128-L4, d256-L4, W = 256 long and B-det long: sd ≤ 0.0016, the front and
+  the B-det conclusions hold.
 - Done: tensor-core (TF32 mma) attention, 2.5× faster attention, 1.9× faster full-context step.
+
+Open after M3:
+
+- Both presets carry almost no information beyond 64–256 bytes (BPB(64) ≈ BPB(256) ≈ BPB(full)),
+  so context length cannot yet separate the models. A preset with kilobyte-scale structure would.
+- M4: the latent-segmentation model, judged against B-det on boundary F1 (bound: the fixed-lag
+  oracle) as well as on BPB.
