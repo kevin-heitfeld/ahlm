@@ -557,22 +557,39 @@ Reading:
 
 ### GPU performance (E1 default, batch 4 × 4096 bytes, RTX 3050 Ti Laptop)
 
-Per training step (16,384 predicted bytes), from `--profile`:
+Per training step (16,384 predicted bytes), full context, from `--profile` (6 steps). Strict f32
+(`--no-tf32`) is compared with the default TF32 mode, which uses the tensor-core attention
+kernels and TF32 cuBLAS GEMMs:
 
-| Operation | ms/step | Share |
-|---|---|---|
-| attention backward dK/dV | 96 | 31 % |
-| attention backward dQ | 71 | 23 % |
-| attention forward | 58 | 19 % |
-| GEMMs (cuBLAS TF32; forward, input and weight grads) | 57 | 19 % |
-| norms, RoPE, GELU, embedding, loss, AdamW | 27 | 8 % |
-| **total** | **309** | ≈ 53k bytes/s |
+| Operation | strict f32 (ms/step) | TF32 + tensor-core attention (ms/step) | speed-up |
+|---|---|---|---|
+| attention backward dK/dV | 107.5 | 45.8 | 2.3× |
+| attention backward dQ | 80.6 | 32.2 | 2.5× |
+| attention forward | 61.7 | 22.8 | 2.7× |
+| GEMMs (forward, input and weight grads) | 75.6 | 55.8 | 1.4× |
+| norms, RoPE, GELU, embedding, loss, AdamW, attention pre | 26.7 | 26.1 | — |
+| **total** | **352** | **183** | **1.9×** |
 
-The full-context (4096-byte) attention dominates and still runs on the f32 CUDA cores at about a
-quarter of their peak. Chunked key processing helped the forward kernel (70 → 58 ms). The same
-change made the backward kernels 3–4× slower (likely register spilling; not yet diagnosed with
-Nsight Compute), so they keep the plain loop. The next step is tensor-core (mma, TF32/bf16)
-attention. Context-limited models only visit tiles inside their window and are much cheaper.
+**Tensor-core attention** ([src/model/kernels.cu](src/model/kernels.cu), `attn_*_tc`):
+
+- **Structure:** FlashAttention-2 style on `mma.sync.m16n8k8` TF32 (inline PTX; NVRTC needs no
+  headers). A block of 4 warps owns 64 rows, each warp 16. Q/dO/K/V fragments, accumulators and
+  the online-softmax state live in registers; K/V (or Q/dO) tiles of 64 rows live in padded
+  shared memory, rounded to TF32 once at load. Score tiles go from the accumulator to the
+  A-operand layout with warp shuffles.
+- **Backward:** dQ per query block; dK/dV per key block with transposed scores. Tiles that lie
+  entirely outside a warp's causal/window range are skipped.
+- **Selection:** the kernels run when `dev.tf32` is set (the default). Strict f32 (tests,
+  `--no-tf32`) keeps the f32 kernels; `Device.setTf32` switches cuBLAS and attention together.
+- **Verification:** o, lse, dq, dk and dv agree with the f32 kernels to ≈ 1e-3 (TF32 rounding)
+  for head dims 32/64, T not a multiple of 64, and windows 0/31/70/full. Mutations of the mask,
+  the lse index and Dv are caught. Training curves match the f32 run (step 14: val 2.1265 vs
+  2.1266).
+- **Earlier result for reference:** with TF32 GEMMs and f32 attention a step took 309 ms.
+  Attention is still 55 % of the step. The forward kernel reaches ≈ 6 TFLOP/s on causal FLOPs
+  (4 layers × 4 docs × 8 heads × 2·T²·D ≈ 1.4e11 FLOP in 22.8 ms). Its distance to the device's
+  TF32 peak has not been measured (Nsight Compute). Context-limited models only visit tiles
+  inside their window and are much cheaper.
 
 ## Performance
 
@@ -657,4 +674,4 @@ M3, still open:
 - Done: model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first compute/quality front.
 - Done: B-det variants (target ratio 2/8, ratio weight 0.3, layers 2/4/2, window 8): no setting finds the motifs.
 - Seeds: 3 per point once the configurations are fixed.
-- Tensor-core (mma) attention kernels.
+- Done: tensor-core (TF32 mma) attention, 2.5× faster attention, 1.9× faster full-context step.
