@@ -33,7 +33,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
 | **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
 | **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack, E1 model and first BPB(W) sweep done, see [M3](#m3-byte-model-baselines) |
-| M4 | HPGM with one latent level (E0, E3, E4; gates G0, G1) | — |
+| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; first runs collapse to forced segments with unused latents, see [M4](#m4-hpgm-with-one-latent-level) |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
 | M6 | Constraint study: decoder window, B-strict/B-res, compute price (E7) | — |
 | M7 | Generation and prompting (E8; gate G3) | — |
@@ -89,6 +89,10 @@ src/
     kernels.cu          CUDA kernels (attention, RMSNorm, RoPE, GELU, cross-entropy, AdamW, ...)
     gpt.zig             GPU model: forward, backward, optimiser; checked against ref.zig
     train.zig           training driver and evaluation against the true BPB
+    hpgm_config.zig     M4: HPGM (one latent level) config, parameter layout, FLOPs
+    ref_hpgm.zig        f64 reference of HPGM (forward, ELBO, manual backward), finite-difference tests
+    hpgm.zig            GPU HPGM model; checked against ref_hpgm.zig
+    segments.zig        `segments` (learned vs. true boundaries) and `iwae` (importance-weighted bounds)
 docs/planning/          research planning documents
 ```
 
@@ -778,6 +782,182 @@ kernels and TF32 cuBLAS GEMMs:
   TF32 peak has not been measured (Nsight Compute). Context-limited models only visit tiles
   inside their window and are much cheaper.
 
+## M4: HPGM with one latent level
+
+M4 implements Architecture B of v0.2 with L = 1 (variant B-res, with B-strict as a flag) and
+the tools to judge it: the rate decomposition of the bound, importance-weighted bounds and a
+boundary analysis against the true segments. The model shares B-det's encoder / main network /
+decoder structure, so B-res vs. B-det isolates the stochastic segment latents and boundaries.
+
+### Model (`--arch hpgm`, [src/model/hpgm_config.zig](src/model/hpgm_config.zig))
+
+Position t predicts byte b_t from inputs [BOS, b_0 .. b_{t-1}]. m_t = 1 means "a segment ends
+with byte t". The last byte and segments of n_max bytes end by force, under prior and posterior.
+
+| Part | Definition |
+|---|---|
+| encoder | h = local causal layers over the bytes (window `--window`); h_t sees b_<t |
+| main network (context u) | causal Transformer over segments, input X_j = h_{a_j} + W_zm z_{j-1} (a_j: first byte of segment j); u_j uses bytes before a_j only. B-strict (`--strict`): X_j = W_zm z_{j-1} |
+| latent prior | z_j ~ N(mu_p, sigma_p) from RMSNorm(u_j); d_z = 32 |
+| decoder | local causal layers on h_t + u_{k_t} + W_zd z_{k_t} + E_d[c_t] → byte logits |
+| hazard (prior boundary) | sigmoid(MLP(h_{t+1} + u_{k_t} + W_zh z_{k_t} + E_h[c_t]) + b_p[c_t]); h_{t+1} has seen b_t |
+| boundary posterior | q(m_t = 1) = sigmoid(w · xi_{t+1+κ} + b_q[c_t]), lookahead κ = `--lookahead` (1) |
+| latent posterior | q(z_j) = N(mu_q, sigma_q) from xi_{a_j + κ_z}, κ_z = `--z-lookahead` (8) |
+
+xi = extra local causal layers on top of h (`--post-layers`, `--post-window`). c_t is the
+number of bytes of the current segment up to t; E_d and E_h are position-in-segment embeddings.
+log sigma is soft-bounded to ±4.
+
+**Objective (nats; reported with β = 1, the true bound):**
+−ELBO = Σ_t CE_t + β_M Σ_{t free} KL(Bern q_t ‖ Bern λ_t) + β_z Σ_j KL(q(z_j) ‖ p(z_j | u_j)).
+Divided by N ln 2 this is D + R_M + R_1 (Eq. 9 of v0.2), logged as `D/R_M/R_z`.
+
+**Deviations from v0.2, and why:**
+
+- **The latent posterior reads a fixed κ_z bytes from the segment start**, not the whole
+  segment (Eq. 7). Then z̄_t and c_t depend on m_<t only, never on m_t. The per-step Bernoulli
+  KL between q(m_t) and the hazard is therefore exact in expectation (v0.2 §3.2 needed the
+  sampled log-ratio because there z̄_t descends from m_t). Candidate latents also exist at every
+  position, which the boundary gradient needs. The ELBO stays a valid bound for any q.
+- **Position-in-segment embeddings.** The v0.2 decoder sees "the current segment plus W earlier
+  bytes", which tells it the offset inside the segment; a plain sliding window does not.
+- **The context u_j is the main network at the segment start**, fed by the encoder state at
+  that byte (as in B-det), instead of an aggregate over the decoder states of segment j − 1.
+
+**Estimators.** Latents: reparameterisation (one sample per position). Boundaries: hard samples
+in the forward pass, straight-through Concrete gradient (temperature τ annealed 1.0 → 0.3) in
+the backward pass. The start indicator s_t = m_{t−1} enters differentiably in the copy/update
+z̄_t = s_t ẑ_t + (1 − s_t) z̄_{t−1} (VTA-style) and in the latent price Σ_t s_t KL_t.
+
+Training options: `--kl-warmup F` (β_z rises from 0 over a fraction F of the steps, default
+0.1), `--free-bits X` (nats per segment, warm-up only), `--boundary-warmup F` (same for β_M),
+`--boundary-freeze F` (warm start: posterior boundaries get no gradient for a fraction F),
+`--tau-start/--tau-end`, `--beta-m`.
+
+### Verification
+
+- **f64 reference** ([src/model/ref_hpgm.zig](src/model/ref_hpgm.zig)). In `relaxed` mode the
+  forward pass uses the relaxed sample where the straight-through pass uses the hard one. The
+  loss is then smooth for a fixed hard segmentation, and all parameter gradients are checked by
+  finite differences, for B-res and B-strict. Injected errors in the latent-KL gradient and in
+  the straight-through term are caught.
+- **Straight-through vs. relaxed:** with saturated relaxed samples (τ → 0) both modes give the
+  same loss.
+- **Causality:** with fixed segments and latents, changing bytes from position u on leaves the
+  logits before u and the hazard before u − 1 unchanged. The posterior boundary logits and
+  latent means change only within their lookahead.
+- **GPU** ([src/model/hpgm.zig](src/model/hpgm.zig), kernels `hpgm_*` in
+  [src/model/kernels.cu](src/model/kernels.cu)): segmentation, CE, both KL terms, the
+  per-position code lengths and all gradients match the reference in straight-through mode
+  (strict f32). This holds for B-res, and for B-strict with frozen boundaries.
+- **Noise:** the counter-based generator is reproducible and has the right first two moments.
+
+### Evaluation tools
+
+```sh
+./zig-out/bin/ahlm-bench train --arch hpgm --run NAME --steps 3000 [options above]
+./zig-out/bin/ahlm-bench segments --run NAME      # segment ends vs. true ends -> runs/NAME/segments.json
+./zig-out/bin/ahlm-bench iwae --run NAME --samples 1,16,128   # -> runs/NAME/iwae.json
+```
+
+- **Validation BPB of an HPGM run** is the negative ELBO with one posterior sample per document.
+  Evaluation noise seeds are fixed per batch, so runs are comparable. It is an upper bound on
+  the model's code length; `iwae` tightens it (BPB_IWAE(K), non-increasing in K). The
+  per-position code lengths (`val_nll.f32`, near-start BPB) put each segment's latent KL on its
+  first byte.
+- **`segments`** scores two boundary predictors with zero noise:
+  - the thresholded posterior q > 1/2, whose bound is the fixed-lag oracle at lag κ;
+  - the prior hazard along that segmentation, whose bound is the lag-0 oracle.
+
+  It reports P/R/F1 per level, chance F1 at the same rate, F1 at label offsets −2..+2, and the
+  segment-length histogram.
+
+### First diagnostics (`ambiguous`, 300–600 steps, single seed)
+
+Short runs, to see whether the latents and boundaries are used at all. They are not
+comparable in BPB with the 3000-step baselines. All runs use the defaults above unless listed;
+"window" is the encoder and decoder window, and the posterior window is 31 throughout.
+
+| Run | steps | window | variant | schedule | val −ELBO | D | R_M | R_z | bytes/segment |
+|---|---|---|---|---|---|---|---|---|---|
+| m4-smoke¹ | 300 | 31 | B-res | KL warm-up 10 % | 1.5617 | 1.5611 | 0.0000 | 0.0006 | 15.99 |
+| m4-w4¹ | 600 | 4 | B-res | KL warm-up 10 % | 1.4693 | 1.4689 | 0.0000 | 0.0004 | 16.00 |
+| m4-w4-fb¹ | 600 | 4 | B-res | KL warm-up 30 %, free bits 0.5 | 1.4729 | 1.4726 | 0.0000 | 0.0003 | 16.00 |
+| m4p-w31 | 600 | 31 | B-res | KL + boundary warm-up 30 % | 1.4695 | 1.4691 | 0.0000 | 0.0004 | 16.00 |
+| m4p-w4 | 600 | 4 | B-res | KL + boundary warm-up 30 % | 1.4666 | 1.4663 | 0.0000 | 0.0004 | 16.00 |
+| m4f-w4 | 600 | 4 | B-res | + boundary freeze 30 % | 1.4786 | 1.4783 | 0.0000 | 0.0003 | 16.00 |
+| m4s-w4 | 600 | 4 | B-strict | KL + boundary warm-up 30 % | 1.4567 | 1.4565 | 0.0000 | 0.0001 | 16.00 |
+| m4sf-w4 | 600 | 4 | B-strict | + boundary freeze 30 % | 1.4730 | 1.4728 | 0.0000 | 0.0002 | 16.00 |
+| m4diag-b0² | 400 | 4 | B-res | β_z = 0, boundaries frozen | (45.5) | **0.2045** | 0.0010 | 45.3 | 3.81 |
+
+¹ before the position-in-segment embeddings. ² diagnostic only: free latents, not a bound.
+
+Reading:
+
+- **Every run reaches the same degenerate solution** (v0.2 §3.5, "boundaries only when
+  forced"). The latent rate goes to zero, and all segments end by force at n_max = 16. Boundary
+  bits are then zero, because forced ends cost nothing under either distribution.
+- **This happens in the first ~200 steps,** before the latents become informative, and it
+  survives:
+  - every remedy of the spec tried: KL warm-up, free bits, boundary warm-up, and a warm start
+    with boundaries frozen at the initial rate (1 per 4 bytes);
+  - a 4-byte window, where the decoder sees only ~9 bytes;
+  - B-strict, where the main network learns about the past only through the latents.
+- **The latent channel itself works:** with β_z = 0 (latents free), D falls to 0.20 bits/byte,
+  far below the source entropy (1.275), because z sees 8 bytes ahead.
+- **So the collapse is the identification problem of Proposition 2,** not a broken path.
+  - Information sent through z costs as much KL as it saves in byte bits. An autoregressive
+    path that is merely good enough wins the optimisation.
+  - A new segment start initially only injects noise (σ_q ≈ 1), so the straight-through
+    signal favours fewer starts.
+  - Nothing in the objective rewards aligning segments with motifs until z is in use.
+- **Tools check:** `segments` on m4f-w4 reports F1 equal to chance at every level (all
+  segments forced). IWAE with K = 16 tightens the bound by only 0.0007 bits/byte, as expected
+  for unused latents.
+
+### 3000-step runs with the latent-friendly schedule
+
+Both runs: window 4, KL warm-up over 50 % of the steps, free bits 1 nat per segment during
+warm-up, boundaries frozen for the first 30 %, then boundary warm-up over 20 %. Same data and
+step count as `bdet-r4` (val 1.3428).
+
+| step | B-res: D / R_z (bits/byte), bytes/segment | B-strict: D / R_z, bytes/segment | β_z |
+|---|---|---|---|
+| 300 | 0.603 / 2.013, 3.4 | 0.639 / 2.165, 3.5 | 0.2 |
+| 900 (release) | 0.692 / 1.015, 3.3 | 0.827 / 0.864, 3.3 | 0.6 |
+| 1200 | 1.160 / 0.324, 16.0 | 1.169 / 0.316, 16.0 | 0.8 |
+| 1500 | 1.315 / 0.126, 16.0 | 1.316 / 0.126, 16.0 | 1.0 |
+| 3000 | 1.378 / 0.0003, 16.0 | 1.386 / 0.0001, 16.0 | 1.0 |
+| **val −ELBO** | **1.3982** | **1.4061** | |
+
+- **While β_z < 1 the latents are heavily used** (R_z ≈ 2 bits/byte). As β_z approaches 1,
+  the rate drains back into the autoregressive path, and the final bound is worse than B-det
+  at equal steps.
+- **Boundaries collapse to forced within ~300 steps of their release,** even though z then
+  still carries ~1 bit/byte. So the collapse is not only "z unused, boundaries irrelevant".
+  The boundary gradient itself pushes towards fewer, forced segments.
+  - A likely contributor is the latent price in the straight-through term: at a non-start
+    position t it is KL_t of the candidate ẑ_t against the *current* segment's context, an
+    approximation of the counterfactual.
+- **Segments:** F1 equals chance at every level for both runs (motif 0.098 vs. chance 0.098;
+  lag-1 oracle 0.895).
+- **Gates:** neither G0 (recover the hierarchy) nor G1 (R̄₁ > 0 robustly, B-res ≥ B-det) is
+  met by M4 in its current form.
+
+### Next steps for M4
+
+1. **Measure the bias of the boundary gradient.** Run v0.2's reference estimator (score
+   function with a multi-sample VIMCO baseline) on small runs, and compare its gradient with
+   the straight-through one at the same parameters.
+2. **Forced ends are free.** Test the spec's countermeasures: raise n_max (does the pile-up
+   move?) and add the compute price of §5, which charges the prior's expected segment count.
+   A target segment rate would make collapse to forced segments costly.
+3. **Constrain the autoregressive path harder** (Proposition 2, E7): a decoder that sees only
+   the current segment plus W bytes (segment-masked attention, W = 0 for B-strict).
+   Information about earlier segments would then have to pass through u and z.
+4. **Then, with a configuration that keeps R_z > 0 at β = 1:** E3 against B-det at equal
+   compute, E4 (lookahead κ ∈ {0, 1, 4}, explicit durations), IWAE gaps, and seeds.
+
 ## Performance
 
 ### Instrumentation
@@ -876,4 +1056,5 @@ Open after M3:
 - Open: a larger long-range effect needs a source whose exact BPB(W) is not computable (e.g. a
   document header that fixes per-document lexicons).
 - M4: the latent-segmentation model, judged against B-det on boundary F1 (bound: the fixed-lag
-  oracle) as well as on BPB.
+  oracle) as well as on BPB. Started; see [M4](#m4-hpgm-with-one-latent-level) for the state
+  and the next steps.
