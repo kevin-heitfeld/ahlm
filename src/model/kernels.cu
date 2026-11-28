@@ -441,3 +441,160 @@ extern "C" __global__ void adamw(float* p, const float* g, float* m, float* v, l
     float upd = (mi / bc1) / (sqrtf(vi / bc2) + eps) + wd * p[i];
     p[i] -= lr * upd;
 }
+
+// ================================================================ B-det (learned chunking)
+// Per sequence b of length T: p[b*T+t] boundary probability, bnd[b*T+t] in {0,1} marks the
+// START of a chunk, cid[b*T+t] chunk index of byte t, cstart[b*T+j] start position of chunk j,
+// ccount[b] number of chunks. Chunk tensors are packed as [B, Tc, d].
+
+// p_t = 0.5 * (1 - cos(q_t, k_{t-1})) for t >= 1, p_0 = 1. One warp per token.
+extern "C" __global__ void route_fwd(const float* q, const float* k, float* p, int B, int T, int d) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= B * T) return;
+    int t = warp % T;
+    if (t == 0) { if (lane == 0) p[warp] = 1.f; return; }
+    const float* qr = q + (long)warp * d;
+    const float* kr = k + (long)(warp - 1) * d;
+    float qk = 0.f, qq = 0.f, kk = 0.f;
+    for (int i = lane; i < d; i += 32) { qk += qr[i] * kr[i]; qq += qr[i] * qr[i]; kk += kr[i] * kr[i]; }
+    qk = warp_sum(qk); qq = warp_sum(qq); kk = warp_sum(kk);
+    if (lane == 0) p[warp] = 0.5f * (1.f - qk * rsqrtf(qq * kk + 1e-12f));
+}
+
+// dq_t, dk_{t-1} from dp_t (+ dp_extra, the per-token ratio-loss gradient). dk row T-1 = 0.
+extern "C" __global__ void route_bwd(const float* q, const float* k, const float* dp, float dp_extra, float* dq, float* dk,
+                                     int B, int T, int d) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= B * T) return;
+    int t = warp % T;
+    float* dqr = dq + (long)warp * d;
+    if (t == 0) {
+        for (int i = lane; i < d; i += 32) dqr[i] = 0.f;
+    } else {
+        const float* qr = q + (long)warp * d;
+        const float* kr = k + (long)(warp - 1) * d;
+        float qk = 0.f, qq = 0.f, kk = 0.f;
+        for (int i = lane; i < d; i += 32) { qk += qr[i] * kr[i]; qq += qr[i] * qr[i]; kk += kr[i] * kr[i]; }
+        qk = warp_sum(qk); qq = warp_sum(qq); kk = warp_sum(kk);
+        float inv = rsqrtf(qq * kk + 1e-12f);
+        float c = qk * inv;
+        float g = -0.5f * (dp[warp] + dp_extra);  // dL/dc
+        float* dkr = dk + (long)(warp - 1) * d;
+        for (int i = lane; i < d; i += 32) {
+            dqr[i] = g * (kr[i] * inv - c * qr[i] / (qq + 1e-12f));
+            dkr[i] = g * (qr[i] * inv - c * kr[i] / (kk + 1e-12f));
+        }
+    }
+    if (t == T - 1) {
+        float* dkl = dk + (long)warp * d;
+        for (int i = lane; i < d; i += 32) dkl[i] = 0.f;
+    }
+}
+
+// One thread per sequence: hard boundaries with forced start and length cap n_max.
+extern "C" __global__ void segment_scan(const float* p, int* bnd, int* cid, int* cstart, int* ccount, int B, int T, int n_max) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    int j = -1, len = 0;
+    for (int t = 0; t < T; t++) {
+        int i = b * T + t;
+        int s = (t == 0) || (p[i] >= 0.5f) || (len >= n_max);
+        bnd[i] = s;
+        if (s) { j++; len = 0; cstart[b * T + j] = t; }
+        len++;
+        cid[i] = j;
+    }
+    ccount[b] = j + 1;
+}
+
+// dst[b, j] = src[b*T + cstart[b*T+j]] for j < ccount[b], else 0. dst is [B, Tc, d].
+extern "C" __global__ void gather_rows(const float* src, const int* cstart, const int* ccount, float* dst, int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    dst[i] = j < ccount[b] ? src[((long)b * T + cstart[b * T + j]) * d + f] : 0.f;
+}
+
+// dst[b*T + cstart[b*T+j]] += src[b, j] (chunk starts are distinct: no conflicts).
+extern "C" __global__ void scatter_add_rows(const float* src, const int* cstart, const int* ccount, float* dst, int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j < ccount[b]) dst[((long)b * T + cstart[b * T + j]) * d + f] += src[i];
+}
+
+// EMA over chunks: zs_j = P_j z_j + (1 - P_j) zs_{j-1}, P_j = p at the start of chunk j.
+// One thread per (b, feature).
+extern "C" __global__ void ema_fwd(const float* z, const float* p, const int* cstart, const int* ccount, float* zs, int B, int T, int Tc, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * d) return;
+    int b = i / d, f = i % d;
+    float prev = 0.f;
+    for (int j = 0; j < Tc; j++) {
+        long r = ((long)b * Tc + j) * d + f;
+        if (j < ccount[b]) {
+            float P = p[b * T + cstart[b * T + j]];
+            prev = P * z[r] + (1.f - P) * prev;
+            zs[r] = prev;
+        } else {
+            zs[r] = 0.f;
+        }
+    }
+}
+
+// Reverse pass: dz_j = P_j g_j, dP_j += g_j (z_j - zs_{j-1}) (atomic into dp at the chunk start),
+// carry g_{j-1} += (1 - P_j) g_j.
+extern "C" __global__ void ema_bwd(const float* z, const float* zs, const float* p, const int* cstart, const int* ccount,
+                                   const float* dzs, float* dz, float* dp, int B, int T, int Tc, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * d) return;
+    int b = i / d, f = i % d;
+    float carry = 0.f;
+    for (int j = Tc - 1; j >= 0; j--) {
+        long r = ((long)b * Tc + j) * d + f;
+        if (j >= ccount[b]) { dz[r] = 0.f; continue; }
+        int pi = b * T + cstart[b * T + j];
+        float P = p[pi];
+        float g = dzs[r] + carry;
+        float prev = j > 0 ? zs[r - d] : 0.f;
+        dz[r] = P * g;
+        atomicAdd(&dp[pi], g * (z[r] - prev));
+        carry = (1.f - P) * g;
+    }
+}
+
+// y_t = h_t + zs_{cid(t)} (the straight-through confidence factor is 1 in the forward pass).
+extern "C" __global__ void dechunk_fwd(const float* h, const float* zs, const int* cid, float* y, int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * T * d) return;
+    int f = (int)(i % d);
+    long n = i / d;
+    int b = (int)(n / T);
+    y[i] = h[i] + zs[((long)b * Tc + cid[n]) * d + f];
+}
+
+// Backward of dechunk with the straight-through confidence c_t = bnd ? p_t : 1 - p_t:
+// dzs[chunk] += dy (atomic), dp_t += (bnd ? +1 : -1) * dot(dy_t, zs_chunk). One warp per token.
+// (dh = dy is handled by the caller, the residual is the identity.)
+extern "C" __global__ void dechunk_bwd(const float* dy, const float* zs, const int* cid, const int* bnd, float* dzs, float* dp,
+                                       int B, int T, int Tc, int d) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= B * T) return;
+    int b = warp / T;
+    const float* dyr = dy + (long)warp * d;
+    long zr = ((long)b * Tc + cid[warp]) * d;
+    float s = 0.f;
+    for (int i = lane; i < d; i += 32) {
+        s += dyr[i] * zs[zr + i];
+        atomicAdd(&dzs[zr + i], dyr[i]);
+    }
+    s = warp_sum(s);
+    if (lane == 0) dp[warp] += (bnd[warp] ? 1.f : -1.f) * s;
+}

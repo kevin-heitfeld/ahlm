@@ -496,5 +496,6 @@ test {
     _ = @import("model/config.zig");
     _ = @import("model/ref.zig");
     _ = @import("model/gpt.zig");
+    _ = @import("model/stack.zig");
     _ = @import("model/train.zig");
 }

@@ -1,0 +1,188 @@
+//! A stack of pre-norm Transformer layers (RMSNorm, RoPE attention with per-layer window,
+//! GELU MLP) operating on a [B, T, d] residual stream. Used by the flat byte model (gpt.zig)
+//! and by the encoder / main network / decoder of B-det (bdet.zig).
+//!
+//! The input is written by the caller into `xs[0]`; `forward` leaves the output in `xs[L]`.
+//! `backward` takes d(output) in `dx` and leaves d(input) in `dx`.
+
+const std = @import("std");
+const gpu = @import("../gpu/device.zig");
+const cfgmod = @import("config.zig");
+const ops = @import("ops.zig");
+const Device = gpu.Device;
+const Buf = ops.Buf;
+const Tensor = cfgmod.Tensor;
+const LayerParams = cfgmod.LayerParams;
+const grid1 = ops.grid1;
+const ci = ops.ci;
+
+const LayerActs = struct {
+    h1: Buf,
+    r1: Buf,
+    qkv: Buf,
+    o: Buf,
+    lse: Buf,
+    x_mid: Buf,
+    h2: Buf,
+    r2: Buf,
+    a: Buf,
+    u: Buf,
+};
+
+pub const Dims = struct {
+    B: usize,
+    T: usize,
+    d: usize,
+    H: usize,
+    ff: usize,
+    rope_base: f32,
+    eps: f32,
+
+    pub fn N(self: Dims) usize {
+        return self.B * self.T;
+    }
+
+    pub fn D(self: Dims) usize {
+        return self.d / self.H;
+    }
+};
+
+/// Backward scratch shared by all stacks of a model (sized for the largest N).
+pub const Workspace = struct {
+    dh: Buf,
+    dO: Buf,
+    dqkv: Buf,
+    du: Buf,
+    dvec: Buf,
+
+    pub fn init(arena: *ops.DevArena, n_max: usize, d: usize, ff: usize, H: usize) !Workspace {
+        return .{
+            .dh = try arena.f32s(n_max * d),
+            .dO = try arena.f32s(n_max * d),
+            .dqkv = try arena.f32s(n_max * 3 * d),
+            .du = try arena.f32s(n_max * ff),
+            .dvec = try arena.f32s(n_max * H),
+        };
+    }
+};
+
+pub const Stack = struct {
+    dims: Dims,
+    layers: []const LayerParams,
+    windows: []c_int,
+    xs: []Buf,
+    acts: []LayerActs,
+
+    /// `window_of(l)` gives the attention window of layer l (maxInt = unlimited).
+    pub fn init(gpa: std.mem.Allocator, arena: *ops.DevArena, dims: Dims, layers: []const LayerParams, windows: []const u32) !Stack {
+        const N = dims.N();
+        const L = layers.len;
+        var self: Stack = .{ .dims = dims, .layers = layers, .windows = undefined, .xs = undefined, .acts = undefined };
+        self.windows = try gpa.alloc(c_int, L);
+        errdefer gpa.free(self.windows);
+        for (self.windows, windows) |*w, src| w.* = @intCast(@min(@as(u64, src), dims.T));
+        self.xs = try gpa.alloc(Buf, L + 1);
+        errdefer gpa.free(self.xs);
+        for (self.xs) |*x| x.* = try arena.f32s(N * dims.d);
+        self.acts = try gpa.alloc(LayerActs, L);
+        errdefer gpa.free(self.acts);
+        for (self.acts) |*a| {
+            a.* = .{
+                .h1 = try arena.f32s(N * dims.d),
+                .r1 = try arena.f32s(N),
+                .qkv = try arena.f32s(N * 3 * dims.d),
+                .o = try arena.f32s(N * dims.d),
+                .lse = try arena.f32s(N * dims.H),
+                .x_mid = try arena.f32s(N * dims.d),
+                .h2 = try arena.f32s(N * dims.d),
+                .r2 = try arena.f32s(N),
+                .a = try arena.f32s(N * dims.ff),
+                .u = try arena.f32s(N * dims.ff),
+            };
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Stack, gpa: std.mem.Allocator) void {
+        gpa.free(self.windows);
+        gpa.free(self.xs);
+        gpa.free(self.acts);
+    }
+
+    pub fn input(self: *const Stack) Buf {
+        return self.xs[0];
+    }
+
+    pub fn output(self: *const Stack) Buf {
+        return self.xs[self.layers.len];
+    }
+
+    fn t(b: Buf, tensor: Tensor) Buf {
+        return b.slice(tensor.off, tensor.len());
+    }
+
+    /// Forward over the first `T_eff` positions of every sequence would need re-striding, so
+    /// stacks always process the full [B, T] block; callers pad unused positions (causal
+    /// attention keeps padding from affecting valid positions).
+    pub fn forward(self: *Stack, dev: *Device, k: *const ops.Kernels, P: Buf) !void {
+        const dm = self.dims;
+        const N = dm.N();
+        const d = dm.d;
+        const ff = dm.ff;
+        const H = dm.H;
+        const D = dm.D();
+        const att_grid = [3]u32{ @intCast((dm.T + 63) / 64), @intCast(H), @intCast(dm.B) };
+        for (self.layers, self.acts, 0..) |lp, a, l| {
+            const x = self.xs[l];
+            try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, t(P, lp.g1).ptr, a.h1.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+            try dev.gemm(false, false, N, 3 * d, d, 1, a.h1, t(P, lp.wqkv), 0, a.qkv);
+            try dev.launch(k.rope, grid1(N * H * D / 2, 256), .{ 256, 1, 1 }, 0, .{ a.qkv.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, 1) });
+            try dev.launch(k.attn_fwd, att_grid, .{ 64, 1, 1 }, 0, .{ a.qkv.ptr, a.o.ptr, a.lse.ptr, ci(dm.T), ci(H), self.windows[l] });
+            try dev.copy(f32, a.x_mid, x);
+            try dev.gemm(false, false, N, d, d, 1, a.o, t(P, lp.wo), 1, a.x_mid);
+            try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ a.x_mid.ptr, t(P, lp.g2).ptr, a.h2.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+            try dev.gemm(false, false, N, ff, d, 1, a.h2, t(P, lp.w1), 0, a.a);
+            try dev.launch(k.gelu_fwd, grid1(N * ff, 256), .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u.ptr, @as(i64, @intCast(N * ff)) });
+            const x_out = self.xs[l + 1];
+            try dev.copy(f32, x_out, a.x_mid);
+            try dev.gemm(false, false, N, d, ff, 1, a.u, t(P, lp.w2), 1, x_out);
+        }
+    }
+
+    /// `dx` holds d(output) on entry and d(input) on exit. Parameter gradients are written
+    /// (not accumulated) into `G`, except norm gains which are accumulated (G must be zeroed).
+    pub fn backward(self: *Stack, dev: *Device, k: *const ops.Kernels, P: Buf, G: Buf, ws: Workspace, dx: Buf) !void {
+        const dm = self.dims;
+        const N = dm.N();
+        const d = dm.d;
+        const ff = dm.ff;
+        const H = dm.H;
+        const D = dm.D();
+        const rms_blocks: u32 = @intCast(@min((N + 7) / 8, @as(usize, dev.sm_count) * 8));
+        const rms_shared: u32 = @intCast(8 * d * @sizeOf(f32));
+        const att_grid = [3]u32{ @intCast((dm.T + 63) / 64), @intCast(H), @intCast(dm.B) };
+        var l: usize = self.layers.len;
+        while (l > 0) {
+            l -= 1;
+            const lp = self.layers[l];
+            const a = self.acts[l];
+            // MLP
+            try dev.gemm(false, true, N, ff, d, 1, dx, t(P, lp.w2), 0, ws.du);
+            try dev.gemm(true, false, ff, d, N, 1, a.u, dx, 0, t(G, lp.w2));
+            try dev.launch(k.gelu_bwd, grid1(N * ff, 256), .{ 256, 1, 1 }, 0, .{ a.a.ptr, ws.du.ptr, @as(i64, @intCast(N * ff)) });
+            try dev.gemm(true, false, d, ff, N, 1, a.h2, ws.du, 0, t(G, lp.w1));
+            try dev.gemm(false, true, N, d, ff, 1, ws.du, t(P, lp.w1), 0, ws.dh);
+            try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ a.x_mid.ptr, t(P, lp.g2).ptr, a.r2.ptr, ws.dh.ptr, dx.ptr, t(G, lp.g2).ptr, ci(N), ci(d) });
+            // attention
+            try dev.gemm(false, true, N, d, d, 1, dx, t(P, lp.wo), 0, ws.dO);
+            try dev.gemm(true, false, d, d, N, 1, a.o, dx, 0, t(G, lp.wo));
+            try dev.launch(k.attn_bwd_pre, grid1(N * H, 256), .{ 256, 1, 1 }, 0, .{ a.o.ptr, ws.dO.ptr, ws.dvec.ptr, ci(N), ci(dm.T), ci(H), ci(D) });
+            try dev.launch(k.attn_bwd_dq, att_grid, .{ 64, 1, 1 }, 0, .{ a.qkv.ptr, ws.dO.ptr, a.lse.ptr, ws.dvec.ptr, ws.dqkv.ptr, ci(dm.T), ci(H), self.windows[l] });
+            try dev.launch(k.attn_bwd_dkv, att_grid, .{ 64, 1, 1 }, 0, .{ a.qkv.ptr, ws.dO.ptr, a.lse.ptr, ws.dvec.ptr, ws.dqkv.ptr, ci(dm.T), ci(H), self.windows[l] });
+            try dev.launch(k.rope, grid1(N * H * D / 2, 256), .{ 256, 1, 1 }, 0, .{ ws.dqkv.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, -1) });
+            try dev.gemm(true, false, d, 3 * d, N, 1, a.h1, ws.dqkv, 0, t(G, lp.wqkv));
+            try dev.gemm(false, true, N, d, 3 * d, 1, ws.dqkv, t(P, lp.wqkv), 0, ws.dh);
+            try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.xs[l].ptr, t(P, lp.g1).ptr, a.r1.ptr, ws.dh.ptr, dx.ptr, t(G, lp.g1).ptr, ci(N), ci(d) });
+        }
+    }
+};
