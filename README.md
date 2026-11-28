@@ -107,6 +107,7 @@ boundary), and the bytes contain no separators.
 
 | Level | Unit | Generative choice | Duration |
 |---|---|---|---|
+| 4 | **topic** (`topics` preset only) | at each regime end: keep the topic or switch to another one; the topic sets each regime's preferred successor | geometric in regimes (switch probability `topic_switch_prob`) |
 | 3 | **regime** | next regime (no self-transition); a *key motif* from the regime lexicon | semi-Markov: shifted-Poisson number of motifs per regime (mean 6–14 by regime), capped at `regime_len_max` = 24 and expressed as a hazard |
 | 2 | **motif** | key motif with probability `repeat_prob` = 0.25 (long-range repeat within the regime), otherwise Zipf draw from the regime lexicon (12 of 48 motifs; lexicons overlap) | content-dependent: 2–4 syllable slots |
 | 1 | **syllable** | variant per slot (35 % of slots have 2–3 alternatives) from an inventory of 10 short, overlapping syllables | content-dependent: 1–2 bytes |
@@ -198,7 +199,8 @@ documents of 4 KiB, others: 128), with F1 at threshold 0.5.
 | `no-regime` | control: 1 regime, no key repeats, so level 3 does not affect the bytes | 1.196 | 0.128 | 1.5 / 4.4 / 44 | 0.994 / 0.994 / 0.000 |
 | `wide` | syllables 2–4 B (16 of them), motifs 3–6 slots, window 24 B | 0.651 | 0.013 | 3.3 / 15 / 145 | 1.000 / 1.000 / 0.924 |
 | `distinct` | original source: 16 letters, 40 distinct syllables of 1–4 B, noise 0.03 | 0.926 | 0.023 | 2.6 / 7.1 / 71 | 1.000 / 1.000 / 0.925 |
-| `tiny` | exhaustive verification in unit tests only | — | — | — | — |
+| `topics` | four levels: 30 topics over 8 geometric regimes, see [below](#topic-level-and-the-long-range-bound) | 1.180 | 0.044 | 1.6 / 4.4 / 141 (τ₄ 1713) | 0.992 / 0.989 / 0.805 (topic 0.218) |
+| `tiny`, `tiny-topics`, `tiny-geometric` | exhaustive verification in unit tests only | — | — | — | — |
 
 Observations:
 
@@ -212,6 +214,81 @@ Observations:
 - When `repeat_prob` = 0 the key motif is not drawn at all (`key_p` in `source.json`), so it adds
   no unidentifiable choice bits.
 
+### Topic level and the long-range bound
+
+The `topics` preset adds a fourth level to give the source structure at the kilobyte scale.
+
+**Definition:**
+
+- **Topics:** there are T = 30. Each topic prefers one successor for every regime (a random
+  derangement of the 8 regimes, distinct per topic).
+- **Regime transitions:** when a regime ends, the next one is the topic's preferred successor
+  with probability 0.7, otherwise uniform over the other regimes.
+- **Topic switches:** at every regime end the topic switches with probability 0.05, to a
+  uniformly chosen other topic. A topic therefore lasts about 20 regimes.
+- **Regime durations:** geometric (`regime_geometric`), with means of 25–40 motifs (110–180 B).
+
+**Exactness:**
+
+- **How it stays exact:** the level-3 state is the pair (topic, regime), with T·R = 240 states.
+  The forward pass, the posterior (including P(topic ends at t)) and BPB(W) stay exact.
+- **What makes it affordable:**
+  - Geometric durations need one saturating duration counter instead of 24–48.
+  - Lexicons are contracted once per regime, not once per state.
+  - Transitions factorise as P(topic) × P_topic(regime), which costs O(T·R²) per byte instead of
+    O((T·R)²).
+- **Speed:** the exact forward runs at about 35 µs/byte (`ambiguous`: 2 µs/byte). Scoring val and test
+  with posteriors takes 2 minutes.
+- **Verification:** two tiny topic sources (`tiny-topics`, `tiny-geometric`) are checked against
+  brute-force enumeration for the likelihood and all four posterior levels. Sampled transition
+  frequencies are checked against the transition matrix.
+
+**Known answers** (val, 256 docs):
+
+| Quantity | Value |
+|---|---|
+| true BPB | 1.1801 ± 0.0020 |
+| H(z \| b) | 0.044 bits/byte |
+| choice bits/byte: bytes / syllable / motif / regime / topic | 0.290 / 0.208 / 0.645 / 0.077 / **0.0048** |
+| τ₁ … τ₄ | 1.6 / 4.4 / 141 / 1713 bytes |
+| oracle boundary F1: syllable / motif / regime / topic | 0.992 / 0.989 / 0.805 / 0.218 |
+
+**Exact BPB(W)** (256 val docs, every 16th byte scored, `bpbw --stride 16`). The excess is
+relative to full context on the same positions. "Near" averages over the first 16 bytes after a
+true regime start (10.8 % of positions), where the topic's successor preference pays off.
+
+| W | 16 | 64 | 256 | 512 | 1024 | 2048 |
+|---|---|---|---|---|---|---|
+| excess, all bytes | 0.0739 | 0.0120 | **0.0031** ± 0.0004 | 0.0012 | 0.0004 | 0.0000 |
+| excess, near regime starts | 0.010 | 0.036 | **0.025** ± 0.003 | 0.010 | 0.004 | 0.000 |
+
+On the near positions the curve is not monotone in W: conditioning on a label-defined subset can
+favour a shorter window, while the all-bytes average cannot.
+
+**The bound:**
+
+- **No source in this family can do much better.** All information that a predictor can only
+  get from far back has to pass through the topic. Over its lifetime a topic tells a predictor
+  at most log₂ T bits.
+- **What that allows:** the topic's choice rate is 0.0048 bits/byte, and the 256-byte window
+  loses 0.0031 of it.
+- **Raising it is expensive:**
+  - More topics raise it only logarithmically, while the exact forward's cost grows linearly in
+    T.
+  - Shorter topics raise it, but then the structure is no longer kilobyte-scale.
+- **Candidates tried** (64 docs, excess at W = 256):
+
+  | Candidate | Excess |
+  |---|---|
+  | 8 topics × 6 regimes, Poisson durations | 0.0013–0.0017 |
+  | 32 × 6 | 0.0010–0.0013 |
+  | 40 × 6 with longer regimes | 0.0007 |
+  | **30 × 8 (the preset)** | **0.0024** |
+
+- **Measuring it on models:** the overall effect is about two model-seed standard deviations
+  (sd ≈ 0.0015). On the bytes after regime starts it is about ten times larger, so model
+  comparisons on this preset should report that targeted average too.
+
 ### Usage
 
 ```sh
@@ -224,10 +301,16 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/ahlm-bench sample --docs 2              # show documents with true segmentation
 ./zig-out/bin/ahlm-bench score --bytes samples.bin    # exact BPB of any byte file (e.g. model samples)
 ./zig-out/bin/ahlm-bench perf --docs 200              # throughput microbenchmark
+./zig-out/bin/ahlm-bench gen --preset topics --set topic_switch_prob=0.1 --out data/x  # override parameters
+./zig-out/bin/ahlm-bench bpbw --preset topics --docs 256 --stride 16 --contexts 64,256,1024
 ```
 
+`--set name=value[,name=value]` overrides any numeric or boolean source parameter of the preset
+(recorded in `source.json`). `bpbw --stride S` scores every S-th byte only; all contexts are
+evaluated on the same positions, so the excess over full context stays a paired estimate.
+
 In `sample` output, `.` marks a syllable boundary, a space a motif boundary, `[Rr]` a new
-regime, upper case a noise byte and `*` a motif produced by the key-repeat branch.
+regime (`[Tt Rr]` with topics, plus a `--- topic switch` line), upper case a noise byte and `*` a motif produced by the key-repeat branch.
 
 `score` uses the same source definition (`--preset`, `--model-seed`). It can therefore score
 samples generated by trained models against the true distribution.
@@ -709,7 +792,12 @@ M3 is complete:
 
 Open after M3:
 
-- Both presets carry almost no information beyond 64–256 bytes (BPB(64) ≈ BPB(256) ≈ BPB(full)),
-  so context length cannot yet separate the models. A preset with kilobyte-scale structure would.
+- Done: preset with kilobyte-scale structure (`topics`, a fourth level). It stays exact, but the
+  information beyond 256 bytes is only 0.0031 bits/byte, and this is close to the limit for an
+  exact source of affordable size (log₂ T bits per topic lifetime). On the bytes after a regime
+  start it is 0.025.
+- Open: train flat W = 256 / W = 1024 / full and B-det on `topics`, and report the near-start
+  average next to BPB. A larger long-range effect needs a source whose exact BPB(W) is not
+  computable (e.g. a document header that fixes per-document lexicons).
 - M4: the latent-segmentation model, judged against B-det on boundary F1 (bound: the fixed-lag
   oracle) as well as on BPB.

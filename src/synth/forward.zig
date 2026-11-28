@@ -791,7 +791,7 @@ test "forward matches brute-force enumeration on the tiny sources" {
         var rng = Rng.init(seed);
         for (0..20) |_| {
             var buf: [9]u8 = undefined;
-            const n = 1 + rng.below(if (seed <= 3) buf.len else 7);
+            const n = 1 + rng.below(if (seed <= 3) buf.len else if (seed <= 6) 7 else 6);
             for (buf[0..n]) |*x| x.* = src.cfg.alphabet[@intCast(rng.below(src.alphabetSize()))];
             const exact = bruteForceProb(&src, buf[0..n]);
             const got = fw.run(buf[0..n], null).bits;

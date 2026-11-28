@@ -457,7 +457,7 @@ fn applyOverrides(cfg: *source.Config, text: []const u8) !void {
 }
 
 fn cmdPresets(gpa: std.mem.Allocator, out: *Io.Writer) !void {
-    try out.print("{s:<11} {s:>3} {s:>3} {s:>4} {s:>5} {s:>6} {s:>7} {s:>8} {s:>6} {s:>6}  {s}\n", .{
+    try out.print("{s:<14} {s:>3} {s:>3} {s:>4} {s:>5} {s:>6} {s:>7} {s:>8} {s:>6} {s:>6}  {s}\n", .{
         "preset", "R", "T", "lex", "rep", "noise", "len3", "syl len", "slots", "window", "description",
     });
     for (source.Config.presets) |p| {
@@ -467,7 +467,7 @@ fn cmdPresets(gpa: std.mem.Allocator, out: *Io.Writer) !void {
         var len3_buf: [16]u8 = undefined;
         var syl_buf: [16]u8 = undefined;
         var slot_buf: [16]u8 = undefined;
-        try out.print("{s:<11} {d:>3} {d:>3} {d:>4} {d:>5.2} {d:>6.2} {s:>7} {s:>8} {s:>6} {d:>6}  {s}\n", .{
+        try out.print("{s:<14} {d:>3} {d:>3} {d:>4} {d:>5.2} {d:>6.2} {s:>7} {s:>8} {s:>6} {d:>6}  {s}\n", .{
             p.name,
             c.n_regimes,
             c.n_topics,

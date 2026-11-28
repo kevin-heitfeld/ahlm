@@ -120,6 +120,21 @@ pub const Config = struct {
         break :blk c;
     };
 
+    /// Four-level source: a slow topic level above the regimes. 30 topics each prefer one
+    /// successor per regime (8 regimes); topics last ~20 regimes (~2.7 KB), regimes are
+    /// geometric with 25-40 motifs on average (~110-180 B). The topic carries the only
+    /// information beyond a few hundred bytes; it is small (a few bits per topic segment).
+    pub const topics: Config = .{
+        .n_regimes = 8,
+        .n_topics = 30,
+        .topic_succ_prob = 0.7,
+        .topic_switch_prob = 0.05,
+        .regime_geometric = true,
+        .regime_len_max = 1,
+        .regime_len_mean_min = 25,
+        .regime_len_mean_max = 40,
+    };
+
     /// Tiny source with a topic level (3 regimes, 2 topics) for exhaustive verification.
     pub const tiny_topics: Config = blk: {
         var c = tiny;
@@ -176,6 +191,7 @@ pub const Config = struct {
         .{ .name = "clean", .cfg = clean, .description = "ambiguous without byte noise" },
         .{ .name = "no-regime", .cfg = no_regime, .description = "control: uninformative level 3 (1 regime, no repeats)" },
         .{ .name = "wide", .cfg = wide, .description = "ambiguous with longer syllables and motifs" },
+        .{ .name = "topics", .cfg = topics, .description = "ambiguous + level-4 topics (30) over 8 geometric regimes" },
         .{ .name = "tiny", .cfg = tiny, .description = "exhaustive-verification source for unit tests" },
         .{ .name = "tiny-topics", .cfg = tiny_topics, .description = "tiny with a topic level (unit tests)" },
         .{ .name = "tiny-geometric", .cfg = tiny_geometric, .description = "tiny-topics, geometric regime durations (unit tests)" },

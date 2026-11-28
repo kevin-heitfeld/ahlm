@@ -601,7 +601,7 @@ test "posterior marginals match brute-force enumeration on the tiny sources" {
         for (0..12) |_| {
             var buf: [9]u8 = undefined;
             // the topic source has 3x the states: shorter strings keep the enumeration small
-            const n_max: usize = if (src.cfg.n_topics > 1) 7 else buf.len;
+            const n_max: usize = if (src.cfg.regime_geometric) 6 else if (src.cfg.n_topics > 1) 7 else buf.len;
             const n: usize = 1 + @as(usize, @intCast(rng.below(n_max)));
             for (buf[0..n]) |*x| x.* = src.cfg.alphabet[@intCast(rng.below(src.alphabetSize()))];
             var exact: [9][4]f64 = undefined;
