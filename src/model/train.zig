@@ -12,15 +12,25 @@ const Io = std.Io;
 const gpu = @import("../gpu/device.zig");
 const cfgmod = @import("config.zig");
 const gpt = @import("gpt.zig");
+const bdet = @import("bdet.zig");
+const bc = @import("bdet_config.zig");
 const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
 const Rng = @import("../core/rng.zig").Rng;
 const Config = cfgmod.Config;
 
+/// Model architecture of a run.
+pub const Arch = union(enum) {
+    /// E1: flat (optionally context-limited) byte Transformer.
+    flat: Config,
+    /// E2: B-det, deterministic learned chunking.
+    bdet: bc.BdetConfig,
+};
+
 pub const Options = struct {
     data_dir: []const u8,
     run_name: []const u8,
-    model: Config,
+    arch: Arch,
     batch: usize = 4,
     steps: usize = 2000,
     lr: f32 = 1e-3,
@@ -101,7 +111,7 @@ const EvalResult = struct {
     by_pos: [64]f64,
 };
 
-fn evaluate(gpa: std.mem.Allocator, model: *gpt.Model, data: Data, T: usize) !EvalResult {
+fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize) !EvalResult {
     const z = perf.zone("train.evaluate");
     defer z.end();
     const B = model.B;
@@ -145,6 +155,27 @@ fn seconds(io: Io, since: Io.Timestamp) f64 {
 }
 
 pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
+    switch (o.arch) {
+        .flat => |c| try runModel(gpt.Model, c, gpa, io, o, log),
+        .bdet => |c| try runModel(bdet.Model, c, gpa, io, o, log),
+    }
+}
+
+fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io.Writer) !void {
+    if (@TypeOf(cfg) == Config) {
+        const c = cfg;
+        const ctx_str = if (c.context) |w| try std.fmt.allocPrint(gpa, "{d}", .{w}) else try gpa.dupe(u8, "full");
+        defer gpa.free(ctx_str);
+        try log.print("model: flat, d={d} L={d} H={d} ff={d} context={s}, {d} params, {d:.2} MFLOP/byte fwd\n", .{ c.d_model, c.n_layers, c.n_heads, c.d_ff, ctx_str, n_params, forwardFlopsPerByte(c) * 1e-6 });
+    } else {
+        const c = cfg;
+        try log.print("model: B-det, d={d} H={d} ff={d} layers enc/main/dec {d}/{d}/{d}, windows {d}/{d}, n_max {d}, target {d} B/chunk (weight {d}), {d} params\n", .{
+            c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.main_layers, c.dec_layers, c.enc_window, c.dec_window, c.n_max, c.target_ratio, c.ratio_weight, n_params,
+        });
+    }
+}
+
+fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     // ---- data and known answers ----
     var sum_path_buf: [512]u8 = undefined;
     const sum_path = try std.fmt.bufPrint(&sum_path_buf, "{s}/summary.json", .{o.data_dir});
@@ -154,9 +185,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     defer parsed.deinit();
     const bench = parsed.value;
     const T = bench.doc_len;
-    var c = o.model;
+    var c = cfg_in;
     c.seq_len = @intCast(T);
     try c.validate();
+    const is_bdet = M == bdet.Model;
 
     const train = try loadSplit(gpa, io, o.data_dir, "train", T);
     defer gpa.free(train.bytes);
@@ -167,23 +199,20 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var dev = try gpu.Device.init(gpa, io);
     defer dev.deinit();
     if (!o.tf32) try dev.checkBlas(dev.blas.cublasSetMathMode(dev.blas_handle, @import("../gpu/api.zig").CUBLAS_DEFAULT_MATH));
-    var model = try gpt.Model.init(gpa, &dev, c, o.batch);
+    var model = try M.init(gpa, &dev, c, o.batch);
     defer model.deinit();
-    const params = try gpa.alloc(f32, model.lay.total);
+    const params = try gpa.alloc(f32, model.paramTotal());
     defer gpa.free(params);
-    cfgmod.initParams(&model.lay, c, params, o.seed);
+    model.initParams(params, o.seed);
     try model.setParams(params);
 
-    const n_params = model.lay.count();
-    const fwd_flops = forwardFlopsPerByte(c);
+    const n_params = model.paramCount();
     const mem = try dev.memInfo();
     try log.print("device: {s} (sm_{d}{d}, {d} SMs), model memory {d:.0} MiB, free {d:.0} MiB\n", .{
-        dev.name, dev.cc_major, dev.cc_minor, dev.sm_count, @as(f64, @floatFromInt(model.deviceBytes())) / (1 << 20), @as(f64, @floatFromInt(mem.free)) / (1 << 20),
+        dev.deviceName(), dev.cc_major, dev.cc_minor, dev.sm_count, @as(f64, @floatFromInt(model.deviceBytes())) / (1 << 20), @as(f64, @floatFromInt(mem.free)) / (1 << 20),
     });
     try log.print("data: {s} (preset {s}), {d} train / {d} val docs of {d} B, true val BPB {d:.4}\n", .{ o.data_dir, bench.preset, train.docs, val.docs, T, bench.splits.val.true_bpb });
-    const ctx_str = if (c.context) |w| try std.fmt.allocPrint(gpa, "{d}", .{w}) else try gpa.dupe(u8, "full");
-    defer gpa.free(ctx_str);
-    try log.print("model: d={d} L={d} H={d} ff={d} context={s}, {d} params, {d:.2} MFLOP/byte fwd\n", .{ c.d_model, c.n_layers, c.n_heads, c.d_ff, ctx_str, n_params, fwd_flops * 1e-6 });
+    try describeModel(c, n_params, gpa, log);
     try log.flush();
 
     // ---- output directory ----
@@ -198,7 +227,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var csv_buf: [4096]u8 = undefined;
     var csv_w = csv_file.writer(io, &csv_buf);
     const csv = &csv_w.interface;
-    try csv.writeAll("step,bytes_seen,lr,train_bpb,grad_norm,step_ms,bytes_per_s,val_bpb\n");
+    try csv.writeAll("step,bytes_seen,lr,train_bpb,grad_norm,step_ms,bytes_per_s,bytes_per_chunk,ratio_loss,val_bpb\n");
 
     // ---- training loop ----
     const B = o.batch;
@@ -217,7 +246,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var ids: [64]usize = undefined;
     if (B > ids.len) return error.BatchTooLarge;
 
-    const hp_base: gpt.AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
+    const hp_base: @import("ops.zig").AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
     const t_start = Io.Clock.awake.now(io);
     var t_log = t_start;
     var acc_loss: f64 = 0;
@@ -279,9 +308,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
             const bytes_seen = (step + 1) * B * T;
             const bps = @as(f64, @floatFromInt(steps_in * B * T)) / dt;
             try csv.print("{d},{d},{e:.4},{d:.5},{d:.4},{d:.2},{d:.0},", .{ step + 1, bytes_seen, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), dt * 1e3 / @as(f64, @floatFromInt(steps_in)), bps });
+            if (is_bdet) try csv.print("{d:.3},{d:.4},", .{ model.bytesPerChunk(), model.ratio_loss }) else try csv.writeAll(",,");
             if (do_eval) try csv.print("{d:.5}\n", .{last_val}) else try csv.writeAll("\n");
             try csv.flush();
             try log.print("step {d:>6}  lr {e:.2}  train {d:.4}  |g| {d:.3}  {d:>7.0} B/s", .{ step + 1, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), bps });
+            if (is_bdet) try log.print("  B/chunk {d:.2}", .{model.bytesPerChunk()});
             if (do_eval) try log.print("  val {d:.4} (true {d:.4}, gap {d:.4})", .{ last_val, bench.splits.val.true_bpb, last_val - bench.splits.val.true_bpb });
             try log.writeAll("\n");
             try log.flush();
@@ -308,23 +339,45 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     try j.fieldStr("preset", bench.preset);
     try j.key("model");
     try j.beginObject();
-    try j.fieldInt("d_model", c.d_model);
-    try j.fieldInt("n_layers", c.n_layers);
-    try j.fieldInt("n_heads", c.n_heads);
-    try j.fieldInt("d_ff", c.d_ff);
-    try j.fieldInt("seq_len", c.seq_len);
-    if (c.context) |w| try j.fieldInt("context", w) else {
+    if (comptime !is_bdet_type(M)) {
+        try j.fieldStr("arch", "flat");
+        try j.fieldInt("d_model", c.d_model);
+        try j.fieldInt("n_layers", c.n_layers);
+        try j.fieldInt("n_heads", c.n_heads);
+        try j.fieldInt("d_ff", c.d_ff);
+        try j.fieldInt("seq_len", c.seq_len);
+        if (c.context) |w| try j.fieldInt("context", w) else {
+            try j.key("context");
+            try j.str("full");
+        }
+        try j.key("layer_windows");
+        try j.beginArray();
+        for (0..c.n_layers) |l| {
+            const w = c.layerWindow(@intCast(l));
+            if (w == std.math.maxInt(u32)) try j.int(-1) else try j.int(w);
+        }
+        try j.endArray();
+    } else {
+        try j.fieldStr("arch", "bdet");
+        try j.fieldInt("d_model", c.d_model);
+        try j.fieldInt("n_layers", c.enc_layers + c.main_layers + c.dec_layers);
+        try j.fieldInt("enc_layers", c.enc_layers);
+        try j.fieldInt("main_layers", c.main_layers);
+        try j.fieldInt("dec_layers", c.dec_layers);
+        try j.fieldInt("n_heads", c.n_heads);
+        try j.fieldInt("d_ff", c.d_ff);
+        try j.fieldInt("seq_len", c.seq_len);
+        try j.fieldInt("enc_window", c.enc_window);
+        try j.fieldInt("dec_window", c.dec_window);
+        try j.fieldInt("n_max", c.n_max);
+        try j.fieldFloat("target_ratio", c.target_ratio);
+        try j.fieldFloat("ratio_weight", c.ratio_weight);
+        try j.fieldFloat("bytes_per_chunk", model.bytesPerChunk());
         try j.key("context");
         try j.str("full");
     }
-    try j.key("layer_windows");
-    try j.beginArray();
-    for (0..c.n_layers) |l| {
-        const w = c.layerWindow(@intCast(l));
-        if (w == std.math.maxInt(u32)) try j.int(-1) else try j.int(w);
-    }
-    try j.endArray();
     try j.fieldInt("params", n_params);
+    const fwd_flops = if (comptime is_bdet_type(M)) bc.forwardFlopsPerByte(c, model.bytesPerChunk()) else forwardFlopsPerByte(c);
     try j.fieldFloat("forward_flops_per_byte", fwd_flops);
     try j.fieldFloat("train_flops_per_byte", 3 * fwd_flops);
     try j.endObject();
@@ -355,6 +408,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     try j.endObject();
     try sw.interface.flush();
     try log.print("final val BPB {d:.5} (true {d:.5}, gap {d:.5}); {d:.1} s, wrote {s}/summary.json\n", .{ ev.bpb, bench.splits.val.true_bpb, ev.bpb - bench.splits.val.true_bpb, train_secs, run_dir });
+}
+
+fn is_bdet_type(comptime M: type) bool {
+    return M == bdet.Model;
 }
 
 const RunSummary = struct {
@@ -432,7 +489,7 @@ pub fn listRuns(gpa: std.mem.Allocator, io: Io, w: *Io.Writer) !void {
 }
 
 test "learning-rate schedule" {
-    const o: Options = .{ .data_dir = "", .run_name = "", .model = .{}, .steps = 1000, .warmup = 100, .lr = 1e-3, .min_lr_frac = 0.1 };
+    const o: Options = .{ .data_dir = "", .run_name = "", .arch = .{ .flat = .{} }, .steps = 1000, .warmup = 100, .lr = 1e-3, .min_lr_frac = 0.1 };
     try std.testing.expectApproxEqAbs(@as(f32, 1e-5), lrAt(o, 0), 1e-9);
     try std.testing.expectApproxEqAbs(@as(f32, 1e-3), lrAt(o, 100), 1e-9);
     try std.testing.expectApproxEqAbs(@as(f32, 1e-4), lrAt(o, 1000), 1e-9);

@@ -54,6 +54,10 @@ const usage =
     \\  --steps N --warmup N --lr X --wd X --clip X               (default: 2000 100 1e-3 0.1 1.0)
     \\  --eval-every N --log-every N --seed N                    (default: 250 25 1)
     \\  --no-tf32           strict f32 GEMMs instead of TF32 tensor cores
+    \\  --arch flat|bdet    E1 flat Transformer (default) or E2 B-det (learned chunking)
+    \\  B-det: --enc-layers N --main-layers N --dec-layers N     (default: 1 2 1)
+    \\         --window W (encoder/decoder attention window, default 31) --n-max N (default 16)
+    \\         --target-ratio R (bytes per chunk, default 4) --ratio-weight X (default 0.03)
     \\
 ;
 
@@ -91,6 +95,14 @@ const Args = struct {
     seed: u64 = 1,
     tf32: bool = true,
     profile: usize = 0,
+    arch: []const u8 = "flat",
+    enc_layers: u32 = 1,
+    main_layers: u32 = 2,
+    dec_layers: u32 = 1,
+    window: u32 = 31,
+    n_max: u32 = 16,
+    target_ratio: f32 = 4,
+    ratio_weight: f32 = 0.03,
     contexts: []const u8 = "1,4,16,64,256,1024",
 };
 
@@ -171,6 +183,22 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.eval_every = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--log-every")) {
             a.log_every = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--arch")) {
+            a.arch = val;
+        } else if (std.mem.eql(u8, opt, "--enc-layers")) {
+            a.enc_layers = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--main-layers")) {
+            a.main_layers = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--dec-layers")) {
+            a.dec_layers = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--window")) {
+            a.window = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--n-max")) {
+            a.n_max = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--target-ratio")) {
+            a.target_ratio = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--ratio-weight")) {
+            a.ratio_weight = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--contexts")) {
             a.contexts = val;
         } else if (std.mem.eql(u8, opt, "--profile")) {
@@ -251,7 +279,28 @@ pub fn main(init: std.process.Init) !u8 {
         try train.run(gpa, io, .{
             .data_dir = args.data,
             .run_name = args.run,
-            .model = .{ .d_model = args.d_model, .n_layers = args.layers, .n_heads = args.heads, .d_ff = args.d_ff, .context = args.context },
+            .arch = if (std.mem.eql(u8, args.arch, "bdet")) .{ .bdet = .{
+                .d_model = args.d_model,
+                .n_heads = args.heads,
+                .d_ff = args.d_ff,
+                .enc_layers = args.enc_layers,
+                .main_layers = args.main_layers,
+                .dec_layers = args.dec_layers,
+                .enc_window = args.window,
+                .dec_window = args.window,
+                .n_max = args.n_max,
+                .target_ratio = args.target_ratio,
+                .ratio_weight = args.ratio_weight,
+            } } else if (std.mem.eql(u8, args.arch, "flat")) .{ .flat = .{
+                .d_model = args.d_model,
+                .n_layers = args.layers,
+                .n_heads = args.heads,
+                .d_ff = args.d_ff,
+                .context = args.context,
+            } } else {
+                std.log.err("unknown --arch '{s}' (flat | bdet)", .{args.arch});
+                return 2;
+            },
             .batch = args.batch,
             .steps = args.steps,
             .warmup = args.warmup,

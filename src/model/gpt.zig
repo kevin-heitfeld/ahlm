@@ -118,6 +118,18 @@ pub const Model = struct {
         return self.arena.bytes();
     }
 
+    pub fn paramCount(self: *const Model) usize {
+        return self.lay.count();
+    }
+
+    pub fn paramTotal(self: *const Model) usize {
+        return self.lay.total;
+    }
+
+    pub fn initParams(self: *const Model, host: []f32, seed: u64) void {
+        cfgmod.initParams(&self.lay, self.c, host, seed);
+    }
+
     fn t(b: Buf, tensor: Tensor) Buf {
         return b.slice(tensor.off, tensor.len());
     }

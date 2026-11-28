@@ -58,7 +58,6 @@ pub const Device = struct {
     ctx: api.CUcontext,
     blas_handle: api.cublasHandle,
     name_buf: [256]u8,
-    name: []const u8,
     cc_major: u32,
     cc_minor: u32,
     sm_count: u32,
@@ -102,7 +101,7 @@ pub const Device = struct {
         if (count < 1) return error.NoDevice;
         try self.check(self.cu.cuDeviceGet(&self.dev, 0));
         try self.check(self.cu.cuDeviceGetName(&self.name_buf, self.name_buf.len, self.dev));
-        self.name = std.mem.sliceTo(&self.name_buf, 0);
+
         self.cc_major = try self.attr(api.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
         self.cc_minor = try self.attr(api.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
         self.sm_count = try self.attr(api.CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
@@ -123,6 +122,12 @@ pub const Device = struct {
         self.lib_nvrtc.close();
         self.lib_cuda.close();
         self.gpa.free(self.cuda_path);
+    }
+
+    /// Device name (derived on demand: a stored slice into name_buf would dangle after the
+    /// struct is copied out of init()).
+    pub fn deviceName(self: *const Device) []const u8 {
+        return std.mem.sliceTo(&self.name_buf, 0);
     }
 
     fn attr(self: *Device, a: c_int) Error!u32 {
