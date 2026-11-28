@@ -497,5 +497,8 @@ test {
     _ = @import("model/ref.zig");
     _ = @import("model/gpt.zig");
     _ = @import("model/stack.zig");
+    _ = @import("model/bdet_config.zig");
+    _ = @import("model/ref_bdet.zig");
+    _ = @import("model/bdet.zig");
     _ = @import("model/train.zig");
 }

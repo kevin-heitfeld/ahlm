@@ -8,6 +8,124 @@ const Config = cfgmod.Config;
 const Layout = cfgmod.Layout;
 const Tensor = cfgmod.Tensor;
 
+pub fn p(params: []const f64, t: Tensor) []const f64 {
+    return params[t.off..][0..t.len()];
+}
+
+pub fn g(grad: []f64, t: Tensor) []f64 {
+    return grad[t.off..][0..t.len()];
+}
+
+pub const StackDims = struct { d: usize, ff: usize, H: usize, rope_base: f32, eps: f32 };
+
+/// Forward caches of one layer stack call.
+pub const StackCache = struct {
+    layers: []LayerCache,
+    out: []f64,
+    B: usize,
+    T: usize,
+};
+
+fn zeros(a: std.mem.Allocator, n: usize) ![]f64 {
+    const s = try a.alloc(f64, n);
+    @memset(s, 0);
+    return s;
+}
+
+/// Pre-norm Transformer layer stack on x_in [B*T, d] (same math as stack.zig).
+pub fn stackForward(a: std.mem.Allocator, params: []const f64, layers: []const cfgmod.LayerParams, windows: []const u32, dm: StackDims, x_in: []f64, B: usize, T: usize) !StackCache {
+    const N = B * T;
+    const d = dm.d;
+    const ff = dm.ff;
+    const H = dm.H;
+    const D = d / H;
+    var x = x_in;
+    const caches = try a.alloc(LayerCache, layers.len);
+    for (layers, 0..) |lp, l| {
+        const cc = &caches[l];
+        cc.x_in = x;
+        cc.h1 = try zeros(a, N * d);
+        cc.r1 = try zeros(a, N);
+        rmsnorm(x, p(params, lp.g1), cc.h1, cc.r1, N, d, dm.eps);
+        cc.qkv = try zeros(a, N * 3 * d);
+        matmul(cc.h1, p(params, lp.wqkv), cc.qkv, N, d, 3 * d);
+        for (0..B) |b| for (0..T) |t| {
+            const row = cc.qkv[(b * T + t) * 3 * d ..];
+            for (0..H) |h| {
+                rope(row[h * D ..][0..D], t, dm.rope_base, 1);
+                rope(row[d + h * D ..][0..D], t, dm.rope_base, 1);
+            }
+        };
+        cc.p = try zeros(a, B * H * T * T);
+        cc.o = try zeros(a, N * d);
+        attention(cc.qkv, cc.p, cc.o, B, T, H, D, windows[l]);
+        cc.x_mid = try zeros(a, N * d);
+        @memcpy(cc.x_mid, x);
+        matmulAcc(cc.o, p(params, lp.wo), cc.x_mid, N, d, d);
+        cc.h2 = try zeros(a, N * d);
+        cc.r2 = try zeros(a, N);
+        rmsnorm(cc.x_mid, p(params, lp.g2), cc.h2, cc.r2, N, d, dm.eps);
+        cc.a = try zeros(a, N * ff);
+        matmul(cc.h2, p(params, lp.w1), cc.a, N, d, ff);
+        cc.u = try zeros(a, N * ff);
+        for (cc.a, cc.u) |av, *uv| uv.* = gelu(av);
+        const x_out = try zeros(a, N * d);
+        @memcpy(x_out, cc.x_mid);
+        matmulAcc(cc.u, p(params, lp.w2), x_out, N, ff, d);
+        x = x_out;
+    }
+    return .{ .layers = caches, .out = x, .B = B, .T = T };
+}
+
+/// Backward of `stackForward`: returns d(x_in) for d(out) = dx_out; parameter gradients are
+/// accumulated into `grad`.
+pub fn stackBackward(a: std.mem.Allocator, params: []const f64, grad: []f64, layers: []const cfgmod.LayerParams, dm: StackDims, cache: StackCache, dx_out: []f64) ![]f64 {
+    const B = cache.B;
+    const T = cache.T;
+    const N = B * T;
+    const d = dm.d;
+    const ff = dm.ff;
+    const H = dm.H;
+    const D = d / H;
+    var dx = dx_out;
+    var l = layers.len;
+    while (l > 0) {
+        l -= 1;
+        const lp = layers[l];
+        const cc = &cache.layers[l];
+        const du = try zeros(a, N * ff);
+        matmulTB(dx, p(params, lp.w2), du, N, d, ff);
+        matmulTA(cc.u, dx, g(grad, lp.w2), N, ff, d);
+        for (du, cc.a) |*dv, av| dv.* *= geluGrad(av);
+        matmulTA(cc.h2, du, g(grad, lp.w1), N, d, ff);
+        const dh2 = try zeros(a, N * d);
+        matmulTB(du, p(params, lp.w1), dh2, N, ff, d);
+        const dx_mid = try zeros(a, N * d);
+        rmsnormBwd(cc.x_mid, p(params, lp.g2), cc.r2, dh2, dx_mid, g(grad, lp.g2), N, d);
+        for (dx_mid, dx) |*u, v| u.* += v;
+        const do_ = try zeros(a, N * d);
+        matmulTB(dx_mid, p(params, lp.wo), do_, N, d, d);
+        matmulTA(cc.o, dx_mid, g(grad, lp.wo), N, d, d);
+        const dqkv = try zeros(a, N * 3 * d);
+        attentionBwd(cc.qkv, cc.p, do_, dqkv, B, T, H, D);
+        for (0..B) |b| for (0..T) |t| {
+            const row = dqkv[(b * T + t) * 3 * d ..];
+            for (0..H) |h| {
+                rope(row[h * D ..][0..D], t, dm.rope_base, -1);
+                rope(row[d + h * D ..][0..D], t, dm.rope_base, -1);
+            }
+        };
+        matmulTA(cc.h1, dqkv, g(grad, lp.wqkv), N, d, 3 * d);
+        const dh1 = try zeros(a, N * d);
+        matmulTB(dqkv, p(params, lp.wqkv), dh1, N, 3 * d, d);
+        const dx_in = try zeros(a, N * d);
+        rmsnormBwd(cc.x_in, p(params, lp.g1), cc.r1, dh1, dx_in, g(grad, lp.g1), N, d);
+        for (dx_in, dx_mid) |*u, v| u.* += v;
+        dx = dx_in;
+    }
+    return dx;
+}
+
 const LayerCache = struct {
     x_in: []f64, // [N, d] residual stream entering the layer
     h1: []f64, // [N, d]
@@ -43,14 +161,6 @@ pub const Ref = struct {
         return s;
     }
 
-    fn p(params: []const f64, t: Tensor) []const f64 {
-        return params[t.off..][0..t.len()];
-    }
-
-    fn g(grad: []f64, t: Tensor) []f64 {
-        return grad[t.off..][0..t.len()];
-    }
-
     /// Mean cross-entropy in nats over all B*T positions. If `grad` is given, it receives
     /// d loss / d params (same layout as `params`, overwritten).
     pub fn lossAndGrad(self: *Ref, params: []const f64, inputs: []const u32, targets: []const u32, grad: ?[]f64) !f64 {
@@ -63,7 +173,6 @@ pub const Ref = struct {
         const d: usize = c.d_model;
         const ff: usize = c.d_ff;
         const H: usize = c.n_heads;
-        const D: usize = c.headDim();
         const V: usize = c.vocab_out;
         const L: usize = c.n_layers;
 
@@ -72,40 +181,11 @@ pub const Ref = struct {
         const emb = p(params, lay.emb);
         for (0..N) |n| @memcpy(x[n * d ..][0..d], emb[inputs[n] * d ..][0..d]);
 
-        const caches = try self.arena.allocator().alloc(LayerCache, L);
-        for (lay.layers, 0..) |lp, l| {
-            const cc = &caches[l];
-            cc.x_in = x;
-            cc.h1 = try self.alloc(N * d);
-            cc.r1 = try self.alloc(N);
-            rmsnorm(x, p(params, lp.g1), cc.h1, cc.r1, N, d, c.eps);
-            cc.qkv = try self.alloc(N * 3 * d);
-            matmul(cc.h1, p(params, lp.wqkv), cc.qkv, N, d, 3 * d);
-            for (0..B) |b| for (0..T) |t| {
-                const row = cc.qkv[(b * T + t) * 3 * d ..];
-                for (0..H) |h| {
-                    rope(row[h * D ..][0..D], t, c.rope_base, 1);
-                    rope(row[d + h * D ..][0..D], t, c.rope_base, 1);
-                }
-            };
-            cc.p = try self.alloc(B * H * T * T);
-            cc.o = try self.alloc(N * d);
-            attention(cc.qkv, cc.p, cc.o, B, T, H, D, c.layerWindow(@intCast(l)));
-            cc.x_mid = try self.alloc(N * d);
-            @memcpy(cc.x_mid, x);
-            matmulAcc(cc.o, p(params, lp.wo), cc.x_mid, N, d, d);
-            cc.h2 = try self.alloc(N * d);
-            cc.r2 = try self.alloc(N);
-            rmsnorm(cc.x_mid, p(params, lp.g2), cc.h2, cc.r2, N, d, c.eps);
-            cc.a = try self.alloc(N * ff);
-            matmul(cc.h2, p(params, lp.w1), cc.a, N, d, ff);
-            cc.u = try self.alloc(N * ff);
-            for (cc.a, cc.u) |av, *uv| uv.* = gelu(av);
-            const x_out = try self.alloc(N * d);
-            @memcpy(x_out, cc.x_mid);
-            matmulAcc(cc.u, p(params, lp.w2), x_out, N, ff, d);
-            x = x_out;
-        }
+        var windows: [64]u32 = undefined;
+        for (0..L) |l| windows[l] = c.layerWindow(@intCast(l));
+        const dims: StackDims = .{ .d = d, .ff = ff, .H = H, .rope_base = c.rope_base, .eps = c.eps };
+        const stack = try stackForward(self.arena.allocator(), params, lay.layers, windows[0..L], dims, x, B, T);
+        x = stack.out;
         const hf = try self.alloc(N * d);
         const rf = try self.alloc(N);
         rmsnorm(x, p(params, lay.gf), hf, rf, N, d, c.eps);
@@ -136,43 +216,7 @@ pub const Ref = struct {
         var dx = try self.alloc(N * d);
         rmsnormBwd(x, p(params, lay.gf), rf, dhf, dx, g(gr, lay.gf), N, d);
 
-        var l = L;
-        while (l > 0) {
-            l -= 1;
-            const lp = lay.layers[l];
-            const cc = &caches[l];
-            // MLP
-            const du = try self.alloc(N * ff);
-            matmulTB(dx, p(params, lp.w2), du, N, d, ff);
-            matmulTA(cc.u, dx, g(gr, lp.w2), N, ff, d);
-            for (du, cc.a) |*dv, av| dv.* *= geluGrad(av);
-            matmulTA(cc.h2, du, g(gr, lp.w1), N, d, ff);
-            const dh2 = try self.alloc(N * d);
-            matmulTB(du, p(params, lp.w1), dh2, N, ff, d);
-            const dx_mid = try self.alloc(N * d);
-            rmsnormBwd(cc.x_mid, p(params, lp.g2), cc.r2, dh2, dx_mid, g(gr, lp.g2), N, d);
-            for (dx_mid, dx) |*a, b| a.* += b;
-            // attention
-            const do_ = try self.alloc(N * d);
-            matmulTB(dx_mid, p(params, lp.wo), do_, N, d, d);
-            matmulTA(cc.o, dx_mid, g(gr, lp.wo), N, d, d);
-            const dqkv = try self.alloc(N * 3 * d);
-            attentionBwd(cc.qkv, cc.p, do_, dqkv, B, T, H, D);
-            for (0..B) |b| for (0..T) |t| {
-                const row = dqkv[(b * T + t) * 3 * d ..];
-                for (0..H) |h| {
-                    rope(row[h * D ..][0..D], t, c.rope_base, -1);
-                    rope(row[d + h * D ..][0..D], t, c.rope_base, -1);
-                }
-            };
-            matmulTA(cc.h1, dqkv, g(gr, lp.wqkv), N, d, 3 * d);
-            const dh1 = try self.alloc(N * d);
-            matmulTB(dqkv, p(params, lp.wqkv), dh1, N, 3 * d, d);
-            const dx_in = try self.alloc(N * d);
-            rmsnormBwd(cc.x_in, p(params, lp.g1), cc.r1, dh1, dx_in, g(gr, lp.g1), N, d);
-            for (dx_in, dx_mid) |*a, b| a.* += b;
-            dx = dx_in;
-        }
+        dx = try stackBackward(self.arena.allocator(), params, gr, lay.layers, dims, stack, dx);
         const demb = g(gr, lay.emb);
         for (0..N) |n| {
             for (0..d) |i| demb[inputs[n] * d + i] += dx[n * d + i];
@@ -184,12 +228,12 @@ pub const Ref = struct {
 // ------------------------------------------------------------------ primitives (row-major)
 
 /// Y[n,b] = X[n,a] * W[a,b]
-fn matmul(X: []const f64, W: []const f64, Y: []f64, n: usize, a: usize, b: usize) void {
+pub fn matmul(X: []const f64, W: []const f64, Y: []f64, n: usize, a: usize, b: usize) void {
     @memset(Y[0 .. n * b], 0);
     matmulAcc(X, W, Y, n, a, b);
 }
 
-fn matmulAcc(X: []const f64, W: []const f64, Y: []f64, n: usize, a: usize, b: usize) void {
+pub fn matmulAcc(X: []const f64, W: []const f64, Y: []f64, n: usize, a: usize, b: usize) void {
     for (0..n) |i| for (0..a) |k| {
         const xv = X[i * a + k];
         for (0..b) |j| Y[i * b + j] += xv * W[k * b + j];
@@ -197,7 +241,7 @@ fn matmulAcc(X: []const f64, W: []const f64, Y: []f64, n: usize, a: usize, b: us
 }
 
 /// dW[a,b] += X[n,a]^T * dY[n,b]
-fn matmulTA(X: []const f64, dY: []const f64, dW: []f64, n: usize, a: usize, b: usize) void {
+pub fn matmulTA(X: []const f64, dY: []const f64, dW: []f64, n: usize, a: usize, b: usize) void {
     for (0..n) |i| for (0..a) |k| {
         const xv = X[i * a + k];
         for (0..b) |j| dW[k * b + j] += xv * dY[i * b + j];
@@ -205,7 +249,7 @@ fn matmulTA(X: []const f64, dY: []const f64, dW: []f64, n: usize, a: usize, b: u
 }
 
 /// dX[n,a] = dY[n,b] * W[a,b]^T
-fn matmulTB(dY: []const f64, W: []const f64, dX: []f64, n: usize, b: usize, a: usize) void {
+pub fn matmulTB(dY: []const f64, W: []const f64, dX: []f64, n: usize, b: usize, a: usize) void {
     for (0..n) |i| for (0..a) |k| {
         var s: f64 = 0;
         for (0..b) |j| s += dY[i * b + j] * W[k * b + j];
@@ -213,7 +257,7 @@ fn matmulTB(dY: []const f64, W: []const f64, dX: []f64, n: usize, b: usize, a: u
     };
 }
 
-fn rmsnorm(x: []const f64, gain: []const f64, y: []f64, r: []f64, n: usize, d: usize, eps: f32) void {
+pub fn rmsnorm(x: []const f64, gain: []const f64, y: []f64, r: []f64, n: usize, d: usize, eps: f32) void {
     for (0..n) |i| {
         var s: f64 = 0;
         for (x[i * d ..][0..d]) |v| s += v * v;
@@ -223,7 +267,7 @@ fn rmsnorm(x: []const f64, gain: []const f64, y: []f64, r: []f64, n: usize, d: u
     }
 }
 
-fn rmsnormBwd(x: []const f64, gain: []const f64, r: []const f64, dy: []const f64, dx: []f64, dgain: []f64, n: usize, d: usize) void {
+pub fn rmsnormBwd(x: []const f64, gain: []const f64, r: []const f64, dy: []const f64, dx: []f64, dgain: []f64, n: usize, d: usize) void {
     for (0..n) |i| {
         const ri = r[i];
         var dot: f64 = 0;
@@ -252,7 +296,7 @@ pub fn rope(v: []f64, t: usize, base: f32, sign: f64) void {
     }
 }
 
-fn attention(qkv: []const f64, P: []f64, o: []f64, B: usize, T: usize, H: usize, D: usize, window: u32) void {
+pub fn attention(qkv: []const f64, P: []f64, o: []f64, B: usize, T: usize, H: usize, D: usize, window: u32) void {
     const d = H * D;
     const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(D)));
     for (0..B) |b| for (0..H) |h| for (0..T) |t| {
@@ -282,7 +326,7 @@ fn attention(qkv: []const f64, P: []f64, o: []f64, B: usize, T: usize, H: usize,
     };
 }
 
-fn attentionBwd(qkv: []const f64, P: []const f64, dO: []const f64, dqkv: []f64, B: usize, T: usize, H: usize, D: usize) void {
+pub fn attentionBwd(qkv: []const f64, P: []const f64, dO: []const f64, dqkv: []f64, B: usize, T: usize, H: usize, D: usize) void {
     const d = H * D;
     const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(D)));
     var dp_buf: [4096]f64 = undefined;

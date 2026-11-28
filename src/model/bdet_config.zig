@@ -1,0 +1,165 @@
+//! B-det (E2): deterministic learned chunking with one hierarchy level (H-Net-like), the
+//! deterministic control of HPGM (v0.2, Section 2.5: "B-det").
+//!
+//!   bytes -> embedding -> encoder (local causal layers) -> h_t
+//!   routing:  p_t = 0.5 (1 - cos(Wq h_t, Wk h_{t-1})), p_0 = 1
+//!             chunk starts where p_t >= 0.5, forced at t = 0 and after n_max bytes
+//!   main:     chunk j = h at its first byte; causal Transformer over chunks -> zhat_j
+//!   smooth:   zs_j = P_j zhat_j + (1 - P_j) zs_{j-1},  P_j = p at the start of chunk j
+//!   dechunk:  y_t = h_t + c_t zs_{chunk(t)}, confidence c_t = p_t (start) or 1 - p_t, used with
+//!             the straight-through estimator (forward value 1, gradient into p)
+//!   decoder (local causal layers) -> RMSNorm -> logits
+//!   loss:     mean next-byte cross-entropy + w * ratio loss (H-Net) with target ratio R:
+//!             L_r = R/(R-1) ((R-1) F G + (1-F)(1-G)),  F = chunks/bytes, G = mean p
+//!
+//! Causality: chunk boundaries at t use h_t and h_{t-1} only; chunk j's vector is the state at
+//! its first byte s_j <= t for every byte t of chunk j; the main network is causal over chunks.
+
+const std = @import("std");
+const cfgmod = @import("config.zig");
+const Tensor = cfgmod.Tensor;
+const LayerParams = cfgmod.LayerParams;
+
+pub const BdetConfig = struct {
+    d_model: u32 = 256,
+    n_heads: u32 = 8,
+    d_ff: u32 = 1024,
+    enc_layers: u32 = 1,
+    main_layers: u32 = 2,
+    dec_layers: u32 = 1,
+    /// Attention window (keys t-w..t) of every encoder / decoder layer.
+    enc_window: u32 = 31,
+    dec_window: u32 = 31,
+    /// Maximum chunk length in bytes (forced boundary).
+    n_max: u32 = 16,
+    /// Target bytes per chunk for the ratio loss.
+    target_ratio: f32 = 4,
+    ratio_weight: f32 = 0.03,
+    seq_len: u32 = 4096,
+    rope_base: f32 = 10000,
+    eps: f32 = 1e-5,
+    /// CPU reference only: multiply by the exact confidence c_t in the forward pass (a smooth
+    /// function, checkable by finite differences) instead of the straight-through estimator.
+    exact_confidence: bool = false,
+
+    pub fn headDim(c: BdetConfig) u32 {
+        return c.d_model / c.n_heads;
+    }
+
+    pub fn validate(c: BdetConfig) error{InvalidConfig}!void {
+        const D = c.headDim();
+        const ok = c.n_heads > 0 and c.d_model % c.n_heads == 0 and (D == 32 or D == 64) and c.d_model <= 512 and
+            c.enc_layers > 0 and c.main_layers > 0 and c.dec_layers > 0 and c.n_max >= 1 and c.target_ratio > 1 and
+            c.enc_layers + c.main_layers + c.dec_layers <= 64;
+        if (!ok) return error.InvalidConfig;
+    }
+};
+
+pub const Layout = struct {
+    emb: Tensor,
+    enc: []LayerParams,
+    wq: Tensor,
+    wk: Tensor,
+    main: []LayerParams,
+    dec: []LayerParams,
+    gf: Tensor,
+    wout: Tensor,
+    total: usize,
+    tensors: []Tensor,
+
+    pub fn init(gpa: std.mem.Allocator, c: BdetConfig) !Layout {
+        var off: usize = 0;
+        var list: std.ArrayList(Tensor) = .empty;
+        errdefer list.deinit(gpa);
+        const d: usize = c.d_model;
+        const T = struct {
+            fn t(o: *usize, l: *std.ArrayList(Tensor), a: std.mem.Allocator, rows: usize, cols: usize, decay: bool) !Tensor {
+                const r: Tensor = .{ .off = o.*, .rows = rows, .cols = cols, .decay = decay };
+                o.* += std.mem.alignForward(usize, rows * cols, 4);
+                try l.append(a, r);
+                return r;
+            }
+            fn layers(o: *usize, l: *std.ArrayList(Tensor), a: std.mem.Allocator, n: usize, dd: usize, ff: usize) ![]LayerParams {
+                const out = try a.alloc(LayerParams, n);
+                for (out) |*lp| lp.* = .{
+                    .g1 = try t(o, l, a, 1, dd, false),
+                    .wqkv = try t(o, l, a, dd, 3 * dd, true),
+                    .wo = try t(o, l, a, dd, dd, true),
+                    .g2 = try t(o, l, a, 1, dd, false),
+                    .w1 = try t(o, l, a, dd, ff, true),
+                    .w2 = try t(o, l, a, ff, dd, true),
+                };
+                return out;
+            }
+        };
+        var self: Layout = undefined;
+        self.emb = try T.t(&off, &list, gpa, 257, d, false);
+        self.enc = try T.layers(&off, &list, gpa, c.enc_layers, d, c.d_ff);
+        errdefer gpa.free(self.enc);
+        self.wq = try T.t(&off, &list, gpa, d, d, false);
+        self.wk = try T.t(&off, &list, gpa, d, d, false);
+        self.main = try T.layers(&off, &list, gpa, c.main_layers, d, c.d_ff);
+        errdefer gpa.free(self.main);
+        self.dec = try T.layers(&off, &list, gpa, c.dec_layers, d, c.d_ff);
+        errdefer gpa.free(self.dec);
+        self.gf = try T.t(&off, &list, gpa, 1, d, false);
+        self.wout = try T.t(&off, &list, gpa, d, 256, true);
+        self.total = off;
+        self.tensors = try list.toOwnedSlice(gpa);
+        return self;
+    }
+
+    pub fn deinit(self: *Layout, gpa: std.mem.Allocator) void {
+        gpa.free(self.enc);
+        gpa.free(self.main);
+        gpa.free(self.dec);
+        gpa.free(self.tensors);
+    }
+
+    pub fn count(self: *const Layout) usize {
+        var n: usize = 0;
+        for (self.tensors) |t| n += t.len();
+        return n;
+    }
+};
+
+/// Initialisation: N(0, 0.02) matrices and embedding, residual projections scaled by
+/// 1/sqrt(2 L_total), norm gains 1, routing projections Wq = Wk = I (H-Net).
+pub fn initParams(lay: *const Layout, c: BdetConfig, params: []f32, seed: u64) void {
+    const Rng = @import("../core/rng.zig").Rng;
+    var rng = Rng.init(seed);
+    @memset(params, 0);
+    const L: f64 = @floatFromInt(c.enc_layers + c.main_layers + c.dec_layers);
+    const rs = 1.0 / @sqrt(2.0 * L);
+    for (lay.tensors) |t| {
+        const dst = params[t.off..][0..t.len()];
+        if (t.rows == 1) {
+            @memset(dst, 1);
+        } else if (t.off == lay.wq.off or t.off == lay.wk.off) {
+            for (0..t.rows) |i| dst[i * t.cols + i] = 1;
+        } else {
+            var sd: f64 = 0.02;
+            for ([_][]LayerParams{ lay.enc, lay.main, lay.dec }) |group| for (group) |lp| {
+                if (t.off == lp.wo.off or t.off == lp.w2.off) sd *= rs;
+            };
+            for (dst) |*x| {
+                const u_1 = @max(rng.uniform(), 1e-300);
+                const u_2 = rng.uniform();
+                x.* = @floatCast(@sqrt(-2.0 * @log(u_1)) * @cos(2.0 * std.math.pi * u_2) * sd);
+            }
+        }
+    }
+}
+
+/// Analytic forward FLOPs per byte given the mean chunk length (bytes per chunk).
+pub fn forwardFlopsPerByte(c: BdetConfig, bytes_per_chunk: f64) f64 {
+    const d: f64 = @floatFromInt(c.d_model);
+    const ff: f64 = @floatFromInt(c.d_ff);
+    const layer_mat = 2 * (d * 3 * d + d * d + 2 * d * ff);
+    const T: f64 = @floatFromInt(c.seq_len);
+    const Tc = T / bytes_per_chunk;
+    const local = @as(f64, @floatFromInt(c.enc_layers)) * (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.enc_window)) + 1, T / 2)) +
+        @as(f64, @floatFromInt(c.dec_layers)) * (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.dec_window)) + 1, T / 2));
+    const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc + 1) / 2) / bytes_per_chunk;
+    return local + main + 2 * 2 * d * d + 2 * d * 256;
+}
