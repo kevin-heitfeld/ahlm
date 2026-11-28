@@ -225,7 +225,7 @@ fn compareWithReference(c: Config, B: usize, scale: f32, tol: f64) !void {
     var dev = try gpu.testDevice();
     defer dev.deinit();
     // Strict f32 GEMMs for the comparison (TF32 would dominate the error).
-    try dev.checkBlas(dev.blas.cublasSetMathMode(dev.blas_handle, api.CUBLAS_DEFAULT_MATH));
+    try dev.setTf32(false);
 
     var model = try Model.init(gpa, &dev, c, B);
     defer model.deinit();

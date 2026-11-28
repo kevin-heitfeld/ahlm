@@ -66,6 +66,9 @@ pub const Device = struct {
     cache_dir: []const u8 = ".kcache",
     /// When set, every launch and GEMM is bracketed by CUDA events (see GpuProfiler).
     prof: ?*GpuProfiler = null,
+    /// TF32 tensor-core math (cuBLAS GEMMs and the tensor-core attention kernels). Off = strict
+    /// f32 everywhere; change it with setTf32.
+    tf32: bool = true,
 
     /// Load the CUDA libraries, create the context on device 0 and a cuBLAS handle with TF32
     /// tensor-core math enabled. Returns error.NoDevice if no CUDA GPU is usable.
@@ -75,6 +78,7 @@ pub const Device = struct {
         self.io = io;
         self.cache_dir = ".kcache";
         self.prof = null;
+        self.tf32 = true;
 
         self.lib_cuda = api.Library.open(gpa, "nvcuda.dll") catch return error.NoDevice;
         errdefer self.lib_cuda.close();
@@ -113,6 +117,12 @@ pub const Device = struct {
         try self.checkBlas(self.blas.cublasCreate_v2(&self.blas_handle));
         try self.checkBlas(self.blas.cublasSetMathMode(self.blas_handle, api.CUBLAS_TF32_TENSOR_OP_MATH));
         return self;
+    }
+
+    /// Switch between TF32 tensor-core math and strict f32 (GEMMs and attention).
+    pub fn setTf32(self: *Device, on: bool) Error!void {
+        try self.checkBlas(self.blas.cublasSetMathMode(self.blas_handle, if (on) api.CUBLAS_TF32_TENSOR_OP_MATH else api.CUBLAS_DEFAULT_MATH));
+        self.tf32 = on;
     }
 
     pub fn deinit(self: *Device) void {

@@ -310,7 +310,7 @@ test "B-det GPU loss and gradients match the CPU reference" {
     const gpa = testing.allocator;
     var dev = try gpu.testDevice();
     defer dev.deinit();
-    try dev.checkBlas(dev.blas.cublasSetMathMode(dev.blas_handle, api.CUBLAS_DEFAULT_MATH));
+    try dev.setTf32(false);
     const c = ref_bdet.test_config;
     const B = 2;
     const T = c.seq_len;

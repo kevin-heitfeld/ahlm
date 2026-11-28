@@ -198,7 +198,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     // ---- device and model ----
     var dev = try gpu.Device.init(gpa, io);
     defer dev.deinit();
-    if (!o.tf32) try dev.checkBlas(dev.blas.cublasSetMathMode(dev.blas_handle, @import("../gpu/api.zig").CUBLAS_DEFAULT_MATH));
+    if (!o.tf32) try dev.setTf32(false);
     var model = try M.init(gpa, &dev, c, o.batch);
     defer model.deinit();
     const params = try gpa.alloc(f32, model.paramTotal());

@@ -591,6 +591,7 @@ test {
     _ = @import("model/ref.zig");
     _ = @import("model/gpt.zig");
     _ = @import("model/chunks.zig");
+    _ = @import("model/ops.zig");
     _ = @import("synth/lagoracle.zig");
     _ = @import("model/stack.zig");
     _ = @import("model/bdet_config.zig");
