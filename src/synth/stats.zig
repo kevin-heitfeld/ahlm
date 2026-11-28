@@ -6,7 +6,7 @@ const std = @import("std");
 const Source = @import("source.zig").Source;
 const sampler = @import("sampler.zig");
 
-pub const n_levels = 4; // index 0 = bytes, 1 = syllable, 2 = motif, 3 = regime
+pub const n_levels = 5; // index 0 = bytes, 1 = syllable, 2 = motif, 3 = regime, 4 = topic
 pub const n_calib_bins = 10;
 
 /// Quality of the exact posterior boundary marginals against the sampled true boundaries
@@ -84,10 +84,11 @@ pub const DocResult = struct {
     /// Exact -log2 p(b_1:N) under the source; NaN when the split is not scored.
     bits_marginal: f64 = std.math.nan(f64),
     /// -log2 p(b_1:N, z) along the sampled latent path, split by level. Index 0 is the
-    /// byte emission (noise) term, 1..3 are the syllable-variant, motif and regime
-    /// choices (regime choices include key and duration-hazard decisions).
+    /// byte emission (noise) term, 1..4 are the syllable-variant, motif, regime and topic
+    /// choices (regime choices include key and duration-hazard decisions; topic choices are
+    /// the switch decisions at regime ends and the initial topic).
     choice_bits: [n_levels]f64 = @splat(0),
-    /// Number of segments that start inside the document (index 1..3; index 0 = bytes).
+    /// Number of segments that start inside the document (index 1..4; index 0 = bytes).
     segments: [n_levels]u32 = @splat(0),
 
     pub fn bitsJoint(r: DocResult) f64 {
@@ -115,13 +116,15 @@ pub const Accum = struct {
     pos_bins: []f64,
     pos_bin_width: usize,
 
-    /// Oracle boundary quality per level (index 0 = syllable, 1 = motif, 2 = regime).
-    oracle: [3]OracleLevel = @splat(.{}),
+    /// Oracle boundary quality per level (index 0 = syllable, 1 = motif, 2 = regime, 3 = topic;
+    /// the topic level only for sources with more than one topic).
+    oracle: [4]OracleLevel = @splat(.{}),
 
     pub fn init(gpa: std.mem.Allocator, src: *const Source, doc_len: usize, n_pos_bins: usize) !Accum {
         const cfg = src.cfg;
-        const max_children = [n_levels]usize{ 0, cfg.syllable_len_max, cfg.motif_slots_max, cfg.regime_len_max };
-        const max_bytes = [n_levels]usize{ 0, cfg.syllable_len_max, src.max_motif_len, @as(usize, cfg.regime_len_max) * src.max_motif_len };
+        // Topic durations are unbounded (geometric in regimes); their histograms are capped.
+        const max_children = [n_levels]usize{ 0, cfg.syllable_len_max, cfg.motif_slots_max, cfg.regime_len_max, 256 };
+        const max_bytes = [n_levels]usize{ 0, cfg.syllable_len_max, src.max_motif_len, @as(usize, cfg.regime_len_max) * src.max_motif_len, doc_len };
         var self: Accum = .{
             .hist_children = undefined,
             .hist_bytes = undefined,
@@ -194,13 +197,14 @@ pub const Accum = struct {
     }
 
     /// Compare posterior boundary marginals of one document with its true labels. The
-    /// level-3 decision after the last byte lies beyond the horizon (label 0), so the last
-    /// byte is excluded at level 3.
-    pub fn addOracle(self: *Accum, post: []const [3]f32, labels: []const sampler.Label) void {
-        const flags = [3]u8{ sampler.flag_end_l1, sampler.flag_end_l2, sampler.flag_end_l3 };
+    /// level-3/4 decisions after the last byte lie beyond the horizon (label 0), so the last
+    /// byte is excluded at levels 3 and 4.
+    pub fn addOracle(self: *Accum, post: []const [4]f32, labels: []const sampler.Label, topics: bool) void {
+        const flags = [4]u8{ sampler.flag_end_l1, sampler.flag_end_l2, sampler.flag_end_l3, sampler.flag_end_l4 };
+        const n_lev: usize = if (topics) 4 else 3;
         for (post, labels, 0..) |p, lab, t| {
-            for (0..3) |l| {
-                if (l == 2 and t + 1 == post.len) continue;
+            for (0..n_lev) |l| {
+                if (l >= 2 and t + 1 == post.len) continue;
                 self.oracle[l].add(p[l], lab.flags & flags[l] != 0);
             }
         }

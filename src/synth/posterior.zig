@@ -1,5 +1,5 @@
 //! Exact posterior boundary marginals of the synthetic source:
-//!   P(a syllable / motif / regime ends with byte t | b_1:N)  for every t.
+//!   P(a syllable / motif / regime / topic ends with byte t | b_1:N)  for every t.
 //! These are the oracle answers for boundary recovery (experiment E0): an exact posterior is
 //! the best possible boundary predictor given the bytes, and is calibrated by construction.
 //!
@@ -11,6 +11,8 @@
 //!     T^_e(rk,c)  = Sum_{e'} acmp_{e,e'}(rk) B^_{e'}(rk,c)   (+ apre_{e,N} for motifs open at N)
 //!   Motif and regime boundaries at t follow from the motif-end masses E^_t(ctx):
 //!     P(L2 at t) = Sum_ctx E^_t B^_t,   P(L3 at t) = Sum_ctx E^_t h(c+1) Rnew_t(r).
+//!   A topic ends where a regime ends into a state of another topic (Rnew restricted to those
+//!   states): P(L4 at t) = Sum_ctx E^_t h(c+1) Rnew4_t(r).
 //!   Syllable boundaries need motif-internal posteriors. Inner backward rows Bin_e (one per
 //!   motif end e, lane-transposed like the forward rows) are combined with the forward rows
 //!   A_s through the context-contracted weight
@@ -36,8 +38,8 @@ const vlen = 4;
 /// Backward-sweep block length (number of forward row slices kept in memory).
 pub const block_len = 32;
 
-/// Posterior probabilities that a level-1/2/3 segment ends with this byte.
-pub const Marginals = [3]f32;
+/// Posterior probabilities that a level-1/2/3/4 segment ends with this byte.
+pub const Marginals = [4]f32;
 
 pub const Posterior = struct {
     gpa: std.mem.Allocator,
@@ -73,6 +75,8 @@ pub const Posterior = struct {
     gring: []f64,
     dvec: []f64,
     rnew: []f64,
+    /// [R] like rnew, restricted to transitions into another topic.
+    rnew4: []f64,
 
     /// Debug aid: largest |P(L2) via segments - P(L2) via motif-internal posteriors| seen.
     max_l2_discrepancy: f64 = 0,
@@ -83,7 +87,7 @@ pub const Posterior = struct {
         var fw = try Forward.init(gpa, lay);
         errdefer fw.deinit();
         const src = lay.src;
-        const RK = src.cfg.n_regimes * src.cfg.lexicon_size;
+        const RK = src.n_states * src.cfg.lexicon_size;
         const NC = lay.n_cnt;
         const W = lay.window;
         const lanes = fw.nv * vlen;
@@ -95,10 +99,11 @@ pub const Posterior = struct {
             @max(1, lay.transitions.len) * lanes,
             W * RK * NC,
             RK * NC + vlen,
-            src.cfg.n_regimes * NC,
+            src.n_states * NC,
             W * W * src.cfg.n_motifs,
             RK,
-            src.cfg.n_regimes,
+            src.n_states,
+            src.n_states,
         };
         var total: usize = 0;
         for (sizes) |n| total += std.mem.alignForward(usize, n, line);
@@ -120,16 +125,17 @@ pub const Posterior = struct {
             .gring = undefined,
             .dvec = undefined,
             .rnew = undefined,
+            .rnew4 = undefined,
         };
         @memset(self.block, 0);
         var off: usize = 0;
-        const fields = [_]*[]f64{ &self.a_slices, &self.acmp_slices, &self.apre_n, &self.bin, &self.ybuf, &self.bhat, &self.that, &self.cont_v, &self.gring, &self.dvec, &self.rnew };
+        const fields = [_]*[]f64{ &self.a_slices, &self.acmp_slices, &self.apre_n, &self.bin, &self.ybuf, &self.bhat, &self.that, &self.cont_v, &self.gring, &self.dvec, &self.rnew, &self.rnew4 };
         for (fields, sizes) |f, n| {
             f.* = self.block[off..][0..n];
             off += std.mem.alignForward(usize, n, line);
         }
         const n_max = src.cfg.regime_len_max;
-        for (0..src.cfg.n_regimes) |r| {
+        for (0..src.n_states) |r| {
             for (0..NC) |c| {
                 self.cont_v[r * NC + c] = if (c + 1 < n_max) 1 - lay.haz_v[r * NC + c] else 0;
             }
@@ -154,7 +160,7 @@ pub const Posterior = struct {
     pub fn ensureCapacity(self: *Posterior, n: usize) !void {
         if (n <= self.cap_n) return;
         self.freeDocBuffers();
-        const RK = self.lay.src.cfg.n_regimes * self.lay.src.cfg.lexicon_size;
+        const RK = self.lay.src.n_states * self.lay.src.cfg.lexicon_size;
         self.s_tilde = try self.gpa.alloc(f64, n * self.ctx_len);
         errdefer self.gpa.free(self.s_tilde);
         self.q = try self.gpa.alloc(f64, n + 1);
@@ -180,7 +186,7 @@ pub const Posterior = struct {
         {
             const lay = self.lay;
             const Lx = lay.src.cfg.lexicon_size;
-            const RK = lay.src.cfg.n_regimes * Lx;
+            const RK = lay.src.n_states * Lx;
             const NC = lay.n_cnt;
             for (0..N) |s| {
                 for (0..RK) |rk| {
@@ -222,7 +228,7 @@ pub const Posterior = struct {
         const W = lay.window;
         const N = bytes.len;
         const lanes = self.lanes;
-        const RK = src.cfg.n_regimes * src.cfg.lexicon_size;
+        const RK = src.n_states * src.cfg.lexicon_size;
         const n_se = lay.syl_ends.len;
         const lo = if (a > W) a - W + 1 else 1;
         const hi = @min(N, b - 1 + W);
@@ -254,7 +260,7 @@ pub const Posterior = struct {
         const lay = self.lay;
         const src = lay.src;
         const cfg = src.cfg;
-        const R = cfg.n_regimes;
+        const R = src.n_states;
         const Lx = cfg.lexicon_size;
         const RK = R * Lx;
         const NC = lay.n_cnt;
@@ -306,6 +312,14 @@ pub const Posterior = struct {
         if (t == N) {
             @memset(bh_t, 1);
             @memset(self.rnew, 1); // hazard after the last byte: probability it fires
+            // ... and the probability that the switch it would cause changes the topic
+            for (0..R) |r| {
+                var v: f64 = 0;
+                for (0..R) |r2| {
+                    if (src.topicOf(@intCast(r2)) != src.topicOf(@intCast(r))) v += src.regime_trans[r * R + r2];
+                }
+                self.rnew4[r] = v;
+            }
         } else {
             @memset(self.that, 0);
             const lane_s = t % W;
@@ -321,14 +335,17 @@ pub const Posterior = struct {
             }
             for (0..R) |r| {
                 var v: f64 = 0;
+                var v4: f64 = 0;
                 for (0..R) |r2| {
                     const tr = src.regime_trans[r * R + r2];
                     if (tr == 0) continue;
                     var s: f64 = 0;
                     for (0..Lx) |k| s += src.key_prob[r2 * Lx + k] * self.that[(r2 * Lx + k) * NC];
                     v += tr * s;
+                    if (src.topicOf(@intCast(r2)) != src.topicOf(@intCast(r))) v4 += tr * s;
                 }
                 self.rnew[r] = v;
+                self.rnew4[r] = v4;
             }
             // B^_t(rk, c) = (1 - h(c+1)) T^_t(rk, c+1) + h(c+1) Rnew(r); zero for c >= n_max
             // (haz_v and cont_v are zero there). T^ is read shifted by one counter.
@@ -357,6 +374,7 @@ pub const Posterior = struct {
         const rep = cfg.repeat_prob;
         var l2: f64 = 0;
         var l3: f64 = 0;
+        var l4: f64 = 0;
         for (s_lo..t) |s| {
             const st_s = self.s_tilde[s * ctx_len ..][0..ctx_len];
             const lane = s % W;
@@ -371,6 +389,7 @@ pub const Posterior = struct {
                     l3_r += c0 * hs_s[rk];
                 }
                 l3 += l3_r * self.rnew[r];
+                l4 += l3_r * self.rnew4[r];
             }
             const g = self.gring[((s % W) * W + (t - s - 1)) * M ..][0..M];
             @memset(g, 0);
@@ -421,7 +440,7 @@ pub const Posterior = struct {
         }
         self.max_l2_discrepancy = @max(self.max_l2_discrepancy, @abs(l2 - l2_inner));
 
-        out[t - 1] = .{ @floatCast(l1), @floatCast(l2), @floatCast(l3) };
+        out[t - 1] = .{ @floatCast(l1), @floatCast(l2), @floatCast(l3), @floatCast(l4) };
     }
 };
 
@@ -450,40 +469,45 @@ inline fn dot(x: []const f64, y: []const f64) f64 {
 const max_brute_n = 16;
 
 /// Exact marginals by exhaustive enumeration (tiny sources and N <= 16 only).
-pub fn bruteForceMarginals(src: *const Source, bytes: []const u8, out: [][3]f64) f64 {
+pub fn bruteForceMarginals(src: *const Source, bytes: []const u8, out: [][4]f64) f64 {
     std.debug.assert(bytes.len <= max_brute_n and out.len == bytes.len);
     var B: Brute = .{ .src = src, .b = bytes };
-    for (0..src.cfg.n_regimes) |r| {
+    for (0..src.n_states) |r| {
         for (0..src.cfg.lexicon_size) |k| {
             const p = src.regime_init[r] * src.keyProb(@intCast(r), @intCast(k));
             if (p > 0) B.motifStart(@intCast(r), @intCast(k), 0, 0, p);
         }
     }
     for (out, 0..) |*o, i| {
-        for (0..3) |l| o[l] = B.acc[i][l] / B.total;
+        for (0..4) |l| o[l] = B.acc[i][l] / (B.total + B.total_c);
     }
-    return B.total;
+    return B.total + B.total_c;
 }
 
 const Brute = struct {
     src: *const Source,
     b: []const u8,
-    flags: [max_brute_n][3]bool = @splat(@splat(false)),
-    acc: [max_brute_n][3]f64 = @splat(@splat(0)),
+    flags: [max_brute_n][4]bool = @splat(@splat(false)),
+    acc: [max_brute_n][4]f64 = @splat(@splat(0)),
     total: f64 = 0,
+    /// Neumaier compensation of `total` (the topic sources sum very many tiny paths).
+    total_c: f64 = 0,
 
-    fn leaf(B: *Brute, p: f64, extra_l3_last: f64) void {
-        B.total += p;
+    fn leaf(B: *Brute, p: f64, extra_l3_last: f64, extra_l4_last: f64) void {
+        const sum = B.total + p;
+        B.total_c += if (@abs(B.total) >= @abs(p)) (B.total - sum) + p else (p - sum) + B.total;
+        B.total = sum;
         for (0..B.b.len) |i| {
-            for (0..3) |l| {
+            for (0..4) |l| {
                 if (B.flags[i][l]) B.acc[i][l] += p;
             }
         }
         B.acc[B.b.len - 1][2] += extra_l3_last;
+        B.acc[B.b.len - 1][3] += extra_l4_last;
     }
 
     fn motifStart(B: *Brute, r: u32, k: u32, completed: u32, t: usize, p: f64) void {
-        if (t == B.b.len) return B.leaf(p, 0);
+        if (t == B.b.len) return B.leaf(p, 0, 0);
         for (0..B.src.cfg.n_motifs) |mi| {
             const m: u32 = @intCast(mi);
             const pm = B.src.motifChoiceProb(r, k, m);
@@ -493,7 +517,7 @@ const Brute = struct {
     }
 
     fn slot(B: *Brute, r: u32, k: u32, completed: u32, m: u32, i: usize, t0: usize, p0: f64) void {
-        if (t0 == B.b.len) return B.leaf(p0, 0);
+        if (t0 == B.b.len) return B.leaf(p0, 0, 0);
         const slots = B.src.motifSlots(m);
         const last_slot = i + 1 == slots.len;
         for (B.src.slotVariants(slots[i])) |v| {
@@ -510,7 +534,7 @@ const Brute = struct {
                 t += 1;
             }
             if (horizon) {
-                B.leaf(p, 0);
+                B.leaf(p, 0, 0);
                 continue;
             }
             B.flags[t - 1][0] = true;
@@ -528,15 +552,23 @@ const Brute = struct {
     fn motifEnd(B: *Brute, r: u32, k: u32, completed0: u32, t: usize, p: f64) void {
         const completed = completed0 + 1;
         const h = B.src.hazardAt(r, completed);
-        // At the horizon the hazard is not decided; its marginal is the firing probability.
-        if (t == B.b.len) return B.leaf(p, p * h);
+        const R = B.src.n_states;
+        // At the horizon the hazard is not decided; its marginal is the firing probability
+        // (times the probability that the switch changes the topic, for level 4).
+        if (t == B.b.len) {
+            var sw: f64 = 0;
+            for (0..R) |r2| {
+                if (B.src.topicOf(@intCast(r2)) != B.src.topicOf(r)) sw += B.src.regime_trans[r * R + r2];
+            }
+            return B.leaf(p, p * h, p * h * sw);
+        }
         if (h < 1) B.motifStart(r, k, completed, t, p * (1 - h));
         if (h > 0) {
             B.flags[t - 1][2] = true;
-            const R = B.src.cfg.n_regimes;
             for (0..R) |r2| {
                 const tr = B.src.regime_trans[r * R + r2];
                 if (tr == 0) continue;
+                B.flags[t - 1][3] = B.src.topicOf(@intCast(r2)) != B.src.topicOf(r);
                 for (0..B.src.cfg.lexicon_size) |k2| {
                     const pk = B.src.keyProb(@intCast(r2), @intCast(k2));
                     if (pk == 0) continue;
@@ -544,6 +576,7 @@ const Brute = struct {
                 }
             }
             B.flags[t - 1][2] = false;
+            B.flags[t - 1][3] = false;
         }
     }
 };
@@ -552,10 +585,11 @@ const testing = std.testing;
 const Rng = @import("../core/rng.zig").Rng;
 const sampler = @import("sampler.zig");
 
-test "posterior marginals match brute-force enumeration on the tiny source" {
+test "posterior marginals match brute-force enumeration on the tiny sources" {
     const gpa = testing.allocator;
-    for ([_]u64{ 1, 2, 3, 4 }) |seed| {
-        var src = try Source.build(gpa, .tiny, seed);
+    for ([_]u64{ 1, 2, 3, 4, 5, 6 }) |seed| {
+        // seeds 5 and 6: tiny source with a topic level
+        var src = try Source.build(gpa, if (seed <= 4) source.Config.tiny else source.Config.tiny_topics, seed);
         defer src.deinit();
         var lay = try Layout.init(gpa, &src);
         defer lay.deinit();
@@ -565,14 +599,16 @@ test "posterior marginals match brute-force enumeration on the tiny source" {
         var rng = Rng.init(seed * 17);
         for (0..12) |_| {
             var buf: [9]u8 = undefined;
-            const n: usize = 1 + @as(usize, @intCast(rng.below(buf.len)));
+            // the topic source has 3x the states: shorter strings keep the enumeration small
+            const n_max: usize = if (src.cfg.n_topics > 1) 7 else buf.len;
+            const n: usize = 1 + @as(usize, @intCast(rng.below(n_max)));
             for (buf[0..n]) |*x| x.* = src.cfg.alphabet[@intCast(rng.below(src.alphabetSize()))];
-            var exact: [9][3]f64 = undefined;
+            var exact: [9][4]f64 = undefined;
             const p = bruteForceMarginals(&src, buf[0..n], exact[0..n]);
             var got: [9]Marginals = undefined;
             const res = try post.run(buf[0..n], null, got[0..n]);
             try testing.expectApproxEqRel(-@log2(p), res.bits, 1e-12);
-            for (0..n) |t| for (0..3) |l| {
+            for (0..n) |t| for (0..4) |l| {
                 try testing.expectApproxEqAbs(exact[t][l], got[t][l], 1e-6);
             };
         }
@@ -603,6 +639,7 @@ test "posterior marginals on long documents: block boundaries, consistency, rang
         try testing.expect(m[0] <= 1 + 1e-5 and m[0] >= -1e-6);
         try testing.expect(m[1] <= m[0] + 1e-5);
         try testing.expect(m[2] <= m[1] + 1e-5);
+        try testing.expect(m[3] <= m[2] + 1e-5);
     }
 }
 

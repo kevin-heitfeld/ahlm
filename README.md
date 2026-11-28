@@ -243,11 +243,12 @@ All files go to `--out` (default `data/synth-<preset>/`, ignored by git) and are
 | `<split>.bytes` | raw bytes, documents concatenated, each exactly `doc_len` bytes |
 | `<split>.labels` | 6 bytes per byte: `u16 syllable, u16 motif, u8 regime, u8 flags` |
 | `<split>.nll` | `f32` per byte: exact −log₂ p(b_t \| b_<t) (scored splits: val, test; train with `--score-train`) |
-| `<split>.post` | 3 × `f32` per byte: exact posterior P(syllable / motif / regime ends at t \| document) (scored splits, unless `--no-posterior`) |
+| `<split>.post` | 4 × `f32` per byte: exact posterior P(syllable / motif / regime / topic ends at t \| document) (scored splits, unless `--no-posterior`; the topic entry is 0 for sources without topics) |
 | `<split>.docs.csv` | per document: exact bits, joint bits per level, segment counts |
 
 Label flags: `1` syllable ends, `2` motif ends, `4` regime ends, `8` noise byte, `16` repeated
-key motif, `32` first byte of a regime. The level-3 flag of a document's last byte is left at 0
+key motif, `32` first byte of a regime, `64` topic ends. With topics, the `u8` regime label holds
+the level-3 state topic × R + regime. The level-3 flag of a document's last byte is left at 0
 because that decision lies beyond the horizon. Apply the forced end-of-sequence boundary when a
 model requires one.
 

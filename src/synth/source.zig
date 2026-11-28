@@ -63,6 +63,16 @@ pub const Config = struct {
     /// Byte substitution noise probability.
     noise_prob: f64 = 0.05,
 
+    /// Level 4 (topic). Each topic prefers one successor for every regime: after a regime
+    /// ends, the next regime is that successor with probability `topic_succ_prob`, otherwise
+    /// uniform over the other regimes. At every regime end the topic switches with probability
+    /// `topic_switch_prob` (to a uniformly chosen other topic, whose successor table then
+    /// governs the transition). With one topic and `topic_succ_prob` = 0 the regime chain is
+    /// the plain uniform switch of the three-level source.
+    n_topics: u32 = 1,
+    topic_switch_prob: f64 = 0,
+    topic_succ_prob: f64 = 0,
+
     /// Primary E0 source: genuinely ambiguous boundaries at every level.
     pub const ambiguous: Config = .{};
 
@@ -96,6 +106,16 @@ pub const Config = struct {
         .regime_len_mean_max = 2.5,
         .regime_len_max = 3,
         .noise_prob = 0.1,
+    };
+
+    /// Tiny source with a topic level (3 regimes, 2 topics) for exhaustive verification.
+    pub const tiny_topics: Config = blk: {
+        var c = tiny;
+        c.n_regimes = 3;
+        c.n_topics = 2;
+        c.topic_switch_prob = 0.3;
+        c.topic_succ_prob = 0.6;
+        break :blk c;
     };
 
     /// Stronger and longer-range top level: more regimes with larger, more overlapping
@@ -145,6 +165,7 @@ pub const Config = struct {
         .{ .name = "no-regime", .cfg = no_regime, .description = "control: uninformative level 3 (1 regime, no repeats)" },
         .{ .name = "wide", .cfg = wide, .description = "ambiguous with longer syllables and motifs" },
         .{ .name = "tiny", .cfg = tiny, .description = "exhaustive-verification source for unit tests" },
+        .{ .name = "tiny-topics", .cfg = tiny_topics, .description = "tiny with a topic level (unit tests)" },
     };
 
     pub fn preset(name: []const u8) ?Config {
@@ -166,7 +187,11 @@ pub const Config = struct {
             c.motif_slots_max * c.syllable_len_max <= 64 and
             c.regime_len_mean_min >= 1 and c.regime_len_mean_min <= c.regime_len_mean_max and
             inUnit(c.repeat_prob) and inUnit(c.slot_variant_prob) and inUnit(c.main_variant_prob) and
-            inUnit(c.noise_prob) and c.lexicon_zipf >= 0;
+            inUnit(c.noise_prob) and c.lexicon_zipf >= 0 and
+            // Topic level: (topic, regime) states are stored in the u8 regime label.
+            c.n_topics >= 1 and c.n_topics * c.n_regimes <= 255 and
+            inUnit(c.topic_switch_prob) and inUnit(c.topic_succ_prob) and
+            (c.topic_succ_prob == 0 or c.n_regimes >= 2);
         if (!ok) return error.InvalidConfig;
         // Alphabet bytes must be distinct.
         var seen: [256]bool = @splat(false);
@@ -220,23 +245,33 @@ pub const Source = struct {
     slots: []Slot,
     variants: []Variant,
 
-    /// [n_regimes * lexicon_size] motif ids of each regime's lexicon.
+    /// Number of level-3 states e = topic * n_regimes + regime (= n_regimes with one topic).
+    /// All per-regime tables below are indexed by the state; the lexicon, key and duration
+    /// tables of a state are those of its regime, so the topic only enters through the
+    /// transition matrix. The exact algorithms treat states as regimes.
+    n_states: u32,
+    /// [n_topics * n_regimes] preferred successor regime of each regime under each topic.
+    topic_succ: []u32,
+    /// [n_topics * n_regimes * n_regimes] regime transition under each topic, P_topic(r -> r').
+    topic_trans: []f64,
+
+    /// [n_states * lexicon_size] motif ids of each state's lexicon.
     lexicon: []u32,
-    /// [n_regimes * lexicon_size] in-lexicon probabilities.
+    /// [n_states * lexicon_size] in-lexicon probabilities.
     lexicon_prob: []f64,
-    /// [n_regimes * lexicon_size] key-motif distribution: the lexicon distribution, or the
+    /// [n_states * lexicon_size] key-motif distribution: the lexicon distribution, or the
     /// point mass on slot 0 when `repeat_prob` = 0 (the key is then never used, so drawing
     /// it would only add unidentifiable choice bits).
     key_prob: []f64,
-    /// [n_regimes * n_motifs] dense P_r(m) (zero outside the lexicon).
+    /// [n_states * n_motifs] dense P_r(m) (zero outside the lexicon).
     motif_prob: []f64,
-    /// [n_regimes] initial regime distribution.
+    /// [n_states] initial state distribution (uniform topic, uniform regime).
     regime_init: []f64,
-    /// [n_regimes * n_regimes] regime transition matrix (row = previous regime).
+    /// [n_states * n_states] state transition matrix (row = previous state).
     regime_trans: []f64,
-    /// [n_regimes] mean regime duration in motifs (before truncation at the cap).
+    /// [n_states] mean regime duration in motifs (before truncation at the cap).
     regime_len_mean: []f64,
-    /// [n_regimes * (regime_len_max + 1)] hazard h_r(n): probability that the regime ends
+    /// [n_states * (regime_len_max + 1)] hazard h_r(n): probability that the regime ends
     /// after its n-th completed motif (n = 1..regime_len_max; index 0 unused; h(max) = 1).
     hazard: []f64,
 
@@ -252,6 +287,18 @@ pub const Source = struct {
 
     pub fn nRegimes(self: *const Source) u32 {
         return self.cfg.n_regimes;
+    }
+
+    pub fn nStates(self: *const Source) u32 {
+        return self.n_states;
+    }
+
+    pub fn topicOf(self: *const Source, e: u32) u32 {
+        return e / self.cfg.n_regimes;
+    }
+
+    pub fn regimeOf(self: *const Source, e: u32) u32 {
+        return e % self.cfg.n_regimes;
     }
 
     pub fn lexiconSize(self: *const Source) u32 {
@@ -316,6 +363,9 @@ pub const Source = struct {
             .motifs = undefined,
             .slots = undefined,
             .variants = undefined,
+            .n_states = cfg.n_topics * cfg.n_regimes,
+            .topic_succ = undefined,
+            .topic_trans = undefined,
             .lexicon = undefined,
             .lexicon_prob = undefined,
             .key_prob = undefined,
@@ -427,10 +477,11 @@ pub const Source = struct {
         const R = cfg.n_regimes;
         const Lx = cfg.lexicon_size;
         const M = cfg.n_motifs;
-        self.lexicon = try a.alloc(u32, R * Lx);
-        self.lexicon_prob = try a.alloc(f64, R * Lx);
-        self.key_prob = try a.alloc(f64, R * Lx);
-        self.motif_prob = try a.alloc(f64, R * M);
+        const S = self.n_states;
+        self.lexicon = try a.alloc(u32, S * Lx);
+        self.lexicon_prob = try a.alloc(f64, S * Lx);
+        self.key_prob = try a.alloc(f64, S * Lx);
+        self.motif_prob = try a.alloc(f64, S * M);
         @memset(self.motif_prob, 0);
         {
             const pool = try a.alloc(u32, M);
@@ -450,16 +501,8 @@ pub const Source = struct {
             }
         }
 
-        // --- regimes: uniform start, uniform switch to a different regime, durations ---
-        self.regime_init = try a.alloc(f64, R);
-        self.regime_trans = try a.alloc(f64, R * R);
-        self.regime_len_mean = try a.alloc(f64, R);
-        for (0..R) |r| {
-            self.regime_init[r] = 1.0 / @as(f64, @floatFromInt(R));
-            for (0..R) |r2| {
-                self.regime_trans[r * R + r2] = if (R == 1) 1.0 else if (r == r2) 0.0 else 1.0 / @as(f64, @floatFromInt(R - 1));
-            }
-        }
+        // --- regimes: durations; the transitions follow from the topics below ---
+        self.regime_len_mean = try a.alloc(f64, S);
         {
             const perm = try a.alloc(u32, R);
             for (perm, 0..) |*p, j| p.* = @intCast(j);
@@ -470,12 +513,80 @@ pub const Source = struct {
             }
         }
         const NM = cfg.regime_len_max;
-        self.hazard = try a.alloc(f64, R * (NM + 1));
+        self.hazard = try a.alloc(f64, S * (NM + 1));
         for (0..R) |r| hazardFromShiftedPoisson(self.hazard[r * (NM + 1) ..][0 .. NM + 1], self.regime_len_mean[r]);
+
+        // --- topics: preferred successors and per-topic regime transitions. With one topic
+        // and topic_succ_prob = 0 this is the uniform switch to a different regime. ---
+        const T = cfg.n_topics;
+        self.topic_succ = try a.alloc(u32, T * R);
+        self.topic_trans = try a.alloc(f64, T * R * R);
+        try buildTopicSuccessors(a, cfg, model_seed, self.topic_succ);
+        for (0..T) |tp| for (0..R) |r| for (0..R) |r2| {
+            const uniform: f64 = if (R == 1) 1.0 else if (r == r2) 0.0 else 1.0 / @as(f64, @floatFromInt(R - 1));
+            const pref: f64 = if (self.topic_succ[tp * R + r] == r2) 1 else 0;
+            self.topic_trans[(tp * R + r) * R + r2] = cfg.topic_succ_prob * pref + (1 - cfg.topic_succ_prob) * uniform;
+        };
+
+        // --- states (topic, regime): replicate the regime tables, build the transitions ---
+        for (1..T) |tp| {
+            const o = tp * R;
+            @memcpy(self.lexicon[o * Lx ..][0 .. R * Lx], self.lexicon[0 .. R * Lx]);
+            @memcpy(self.lexicon_prob[o * Lx ..][0 .. R * Lx], self.lexicon_prob[0 .. R * Lx]);
+            @memcpy(self.key_prob[o * Lx ..][0 .. R * Lx], self.key_prob[0 .. R * Lx]);
+            @memcpy(self.motif_prob[o * M ..][0 .. R * M], self.motif_prob[0 .. R * M]);
+            @memcpy(self.regime_len_mean[o..][0..R], self.regime_len_mean[0..R]);
+            @memcpy(self.hazard[o * (NM + 1) ..][0 .. R * (NM + 1)], self.hazard[0 .. R * (NM + 1)]);
+        }
+        self.regime_init = try a.alloc(f64, S);
+        self.regime_trans = try a.alloc(f64, S * S);
+        const sw: f64 = if (T == 1) 0 else cfg.topic_switch_prob;
+        for (0..S) |e| {
+            self.regime_init[e] = 1.0 / @as(f64, @floatFromInt(S));
+            const tp = e / R;
+            const r = e % R;
+            for (0..S) |e2| {
+                const tp2 = e2 / R;
+                const r2 = e2 % R;
+                const p_topic: f64 = if (tp2 == tp) 1 - sw else sw / @as(f64, @floatFromInt(T - 1));
+                self.regime_trans[e * S + e2] = p_topic * self.topic_trans[(tp2 * R + r) * R + r2];
+            }
+        }
 
         return self;
     }
 };
+
+/// One preferred successor per (topic, regime): a random derangement of the regimes per topic
+/// (no regime prefers itself), distinct across topics while enough derangements exist. Uses
+/// its own random stream, so sources without topics are unchanged.
+fn buildTopicSuccessors(a: std.mem.Allocator, cfg: Config, model_seed: u64, out: []u32) !void {
+    const R = cfg.n_regimes;
+    const T = cfg.n_topics;
+    if (R < 2) {
+        @memset(out, 0);
+        return;
+    }
+    var rng = Rng.derive(model_seed, 0x544F, 0);
+    const perm = try a.alloc(u32, R);
+    var tp: usize = 0;
+    var attempts: usize = 0;
+    while (tp < T) {
+        attempts += 1;
+        for (perm, 0..) |*p, j| p.* = @intCast(j);
+        rng.shuffle(u32, perm);
+        var fixed = false;
+        for (perm, 0..) |p, j| fixed = fixed or p == j;
+        if (fixed) continue;
+        var dup = false;
+        if (attempts < 100_000) {
+            for (0..tp) |o| dup = dup or std.mem.eql(u32, out[o * R ..][0..R], perm);
+        }
+        if (dup) continue;
+        @memcpy(out[tp * R ..][0..R], perm);
+        tp += 1;
+    }
+}
 
 fn zipf(rank: usize, s: f64) f64 {
     return 1.0 / std.math.pow(f64, @floatFromInt(rank + 1), s);
@@ -535,6 +646,36 @@ test "hazard induces a normalised duration pmf with the requested mean" {
     }
     try std.testing.expectApproxEqAbs(@as(f64, 1), sum, 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 10), mean, 0.05); // cap truncates a little tail
+}
+
+test "topic states: transitions are stochastic and factorise into topic and regime choices" {
+    const gpa = std.testing.allocator;
+    var src = try Source.build(gpa, .tiny_topics, 3);
+    defer src.deinit();
+    const S = src.nStates();
+    const R = src.nRegimes();
+    try std.testing.expectEqual(@as(u32, 6), S);
+    var init_sum: f64 = 0;
+    for (0..S) |e| {
+        init_sum += src.regime_init[e];
+        var sum: f64 = 0;
+        for (0..S) |e2| {
+            const p = src.regime_trans[e * S + e2];
+            sum += p;
+            // never stay in the same regime, whatever happens to the topic
+            if (e2 % R == e % R) try std.testing.expectEqual(@as(f64, 0), p);
+        }
+        try std.testing.expectApproxEqAbs(@as(f64, 1), sum, 1e-12);
+        // the preferred successor under the same topic gets topic_succ_prob + uniform share
+        const tp = e / R;
+        const succ = src.topic_succ[tp * R + e % R];
+        try std.testing.expect(succ != e % R);
+        const expect = (1 - src.cfg.topic_switch_prob) * (src.cfg.topic_succ_prob + (1 - src.cfg.topic_succ_prob) / @as(f64, @floatFromInt(R - 1)));
+        try std.testing.expectApproxEqAbs(expect, src.regime_trans[e * S + tp * R + succ], 1e-12);
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 1), init_sum, 1e-12);
+    // the two topics prefer different successors
+    try std.testing.expect(!std.mem.eql(u32, src.topic_succ[0..R], src.topic_succ[R .. 2 * R]));
 }
 
 test "source build is deterministic and consistent" {

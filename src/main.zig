@@ -27,7 +27,7 @@ const usage =
     \\  train    train a byte Transformer baseline on a benchmark package (GPU)
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
-    \\           options: --contexts 1,4,16,64,256,1024  --docs N (default 64)  --out DIR
+    \\           options: --contexts 1,4,16,64,256,1024  --docs N (default 64)  --stride S (score every S-th byte, default 1)  --out DIR
     \\  lagoracle  fixed-lag oracle boundary F1: P(end at j | b_0..b_j+k), the causal upper bound
     \\           options: --lags 0,1,2,3,4,8,16,64  --docs N (default 64)  --stride S (default 16)  --out DIR
     \\  chunks   B-det run: learned chunk boundaries vs. true syllable/motif/regime ends (GPU)
@@ -36,6 +36,8 @@ const usage =
     \\
     \\common options:
     \\  --preset NAME       source preset, see `presets`         (default: ambiguous)
+    \\  --set K=V[,K=V]     override numeric source parameters of the preset
+    \\                      (e.g. --set n_topics=8,topic_switch_prob=0.02); recorded in source.json
     \\  --model-seed N      seed of the source definition        (default: 1)
     \\  --data-seed N       seed of the sampled documents        (default: 1)
     \\  --doc-len N         bytes per document                   (default: 4096)
@@ -70,6 +72,7 @@ const usage =
 const Args = struct {
     command: []const u8 = "help",
     preset: []const u8 = "ambiguous",
+    set: ?[]const u8 = null,
     model_seed: u64 = 1,
     data_seed: u64 = 1,
     doc_len: ?usize = null,
@@ -111,7 +114,7 @@ const Args = struct {
     ratio_weight: f32 = 0.03,
     contexts: []const u8 = "1,4,16,64,256,1024",
     lags: []const u8 = "0,1,2,3,4,8,16,64",
-    stride: usize = 16,
+    stride: ?usize = null,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -153,6 +156,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         i += 1;
         if (std.mem.eql(u8, opt, "--preset")) {
             a.preset = val;
+        } else if (std.mem.eql(u8, opt, "--set")) {
+            a.set = val;
         } else if (std.mem.eql(u8, opt, "--model-seed")) {
             a.model_seed = try parseInt(u64, opt, val);
         } else if (std.mem.eql(u8, opt, "--data-seed")) {
@@ -266,8 +271,13 @@ pub fn main(init: std.process.Init) !u8 {
         try out.writeAll(usage);
         return 2;
     };
-    const cfg = source.Config.preset(args.preset) orelse {
+    var cfg = source.Config.preset(args.preset) orelse {
         std.log.err("unknown preset '{s}'", .{args.preset});
+        return 2;
+    };
+    if (args.set) |s| applyOverrides(&cfg, s) catch return 2;
+    cfg.validate() catch {
+        std.log.err("invalid source parameters", .{});
         return 2;
     };
     const threads = if (args.threads == 0) parallel.defaultThreadCount() else args.threads;
@@ -363,6 +373,7 @@ pub fn main(init: std.process.Init) !u8 {
             .contexts = list[0..n],
             .threads = threads,
             .out_dir = out_dir,
+            .stride = @max(1, args.stride orelse 1),
         }, out);
     } else if (std.mem.eql(u8, args.command, "lagoracle")) {
         var list: [32]usize = undefined;
@@ -377,7 +388,7 @@ pub fn main(init: std.process.Init) !u8 {
             .doc_len = args.doc_len orelse 4096,
             .docs = args.docs orelse 64,
             .lags = lags,
-            .stride = args.stride,
+            .stride = args.stride orelse 16,
             .threads = threads,
             .out_dir = out_dir,
         }, out);
@@ -405,9 +416,41 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+/// Apply `name=value` pairs (comma-separated) to the numeric fields of a source config.
+fn applyOverrides(cfg: *source.Config, text: []const u8) !void {
+    var it = std.mem.splitScalar(u8, text, ',');
+    outer: while (it.next()) |tok| {
+        const eq = std.mem.indexOfScalar(u8, tok, '=') orelse {
+            std.log.err("--set: expected name=value, got '{s}'", .{tok});
+            return error.InvalidArgs;
+        };
+        const name = std.mem.trim(u8, tok[0..eq], " ");
+        const val = std.mem.trim(u8, tok[eq + 1 ..], " ");
+        const info = @typeInfo(source.Config).@"struct";
+        inline for (info.field_names, info.field_types) |fname, T| {
+            switch (@typeInfo(T)) {
+                .int => if (std.mem.eql(u8, name, fname)) {
+                    @field(cfg, fname) = try parseInt(T, "--set", val);
+                    continue :outer;
+                },
+                .float => if (std.mem.eql(u8, name, fname)) {
+                    @field(cfg, fname) = std.fmt.parseFloat(T, val) catch {
+                        std.log.err("--set: invalid number '{s}' for {s}", .{ val, fname });
+                        return error.InvalidArgs;
+                    };
+                    continue :outer;
+                },
+                else => {},
+            }
+        }
+        std.log.err("--set: unknown numeric source parameter '{s}'", .{name});
+        return error.InvalidArgs;
+    }
+}
+
 fn cmdPresets(gpa: std.mem.Allocator, out: *Io.Writer) !void {
-    try out.print("{s:<11} {s:>3} {s:>4} {s:>5} {s:>6} {s:>7} {s:>8} {s:>6} {s:>6}  {s}\n", .{
-        "preset", "R", "lex", "rep", "noise", "len3", "syl len", "slots", "window", "description",
+    try out.print("{s:<11} {s:>3} {s:>3} {s:>4} {s:>5} {s:>6} {s:>7} {s:>8} {s:>6} {s:>6}  {s}\n", .{
+        "preset", "R", "T", "lex", "rep", "noise", "len3", "syl len", "slots", "window", "description",
     });
     for (source.Config.presets) |p| {
         const c = p.cfg;
@@ -416,9 +459,10 @@ fn cmdPresets(gpa: std.mem.Allocator, out: *Io.Writer) !void {
         var len3_buf: [16]u8 = undefined;
         var syl_buf: [16]u8 = undefined;
         var slot_buf: [16]u8 = undefined;
-        try out.print("{s:<11} {d:>3} {d:>4} {d:>5.2} {d:>6.2} {s:>7} {s:>8} {s:>6} {d:>6}  {s}\n", .{
+        try out.print("{s:<11} {d:>3} {d:>3} {d:>4} {d:>5.2} {d:>6.2} {s:>7} {s:>8} {s:>6} {d:>6}  {s}\n", .{
             p.name,
             c.n_regimes,
+            c.n_topics,
             c.lexicon_size,
             c.repeat_prob,
             c.noise_prob,
@@ -429,7 +473,7 @@ fn cmdPresets(gpa: std.mem.Allocator, out: *Io.Writer) !void {
             p.description,
         });
     }
-    try out.writeAll("\nR = regimes, lex = lexicon size, rep = key repeat probability, len3 = mean regime length\n" ++
+    try out.writeAll("\nR = regimes, T = topics, lex = lexicon size, rep = key repeat probability, len3 = mean regime length\n" ++
         "range in motifs, window = max motif length in bytes (model seed 1).\n");
 }
 
@@ -455,8 +499,13 @@ fn cmdSample(gpa: std.mem.Allocator, out: *Io.Writer, cfg: source.Config, args: 
         const exact = fw.run(bytes, null).bits;
         const nf: f64 = @floatFromInt(N);
         try out.print("--- doc {d}: true {d:.4} bits/byte, joint {d:.4} bits/byte\n", .{ d, exact / nf, res.bitsJoint() / nf });
-        for (bytes, labels) |b, l| {
-            if (l.flags & sampler.flag_regime_start != 0) try out.print("\n[R{d}] ", .{l.regime});
+        for (bytes, labels, 0..) |b, l, i| {
+            if (l.flags & sampler.flag_regime_start != 0) {
+                if (src.cfg.n_topics > 1) {
+                    if (i > 0 and labels[i - 1].flags & sampler.flag_end_l4 != 0) try out.writeAll("\n--- topic switch");
+                    try out.print("\n[T{d} R{d}] ", .{ src.topicOf(l.regime), src.regimeOf(l.regime) });
+                } else try out.print("\n[R{d}] ", .{l.regime});
+            }
             const c = if (l.flags & sampler.flag_noise != 0) std.ascii.toUpper(b) else b;
             try out.writeByte(c);
             if (l.flags & sampler.flag_end_l2 != 0) {
@@ -559,7 +608,7 @@ fn cmdPerf(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, cfg: source.Config, 
 
     const total: f64 = @floatFromInt(n_docs * N);
     try out.print("source '{s}': {d} motif positions, window {d}, {d} contexts\n", .{
-        args.preset, lay.n_pos, lay.window, src.cfg.n_regimes * src.cfg.lexicon_size * src.cfg.regime_len_max,
+        args.preset, lay.n_pos, lay.window, src.n_states * src.cfg.lexicon_size * src.cfg.regime_len_max,
     });
     try out.print("sampler (1 thread):  {d:>9.2} MB/s\n", .{total / t_sample * 1e-6});
     for ([_]usize{ 1, threads }) |nt| {

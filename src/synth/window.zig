@@ -12,19 +12,28 @@
 //! does not know; after the first few hundred bytes the prior marginal is (numerically)
 //! stationary, so the difference is negligible.
 //!
-//! Cost: N * (W + 1) forward steps per document.
+//! Cost: N * (W + 1) forward steps per document, or N + (N / stride) * (W + 1) when only every
+//! stride-th position is scored (an unbiased, paired estimate: all contexts and the exact code
+//! length are evaluated on the same positions).
+//!
+//! Besides the plain average, the report gives the average over the bytes shortly after a true
+//! regime start (`near` bytes, from the labels). That is where long-range information about
+//! the next regime (e.g. a topic's preferred successor) pays off.
 
 const std = @import("std");
 const forward = @import("forward.zig");
 const Forward = forward.Forward;
 const Source = @import("source.zig").Source;
 
-/// Fill `bits[k-1] = -log2 p_W(b_k | context)` for k = 1..N. `exact_bits` must hold the exact
-/// prefix code lengths of the same document (from Forward.run). Uses two workspaces.
-pub fn contextBits(prior: *Forward, work: *Forward, bytes: []const u8, W: usize, exact_bits: []const f32, bits: []f64) void {
+/// Fill `bits[k-1] = -log2 p_W(b_k | context)` for the scored positions k (k - 1 a multiple of
+/// `stride`); other entries are left untouched. `exact_bits` must hold the exact prefix code
+/// lengths of the same document (from Forward.run). Uses two workspaces.
+pub fn contextBits(prior: *Forward, work: *Forward, bytes: []const u8, W: usize, exact_bits: []const f32, bits: []f64, stride: usize) void {
     const src = prior.lay.src;
     const N = bytes.len;
-    for (0..@min(W, N)) |i| bits[i] = exact_bits[i];
+    std.debug.assert(stride >= 1);
+    var i: usize = 0;
+    while (i < @min(W, N)) : (i += stride) bits[i] = exact_bits[i];
     if (W >= N) return;
     const unobs = prior.unobserved();
     prior.begin();
@@ -32,6 +41,7 @@ pub fn contextBits(prior: *Forward, work: *Forward, bytes: []const u8, W: usize,
     for (W + 1..N + 1) |k| {
         const s = k - W;
         if (s > 1) _ = prior.step(unobs); // advance prior to time s-1
+        if ((k - 1) % stride != 0) continue;
         work.copyFrom(prior);
         for (bytes[s - 1 .. k - 1]) |b| _ = work.step(src.alpha_index[b]);
         const q = work.step(src.alpha_index[bytes[k - 1]]);
@@ -49,7 +59,15 @@ pub const ReportOptions = struct {
     contexts: []const usize,
     threads: usize,
     out_dir: []const u8,
+    /// Score every stride-th position only (1 = all).
+    stride: usize = 1,
+    /// Bytes after a true regime start that count as "near" for the targeted average.
+    near: usize = 16,
 };
+
+/// Per document and context: summed bits over all scored positions and over the scored
+/// positions near a regime start.
+const DocSums = struct { all: f64 = 0, near: f64 = 0 };
 
 /// Exact BPB(W) on the first `docs` validation documents (identical to <split>.bytes of the
 /// benchmark package with the same seeds), written to <out_dir>/bpbw.json.
@@ -71,9 +89,12 @@ pub fn report(gpa: std.mem.Allocator, io: std.Io, o: ReportOptions, log: *std.Io
     var n_ws: usize = 0;
     defer for (ws[0..n_ws]) |*w| w.deinit();
     while (n_ws < ws.len) : (n_ws += 1) ws[n_ws] = try Forward.init(gpa, &lay);
-    // per document: exact bits and bits for every context
-    const doc_bits = try gpa.alloc(f64, o.docs * (nW + 1));
+    // per document: bits for every context and the exact bits (last entry), plus counts
+    const doc_bits = try gpa.alloc(DocSums, o.docs * (nW + 1));
     defer gpa.free(doc_bits);
+    @memset(doc_bits, .{});
+    const doc_counts = try gpa.alloc([2]usize, o.docs);
+    defer gpa.free(doc_counts);
     if (N % 8 != 0) return error.DocLenMustBeMultipleOf8;
     const scratch = try gpa.alignedAlloc(u8, .@"8", nt * N * (1 + @sizeOf(sampler.Label) + @sizeOf(f32) + @sizeOf(f64)));
     defer gpa.free(scratch);
@@ -82,7 +103,8 @@ pub fn report(gpa: std.mem.Allocator, io: std.Io, o: ReportOptions, log: *std.Io
         o: *const ReportOptions,
         src: *const Source,
         ws: []Forward,
-        doc_bits: []f64,
+        doc_bits: []DocSums,
+        doc_counts: [][2]usize,
         scratch: []u8,
         fn run(c: *const @This(), d: usize, w: usize) void {
             const n = c.o.doc_len;
@@ -96,40 +118,92 @@ pub fn report(gpa: std.mem.Allocator, io: std.Io, o: ReportOptions, log: *std.Io
             var rng = Rng.derive(c.o.data_seed, 1, d); // validation split stream
             _ = sampler.sampleDoc(c.src, &rng, bytes, labels, null);
             const row = c.doc_bits[d * (c.o.contexts.len + 1) ..][0 .. c.o.contexts.len + 1];
-            row[c.o.contexts.len] = c.ws[2 * w].run(bytes, exact).bits;
+            _ = c.ws[2 * w].run(bytes, exact);
+            // near[t]: byte t lies within `near` bytes after a regime start
+            var since: usize = std.math.maxInt(usize);
+            var counts: [2]usize = .{ 0, 0 };
+            for (0..n) |t| {
+                if (labels[t].flags & sampler.flag_regime_start != 0) since = 0 else if (since != std.math.maxInt(usize)) since += 1;
+                if (t % c.o.stride != 0) continue;
+                const is_near = since < c.o.near;
+                counts[0] += 1;
+                if (is_near) counts[1] += 1;
+                row[c.o.contexts.len].all += exact[t];
+                if (is_near) row[c.o.contexts.len].near += exact[t];
+            }
+            c.doc_counts[d] = counts;
             for (c.o.contexts, 0..) |W, i| {
-                contextBits(&c.ws[2 * w], &c.ws[2 * w + 1], bytes, W, exact, bits);
-                var s: f64 = 0;
-                for (bits) |x| s += x;
-                row[i] = s;
+                contextBits(&c.ws[2 * w], &c.ws[2 * w + 1], bytes, W, exact, bits, c.o.stride);
+                since = std.math.maxInt(usize);
+                for (0..n) |t| {
+                    if (labels[t].flags & sampler.flag_regime_start != 0) since = 0 else if (since != std.math.maxInt(usize)) since += 1;
+                    if (t % c.o.stride != 0) continue;
+                    row[i].all += bits[t];
+                    if (since < c.o.near) row[i].near += bits[t];
+                }
             }
         }
     };
-    const ctx: Ctx = .{ .o = &o, .src = &src, .ws = ws, .doc_bits = doc_bits, .scratch = scratch };
+    const ctx: Ctx = .{ .o = &o, .src = &src, .ws = ws, .doc_bits = doc_bits, .doc_counts = doc_counts, .scratch = scratch };
     try parallel.forEach(nt, o.docs, &ctx, Ctx.run);
 
-    // aggregate: mean BPB and standard error over documents
-    const nd: f64 = @floatFromInt(o.docs);
-    const nf: f64 = @floatFromInt(N);
-    var means = try gpa.alloc(f64, nW + 1);
-    defer gpa.free(means);
-    var errs = try gpa.alloc(f64, nW + 1);
-    defer gpa.free(errs);
-    for (0..nW + 1) |i| {
-        var s: f64 = 0;
-        var s2: f64 = 0;
-        for (0..o.docs) |d| {
-            const v = doc_bits[d * (nW + 1) + i] / nf;
-            s += v;
-            s2 += v * v;
-        }
-        means[i] = s / nd;
-        errs[i] = @sqrt(@max(0, s2 / nd - means[i] * means[i]) / @max(1, nd - 1));
+    // Aggregate: pooled mean over scored positions; standard errors over documents (per-doc
+    // means; the excess is paired per document, so its error is much smaller).
+    var total_n: [2]usize = .{ 0, 0 };
+    for (doc_counts) |cnt| {
+        total_n[0] += cnt[0];
+        total_n[1] += cnt[1];
     }
-    try log.print("exact BPB(W) of source '{s}' on {d} val docs of {d} B (model seed {d}, data seed {d})\n", .{ o.preset_name, o.docs, N, o.model_seed, o.data_seed });
-    try log.print("{s:>8} {s:>10} {s:>10} {s:>14}\n", .{ "W", "BPB(W)", "stderr", "excess vs full" });
-    for (o.contexts, 0..) |W, i| try log.print("{d:>8} {d:>10.5} {d:>10.5} {d:>14.5}\n", .{ W, means[i], errs[i], means[i] - means[nW] });
-    try log.print("{s:>8} {d:>10.5} {d:>10.5}\n", .{ "full", means[nW], errs[nW] });
+    const Agg = struct { mean: f64, err: f64, excess: f64, excess_err: f64 };
+    var aggs = try gpa.alloc([2]Agg, nW + 1);
+    defer gpa.free(aggs);
+    for (0..nW + 1) |i| for (0..2) |part| {
+        const tot_n: f64 = @floatFromInt(@max(1, total_n[part]));
+        var s: f64 = 0;
+        var sx: f64 = 0;
+        for (0..o.docs) |d| {
+            const v = doc_bits[d * (nW + 1) + i];
+            s += if (part == 0) v.all else v.near;
+            const f = doc_bits[d * (nW + 1) + nW];
+            sx += (if (part == 0) v.all else v.near) - (if (part == 0) f.all else f.near);
+        }
+        // per-document means for the standard errors
+        var m1: f64 = 0;
+        var m2: f64 = 0;
+        var e1: f64 = 0;
+        var e2: f64 = 0;
+        var nd_used: f64 = 0;
+        for (0..o.docs) |d| {
+            const cnt: f64 = @floatFromInt(doc_counts[d][part]);
+            if (cnt == 0) continue;
+            const v = doc_bits[d * (nW + 1) + i];
+            const f = doc_bits[d * (nW + 1) + nW];
+            const x = (if (part == 0) v.all else v.near) / cnt;
+            const y = x - (if (part == 0) f.all else f.near) / cnt;
+            m1 += x;
+            m2 += x * x;
+            e1 += y;
+            e2 += y * y;
+            nd_used += 1;
+        }
+        const nd = @max(1, nd_used);
+        m1 /= nd;
+        e1 /= nd;
+        aggs[i][part] = .{
+            .mean = s / tot_n,
+            .err = @sqrt(@max(0, m2 / nd - m1 * m1) / @max(1, nd - 1)),
+            .excess = sx / tot_n,
+            .excess_err = @sqrt(@max(0, e2 / nd - e1 * e1) / @max(1, nd - 1)),
+        };
+    };
+    try log.print("exact BPB(W) of source '{s}' on {d} val docs of {d} B (model seed {d}, data seed {d}), every {d}. position\n", .{ o.preset_name, o.docs, N, o.model_seed, o.data_seed, o.stride });
+    try log.print("{s:>8} {s:>10} {s:>9} {s:>10} {s:>9}   {s:>12} {s:>12} {s:>9}\n", .{ "W", "BPB(W)", "stderr", "excess", "+-", "near BPB(W)", "near excess", "+-" });
+    for (0..nW + 1) |i| {
+        const a = aggs[i];
+        if (i < nW) try log.print("{d:>8}", .{o.contexts[i]}) else try log.print("{s:>8}", .{"full"});
+        try log.print(" {d:>10.5} {d:>9.5} {d:>10.5} {d:>9.5}   {d:>12.5} {d:>12.5} {d:>9.5}\n", .{ a[0].mean, a[0].err, a[0].excess, a[0].excess_err, a[1].mean, a[1].excess, a[1].excess_err });
+    }
+    try log.print("near = first {d} bytes after a true regime start ({d:.1} % of scored positions)\n", .{ o.near, 100 * @as(f64, @floatFromInt(total_n[1])) / @as(f64, @floatFromInt(@max(1, total_n[0]))) });
 
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, o.out_dir);
@@ -147,18 +221,28 @@ pub fn report(gpa: std.mem.Allocator, io: std.Io, o: ReportOptions, log: *std.Io
     try j.fieldStr("split", "val");
     try j.fieldInt("docs", o.docs);
     try j.fieldInt("doc_len", N);
+    try j.fieldInt("stride", o.stride);
+    try j.fieldInt("near_bytes", o.near);
+    try j.fieldInt("scored_positions", total_n[0]);
+    try j.fieldInt("near_positions", total_n[1]);
     try j.key("contexts");
     try j.beginArray();
     for (o.contexts, 0..) |W, i| {
         try j.beginObject();
         try j.fieldInt("context", W);
-        try j.fieldFloat("bpb", means[i]);
-        try j.fieldFloat("stderr", errs[i]);
+        try j.fieldFloat("bpb", aggs[i][0].mean);
+        try j.fieldFloat("stderr", aggs[i][0].err);
+        try j.fieldFloat("excess", aggs[i][0].excess);
+        try j.fieldFloat("excess_stderr", aggs[i][0].excess_err);
+        try j.fieldFloat("near_bpb", aggs[i][1].mean);
+        try j.fieldFloat("near_excess", aggs[i][1].excess);
+        try j.fieldFloat("near_excess_stderr", aggs[i][1].excess_err);
         try j.endObject();
     }
     try j.endArray();
-    try j.fieldFloat("full_bpb", means[nW]);
-    try j.fieldFloat("full_stderr", errs[nW]);
+    try j.fieldFloat("full_bpb", aggs[nW][0].mean);
+    try j.fieldFloat("full_stderr", aggs[nW][0].err);
+    try j.fieldFloat("full_near_bpb", aggs[nW][1].mean);
     try j.endObject();
     try fw.interface.flush();
     try log.print("wrote {s}\n", .{path});
@@ -188,7 +272,7 @@ test "unobserved steps keep probability one and windowed predictive matches brut
     _ = a.run(doc, &exact_f32);
     for ([_]usize{ 1, 2, 3 }) |W| {
         var bits: [N]f64 = undefined;
-        contextBits(&a, &b, doc, W, &exact_f32, &bits);
+        contextBits(&a, &b, doc, W, &exact_f32, &bits, 1);
         for (W + 1..N + 1) |k| {
             const s = k - W;
             const pre = s - 1; // number of unobserved bytes before the window
@@ -225,13 +309,13 @@ test "context covering the whole document reproduces the exact code length" {
     var exact: [300]f32 = undefined;
     const total = a.run(&bytes, &exact).bits;
     var bits: [300]f64 = undefined;
-    contextBits(&a, &b, &bytes, 400, &exact, &bits);
+    contextBits(&a, &b, &bytes, 400, &exact, &bits, 1);
     var s: f64 = 0;
     for (bits) |x| s += x;
     try testing.expectApproxEqRel(total, s, 1e-5);
     // A shorter context can only lose information on average; per document it is usually worse.
     var bits8: [300]f64 = undefined;
-    contextBits(&a, &b, &bytes, 8, &exact, &bits8);
+    contextBits(&a, &b, &bytes, 8, &exact, &bits8, 1);
     var s8: f64 = 0;
     for (bits8) |x| s8 += x;
     try testing.expect(s8 > total);

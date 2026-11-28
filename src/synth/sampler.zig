@@ -19,7 +19,7 @@ pub const Label = extern struct {
     syllable: u16,
     /// Global motif id.
     motif: u16,
-    /// Regime id.
+    /// Level-3 state: topic * n_regimes + regime (the regime id when there is one topic).
     regime: u8,
     flags: u8,
 };
@@ -30,6 +30,7 @@ pub const flag_end_l3: u8 = 1 << 2; // a regime (level-3 segment) ends with this
 pub const flag_noise: u8 = 1 << 3; // byte differs from the intended character
 pub const flag_repeat: u8 = 1 << 4; // motif was produced by the key-repeat branch
 pub const flag_regime_start: u8 = 1 << 5; // first byte of a regime
+pub const flag_end_l4: u8 = 1 << 6; // a topic (level-4 segment) ends with this byte
 
 comptime {
     std.debug.assert(@sizeOf(Label) == 6);
@@ -50,23 +51,51 @@ pub fn sampleDoc(src: *const Source, rng: *Rng, bytes: []u8, labels: []Label, ac
 
     const cfg = src.cfg;
     const R = cfg.n_regimes;
+    const T = cfg.n_topics;
     const Lx = cfg.lexicon_size;
     const A = src.alphabetSize();
     var t: usize = 0;
-    var r: u32 = 0;
+    var r: u32 = 0; // level-3 state (topic * R + regime)
     var first = true;
+    var topic_start: usize = 0;
+    var topic_regimes: usize = 0;
+    res.segments[4] = 1;
 
     while (true) {
-        // ---- level 3: open a regime, draw its key motif ----
-        if (first) {
-            r = @intCast(rng.categorical(src.regime_init, 1.0));
-            res.choice_bits[3] += nlog2(src.regime_init[r]);
-            first = false;
-        } else {
-            const row = src.regime_trans[r * R ..][0..R];
+        // ---- levels 4 and 3: topic switch decision, open a regime, draw its key motif ----
+        if (T == 1) {
+            // Single topic: the original three-level draw (same random stream as before).
+            const row = if (first) src.regime_init else src.regime_trans[r * R ..][0..R];
             r = @intCast(rng.categorical(row, 1.0));
             res.choice_bits[3] += nlog2(row[r]);
+        } else if (first) {
+            const tp: u32 = @intCast(rng.below(T));
+            const rb: u32 = @intCast(rng.below(R));
+            res.choice_bits[4] += nlog2(1.0 / @as(f64, @floatFromInt(T)));
+            res.choice_bits[3] += nlog2(1.0 / @as(f64, @floatFromInt(R)));
+            r = tp * R + rb;
+        } else {
+            const sw = cfg.topic_switch_prob;
+            var tp = src.topicOf(r);
+            const rb = src.regimeOf(r);
+            if (rng.bernoulli(sw)) {
+                tp = @intCast((tp + 1 + rng.below(T - 1)) % T);
+                res.choice_bits[4] += nlog2(sw / @as(f64, @floatFromInt(T - 1)));
+                labels[t - 1].flags |= flag_end_l4;
+                if (acc) |a| a.recordSegment(4, topic_regimes, t - topic_start);
+                res.segments[4] += 1;
+                topic_start = t;
+                topic_regimes = 0;
+            } else {
+                res.choice_bits[4] += nlog2(1 - sw);
+            }
+            const row = src.topic_trans[(tp * R + rb) * R ..][0..R];
+            const rb2: u32 = @intCast(rng.categorical(row, 1.0));
+            res.choice_bits[3] += nlog2(row[rb2]);
+            r = tp * R + rb2;
         }
+        first = false;
+        topic_regimes += 1;
         const k: u32 = @intCast(rng.categorical(src.key_prob[r * Lx ..][0..Lx], 1.0));
         res.choice_bits[3] += nlog2(src.keyProb(r, k));
         res.segments[3] += 1;
@@ -138,7 +167,11 @@ pub fn sampleDoc(src: *const Source, rng: *Rng, bytes: []u8, labels: []Label, ac
 
 test "sampler is deterministic and labels are nested" {
     const gpa = std.testing.allocator;
-    var src = try Source.build(gpa, .ambiguous, 3);
+    for ([_]source.Config{ .ambiguous, .tiny_topics }) |cfg| try checkNested(gpa, cfg);
+}
+
+fn checkNested(gpa: std.mem.Allocator, cfg: source.Config) !void {
+    var src = try Source.build(gpa, cfg, 3);
     defer src.deinit();
     var b1: [2048]u8 = undefined;
     var b2: [2048]u8 = undefined;
@@ -152,8 +185,44 @@ test "sampler is deterministic and labels are nested" {
     try std.testing.expectEqual(res1.bitsJoint(), res2.bitsJoint());
     for (l1) |lab| {
         // nesting: a level-l boundary is also a level-(l-1) boundary
+        if (lab.flags & flag_end_l4 != 0) try std.testing.expect(lab.flags & flag_end_l3 != 0);
         if (lab.flags & flag_end_l3 != 0) try std.testing.expect(lab.flags & flag_end_l2 != 0);
         if (lab.flags & flag_end_l2 != 0) try std.testing.expect(lab.flags & flag_end_l1 != 0);
         try std.testing.expect(src.alpha_index[b1[0]] != source.not_in_alphabet);
+    }
+    var topic_ends: u32 = 0;
+    for (l1) |lab| topic_ends += @intFromBool(lab.flags & flag_end_l4 != 0);
+    try std.testing.expectEqual(res1.segments[4] - 1, topic_ends);
+    if (cfg.n_topics > 1) try std.testing.expect(topic_ends > 0);
+}
+
+test "sampled state transitions follow the transition matrix (topic source)" {
+    // The forward pass uses regime_trans; the sampler draws topic and regime separately.
+    // Empirical transition frequencies from the labels must match the matrix.
+    const gpa = std.testing.allocator;
+    var src = try Source.build(gpa, .tiny_topics, 4);
+    defer src.deinit();
+    const S = src.nStates();
+    var counts: [36]u32 = @splat(0);
+    var bytes: [4096]u8 = undefined;
+    var labels: [4096]Label = undefined;
+    for (0..40) |d| {
+        var rng = Rng.derive(8, 0, d);
+        _ = sampleDoc(&src, &rng, &bytes, &labels, null);
+        for (1..labels.len) |t| {
+            if (labels[t].flags & flag_regime_start != 0) counts[@as(usize, labels[t - 1].regime) * S + labels[t].regime] += 1;
+        }
+    }
+    for (0..S) |e| {
+        var n: u32 = 0;
+        for (0..S) |e2| n += counts[e * S + e2];
+        try std.testing.expect(n > 1000);
+        const nf: f64 = @floatFromInt(n);
+        for (0..S) |e2| {
+            const p = src.regime_trans[e * S + e2];
+            const f = @as(f64, @floatFromInt(counts[e * S + e2])) / nf;
+            const sd = @sqrt(p * (1 - p) / nf);
+            try std.testing.expect(@abs(f - p) <= 5 * sd + 1e-12);
+        }
     }
 }

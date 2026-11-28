@@ -191,7 +191,7 @@ pub const Layout = struct {
             }
         }
 
-        const R = src.cfg.n_regimes;
+        const R = src.n_states;
         const NC = self.n_cnt;
         const n_max = src.cfg.regime_len_max;
         self.haz_v = try a.alloc(f64, R * NC);
@@ -309,7 +309,7 @@ pub const Forward = struct {
     pub fn init(gpa: std.mem.Allocator, lay: *const Layout) !Forward {
         if (lay.window > max_window) return error.MotifTooLong;
         const src = lay.src;
-        const RK = src.cfg.n_regimes * src.cfg.lexicon_size;
+        const RK = src.n_states * src.cfg.lexicon_size;
         const lanes = std.mem.alignForward(usize, lay.window, vlen);
         const sizes = [_]usize{
             (lay.n_pos + 1) * lanes,
@@ -319,7 +319,7 @@ pub const Forward = struct {
             src.cfg.n_motifs * lanes,
             @max(1, lay.transitions.len) * lanes,
             RK * lanes,
-            src.cfg.n_regimes,
+            src.n_states,
         };
         var total: usize = 0;
         for (sizes) |n| total += std.mem.alignForward(usize, n, line);
@@ -426,7 +426,7 @@ pub const Forward = struct {
     pub fn contractRows(self: *Forward, comptime n: usize, apre_out: ?[]f64) f64 {
         const lay = self.lay;
         const src = lay.src;
-        const R = src.cfg.n_regimes;
+        const R = src.n_states;
         const Lx = src.cfg.lexicon_size;
         const zero: V = @splat(0);
         const rep: V = @splat(src.cfg.repeat_prob);
@@ -494,7 +494,7 @@ pub const Forward = struct {
     pub fn begin(self: *Forward) void {
         const src = self.lay.src;
         const Lx = src.cfg.lexicon_size;
-        const RK = src.cfg.n_regimes * Lx;
+        const RK = src.n_states * Lx;
         const NC = self.lay.n_cnt;
         const lanes = self.nv * vlen;
         @memset(self.st, 0);
@@ -544,7 +544,7 @@ pub const Forward = struct {
         const lay = self.lay;
         const src = lay.src;
         const cfg = src.cfg;
-        const R = cfg.n_regimes;
+        const R = src.n_states;
         const Lx = cfg.lexicon_size;
         const RK = R * Lx;
         const NC = lay.n_cnt;
@@ -604,7 +604,7 @@ pub const Forward = struct {
     fn contextStep(self: *Forward, comptime ncv: usize, lane_n: usize, inv_q: f64) void {
         const lay = self.lay;
         const src = lay.src;
-        const R = src.cfg.n_regimes;
+        const R = src.n_states;
         const Lx = src.cfg.lexicon_size;
         const RK = R * Lx;
         const NC = ncv * vlen;
@@ -672,7 +672,7 @@ pub const Forward = struct {
 pub fn bruteForceProb(src: *const Source, bytes: []const u8) f64 {
     const B = Brute{ .src = src, .b = bytes };
     var total: f64 = 0;
-    for (0..src.cfg.n_regimes) |r| {
+    for (0..src.n_states) |r| {
         for (0..src.cfg.lexicon_size) |k| {
             const p = src.regime_init[r] * src.keyProb(@intCast(r), @intCast(k));
             total += B.motifStart(@intCast(r), @intCast(k), 0, 0, p);
@@ -731,7 +731,7 @@ const Brute = struct {
         var total: f64 = 0;
         if (h < 1) total += B.motifStart(r, k, completed, t, p * (1 - h));
         if (h > 0) {
-            const R = B.src.cfg.n_regimes;
+            const R = B.src.n_states;
             for (0..R) |r2| {
                 const tr = B.src.regime_trans[r * R + r2];
                 if (tr == 0) continue;
@@ -748,10 +748,12 @@ const testing = std.testing;
 const Rng = @import("../core/rng.zig").Rng;
 const sampler = @import("sampler.zig");
 
-test "forward matches brute-force enumeration on the tiny source" {
+test "forward matches brute-force enumeration on the tiny sources" {
     const gpa = testing.allocator;
-    for ([_]u64{ 1, 2, 3 }) |seed| {
-        var src = try Source.build(gpa, .tiny, seed);
+    for ([_]u64{ 1, 2, 3, 4, 5, 6 }) |seed| {
+        // seeds 4 to 6: tiny source with a topic level (3x the states, so shorter strings
+        // keep the enumeration small)
+        var src = try Source.build(gpa, if (seed <= 3) source.Config.tiny else source.Config.tiny_topics, seed);
         defer src.deinit();
         var lay = try Layout.init(gpa, &src);
         defer lay.deinit();
@@ -761,7 +763,7 @@ test "forward matches brute-force enumeration on the tiny source" {
         var rng = Rng.init(seed);
         for (0..20) |_| {
             var buf: [9]u8 = undefined;
-            const n = 1 + rng.below(buf.len);
+            const n = 1 + rng.below(if (seed <= 3) buf.len else 7);
             for (buf[0..n]) |*x| x.* = src.cfg.alphabet[@intCast(rng.below(src.alphabetSize()))];
             const exact = bruteForceProb(&src, buf[0..n]);
             const got = fw.run(buf[0..n], null).bits;
@@ -772,21 +774,60 @@ test "forward matches brute-force enumeration on the tiny source" {
 
 test "forward distribution is normalised over all strings of length N" {
     const gpa = testing.allocator;
-    var src = try Source.build(gpa, .tiny, 7);
-    defer src.deinit();
-    var lay = try Layout.init(gpa, &src);
-    defer lay.deinit();
-    var fw = try Forward.init(gpa, &lay);
-    defer fw.deinit();
+    for ([_]source.Config{ .tiny, .tiny_topics }) |cfg| {
+        var src = try Source.build(gpa, cfg, 7);
+        defer src.deinit();
+        var lay = try Layout.init(gpa, &src);
+        defer lay.deinit();
+        var fw = try Forward.init(gpa, &lay);
+        defer fw.deinit();
 
-    const N = 8;
-    var total: f64 = 0;
-    var buf: [N]u8 = undefined;
-    for (0..(@as(usize, 1) << N)) |code| {
-        for (0..N) |i| buf[i] = src.cfg.alphabet[(code >> @intCast(i)) & 1];
-        total += std.math.exp2(-fw.run(&buf, null).bits);
+        const N = 8;
+        var total: f64 = 0;
+        var buf: [N]u8 = undefined;
+        for (0..(@as(usize, 1) << N)) |code| {
+            for (0..N) |i| buf[i] = src.cfg.alphabet[(code >> @intCast(i)) & 1];
+            total += std.math.exp2(-fw.run(&buf, null).bits);
+        }
+        try testing.expectApproxEqAbs(@as(f64, 1), total, 1e-12);
     }
-    try testing.expectApproxEqAbs(@as(f64, 1), total, 1e-12);
+}
+
+test "sampler and forward describe the same distribution (tiny sources, empirical)" {
+    // Frequencies of all 2^N strings over many sampled documents must match the exact
+    // probabilities within sampling noise; this ties the sampler's topic/regime draws to the
+    // transition matrix used by the forward pass.
+    const gpa = testing.allocator;
+    for ([_]source.Config{ .tiny, .tiny_topics }) |cfg| {
+        var src = try Source.build(gpa, cfg, 2);
+        defer src.deinit();
+        var lay = try Layout.init(gpa, &src);
+        defer lay.deinit();
+        var fw = try Forward.init(gpa, &lay);
+        defer fw.deinit();
+        const N = 7;
+        const n_docs = 200_000;
+        var counts: [1 << N]u32 = @splat(0);
+        var bytes: [N]u8 = undefined;
+        var labels: [N]sampler.Label = undefined;
+        var rng = Rng.init(123);
+        for (0..n_docs) |_| {
+            _ = sampler.sampleDoc(&src, &rng, &bytes, &labels, null);
+            var code: usize = 0;
+            for (bytes, 0..) |b, i| code |= @as(usize, src.alpha_index[b]) << @intCast(i);
+            counts[code] += 1;
+        }
+        var worst: f64 = 0;
+        for (0..(1 << N)) |code| {
+            for (0..N) |i| bytes[i] = src.cfg.alphabet[(code >> @intCast(i)) & 1];
+            const p = std.math.exp2(-fw.run(&bytes, null).bits);
+            const sd = @sqrt(p * (1 - p) / n_docs);
+            const z = @abs(@as(f64, @floatFromInt(counts[code])) / n_docs - p) / @max(sd, 1e-12);
+            worst = @max(worst, z);
+        }
+        // 128 cells: the largest |z| of a correct sampler stays well below 5
+        try testing.expect(worst < 5);
+    }
 }
 
 test "per-byte predictive is causal and sums to the total" {

@@ -8,7 +8,7 @@
 //!   <split>.bytes      raw bytes, docs concatenated, each exactly doc_len bytes
 //!   <split>.labels     6-byte records per byte, see sampler.Label
 //!   <split>.nll        f32 per byte: exact -log2 p(b_t | b_<t) (scored splits only)
-//!   <split>.post       3 x f32 per byte: exact posterior P(level-1/2/3 segment ends at t | b)
+//!   <split>.post       4 x f32 per byte: exact posterior P(level-1/2/3/4 segment ends at t | b)
 //!                      (scored splits, unless disabled)
 //!   <split>.docs.csv   per-document exact and joint code lengths, segment counts
 
@@ -26,7 +26,7 @@ const forward = @import("forward.zig");
 const posterior = @import("posterior.zig");
 const stats = @import("stats.zig");
 
-pub const format_version = 1;
+pub const format_version = 2; // 2: level 4 (topic) in .post, labels and summary
 pub const n_pos_bins = 64;
 
 pub const SplitSpec = struct {
@@ -93,7 +93,7 @@ const Worker = struct {
                     self.failed.store(true, .monotonic);
                     return;
                 }).bits;
-                acc.addOracle(out, l);
+                acc.addOracle(out, l, self.src.cfg.n_topics > 1);
             } else {
                 res.bits_marginal = pw.fw.run(b, nll_doc).bits;
             }
@@ -118,7 +118,12 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
     var lay = try forward.Layout.init(gpa, &src);
     defer lay.deinit();
 
-    const n_threads = @max(1, opts.threads);
+    // The posterior keeps the forward start masses of a whole document per thread
+    // (doc_len * contexts * 8 B, ~0.9 GB for 4 KiB documents of the topic preset). Cap the
+    // number of workers so that these buffers stay within a fixed memory budget.
+    const post_budget: usize = 16 << 30;
+    const post_bytes = opts.doc_len * src.n_states * src.cfg.lexicon_size * lay.n_cnt * @sizeOf(f64);
+    const n_threads = if (opts.posterior) @max(1, @min(opts.threads, post_budget / @max(1, post_bytes))) else @max(1, opts.threads);
     try log.print("source '{s}' (model seed {d}): {d} syllables, {d} motifs, max motif length {d} B, {d} motif positions\n", .{
         opts.preset_name, opts.model_seed, src.cfg.n_syllables, src.cfg.n_motifs, src.max_motif_len, lay.n_pos,
     });
@@ -212,8 +217,8 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
         }
         try log.print("  joint BPB {d:.5}\n", .{sumBits(merged.choice_bits) / @as(f64, @floatFromInt(merged.bytes))});
         if (post != null) {
-            try log.writeAll("         oracle boundary F1 (syllable / motif / regime):");
-            for (&merged.oracle) |*o| try log.print(" {d:.4}", .{o.f1()});
+            try log.writeAll("         oracle boundary F1 (syllable / motif / regime / topic):");
+            for (&merged.oracle) |*o| if (o.positions > 0) try log.print(" {d:.4}", .{o.f1()});
             try log.writeAll("\n");
         }
         try log.flush();
@@ -281,13 +286,13 @@ fn writeSplitFiles(
         defer f.close(io);
         var w = f.writer(io, &buf);
         const o = &w.interface;
-        try o.writeAll("doc,bits_marginal,bits_joint,bits_l0_bytes,bits_l1_syllable,bits_l2_motif,bits_l3_regime,segments_l1,segments_l2,segments_l3\n");
+        try o.writeAll("doc,bits_marginal,bits_joint,bits_l0_bytes,bits_l1_syllable,bits_l2_motif,bits_l3_regime,bits_l4_topic,segments_l1,segments_l2,segments_l3,segments_l4\n");
         for (docs, 0..) |d, i| {
             try o.print("{d},", .{i});
             if (std.math.isFinite(d.bits_marginal)) try o.print("{d:.6}", .{d.bits_marginal});
-            try o.print(",{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d},{d},{d}\n", .{
-                d.bitsJoint(), d.choice_bits[0], d.choice_bits[1], d.choice_bits[2], d.choice_bits[3],
-                d.segments[1], d.segments[2],    d.segments[3],
+            try o.print(",{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d},{d},{d},{d}\n", .{
+                d.bitsJoint(), d.choice_bits[0], d.choice_bits[1], d.choice_bits[2], d.choice_bits[3], d.choice_bits[4],
+                d.segments[1], d.segments[2],    d.segments[3],    d.segments[4],
             });
         }
         try o.flush();
@@ -354,13 +359,15 @@ fn writeSourceJson(io: Io, dir: Io.Dir, src: *const Source, opts: Options) !void
 
     try j.key("regimes");
     try j.beginArray();
+    // Per regime; `p_next_regime` is the transition under topic 0 (the only one without a
+    // topic level). With topics, `topics` below holds every topic's transitions.
     const R = cfg.n_regimes;
     const Lx = cfg.lexicon_size;
     for (0..R) |r| {
         try j.beginObject();
-        try j.fieldFloat("p_init", src.regime_init[r]);
+        try j.fieldFloat("p_init", 1.0 / @as(f64, @floatFromInt(R)));
         try j.key("p_next_regime");
-        try j.floatArray(src.regime_trans[r * R ..][0..R]);
+        try j.floatArray(src.topic_trans[r * R ..][0..R]);
         try j.fieldFloat("len_mean_motifs", src.regime_len_mean[r]);
         try j.key("hazard");
         try j.floatArray(src.hazard[r * (cfg.regime_len_max + 1) + 1 ..][0..cfg.regime_len_max]);
@@ -373,6 +380,21 @@ fn writeSourceJson(io: Io, dir: Io.Dir, src: *const Source, opts: Options) !void
         try j.endObject();
     }
     try j.endArray();
+    if (cfg.n_topics > 1) {
+        try j.key("topics");
+        try j.beginArray();
+        for (0..cfg.n_topics) |tp| {
+            try j.beginObject();
+            try j.key("preferred_successor");
+            try j.intArray(src.topic_succ[tp * R ..][0..R]);
+            try j.key("p_next_regime");
+            try j.beginArray();
+            for (0..R) |r| try j.floatArray(src.topic_trans[(tp * R + r) * R ..][0..R]);
+            try j.endArray();
+            try j.endObject();
+        }
+        try j.endArray();
+    }
     try j.endObject();
     try fw.interface.flush();
 }
@@ -458,11 +480,12 @@ fn writeSummaryJson(
         try j.fieldFloat("l1_syllable", a.choice_bits[1] / bytes_f);
         try j.fieldFloat("l2_motif", a.choice_bits[2] / bytes_f);
         try j.fieldFloat("l3_regime", a.choice_bits[3] / bytes_f);
+        try j.fieldFloat("l4_topic", a.choice_bits[4] / bytes_f);
         try j.endObject();
 
         try j.key("levels");
         try j.beginArray();
-        const level_names = [_][]const u8{ "bytes", "syllable", "motif", "regime" };
+        const level_names = [_][]const u8{ "bytes", "syllable", "motif", "regime", "topic" };
         for (1..stats.n_levels) |l| {
             const segs: f64 = @floatFromInt(a.segments[l]);
             try j.beginObject();
@@ -488,11 +511,12 @@ fn writeSummaryJson(
 }
 
 /// Oracle boundary recovery: exact posterior marginals vs. sampled true boundaries.
-fn writeOracleJson(j: *Json, oracle: *const [3]stats.OracleLevel) !void {
-    const names = [_][]const u8{ "syllable", "motif", "regime" };
+fn writeOracleJson(j: *Json, oracle: *const [4]stats.OracleLevel) !void {
+    const names = [_][]const u8{ "syllable", "motif", "regime", "topic" };
     try j.key("oracle_boundaries");
     try j.beginArray();
     for (oracle, 0..) |*o, l| {
+        if (o.positions == 0) continue; // topic level of a source without topics
         const n: f64 = @floatFromInt(o.positions);
         try j.beginObject();
         try j.fieldInt("level", l + 1);
