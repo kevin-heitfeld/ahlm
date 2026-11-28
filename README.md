@@ -380,22 +380,24 @@ information beyond a few hundred bytes. Testing claims about long-range planning
 source with dependencies at the kilobyte scale, e.g. a fourth level or regimes of hundreds of
 motifs.
 
-### E1 results, first pass (`ambiguous`, 8192 train docs, single seed)
+### E1 results (`ambiguous`, 8192 train docs, single seed)
 
-All runs use the default model (d = 256, 4 layers, 3.3 M parameters) and identical training: 3000
-steps of 4 documents (49 MB seen, ≈ 1.5 epochs), lr 1e-3. `ahlm-bench runs` regenerates this table.
+All runs use the default model (d = 256, 4 layers, 3.3 M parameters), batches of 4 documents and
+lr 1e-3. The short runs take 3000 steps (49 MB seen, ≈ 1.5 epochs), the long runs 12,000 steps
+(197 MB, ≈ 6 epochs). `ahlm-bench runs` regenerates the raw table.
 
-| Context W (bytes) | val BPB | exact BPB(W) | model gap to BPB(W) | fwd MFLOP/byte | train bytes/s |
-|---|---|---|---|---|---|
-| 1 (bigram) | 1.7765 | 1.776 | ≈ 0 | 6.4 | 135k |
-| 4 | 1.5855 | 1.587 | ≈ 0 | 6.4 | 124k |
-| 16 | 1.3354 | 1.314 | 0.022 | 6.4 | 118k |
-| 64 | 1.3210 | 1.279 | 0.042 | 6.5 | 118k |
-| 256 | **1.3138** | 1.278 | **0.035** | 6.7 | 107k |
-| full (4096) | 1.3302 | 1.278 | 0.052 | 14.8 | 38k |
+| Context W (bytes) | exact BPB(W) | val BPB, 3000 steps | gap | val BPB, 12,000 steps | gap | fwd MFLOP/byte | train bytes/s |
+|---|---|---|---|---|---|---|---|
+| 1 (bigram) | 1.776 | 1.7765 | ≈ 0 | — | — | 6.4 | 135k |
+| 4 | 1.587 | 1.5855 | ≈ 0 | — | — | 6.4 | 124k |
+| 16 | 1.314 | 1.3354 | 0.022 | 1.3246 | 0.011 | 6.4 | 118k |
+| 64 | 1.279 | 1.3210 | 0.042 | 1.2982 | 0.019 | 6.5 | 118k |
+| 256 | 1.278 | **1.3138** | **0.035** | **1.2952** | **0.017** | 6.7 | 107k |
+| full (4096) | 1.278 | 1.3302 | 0.052 | 1.3006 | 0.023 | 14.8 | 38k |
 
-(The exact column is on 64 val documents, the model column on all 256. On all 256 documents the
-true full-context BPB is 1.2752.)
+(The exact column is on 64 val documents, the model columns on all 256. On all 256 documents the
+true full-context BPB is 1.2752, so the 64-document subset is ≈ 0.003 harder and the gaps above
+are ≈ 0.003 optimistic.)
 
 Reading:
 
@@ -404,8 +406,11 @@ Reading:
   optimisation. The exact curve is flat beyond 64 bytes, so the full-context model's worse
   number (1.330 vs 1.314 for W = 256) is purely an optimisation effect: full attention over
   4096 bytes trains slower. A higher learning rate helps only slightly (lr 2e-3: 1.3256).
-- Longer runs (12,000 steps) and a model-size sweep are running to separate capacity from
-  training time.
+- **Training time is the main lever:** 4× the steps halves every gap (W = 256: 0.035 → 0.017),
+  and the models are still improving at 12,000 steps. The ranking is unchanged: W = 256 is best,
+  full context worst among W ≥ 64, now at 2.5× lower throughput as well.
+- A model-size sweep (context 256, 6000 steps) is running to separate capacity from training
+  time.
 
 ### GPU performance (E1 default, batch 4 × 4096 bytes, RTX 3050 Ti Laptop)
 
@@ -501,7 +506,7 @@ M2 is complete. What remains from it:
 M3, still open:
 
 - Done: exact BPB(W) reference (`bpbw`), E2 B-det model.
-- Running: E1 long runs (12,000 steps; W = 16, 64, 256, full), B-det (3000 and 12,000 steps), and
-  a model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first Pareto points.
+- Done: E1 long runs (12,000 steps; W = 16, 64, 256, full).
+- Running: B-det (3000 and 12,000 steps), then a model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first Pareto points.
 - Seeds: 3 per point once the configurations are fixed.
 - Tensor-core (mma) attention kernels.
