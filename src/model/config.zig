@@ -28,6 +28,9 @@ pub const Config = struct {
     seq_len: u32 = 4096,
     /// Number of most recent bytes a prediction may depend on; null = unlimited (causal).
     context: ?u32 = null,
+    /// Probe only (`ahlm-bench eval`): every layer gets this window instead of the split of
+    /// `context`. Direct attention then reaches w bytes, multi-hop paths up to L*w.
+    layer_window: ?u32 = null,
     rope_base: f32 = 10000,
     eps: f32 = 1e-5,
 
@@ -37,6 +40,7 @@ pub const Config = struct {
 
     /// Attention window of layer l: keys t - w .. t. maxInt(u32) means unlimited.
     pub fn layerWindow(c: Config, l: u32) u32 {
+        if (c.layer_window) |w| return w;
         const W = c.context orelse return std.math.maxInt(u32);
         const total = W - 1;
         return total / c.n_layers + @as(u32, if (l < total % c.n_layers) 1 else 0);
@@ -46,7 +50,7 @@ pub const Config = struct {
         const D = c.headDim();
         const ok = c.n_heads > 0 and c.d_model % c.n_heads == 0 and (D == 32 or D == 64) and
             c.n_layers > 0 and c.d_ff > 0 and c.seq_len > 0 and c.vocab_in == 257 and c.vocab_out == 256 and
-            (c.context == null or c.context.? >= 1) and c.d_model % 4 == 0;
+            (c.context == null or c.context.? >= 1) and (c.layer_window == null or c.layer_window.? >= 1) and c.d_model % 4 == 0;
         if (!ok) return error.InvalidConfig;
     }
 };

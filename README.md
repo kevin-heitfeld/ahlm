@@ -431,7 +431,14 @@ A pre-norm decoder-only byte Transformer ([src/model/config.zig](src/model/confi
   - `log.csv` with train BPB, gradient norm, throughput and val BPB;
   - `summary.json` with the config, parameter count, analytic forward FLOPs per byte, training
     time, final and best val BPB, true val BPB, the gap, and val bits by position;
-  - `params.bin`.
+  - with labels in the data: the BPB on the 16 bytes after each true regime start, next to the
+    source's exact value there (`near_gap_bpb`, also shown in the log and in `runs`);
+  - `params.bin`;
+  - `val_nll.f32`: the final per-byte code lengths in bits, in the same layout as `val.nll`, for
+    paired comparisons with the exact source.
+- **Window probe:** `ahlm-bench eval --run NAME --layer-window w` (or `--context W`) evaluates a
+  trained flat run with a shorter attention window. It writes `val_nll_lw<w>.f32` (or
+  `val_nll_c<W>.f32`).
 
 ### Exact BPB(W) reference
 
@@ -668,6 +675,73 @@ Reading:
   compression-friendly segmentation, but not the source's hierarchy. That is the baseline the
   latent-segmentation model of M4 has to beat on boundary F1, not only on BPB.
 
+### Results on `topics` (single seed, 12,000 steps)
+
+Do the models use the kilobyte-scale information of the
+[topic level](#topic-level-and-the-long-range-bound)? The source has 0.0031 bits/byte beyond
+256 bytes, and 0.025 on the 16 bytes after a regime start ("near"). All runs use d256 L4, the
+default training, and 8192 train docs (196.6 MB seen). True val BPB is 1.1801; on the near
+bytes it is 1.5814.
+
+| Run | context | val BPB | gap | near-start gap | train B/s |
+|---|---|---|---|---|---|
+| topics-w64 | 64 | 1.2290 | 0.0489 | **0.0659** | 123,491 |
+| topics-w256 | 256 | 1.2187 | 0.0386 | 0.0742 | 102,878 |
+| topics-w1024 | 1024 | **1.2143** | **0.0342** | 0.0731 | 36,460 |
+| topics-full | full | 1.2192 | 0.0391 | 0.0708 | 39,543 |
+| topics-bdet | full (B-det r4) | 1.2372 | 0.0571 | 0.0909 | 76,222 |
+
+**Between models** (paired differences on the `bpbw --stride 16` positions, ± per-document
+stderr, from `runs/<name>/val_nll.f32` against `val.nll`):
+
+| Comparison | model difference | exact source difference |
+|---|---|---|
+| W = 64 minus W = 256 | 0.0098 ± 0.0011 | 0.0089 |
+| W = 256 minus full | 0.0001 ± 0.0009 | 0.0031 |
+| W = 256 minus W = 1024 | 0.0048 ± 0.0010 | 0.0027 |
+
+- **64 → 256 bytes:** the gain is what the source allows.
+- **256 bytes → full:** no gain, although the source offers 0.0031.
+- **W = 1024 is the best run,** but it beats W = 256 by more than the source allows and also
+  beats the full-context model. That is training variance, not context: one seed cannot rank
+  differences of this size.
+
+**Within one model: shortening the window at evaluation** (`ahlm-bench eval --run NAME
+--layer-window w | --context W`). The same weights are evaluated with a shorter attention window.
+There is no seed noise. A model that uses the far context must lose at least about what the
+exact source loses at that reach.
+
+| Evaluation of topics-full | reach | Δ all bytes | Δ near | exact excess at that reach: all / near |
+|---|---|---|---|---|
+| each layer 16 | ≤ 64 | +0.0608 ± 0.0016 | **−0.0343** ± 0.0054 | — |
+| each layer 64 (≈ `--context 256`) | 256 | +0.0047 ± 0.0005 | −0.0046 ± 0.0016 | 0.0031 / 0.025 |
+| each layer 128 (≈ `--context 512`) | 512 | +0.0012 ± 0.0002 | −0.0004 ± 0.0007 | 0.0012 / 0.010 |
+| each layer 256 (≈ `--context 1024`) | 1024 | +0.0003 ± 0.0001 | +0.0001 ± 0.0004 | 0.0004 / 0.004 |
+
+topics-w1024 behaves the same way. Evaluated at context 256 it costs +0.0043 ± 0.0004 overall
+and −0.0045 ± 0.0015 near; at context 512, +0.0006 ± 0.0002 and −0.0007 ± 0.0005.
+
+**Conclusions:**
+
+- **No model uses the topic information.** Almost all of the source's information beyond
+  512 bytes is in the near bytes (10.8 % × 0.0104 = 0.0011 of 0.0012). There the full-context
+  model loses nothing when cut to 512 bytes: −0.0004 ± 0.0007 against the 0.010 that use of the
+  topic would cost. Its +0.0012 overall cost therefore falls on positions where the source has
+  ≈ 0.0001 to give. It reflects distortion from an unfamiliar window, not lost information.
+- **The gap is elsewhere.** Every model is 0.034–0.057 bits/byte above the source, which is ten
+  times the total long-range information. Even a perfect topic memory would not change the
+  ranking.
+- **Regime starts are the weak spot, and long context hurts there:**
+  - All models are 0.066–0.091 above the source on the bytes after a regime start.
+  - Shortening the window *improves* these bytes. With 16 keys per layer, topics-full gains
+    0.035 near, although the exact source at W = 16 is 0.010 *worse* there.
+  - The models react too slowly to a regime change: the long history of the old regime outweighs
+    the new evidence.
+  - W = 64 has the best near-start gap of all runs for the same reason.
+- **For M4:** on this preset the gain lies in switching state fast at segment boundaries, not in
+  remembering further back. A latent-segmentation model with an explicit regime state should be
+  measured on the near-start gap (best so far 0.0659; a perfect W = 16 predictor reaches 0.010).
+
 ### GPU performance (E1 default, batch 4 × 4096 bytes, RTX 3050 Ti Laptop)
 
 Per training step (16,384 predicted bytes), full context, from `--profile` (6 steps). Strict f32
@@ -796,8 +870,10 @@ Open after M3:
   information beyond 256 bytes is only 0.0031 bits/byte, and this is close to the limit for an
   exact source of affordable size (log₂ T bits per topic lifetime). On the bytes after a regime
   start it is 0.025.
-- Open: train flat W = 256 / W = 1024 / full and B-det on `topics`, and report the near-start
-  average next to BPB. A larger long-range effect needs a source whose exact BPB(W) is not
-  computable (e.g. a document header that fixes per-document lexicons).
+- Done: flat W = 64 / 256 / 1024 / full and B-det trained on `topics`. No model uses the topic
+  information (window probe, see above). The models' main deficit is slow adaptation after
+  regime starts (near-start gap 0.066–0.091).
+- Open: a larger long-range effect needs a source whose exact BPB(W) is not computable (e.g. a
+  document header that fixes per-document lexicons).
 - M4: the latent-segmentation model, judged against B-det on boundary F1 (bound: the fixed-lag
   oracle) as well as on BPB.

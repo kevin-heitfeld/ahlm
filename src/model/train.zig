@@ -492,6 +492,80 @@ fn is_bdet_type(comptime M: type) bool {
     return M == bdet.Model;
 }
 
+/// Re-evaluate a trained flat run on val with a different attention window (a probe of how
+/// far back the trained model looks): `context` replaces the run's total context (split over
+/// the layers as in training), `layer_window` gives every layer the same window. Writes
+/// runs/<name>/val_nll_<tag>.f32 and prints BPB and near-regime-start BPB.
+pub fn evalRun(gpa: std.mem.Allocator, io: Io, run_name: []const u8, context: ?u32, layer_window: ?u32, batch: usize, log: *Io.Writer) !void {
+    const Summary = struct {
+        data_dir: []const u8,
+        model: struct { arch: []const u8, d_model: u32, n_layers: u32, n_heads: u32, d_ff: u32, seq_len: u32, context: std.json.Value },
+    };
+    var buf: [512]u8 = undefined;
+    const sum_text = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "runs/{s}/summary.json", .{run_name}), gpa, .limited(16 << 20));
+    defer gpa.free(sum_text);
+    const parsed = try std.json.parseFromSlice(Summary, gpa, sum_text, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const m = parsed.value.model;
+    if (!std.mem.eql(u8, m.arch, "flat")) {
+        std.log.err("run {s} is not a flat run (arch {s})", .{ run_name, m.arch });
+        return error.NotFlat;
+    }
+    var c: Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = m.seq_len };
+    c.context = switch (m.context) {
+        .integer => |w| @intCast(w),
+        else => null,
+    };
+    if (context) |w| c.context = w;
+    c.layer_window = layer_window;
+    try c.validate();
+    const T: usize = c.seq_len;
+
+    const data_dir = parsed.value.data_dir;
+    const val = try loadSplit(gpa, io, data_dir, "val", T);
+    defer gpa.free(val.bytes);
+    var near = try loadNear(gpa, io, data_dir, val.bytes.len);
+    defer if (near) |*nr| nr.deinit(gpa);
+    const true_near: f64 = if (near) |nr| nr.true_bits / @as(f64, @floatFromInt(nr.count)) else std.math.nan(f64);
+    const bench_text = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "{s}/summary.json", .{data_dir}), gpa, .limited(16 << 20));
+    defer gpa.free(bench_text);
+    const bparsed = try std.json.parseFromSlice(BenchSummary, gpa, bench_text, .{ .ignore_unknown_fields = true });
+    defer bparsed.deinit();
+    const true_bpb = bparsed.value.splits.val.true_bpb;
+
+    var dev = try gpu.Device.init(gpa, io);
+    defer dev.deinit();
+    var model = try gpt.Model.init(gpa, &dev, c, batch);
+    defer model.deinit();
+    const params_raw = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "runs/{s}/params.bin", .{run_name}), gpa, .unlimited);
+    defer gpa.free(params_raw);
+    if (params_raw.len != model.paramTotal() * @sizeOf(f32)) return error.ParamMismatch;
+    const params = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(params);
+    @memcpy(std.mem.sliceAsBytes(params), params_raw);
+    try model.setParams(params);
+
+    const nll = try gpa.alloc(f32, val.bytes.len);
+    defer gpa.free(nll);
+    const ev = try evaluate(gpa, &model, val, T, near, nll);
+
+    var tag_buf: [64]u8 = undefined;
+    const tag = if (layer_window) |w|
+        try std.fmt.bufPrint(&tag_buf, "lw{d}", .{w})
+    else if (c.context) |w|
+        try std.fmt.bufPrint(&tag_buf, "c{d}", .{w})
+    else
+        "full";
+    var dir = try Io.Dir.cwd().openDir(io, try std.fmt.bufPrint(&buf, "runs/{s}", .{run_name}), .{});
+    defer dir.close(io);
+    var name_buf: [96]u8 = undefined;
+    const out_name = try std.fmt.bufPrint(&name_buf, "val_nll_{s}.f32", .{tag});
+    try dir.writeFile(io, .{ .sub_path = out_name, .data = std.mem.sliceAsBytes(nll) });
+    try log.print("{s} [{s}]: val BPB {d:.4} (gap {d:.4}), near-start BPB {d:.4} (gap {d:.4}); wrote runs/{s}/{s}\n", .{
+        run_name, tag, ev.bpb, ev.bpb - true_bpb, ev.near_bpb, ev.near_bpb - true_near, run_name, out_name,
+    });
+}
+
 const RunSummary = struct {
     run: []const u8,
     preset: []const u8,

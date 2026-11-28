@@ -32,6 +32,8 @@ const usage =
     \\           options: --lags 0,1,2,3,4,8,16,64  --docs N (default 64)  --stride S (default 16)  --out DIR
     \\  chunks   B-det run: learned chunk boundaries vs. true syllable/motif/regime ends (GPU)
     \\           options: --run NAME  --batch N; writes runs/NAME/chunks.json
+    \\  eval     re-evaluate a trained flat run on val with another window (how far back does it look?)
+    \\           options: --run NAME  --context W (total, split over layers) | --layer-window W (each layer)
     \\  help     show this text
     \\
     \\common options:
@@ -93,6 +95,7 @@ const Args = struct {
     heads: u32 = 8,
     d_ff: u32 = 1024,
     context: ?u32 = null,
+    layer_window: ?u32 = null,
     batch: usize = 4,
     steps: usize = 2000,
     warmup: usize = 100,
@@ -192,6 +195,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.d_ff = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--context")) {
             a.context = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--layer-window")) {
+            a.layer_window = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--batch")) {
             a.batch = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--steps")) {
@@ -394,6 +399,9 @@ pub fn main(init: std.process.Init) !u8 {
         }, out);
     } else if (std.mem.eql(u8, args.command, "chunks")) {
         try chunks.run(gpa, io, args.run, args.batch, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "eval")) {
+        try train.evalRun(gpa, io, args.run, args.context, args.layer_window, args.batch, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "runs")) {
         try train.listRuns(gpa, io, out);
