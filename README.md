@@ -44,6 +44,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 
 ```sh
 zig build test                          # unit tests (CPU; GPU tests run when a CUDA device is present)
+zig build test -Dtest-filter="boundary"  # only tests whose name contains the text
 zig build -Doptimize=ReleaseFast        # optimised binary: zig-out/bin/ahlm-bench(.exe)
 zig build run -Doptimize=ReleaseFast -- help
 ```
@@ -434,9 +435,42 @@ Reading:
 - **It beats flat full context per wall-clock** (1.3169 in 1317 s vs 1.3302 in 1291 s), but that
   comparison mainly reflects the cost of unrestricted attention, not the hierarchy.
 - **Not yet explained (open questions, not findings):** whether this is capacity (only 2 layers on
-  the byte path vs 4 in flat), whether the learned boundaries line up with the source's syllable
-  or motif boundaries, and how sensitive the result is to target ratio and window sizes. Boundary
-  F1 against the oracle labels is the next measurement.
+  the byte path vs 4 in flat) and how sensitive the result is to target ratio and window sizes.
+
+**Do the learned chunks match the source's segments?** `ahlm-bench chunks --run NAME`
+([src/model/chunks.zig](src/model/chunks.zig)) reruns a B-det model on the validation split and
+compares its chunk boundaries with the true segment ends from the labels. It also writes
+`runs/NAME/chunks.json`.
+
+- **Alignment:** a chunk starting at input position t begins with byte t−1, so the predicted
+  segment end is byte t−2.
+- **Shifts:** F1 is also reported against labels shifted by −2..+2 bytes.
+- **Chance:** the F1 of random boundaries at the same rate.
+- **Verification:** the stored val BPB is reproduced exactly. A unit test, which fails when the
+  alignment is mutated, covers alignment, shifts and the chance value.
+
+`bdet-r4-long` (4.04 bytes/chunk, 1 % of chunks forced by n_max):
+
+| Level | true end rate | P | R | F1 | chance F1 | oracle F1 | best shifted F1 |
+|---|---|---|---|---|---|---|---|
+| syllable | 0.633 | 0.661 | 0.259 | 0.372 | 0.356 | 0.989 | 0.397 (−2) |
+| motif | 0.228 | 0.202 | 0.219 | **0.210** | **0.237** | 0.983 | 0.315 (−2) |
+| regime | 0.023 | 0.021 | 0.232 | 0.039 | 0.042 | 0.835 | 0.056 (−2) |
+
+The 3000-step run gives almost the same picture (motif F1 0.236, chance 0.239).
+
+- **Finding: the learned boundaries do not track the source's hierarchy.** Motif and regime F1
+  are at chance level, even though the target rate (4 bytes/chunk) is close to the true motif
+  rate (1 end per 4.4 bytes). Syllable F1 is only slightly above chance. Longer training does not
+  move the boundaries towards the true segments.
+- **The only signal above chance is shifted:** comparing with labels two bytes earlier gives motif
+  F1 0.315. This fits a router that opens a chunk a few bytes *after* a motif starts, once
+  enough of it has been seen. That reading is a hypothesis.
+- **Caveat on the oracle:** the oracle column is the exact posterior given the whole document, while
+  the router is causal and decides after seeing one byte past the predicted end. The fair upper
+  bound is a fixed-lag oracle P(end at j | b_0..b_{j+k}) for small k. It is not computed yet, so
+  part of the gap to 0.98 may be unattainable for any causal router. Chance level, however, is a
+  hard floor that does not depend on this.
 
 ### GPU performance (E1 default, batch 4 × 4096 bytes, RTX 3050 Ti Laptop)
 
@@ -534,8 +568,9 @@ M3, still open:
 - Done: exact BPB(W) reference (`bpbw`), E2 B-det model.
 - Done: E1 long runs (12,000 steps; W = 16, 64, 256, full).
 - Done: B-det first pass (3000 and 12,000 steps), see above.
-- Next for B-det: boundary F1 of the learned chunks against the source's syllable and motif
-  labels; small sweep over target ratio and layer split.
+- Done: boundary analysis of the learned chunks (`chunks`): motif/regime F1 at chance level.
+- Next for B-det: fixed-lag oracle (fair causal upper bound for boundary F1); small sweep over
+  target ratio and layer split.
 - Running: a model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first Pareto points.
 - Seeds: 3 per point once the configurations are fixed.
 - Tensor-core (mma) attention kernels.

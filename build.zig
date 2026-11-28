@@ -30,7 +30,8 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run ahlm-bench (pass arguments after --)");
     run_step.dependOn(&run_cmd.step);
 
-    const tests = b.addTest(.{ .root_module = mod });
+    const filters: []const []const u8 = if (b.option([]const u8, "test-filter", "Only run tests whose name contains this text")) |f| b.dupeStrings(&.{f}) else &.{};
+    const tests = b.addTest(.{ .root_module = mod, .filters = filters });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);

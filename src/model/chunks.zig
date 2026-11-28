@@ -1,0 +1,338 @@
+//! Boundary analysis of a trained B-det run (E2): do the learned chunk boundaries line up with
+//! the source's true syllable / motif / regime boundaries?
+//!
+//! `ahlm-bench chunks --run NAME` loads runs/NAME (summary.json + params.bin), runs the model
+//! on the validation split and compares its chunk starts with the ground-truth labels.
+//!
+//! Alignment: inputs are [BOS, b_0..b_{T-2}], so a chunk starting at input position t begins
+//! with byte b_{t-1}; the previous chunk therefore ends with byte b_{t-2}. The predicted
+//! "segment ends with byte j" flag is bnd[j + 2], for j = 0..T-3 (the forced start at t = 0
+//! and the document start at t = 1 carry no information). Labels mark complete segments only.
+//!
+//! Besides offset 0 the F1 is reported for label offsets -2..+2 (prediction at j compared with
+//! the label at j + offset) to expose a systematic shift. The chance baseline is the F1 of
+//! random boundaries at the same rate: 2πq / (π + q) for true rate π and predicted rate q.
+
+const std = @import("std");
+const Io = std.Io;
+const gpu = @import("../gpu/device.zig");
+const bdet = @import("bdet.zig");
+const bc = @import("bdet_config.zig");
+const cfgmod = @import("config.zig");
+const sampler = @import("../synth/sampler.zig");
+const Json = @import("../core/json.zig").Writer;
+
+pub const n_levels = 3;
+pub const max_offset = 2;
+pub const n_offsets = 2 * max_offset + 1;
+pub const level_names = [n_levels][]const u8{ "syllable", "motif", "regime" };
+const level_flags = [n_levels]u8{ sampler.flag_end_l1, sampler.flag_end_l2, sampler.flag_end_l3 };
+
+pub const Counts = struct {
+    tp: u64 = 0,
+    fp: u64 = 0,
+    fn_: u64 = 0,
+
+    pub fn precision(c: Counts) f64 {
+        return ratio(c.tp, c.tp + c.fp);
+    }
+    pub fn recall(c: Counts) f64 {
+        return ratio(c.tp, c.tp + c.fn_);
+    }
+    pub fn f1(c: Counts) f64 {
+        return ratio(2 * c.tp, 2 * c.tp + c.fp + c.fn_);
+    }
+};
+
+fn ratio(a: u64, b: u64) f64 {
+    return if (b == 0) std.math.nan(f64) else @as(f64, @floatFromInt(a)) / @as(f64, @floatFromInt(b));
+}
+
+pub const Stats = struct {
+    /// counts[level][offset + max_offset]
+    counts: [n_levels][n_offsets]Counts = @splat(@splat(.{})),
+    /// Positions scored at offset 0, predicted boundaries and true boundaries per level there.
+    positions: u64 = 0,
+    predicted: u64 = 0,
+    true_ends: [n_levels]u64 = @splat(0),
+    /// Chunk-length histogram (index = length, capped at the last bin) and forced chunks.
+    chunk_len: [65]u64 = @splat(0),
+    chunks: u64 = 0,
+    forced: u64 = 0,
+
+    /// Add one document: `bnd` is the model's chunk-start mask over input positions (length T),
+    /// `labels` the ground truth of the document's bytes (length T).
+    pub fn addDoc(s: *Stats, bnd: []const i32, labels: []const sampler.Label, n_max: u32) void {
+        const T = bnd.len;
+        std.debug.assert(labels.len == T and T >= 3);
+        for (0..T - 2) |j| {
+            const pred = bnd[j + 2] != 0;
+            s.positions += 1;
+            if (pred) s.predicted += 1;
+            for (0..n_levels) |l| {
+                if (labels[j].flags & level_flags[l] != 0) s.true_ends[l] += 1;
+                for (0..n_offsets) |oi| {
+                    const jj = @as(isize, @intCast(j)) + @as(isize, @intCast(oi)) - max_offset;
+                    if (jj < 0 or jj >= T - 2) continue;
+                    const truth = labels[@intCast(jj)].flags & level_flags[l] != 0;
+                    const c = &s.counts[l][oi];
+                    if (pred and truth) c.tp += 1 else if (pred) c.fp += 1 else if (truth) c.fn_ += 1;
+                }
+            }
+        }
+        // chunk lengths (over input positions)
+        var len: usize = 0;
+        for (bnd, 0..) |x, t| {
+            if (x != 0 and t > 0) s.closeChunk(len, n_max);
+            if (x != 0) len = 0;
+            len += 1;
+        }
+        s.closeChunk(len, n_max);
+    }
+
+    fn closeChunk(s: *Stats, len: usize, n_max: u32) void {
+        s.chunks += 1;
+        s.chunk_len[@min(len, s.chunk_len.len - 1)] += 1;
+        if (len >= n_max) s.forced += 1;
+    }
+
+    /// F1 of random boundaries at the predicted rate.
+    pub fn chanceF1(s: *const Stats, level: usize) f64 {
+        const n: f64 = @floatFromInt(s.positions);
+        const pi = @as(f64, @floatFromInt(s.true_ends[level])) / n;
+        const q = @as(f64, @floatFromInt(s.predicted)) / n;
+        return 2 * pi * q / (pi + q);
+    }
+};
+
+const RunSummary = struct {
+    data_dir: []const u8,
+    model: struct {
+        arch: []const u8,
+        d_model: u32,
+        enc_layers: u32 = 0,
+        main_layers: u32 = 0,
+        dec_layers: u32 = 0,
+        n_heads: u32,
+        d_ff: u32,
+        seq_len: u32,
+        enc_window: u32 = 0,
+        dec_window: u32 = 0,
+        n_max: u32 = 0,
+        target_ratio: f32 = 0,
+        ratio_weight: f32 = 0,
+    },
+    result: struct { val_bpb: f64 },
+};
+
+fn readFile(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: anytype) ![]u8 {
+    var buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, fmt, args);
+    return Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| {
+        std.log.err("cannot read {s}: {s}", .{ path, @errorName(e) });
+        return e;
+    };
+}
+
+/// Oracle F1 at threshold 0.5 per level from the benchmark package (val split), if present.
+fn oracleF1(gpa: std.mem.Allocator, text: []const u8) ![n_levels]f64 {
+    var res: [n_levels]f64 = @splat(std.math.nan(f64));
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+    defer parsed.deinit();
+    const splits = parsed.value.object.get("splits") orelse return res;
+    const val = splits.object.get("val") orelse return res;
+    const ob = val.object.get("oracle_boundaries") orelse return res;
+    for (ob.array.items, 0..) |item, l| {
+        if (l >= n_levels) break;
+        if (item.object.get("f1_at_0_5")) |v| res[l] = switch (v) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => std.math.nan(f64),
+        };
+    }
+    return res;
+}
+
+pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, log: *Io.Writer) !void {
+    const sum_text = try readFile(gpa, io, "runs/{s}/summary.json", .{run_name});
+    defer gpa.free(sum_text);
+    const parsed = try std.json.parseFromSlice(RunSummary, gpa, sum_text, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const rs = parsed.value;
+    if (!std.mem.eql(u8, rs.model.arch, "bdet")) {
+        std.log.err("run {s} is not a B-det run (arch {s})", .{ run_name, rs.model.arch });
+        return error.NotBdet;
+    }
+    const m = rs.model;
+    const c: bc.BdetConfig = .{
+        .d_model = m.d_model,
+        .n_heads = m.n_heads,
+        .d_ff = m.d_ff,
+        .enc_layers = m.enc_layers,
+        .main_layers = m.main_layers,
+        .dec_layers = m.dec_layers,
+        .enc_window = m.enc_window,
+        .dec_window = m.dec_window,
+        .n_max = m.n_max,
+        .target_ratio = m.target_ratio,
+        .ratio_weight = m.ratio_weight,
+        .seq_len = m.seq_len,
+    };
+    try c.validate();
+    const T: usize = c.seq_len;
+
+    const bytes = try readFile(gpa, io, "{s}/val.bytes", .{rs.data_dir});
+    defer gpa.free(bytes);
+    const label_raw = try readFile(gpa, io, "{s}/val.labels", .{rs.data_dir});
+    defer gpa.free(label_raw);
+    const bench_text = try readFile(gpa, io, "{s}/summary.json", .{rs.data_dir});
+    defer gpa.free(bench_text);
+    if (bytes.len % T != 0 or label_raw.len != bytes.len * @sizeOf(sampler.Label)) return error.BadDataFile;
+    const docs = bytes.len / T;
+    const labels = try gpa.alloc(sampler.Label, bytes.len);
+    defer gpa.free(labels);
+    @memcpy(std.mem.sliceAsBytes(labels), label_raw);
+    const oracle = try oracleF1(gpa, bench_text);
+
+    var dev = try gpu.Device.init(gpa, io);
+    defer dev.deinit();
+    var model = try bdet.Model.init(gpa, &dev, c, batch);
+    defer model.deinit();
+    const params_raw = try readFile(gpa, io, "runs/{s}/params.bin", .{run_name});
+    defer gpa.free(params_raw);
+    if (params_raw.len != model.paramTotal() * @sizeOf(f32)) {
+        std.log.err("params.bin has {d} bytes, the configuration needs {d}", .{ params_raw.len, model.paramTotal() * 4 });
+        return error.ParamMismatch;
+    }
+    const params = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(params);
+    @memcpy(std.mem.sliceAsBytes(params), params_raw);
+    try model.setParams(params);
+
+    const B = batch;
+    const inputs = try gpa.alloc(i32, B * T);
+    defer gpa.free(inputs);
+    const targets = try gpa.alloc(i32, B * T);
+    defer gpa.free(targets);
+    const losses = try gpa.alloc(f32, B * T);
+    defer gpa.free(losses);
+    const bnd = try gpa.alloc(i32, B * T);
+    defer gpa.free(bnd);
+
+    var st: Stats = .{};
+    var bits: f64 = 0;
+    var doc: usize = 0;
+    while (doc < docs) {
+        const n = @min(B, docs - doc);
+        for (0..B) |b| {
+            const d = doc + @min(b, n - 1); // pad a short last batch by repetition
+            const src = bytes[d * T ..][0..T];
+            inputs[b * T] = @intCast(cfgmod.bos);
+            for (0..T) |t| {
+                targets[b * T + t] = src[t];
+                if (t + 1 < T) inputs[b * T + t + 1] = src[t];
+            }
+        }
+        try model.setBatch(inputs, targets);
+        try model.forward(false);
+        try model.getLosses(losses);
+        try dev.download(i32, bnd, model.bnd);
+        for (0..n) |b| {
+            for (losses[b * T ..][0..T]) |x| bits += x;
+            st.addDoc(bnd[b * T ..][0..T], labels[(doc + b) * T ..][0..T], c.n_max);
+        }
+        doc += n;
+    }
+    const val_bpb = bits / (@as(f64, @floatFromInt(docs * T)) * std.math.ln2);
+
+    // ---- report ----
+    const npos: f64 = @floatFromInt(st.positions);
+    try log.print("run {s}: {d} val docs, val BPB {d:.4} (summary.json: {d:.4})\n", .{ run_name, docs, val_bpb, rs.result.val_bpb });
+    try log.print("chunks: {d:.3} bytes/chunk, {d:.2}% forced by n_max={d}\n", .{
+        @as(f64, @floatFromInt(docs * T)) / @as(f64, @floatFromInt(st.chunks)), 100 * @as(f64, @floatFromInt(st.forced)) / @as(f64, @floatFromInt(st.chunks)), c.n_max,
+    });
+    try log.print("predicted boundary rate {d:.4} (1 per {d:.2} bytes)\n\n", .{ @as(f64, @floatFromInt(st.predicted)) / npos, npos / @as(f64, @floatFromInt(st.predicted)) });
+    try log.print("{s:<9} {s:>9} {s:>7} {s:>7} {s:>7} {s:>7} {s:>7}   F1 at label offset -2..+2\n", .{ "level", "true rate", "P", "R", "F1", "chance", "oracle" });
+    for (0..n_levels) |l| {
+        const c0 = st.counts[l][max_offset];
+        try log.print("{s:<9} {d:>9.4} {d:>7.4} {d:>7.4} {d:>7.4} {d:>7.4} {d:>7.4}  ", .{
+            level_names[l], @as(f64, @floatFromInt(st.true_ends[l])) / npos, c0.precision(), c0.recall(), c0.f1(), st.chanceF1(l), oracle[l],
+        });
+        for (st.counts[l]) |cc| try log.print(" {d:.3}", .{cc.f1()});
+        try log.writeAll("\n");
+    }
+    try log.writeAll("(oracle = exact posterior with the whole document, threshold 0.5; the model is causal)\n");
+    try log.writeAll("chunk lengths:");
+    for (st.chunk_len, 0..) |x, len| if (x > 0) try log.print(" {d}:{d:.1}%", .{ len, 100 * @as(f64, @floatFromInt(x)) / @as(f64, @floatFromInt(st.chunks)) });
+    try log.writeAll("\n");
+
+    // ---- chunks.json ----
+    var dbuf: [512]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&dbuf, "runs/{s}", .{run_name});
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    var f = try dir.createFile(io, "chunks.json", .{});
+    defer f.close(io);
+    var fbuf: [8192]u8 = undefined;
+    var fw = f.writer(io, &fbuf);
+    var j: Json = .{ .w = &fw.interface };
+    try j.beginObject();
+    try j.fieldStr("run", run_name);
+    try j.fieldInt("val_docs", docs);
+    try j.fieldFloat("val_bpb", val_bpb);
+    try j.fieldFloat("bytes_per_chunk", @as(f64, @floatFromInt(docs * T)) / @as(f64, @floatFromInt(st.chunks)));
+    try j.fieldFloat("forced_fraction", @as(f64, @floatFromInt(st.forced)) / @as(f64, @floatFromInt(st.chunks)));
+    try j.fieldFloat("predicted_rate", @as(f64, @floatFromInt(st.predicted)) / npos);
+    try j.key("levels");
+    try j.beginArray();
+    for (0..n_levels) |l| {
+        const c0 = st.counts[l][max_offset];
+        try j.beginObject();
+        try j.fieldStr("name", level_names[l]);
+        try j.fieldFloat("true_rate", @as(f64, @floatFromInt(st.true_ends[l])) / npos);
+        try j.fieldFloat("precision", c0.precision());
+        try j.fieldFloat("recall", c0.recall());
+        try j.fieldFloat("f1", c0.f1());
+        try j.fieldFloat("chance_f1", st.chanceF1(l));
+        try j.fieldFloat("oracle_f1", oracle[l]);
+        var by_off: [n_offsets]f64 = undefined;
+        for (st.counts[l], 0..) |cc, oi| by_off[oi] = cc.f1();
+        try j.key("f1_by_offset");
+        try j.floatArray(&by_off);
+        try j.endObject();
+    }
+    try j.endArray();
+    var hist: [65]u64 = st.chunk_len;
+    try j.key("chunk_len_hist");
+    try j.intArray(&hist);
+    try j.endObject();
+    try fw.interface.writeAll("\n");
+    try fw.interface.flush();
+}
+
+test "boundary stats: alignment, offsets and chance baseline" {
+    const T = 10;
+    var labels: [T]sampler.Label = @splat(.{ .syllable = 0, .motif = 0, .regime = 0, .flags = 0 });
+    // true motif ends at bytes 2 and 5
+    labels[2].flags = sampler.flag_end_l2;
+    labels[5].flags = sampler.flag_end_l2;
+    // model starts chunks at input positions 0, 4 (byte 3 starts a chunk -> byte 2 ends one)
+    // and 6 (byte 4 ends one: off by one from the true end at 5)
+    var bnd: [T]i32 = @splat(0);
+    bnd[0] = 1;
+    bnd[4] = 1;
+    bnd[6] = 1;
+    var s: Stats = .{};
+    s.addDoc(&bnd, &labels, 16);
+    const c0 = s.counts[1][max_offset];
+    try std.testing.expectEqual(@as(u64, 1), c0.tp);
+    try std.testing.expectEqual(@as(u64, 1), c0.fp);
+    try std.testing.expectEqual(@as(u64, 1), c0.fn_);
+    // offset +1: prediction at byte j vs label at j+1 -> byte 4 matches label 5, byte 2 vs 3 misses
+    const c1 = s.counts[1][max_offset + 1];
+    try std.testing.expectEqual(@as(u64, 1), c1.tp);
+    try std.testing.expectEqual(@as(u64, 8), s.positions);
+    try std.testing.expectEqual(@as(u64, 2), s.predicted);
+    try std.testing.expectEqual(@as(u64, 3), s.chunks);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), s.chanceF1(1), 1e-12);
+}

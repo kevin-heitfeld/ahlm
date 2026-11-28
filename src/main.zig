@@ -12,6 +12,7 @@ const forward = @import("synth/forward.zig");
 const bench = @import("synth/bench.zig");
 const train = @import("model/train.zig");
 const window = @import("synth/window.zig");
+const chunks = @import("model/chunks.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -26,6 +27,8 @@ const usage =
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
     \\           options: --contexts 1,4,16,64,256,1024  --docs N (default 64)  --out DIR
+    \\  chunks   B-det run: learned chunk boundaries vs. true syllable/motif/regime ends (GPU)
+    \\           options: --run NAME  --batch N; writes runs/NAME/chunks.json
     \\  help     show this text
     \\
     \\common options:
@@ -339,6 +342,9 @@ pub fn main(init: std.process.Init) !u8 {
             .threads = threads,
             .out_dir = out_dir,
         }, out);
+    } else if (std.mem.eql(u8, args.command, "chunks")) {
+        try chunks.run(gpa, io, args.run, args.batch, out);
+        return 0;
     } else if (std.mem.eql(u8, args.command, "runs")) {
         try train.listRuns(gpa, io, out);
         return 0;
@@ -545,6 +551,7 @@ test {
     _ = @import("model/config.zig");
     _ = @import("model/ref.zig");
     _ = @import("model/gpt.zig");
+    _ = @import("model/chunks.zig");
     _ = @import("model/stack.zig");
     _ = @import("model/bdet_config.zig");
     _ = @import("model/ref_bdet.zig");
