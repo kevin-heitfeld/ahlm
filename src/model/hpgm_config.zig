@@ -1,0 +1,287 @@
+//! HPGM with one latent level (M4, experiments E0/E3/E4): Architecture B, variant B-res, of
+//! docs/planning/ahlm_hpgm_architecture_b_v0.2.html with L = 1. It shares the encoder / main
+//! network / decoder structure of B-det (bdet_config.zig), so that B-res vs. B-det isolates the
+//! stochastic segment latents and the stochastic boundaries.
+//!
+//! Positions t = 0..T-1 of one document: input x_t (BOS, b_0 .. b_{T-2}), target b_t. A
+//! level-1 segment is a run of target bytes; m_t = 1 means "a segment ends with byte t", and
+//! s_t = m_{t-1} (s_0 = 1) means "a segment starts at byte t". The last byte (t = T-1) and a
+//! segment reaching n_max bytes end by force, under the prior and the posterior alike.
+//!
+//! Generative model p (theta):
+//!   h        = Enc(Emb(x))                         local causal layers, h_t sees b_<t
+//!   main     X_j = h_{a_j} + W_zm z_{j-1}           a_j = first byte of segment j, z_{-1} = 0
+//!            u_j = Main(X_0..X_j)                   causal over segments: u_j uses bytes < a_j
+//!   latent   z_j ~ N(mu_p, sigma_p | u_j)            (mu_p, log sigma_p) = W_pz RMSNorm(u_j) + b_pz
+//!   decoder  g_t = Dec(h_t + u_{k_t} + W_zd zbar_t) -> RMSNorm -> logits; zbar_t = z_{k_t}
+//!   hazard   lambda_t = sigmoid(w_h2 . GELU(W_h1 RMSNorm(h_{t+1} + u_{k_t} + W_zh zbar_t)) + b_p[c_t])
+//!            c_t = bytes of the current segment up to and including t; h_{t+1} has seen b_t.
+//!
+//! Posterior q (phi), segment-causal with lookahead:
+//!   xi       = RMSNorm(Post(h))                    extra local causal layers on top of h
+//!   boundary q(m_t = 1) = sigmoid(w_qb . xi_{t+1+kappa} + b_q[c_t])   sees bytes <= t + kappa
+//!   latent   q(z_j) = N(mu_q, sigma_q),  (mu_q, log sigma_q) = W_qz xi_{a_j + kappa_z} + b_qz
+//!            sees the bytes before a_j and the first kappa_z bytes from the segment start.
+//! (Indices beyond the document end are clamped to T-1.) Under q the boundaries are sampled
+//! first, left to right; a segment's latent depends only on where the segment starts.
+//!
+//! Deviation from v0.2, Eq. (7): there z_j is inferred from its whole segment (up to its end
+//! + kappa); here from a fixed kappa_z bytes after its start. The ELBO is valid for any q. The
+//! gain: zbar_t and c_t depend on m_<t only, never on m_t, so the per-step Bernoulli KL
+//! between q(m_t) and the hazard is exact in expectation (v0.2 Section 3.2 needed the sampled
+//! log-ratio because its zbar_t descends from m_t), and candidate latents exist at every
+//! position, which the straight-through boundary gradient needs.
+//!
+//! Objective (nats, per document; reported with beta = 1, the true bound):
+//!   -ELBO = sum_t CE_t + beta_M sum_{t free} KL(Bern q_t || Bern lambda_t) + beta_z sum_j KL_j
+//! with the analytic Gaussian KL_j per segment.
+//!
+//! Gradients: reparameterisation for z (one sample per position, eps_t; z_j = zhat_{a_j});
+//! boundaries are hard samples with a straight-through Concrete gradient. The start
+//! indicator enters differentiably in two places:
+//!   zbar_t = s_t zhat_t + (1 - s_t) zbar_{t-1}       (VTA-style copy / update)
+//!   sum_j KL_j = sum_t s_t KL_t                        (KL_t: candidate zhat_t vs. u_{k_t})
+//! and the backward pass uses ds_t / d logit q_{t-1} = y (1 - y) / tau with the relaxed sample
+//! y = sigmoid((logit + logistic noise) / tau). In `relaxed` mode (CPU reference only) the
+//! forward pass uses y itself in these two places, which makes the loss a smooth function of
+//! all parameters for fixed hard segments, so the gradients are checkable by finite
+//! differences; the straight-through pass uses the same derivative formulas at the hard values.
+
+const std = @import("std");
+const cfgmod = @import("config.zig");
+const Tensor = cfgmod.Tensor;
+const LayerParams = cfgmod.LayerParams;
+
+pub const HpgmConfig = struct {
+    d_model: u32 = 256,
+    n_heads: u32 = 8,
+    d_ff: u32 = 1024,
+    enc_layers: u32 = 1,
+    post_layers: u32 = 1,
+    main_layers: u32 = 2,
+    dec_layers: u32 = 1,
+    /// Attention windows (keys t-w..t) of the local stacks.
+    enc_window: u32 = 31,
+    post_window: u32 = 31,
+    dec_window: u32 = 31,
+    /// Latent dimension d_1.
+    d_z: u32 = 32,
+    /// Hidden width of the hazard MLP.
+    d_hazard: u32 = 256,
+    /// Maximum segment length in bytes (forced boundary).
+    n_max: u32 = 16,
+    /// Boundary lookahead kappa (bytes after t that q(m_t) may see).
+    lookahead: u32 = 1,
+    /// Bytes from the segment start that q(z_j) may see (>= 1).
+    z_lookahead: u32 = 8,
+    /// Initial boundary probability of the count biases (prior and posterior).
+    init_boundary_prob: f32 = 0.25,
+    seq_len: u32 = 4096,
+    rope_base: f32 = 10000,
+    eps: f32 = 1e-5,
+    /// CPU reference only: relaxed forward pass (see the file comment).
+    relaxed: bool = false,
+
+    pub fn headDim(c: HpgmConfig) u32 {
+        return c.d_model / c.n_heads;
+    }
+
+    pub fn validate(c: HpgmConfig) error{InvalidConfig}!void {
+        const D = c.headDim();
+        const ok = c.n_heads > 0 and c.d_model % c.n_heads == 0 and (D == 32 or D == 64) and c.d_model <= 512 and
+            c.enc_layers > 0 and c.post_layers > 0 and c.main_layers > 0 and c.dec_layers > 0 and
+            c.enc_layers + c.post_layers + c.main_layers + c.dec_layers <= 64 and
+            c.n_max >= 2 and c.n_max <= 256 and c.z_lookahead >= 1 and c.d_z >= 1 and c.d_z <= 256 and c.d_hazard >= 1 and
+            c.init_boundary_prob > 0 and c.init_boundary_prob < 1;
+        if (!ok) return error.InvalidConfig;
+    }
+};
+
+/// Per-step objective weights and estimator settings (set by the trainer).
+pub const Schedule = struct {
+    /// Weight of the boundary KL and of the latent KL (1 = the true bound).
+    beta_m: f32 = 1,
+    beta_z: f32 = 1,
+    /// Free bits per segment in nats (0 = off): KL_j below this gets no gradient.
+    free_bits: f32 = 0,
+    /// Concrete temperature of the straight-through boundary gradient.
+    tau: f32 = 1,
+};
+
+pub const Layout = struct {
+    // generative model (theta)
+    emb: Tensor,
+    enc: []LayerParams,
+    w_zm: Tensor, // [d_z, d]
+    main: []LayerParams,
+    g_u: Tensor, // [d]
+    w_pz: Tensor, // [d, 2 d_z]
+    b_pz: Tensor, // [2 d_z]
+    w_zd: Tensor, // [d_z, d]
+    dec: []LayerParams,
+    gf: Tensor,
+    wout: Tensor,
+    w_zh: Tensor, // [d_z, d]
+    g_h: Tensor, // [d]
+    w_h1: Tensor, // [d, d_hazard]
+    w_h2: Tensor, // [d_hazard, 1]
+    b_p: Tensor, // [n_max] hazard bias by segment length c_t (index c_t - 1)
+    // posterior (phi)
+    post: []LayerParams,
+    g_xi: Tensor, // [d]
+    w_qb: Tensor, // [d, 1]
+    b_q: Tensor, // [n_max]
+    w_qz: Tensor, // [d, 2 d_z]
+    b_qz: Tensor, // [2 d_z]
+    total: usize,
+    tensors: []Tensor,
+
+    pub fn init(gpa: std.mem.Allocator, c: HpgmConfig) !Layout {
+        var off: usize = 0;
+        var list: std.ArrayList(Tensor) = .empty;
+        errdefer list.deinit(gpa);
+        const d: usize = c.d_model;
+        const dz: usize = c.d_z;
+        const T = struct {
+            fn t(o: *usize, l: *std.ArrayList(Tensor), a: std.mem.Allocator, rows: usize, cols: usize, decay: bool) !Tensor {
+                const r: Tensor = .{ .off = o.*, .rows = rows, .cols = cols, .decay = decay };
+                o.* += std.mem.alignForward(usize, rows * cols, 4);
+                try l.append(a, r);
+                return r;
+            }
+            fn layers(o: *usize, l: *std.ArrayList(Tensor), a: std.mem.Allocator, n: usize, dd: usize, ff: usize) ![]LayerParams {
+                const out = try a.alloc(LayerParams, n);
+                for (out) |*lp| lp.* = .{
+                    .g1 = try t(o, l, a, 1, dd, false),
+                    .wqkv = try t(o, l, a, dd, 3 * dd, true),
+                    .wo = try t(o, l, a, dd, dd, true),
+                    .g2 = try t(o, l, a, 1, dd, false),
+                    .w1 = try t(o, l, a, dd, ff, true),
+                    .w2 = try t(o, l, a, ff, dd, true),
+                };
+                return out;
+            }
+        };
+        var self: Layout = undefined;
+        self.emb = try T.t(&off, &list, gpa, 257, d, false);
+        self.enc = try T.layers(&off, &list, gpa, c.enc_layers, d, c.d_ff);
+        errdefer gpa.free(self.enc);
+        self.w_zm = try T.t(&off, &list, gpa, dz, d, true);
+        self.main = try T.layers(&off, &list, gpa, c.main_layers, d, c.d_ff);
+        errdefer gpa.free(self.main);
+        self.g_u = try T.t(&off, &list, gpa, 1, d, false);
+        self.w_pz = try T.t(&off, &list, gpa, d, 2 * dz, true);
+        self.b_pz = try T.t(&off, &list, gpa, 1, 2 * dz, false);
+        self.w_zd = try T.t(&off, &list, gpa, dz, d, true);
+        self.dec = try T.layers(&off, &list, gpa, c.dec_layers, d, c.d_ff);
+        errdefer gpa.free(self.dec);
+        self.gf = try T.t(&off, &list, gpa, 1, d, false);
+        self.wout = try T.t(&off, &list, gpa, d, 256, true);
+        self.w_zh = try T.t(&off, &list, gpa, dz, d, true);
+        self.g_h = try T.t(&off, &list, gpa, 1, d, false);
+        self.w_h1 = try T.t(&off, &list, gpa, d, c.d_hazard, true);
+        self.w_h2 = try T.t(&off, &list, gpa, c.d_hazard, 1, true);
+        self.b_p = try T.t(&off, &list, gpa, 1, c.n_max, false);
+        self.post = try T.layers(&off, &list, gpa, c.post_layers, d, c.d_ff);
+        errdefer gpa.free(self.post);
+        self.g_xi = try T.t(&off, &list, gpa, 1, d, false);
+        self.w_qb = try T.t(&off, &list, gpa, d, 1, true);
+        self.b_q = try T.t(&off, &list, gpa, 1, c.n_max, false);
+        self.w_qz = try T.t(&off, &list, gpa, d, 2 * dz, true);
+        self.b_qz = try T.t(&off, &list, gpa, 1, 2 * dz, false);
+        self.total = off;
+        self.tensors = try list.toOwnedSlice(gpa);
+        return self;
+    }
+
+    pub fn deinit(self: *Layout, gpa: std.mem.Allocator) void {
+        gpa.free(self.enc);
+        gpa.free(self.main);
+        gpa.free(self.dec);
+        gpa.free(self.post);
+        gpa.free(self.tensors);
+    }
+
+    pub fn count(self: *const Layout) usize {
+        var n: usize = 0;
+        for (self.tensors) |t| n += t.len();
+        return n;
+    }
+
+    /// Parameters of the posterior only (not needed for generation).
+    pub fn countPosterior(self: *const Layout) usize {
+        var n: usize = self.g_xi.len() + self.w_qb.len() + self.b_q.len() + self.w_qz.len() + self.b_qz.len();
+        for (self.post) |lp| n += lp.g1.len() + lp.wqkv.len() + lp.wo.len() + lp.g2.len() + lp.w1.len() + lp.w2.len();
+        return n;
+    }
+};
+
+pub fn logit(p: f64) f64 {
+    return @log(p / (1 - p));
+}
+
+/// Initialisation: N(0, 0.02) matrices and embedding, residual output projections scaled by
+/// 1/sqrt(2 L_total), norm gains 1, latent-head biases 0 (so q = p = N(0, I) up to small
+/// terms), count biases logit(init_boundary_prob).
+pub fn initParams(lay: *const Layout, c: HpgmConfig, params: []f32, seed: u64) void {
+    const Rng = @import("../core/rng.zig").Rng;
+    var rng = Rng.init(seed);
+    @memset(params, 0);
+    const L: f64 = @floatFromInt(c.enc_layers + c.post_layers + c.main_layers + c.dec_layers);
+    const rs = 1.0 / @sqrt(2.0 * L);
+    const b0: f32 = @floatCast(logit(c.init_boundary_prob));
+    for (lay.tensors) |t| {
+        const dst = params[t.off..][0..t.len()];
+        if (t.off == lay.b_p.off or t.off == lay.b_q.off) {
+            @memset(dst, b0);
+        } else if (t.off == lay.b_pz.off or t.off == lay.b_qz.off) {
+            @memset(dst, 0);
+        } else if (t.rows == 1) {
+            @memset(dst, 1); // norm gains
+        } else {
+            var sd: f64 = 0.02;
+            for ([_][]LayerParams{ lay.enc, lay.post, lay.main, lay.dec }) |group| for (group) |lp| {
+                if (t.off == lp.wo.off or t.off == lp.w2.off) sd *= rs;
+            };
+            for (dst) |*x| {
+                const u_1 = @max(rng.uniform(), 1e-300);
+                const u_2 = rng.uniform();
+                x.* = @floatCast(@sqrt(-2.0 * @log(u_1)) * @cos(2.0 * std.math.pi * u_2) * sd);
+            }
+        }
+    }
+}
+
+fn layerMat(c: HpgmConfig) f64 {
+    const d: f64 = @floatFromInt(c.d_model);
+    const ff: f64 = @floatFromInt(c.d_ff);
+    return 2 * (d * 3 * d + d * d + 2 * d * ff);
+}
+
+fn localStack(c: HpgmConfig, layers: u32, window: u32) f64 {
+    const d: f64 = @floatFromInt(c.d_model);
+    const T: f64 = @floatFromInt(c.seq_len);
+    return @as(f64, @floatFromInt(layers)) * (layerMat(c) + 4 * d * @min(@as(f64, @floatFromInt(window)) + 1, T / 2));
+}
+
+/// Analytic forward FLOPs per byte of the generative model (what generation costs), given the
+/// mean segment length in bytes. Matmuls and attention only, as for the baselines.
+pub fn generativeFlopsPerByte(c: HpgmConfig, bytes_per_segment: f64) f64 {
+    const d: f64 = @floatFromInt(c.d_model);
+    const dz: f64 = @floatFromInt(c.d_z);
+    const dh: f64 = @floatFromInt(c.d_hazard);
+    const T: f64 = @floatFromInt(c.seq_len);
+    const K = T / bytes_per_segment;
+    const per_seg = @as(f64, @floatFromInt(c.main_layers)) * (layerMat(c) + 4 * d * (K + 1) / 2) + 2 * dz * d + 2 * d * 2 * dz;
+    const per_byte = localStack(c, c.enc_layers, c.enc_window) + localStack(c, c.dec_layers, c.dec_window) +
+        2 * d * 256 + 2 * dz * d + // head, W_zd
+        2 * dz * d + 2 * d * dh + 2 * dh; // hazard
+    return per_byte + per_seg / bytes_per_segment;
+}
+
+/// Forward FLOPs per byte in training: generative model plus the posterior.
+pub fn trainingForwardFlopsPerByte(c: HpgmConfig, bytes_per_segment: f64) f64 {
+    const d: f64 = @floatFromInt(c.d_model);
+    const dz: f64 = @floatFromInt(c.d_z);
+    return generativeFlopsPerByte(c, bytes_per_segment) + localStack(c, c.post_layers, c.post_window) + 2 * d + 2 * d * 2 * dz;
+}

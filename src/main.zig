@@ -64,10 +64,17 @@ const usage =
     \\  --steps N --warmup N --lr X --wd X --clip X               (default: 2000 100 1e-3 0.1 1.0)
     \\  --eval-every N --log-every N --seed N                    (default: 250 25 1)
     \\  --no-tf32           strict f32 GEMMs instead of TF32 tensor cores
-    \\  --arch flat|bdet    E1 flat Transformer (default) or E2 B-det (learned chunking)
+    \\  --arch flat|bdet|hpgm  E1 flat Transformer (default), E2 B-det (learned chunking) or
+    \\                      M4 HPGM with one latent level (B-res)
     \\  B-det: --enc-layers N --main-layers N --dec-layers N     (default: 1 2 1)
     \\         --window W (encoder/decoder attention window, default 31) --n-max N (default 16)
     \\         --target-ratio R (bytes per chunk, default 4) --ratio-weight X (default 0.03)
+    \\  HPGM:  --enc-layers --main-layers --dec-layers --window --n-max as for B-det, and
+    \\         --post-layers N (posterior encoder, default 1) --post-window W (default: --window)
+    \\         --d-z N (latent dimension, 32) --d-hazard N (hazard MLP width, 256)
+    \\         --lookahead K (boundary posterior lookahead, 1) --z-lookahead K (latent posterior, 8)
+    \\         --kl-warmup F (fraction of steps, 0.1) --free-bits X (nats per segment in warm-up, 0)
+    \\         --tau-start X --tau-end X (Concrete temperature, 1.0 -> 0.3) --beta-m X (1)
     \\
 ;
 
@@ -115,6 +122,17 @@ const Args = struct {
     n_max: u32 = 16,
     target_ratio: f32 = 4,
     ratio_weight: f32 = 0.03,
+    post_layers: u32 = 1,
+    post_window: ?u32 = null,
+    d_z: u32 = 32,
+    d_hazard: u32 = 256,
+    lookahead: u32 = 1,
+    z_lookahead: u32 = 8,
+    kl_warmup: f32 = 0.1,
+    free_bits: f32 = 0,
+    tau_start: f32 = 1.0,
+    tau_end: f32 = 0.3,
+    beta_m: f32 = 1,
     contexts: []const u8 = "1,4,16,64,256,1024",
     lags: []const u8 = "0,1,2,3,4,8,16,64",
     stride: ?usize = null,
@@ -229,6 +247,28 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.target_ratio = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--ratio-weight")) {
             a.ratio_weight = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--post-layers")) {
+            a.post_layers = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--post-window")) {
+            a.post_window = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--d-z")) {
+            a.d_z = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--d-hazard")) {
+            a.d_hazard = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--lookahead")) {
+            a.lookahead = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--z-lookahead")) {
+            a.z_lookahead = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--kl-warmup")) {
+            a.kl_warmup = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--free-bits")) {
+            a.free_bits = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--tau-start")) {
+            a.tau_start = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--tau-end")) {
+            a.tau_end = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--beta-m")) {
+            a.beta_m = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--contexts")) {
             a.contexts = val;
         } else if (std.mem.eql(u8, opt, "--lags")) {
@@ -331,6 +371,22 @@ pub fn main(init: std.process.Init) !u8 {
                 .n_max = args.n_max,
                 .target_ratio = args.target_ratio,
                 .ratio_weight = args.ratio_weight,
+            } } else if (std.mem.eql(u8, args.arch, "hpgm")) .{ .hpgm = .{
+                .d_model = args.d_model,
+                .n_heads = args.heads,
+                .d_ff = args.d_ff,
+                .enc_layers = args.enc_layers,
+                .post_layers = args.post_layers,
+                .main_layers = args.main_layers,
+                .dec_layers = args.dec_layers,
+                .enc_window = args.window,
+                .post_window = args.post_window orelse args.window,
+                .dec_window = args.window,
+                .d_z = args.d_z,
+                .d_hazard = args.d_hazard,
+                .n_max = args.n_max,
+                .lookahead = args.lookahead,
+                .z_lookahead = args.z_lookahead,
             } } else if (std.mem.eql(u8, args.arch, "flat")) .{ .flat = .{
                 .d_model = args.d_model,
                 .n_layers = args.layers,
@@ -338,7 +394,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .d_ff = args.d_ff,
                 .context = args.context,
             } } else {
-                std.log.err("unknown --arch '{s}' (flat | bdet)", .{args.arch});
+                std.log.err("unknown --arch '{s}' (flat | bdet | hpgm)", .{args.arch});
                 return 2;
             },
             .batch = args.batch,
@@ -352,6 +408,13 @@ pub fn main(init: std.process.Init) !u8 {
             .seed = args.seed,
             .tf32 = args.tf32,
             .profile_steps = args.profile,
+            .hpgm = .{
+                .kl_warmup = args.kl_warmup,
+                .free_bits = args.free_bits,
+                .tau_start = args.tau_start,
+                .tau_end = args.tau_end,
+                .beta_m = args.beta_m,
+            },
         }, out);
     } else if (std.mem.eql(u8, args.command, "bpbw")) {
         var list: [32]usize = undefined;
@@ -662,5 +725,8 @@ test {
     _ = @import("model/bdet_config.zig");
     _ = @import("model/ref_bdet.zig");
     _ = @import("model/bdet.zig");
+    _ = @import("model/hpgm_config.zig");
+    _ = @import("model/ref_hpgm.zig");
+    _ = @import("model/hpgm.zig");
     _ = @import("model/train.zig");
 }

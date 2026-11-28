@@ -996,3 +996,319 @@ __device__ void attn_bwd_dkv_tc_impl(const float* qkv, const float* dO, const fl
 
 TC_BWD_INSTANCES(32)
 TC_BWD_INSTANCES(64)
+
+// ================================================================ HPGM, one latent level (hpgm.zig)
+// Per sequence b of length T, position n = b*T + t. Ends: mend[n] = 1 if a segment ends with
+// byte t; start[n] = 1 if one starts at t (start[b*T] = 1). kid[n] segment index, cstart[b*T+j]
+// first byte of segment j, ccount[b] number of segments. cnt[n] = bytes of the current segment
+// up to and including t (1..n_max); valid[n] = boundary at t is not forced. Latent rows are
+// [mu (dz) | log-sigma raw (dz)]; log sigma = 4 tanh((raw + bias) / 4).
+
+__device__ __forceinline__ unsigned long long hpgm_mix(unsigned long long x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+// Uniform in (0, 1) from a counter-based hash (24-bit mantissa, never 0 or 1).
+__device__ __forceinline__ float hpgm_uniform(unsigned long long seed, unsigned long long i) {
+    unsigned long long x = hpgm_mix(seed ^ hpgm_mix(i));
+    return ((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f);
+}
+
+__device__ __forceinline__ float hpgm_bound(float raw) { return 4.f * tanhf(0.25f * raw); }
+
+__device__ __forceinline__ float hpgm_logsig(float x) { return x >= 0.f ? -log1pf(__expf(-x)) : x - log1pf(__expf(x)); }
+
+// logi[i] (i < n_log): logistic noise; eps[i] (i < n_eps): N(0, 1) (Box-Muller).
+extern "C" __global__ void hpgm_noise(float* logi, float* eps, int n_log, int n_eps, unsigned long long seed) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_log) {
+        float u = hpgm_uniform(seed, (unsigned long long)i);
+        logi[i] = logf(u) - logf(1.f - u);
+    }
+    if (i < n_eps) {
+        unsigned long long s2 = seed ^ 0xA5A5A5A5DEADBEEFull;
+        float u1 = hpgm_uniform(s2, 2ull * i), u2 = hpgm_uniform(s2, 2ull * i + 1);
+        eps[i] = sqrtf(-2.f * logf(u1)) * cospif(2.f * u2);
+    }
+}
+
+// dst[b, t] = src[b, min(t + k, T - 1)]
+extern "C" __global__ void hpgm_shift_rows(const float* src, float* dst, int B, int T, int d, int k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * T * d) return;
+    int f = i % d, n = i / d, t = n % T, b = n / T;
+    dst[i] = src[((long)b * T + min(t + k, T - 1)) * d + f];
+}
+
+// Adjoint of hpgm_shift_rows: dsrc[b, r] += sum over t with min(t + k, T - 1) = r of ddst[b, t].
+extern "C" __global__ void hpgm_shift_rows_bwd(const float* ddst, float* dsrc, int B, int T, int d, int k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * T * d) return;
+    int f = i % d, n = i / d, r = n % T, b = n / T;
+    float s = 0.f;
+    if (r < T - 1) {
+        int t = r - k;
+        if (t >= 0) s = ddst[((long)b * T + t) * d + f];
+    } else {
+        for (int t = max(0, T - 1 - k); t < T; t++) s += ddst[((long)b * T + t) * d + f];
+    }
+    dsrc[i] += s;
+}
+
+// out = a + shift(h, k): out[b, t] = a[b, t] + h[b, min(t + k, T - 1)] (k = 0: plain sum).
+extern "C" __global__ void hpgm_add_shift(const float* a, const float* h, float* out, int B, int T, int d, int k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * T * d) return;
+    int f = i % d, n = i / d, t = n % T, b = n / T;
+    out[i] = a[i] + h[((long)b * T + min(t + k, T - 1)) * d + f];
+}
+
+// dst += src
+extern "C" __global__ void hpgm_add_inplace(float* dst, const float* src, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+// One thread per sequence: sample the segment ends left to right under q (logistic noise; zero
+// noise gives the deterministic threshold lq > 0), with forced ends at t = T - 1 and at n_max.
+// y[n] = sigmoid((lq + noise) / tau) is the relaxed sample for the straight-through gradient.
+extern "C" __global__ void hpgm_scan(const float* lq_raw, const float* logi, const float* bq, float* lq, int* cnt, int* valid,
+                                     float* y, int* mend, int* start, int* kid, int* cstart, int* ccount, int B, int T,
+                                     int n_max, float tau) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    int c = 0, j = -1, prev_end = 1;
+    for (int t = 0; t < T; t++) {
+        int i = b * T + t;
+        start[i] = prev_end;
+        if (prev_end) {
+            j++;
+            cstart[b * T + j] = t;
+        }
+        kid[i] = j;
+        c++;
+        cnt[i] = c;
+        int forced = (t == T - 1) || (c >= n_max);
+        valid[i] = !forced;
+        float l = lq_raw[i] + bq[c - 1];
+        lq[i] = l;
+        int m;
+        float yy;
+        if (forced) {
+            m = 1;
+            yy = 1.f;
+        } else {
+            float v = l + logi[i];
+            m = v > 0.f;
+            yy = 1.f / (1.f + __expf(-v / tau));
+        }
+        y[i] = yy;
+        mend[i] = m;
+        prev_end = m;
+        if (m) c = 0;
+    }
+    ccount[b] = j + 1;
+}
+
+// zhat = mu_q + sigma_q eps (one thread per element).
+extern "C" __global__ void hpgm_zhat_fwd(const float* QZ, const float* bqz, const float* eps, float* zhat, int N, int dz) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N * dz) return;
+    int n = i / dz, f = i % dz;
+    const float* r = QZ + (long)n * 2 * dz;
+    float mu = r[f] + bqz[f];
+    float lq = hpgm_bound(r[dz + f] + bqz[dz + f]);
+    zhat[i] = mu + __expf(lq) * eps[i];
+}
+
+// zbar[t] = start ? zhat[t] : zbar[t-1]; zprev[t] = zbar[t-1] (0 at t = 0). One thread per (b, f).
+extern "C" __global__ void hpgm_zbar_fwd(const float* zhat, const int* start, float* zbar, float* zprev, int B, int T, int dz) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * dz) return;
+    int b = i / dz, f = i % dz;
+    float cur = 0.f;
+    for (int t = 0; t < T; t++) {
+        long n = (long)b * T + t;
+        zprev[n * dz + f] = cur;
+        if (start[n]) cur = zhat[n * dz + f];
+        zbar[n * dz + f] = cur;
+    }
+}
+
+// Reverse pass of the copy/update recursion zbar_t = s_t zhat_t + (1 - s_t) zbar_{t-1}, with the
+// gradient of zbar_t from the decoder/hazard (dzb) and of zprev_{t+1} = zbar_t from the main input
+// (dzprev). dzhat_t = s_t G_t (written); dys_t += <G_t, zhat_t - zbar_{t-1}> (straight-through
+// start gradient, t >= 1). One warp per sequence, lanes over features (dz <= 256).
+extern "C" __global__ void hpgm_zbar_bwd(const float* dzb, const float* dzprev, const float* zhat, const float* zbar, const int* start,
+                                         float* dzhat, float* dys, int B, int T, int dz) {
+    int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (b >= B) return;
+    float carry[8];
+#pragma unroll
+    for (int k = 0; k < 8; k++) carry[k] = 0.f;
+    for (int t = T - 1; t >= 0; t--) {
+        long n = (long)b * T + t;
+        int s = start[n];
+        float dot = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int f = k * 32 + lane;
+            if (f < dz) {
+                float G = dzb[n * dz + f] + carry[k];
+                if (t + 1 < T) G += dzprev[(n + 1) * dz + f];
+                dzhat[n * dz + f] = s ? G : 0.f;
+                if (t > 0) dot += G * (zhat[n * dz + f] - zbar[(n - 1) * dz + f]);
+                carry[k] = s ? 0.f : G;
+            }
+        }
+        dot = warp_sum(dot);
+        if (lane == 0 && t > 0) dys[n] += dot;
+    }
+}
+
+// Per position (one warp, lanes over features): KL(q(zhat_n) || p(. | u_{k_n})) and the sampled
+// log-ratio lwz_n = log p(zhat_n) - log q(zhat_n) (constants cancel), for importance weights.
+extern "C" __global__ void hpgm_kl_fwd(const float* QZ, const float* PZ, const float* bqz, const float* bpz, const float* eps,
+                                       const float* zhat, float* kl, float* lwz, int N, int dz) {
+    int n = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (n >= N) return;
+    const float* q = QZ + (long)n * 2 * dz;
+    const float* p = PZ + (long)n * 2 * dz;
+    float s = 0.f, lw = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        float mq = q[f] + bqz[f], lq = hpgm_bound(q[dz + f] + bqz[dz + f]);
+        float mp = p[f] + bpz[f], lp = hpgm_bound(p[dz + f] + bpz[dz + f]);
+        float ip = __expf(-2.f * lp), diff = mq - mp;
+        s += lp - lq + (__expf(2.f * lq) + diff * diff) * ip * 0.5f - 0.5f;
+        float e = eps[(long)n * dz + f];
+        float zp = zhat[(long)n * dz + f] - mp;
+        lw += (-lp - 0.5f * zp * zp * ip) - (-lq - 0.5f * e * e);
+    }
+    s = warp_sum(s);
+    lw = warp_sum(lw);
+    if (lane == 0) {
+        kl[n] = s;
+        lwz[n] = lw;
+    }
+}
+
+// Gradient of scale * sum_n start_n max(fb, KL_n) (scale = beta_z / N) with respect to the raw
+// head outputs (written: KL part of dQZ, all of dPZ), and the straight-through start gradient
+// dys_n = scale * max(fb, KL_n) (written). Free bits: KL_n < fb gets no gradient.
+extern "C" __global__ void hpgm_kl_bwd(const float* QZ, const float* PZ, const float* bqz, const float* bpz, const float* kl,
+                                       const int* start, float scale, float fb, float* dQZ, float* dPZ, float* dys, int N, int dz) {
+    int n = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (n >= N) return;
+    float k = kl[n];
+    float w = (fb > 0.f && k < fb) ? 0.f : scale * (float)start[n];
+    const float* q = QZ + (long)n * 2 * dz;
+    const float* p = PZ + (long)n * 2 * dz;
+    float* gq = dQZ + (long)n * 2 * dz;
+    float* gp = dPZ + (long)n * 2 * dz;
+    for (int f = lane; f < dz; f += 32) {
+        float mq = q[f] + bqz[f], lq = hpgm_bound(q[dz + f] + bqz[dz + f]);
+        float mp = p[f] + bpz[f], lp = hpgm_bound(p[dz + f] + bpz[dz + f]);
+        float e = __expf(-2.f * lp), diff = mq - mp;
+        gq[f] = w * diff * e;
+        gq[dz + f] = w * (-1.f + __expf(2.f * (lq - lp))) * (1.f - 0.0625f * lq * lq);
+        gp[f] = -w * diff * e;
+        gp[dz + f] = w * (1.f - (__expf(2.f * lq) + diff * diff) * e) * (1.f - 0.0625f * lp * lp);
+    }
+    if (lane == 0) dys[n] = scale * fmaxf(fb, k);
+}
+
+// Reparameterisation part: dQZ += d zhat / d raw * dzhat (one thread per element).
+extern "C" __global__ void hpgm_zhat_bwd(const float* QZ, const float* bqz, const float* eps, const float* dzhat, float* dQZ, int N, int dz) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N * dz) return;
+    int n = i / dz, f = i % dz;
+    float lq = hpgm_bound(QZ[(long)n * 2 * dz + dz + f] + bqz[dz + f]);
+    float g = dzhat[i];
+    dQZ[(long)n * 2 * dz + f] += g;
+    dQZ[(long)n * 2 * dz + dz + f] += g * __expf(lq) * eps[i] * (1.f - 0.0625f * lq * lq);
+}
+
+// Boundary terms per position: lp = lp_raw + bp[cnt - 1]; on free (valid) positions the
+// Bernoulli KL(q || p), the sampled log-ratio lwb = log p(m) - log q(m), and the gradients
+// dlp = scale (p - q), dlq = scale q (1 - q) (lq - lp) (written; scale = beta_m / N).
+extern "C" __global__ void hpgm_boundary(const float* lq, const float* lp_raw, const float* bp, const int* cnt, const int* valid,
+                                         const int* mend, float scale, float* lp, float* klb, float* lwb, float* dlp, float* dlq, int N) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= N) return;
+    float l = lp_raw[n] + bp[cnt[n] - 1];
+    lp[n] = l;
+    if (!valid[n]) {
+        klb[n] = 0.f;
+        lwb[n] = 0.f;
+        dlp[n] = 0.f;
+        dlq[n] = 0.f;
+        return;
+    }
+    float a = lq[n];
+    float q = 1.f / (1.f + __expf(-a)), p = 1.f / (1.f + __expf(-l));
+    klb[n] = q * (a - l) + hpgm_logsig(-a) - hpgm_logsig(-l);
+    lwb[n] = mend[n] ? hpgm_logsig(l) - hpgm_logsig(a) : hpgm_logsig(-l) - hpgm_logsig(-a);
+    dlp[n] = scale * (p - q);
+    dlq[n] = scale * q * (1.f - q) * (a - l);
+}
+
+// Straight-through: start[t+1] = mend[t], so dlq[t] += dys[t+1] y_t (1 - y_t) / tau on free t.
+extern "C" __global__ void hpgm_st_bwd(const float* dys, const float* y, const int* valid, float inv_tau, float* dlq, int B, int T) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= B * T) return;
+    int t = n % T;
+    if (t == T - 1 || !valid[n]) return;
+    float yy = y[n];
+    dlq[n] += dys[n + 1] * yy * (1.f - yy) * inv_tau;
+}
+
+// dbias[c - 1] += sum of dl over free positions with cnt == c. Grid (n_max), block 256.
+extern "C" __global__ void hpgm_count_bias_grad(const float* dl, const int* cnt, const int* valid, float* dbias, int N) {
+    __shared__ float sh[32];
+    int c = blockIdx.x + 1;
+    float s = 0.f;
+    for (int n = threadIdx.x; n < N; n += blockDim.x)
+        if (cnt[n] == c && valid[n]) s += dl[n];
+    s = warp_sum(s);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : 0.f;
+        s = warp_sum(s);
+        if (threadIdx.x == 0) dbias[c - 1] += s;
+    }
+}
+
+// dst[b*T + t] = src[b, kid[b*T + t]]; src is [B, Tc, d].
+extern "C" __global__ void hpgm_seg_bcast(const float* src, const int* kid, float* dst, int B, int T, int Tc, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * T * d) return;
+    int f = i % d, n = i / d, b = n / T;
+    dst[i] = src[((long)b * Tc + kid[n]) * d + f];
+}
+
+// dst[b, j] = sum of src over the bytes of segment j (0 for j >= ccount[b]); dst is [B, Tc, d].
+extern "C" __global__ void hpgm_seg_sum(const float* src, const int* cstart, const int* ccount, float* dst, int B, int T, int Tc, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * Tc * d) return;
+    int f = i % d, row = i / d, j = row % Tc, b = row / Tc;
+    float s = 0.f;
+    int K = ccount[b];
+    if (j < K) {
+        int t0 = cstart[b * T + j], t1 = j + 1 < K ? cstart[b * T + j + 1] : T;
+        for (int t = t0; t < t1; t++) s += src[((long)b * T + t) * d + f];
+    }
+    dst[i] = s;
+}
+
+// Per-position code length (nats) of the bound with beta = 1: ce + klb + start * kl.
+extern "C" __global__ void hpgm_code_len(const float* ce, const float* klb, const float* kl, const int* start, float* out, int N) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n < N) out[n] = ce[n] + klb[n] + (start[n] ? kl[n] : 0.f);
+}

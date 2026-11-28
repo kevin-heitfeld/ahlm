@@ -20,6 +20,8 @@ const cfgmod = @import("config.zig");
 const gpt = @import("gpt.zig");
 const bdet = @import("bdet.zig");
 const bc = @import("bdet_config.zig");
+const hpgm = @import("hpgm.zig");
+const hc = @import("hpgm_config.zig");
 const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
 const Rng = @import("../core/rng.zig").Rng;
@@ -31,7 +33,47 @@ pub const Arch = union(enum) {
     flat: Config,
     /// E2: B-det, deterministic learned chunking.
     bdet: bc.BdetConfig,
+    /// M4 (E3): HPGM with one latent level (B-res).
+    hpgm: hc.HpgmConfig,
 };
+
+/// Estimator schedule of HPGM runs (ignored by the other architectures).
+pub const HpgmTraining = struct {
+    /// Fraction of the steps over which beta_z rises linearly from 0 to 1 (KL warm-up).
+    kl_warmup: f32 = 0.1,
+    /// Free bits per segment (nats), applied during the KL warm-up only.
+    free_bits: f32 = 0,
+    /// Concrete temperature, annealed geometrically from tau_start to tau_end over the run.
+    tau_start: f32 = 1.0,
+    tau_end: f32 = 0.3,
+    /// Weight of the boundary KL (1 = the bound).
+    beta_m: f32 = 1,
+
+    pub fn at(h: HpgmTraining, step: usize, steps: usize) hc.Schedule {
+        const s: f32 = @floatFromInt(step);
+        const n: f32 = @floatFromInt(@max(1, steps));
+        const warm = h.kl_warmup * n;
+        const in_warmup = warm > 0 and s < warm;
+        const prog = @min(s / n, 1);
+        return .{
+            .beta_m = h.beta_m,
+            .beta_z = if (in_warmup) (s + 1) / warm else 1,
+            .free_bits = if (in_warmup) h.free_bits else 0,
+            .tau = h.tau_start * std.math.pow(f32, h.tau_end / h.tau_start, prog),
+        };
+    }
+};
+
+/// Noise seeds of HPGM: training step `step`, or evaluation batch `batch` (fixed across runs).
+fn trainNoiseSeed(seed: u64, step: usize) u64 {
+    var r = Rng.derive(seed, 0x6e6f697365, step);
+    return r.next();
+}
+
+fn evalNoiseSeed(batch: usize) u64 {
+    var r = Rng.derive(0xe7a1, 0x6e6f697365, batch);
+    return r.next();
+}
 
 pub const Options = struct {
     data_dir: []const u8,
@@ -50,6 +92,7 @@ pub const Options = struct {
     tf32: bool = true,
     /// Profile GPU time per operation for this many steps (starting at step 5); 0 = off.
     profile_steps: usize = 0,
+    hpgm: HpgmTraining = .{},
 };
 
 const BenchSummary = struct {
@@ -158,7 +201,14 @@ pub fn lrAt(o: Options, step: usize) f32 {
 }
 
 const EvalResult = struct {
+    /// Bits per byte (for HPGM: the negative ELBO, one posterior sample per document).
     bpb: f64,
+    /// HPGM only: rate decomposition in bits per byte (byte bits given latents, boundary
+    /// bits, latent bits) and mean segment length.
+    rate_d: f64 = std.math.nan(f64),
+    rate_m: f64 = std.math.nan(f64),
+    rate_z: f64 = std.math.nan(f64),
+    bytes_per_segment: f64 = std.math.nan(f64),
     /// Mean bits per byte in 64 position bins.
     by_pos: [64]f64,
     /// Mean bits per byte near regime starts (NaN without labels).
@@ -181,14 +231,29 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
     var near_total: f64 = 0;
     var by_pos: [64]f64 = @splat(0);
     const bin = (T + 63) / 64;
+    const has_rates = @hasDecl(@TypeOf(model.*), "stats");
+    var rates: [3]f64 = @splat(0);
+    var segs: f64 = 0;
+    var batch_i: usize = 0;
     var doc: usize = 0;
     while (doc < data.docs) {
         const n = @min(B, data.docs - doc);
         for (0..B) |b| ids[b] = doc + @min(b, n - 1); // pad a short last batch by repetition
         makeBatch(data, ids[0..B], T, inputs, targets);
         try model.setBatch(inputs, targets);
+        if (comptime has_rates) model.setNoiseSeed(evalNoiseSeed(batch_i));
+        batch_i += 1;
         try model.forward(false);
         try model.getLosses(losses);
+        if (comptime has_rates) {
+            // the padded copies of a short last batch are counted with weight n / B
+            const st = try model.stats();
+            const w = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(B));
+            rates[0] += st.ce * w;
+            rates[1] += st.klb * w;
+            rates[2] += st.klz * w;
+            segs += @as(f64, @floatFromInt(st.segments)) * w;
+        }
         for (0..n) |b| {
             const base = (doc + b) * T;
             for (losses[b * T ..][0..T], 0..) |x, t| {
@@ -205,6 +270,13 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
     const ln2 = std.math.ln2;
     var res: EvalResult = .{ .bpb = total / (@as(f64, @floatFromInt(data.docs * T)) * ln2), .by_pos = undefined };
     if (near) |nr| res.near_bpb = near_total / (@as(f64, @floatFromInt(nr.count)) * ln2);
+    if (comptime has_rates) {
+        const batches = @as(f64, @floatFromInt(data.docs)) / @as(f64, @floatFromInt(B));
+        res.rate_d = rates[0] / (batches * ln2);
+        res.rate_m = rates[1] / (batches * ln2);
+        res.rate_z = rates[2] / (batches * ln2);
+        res.bytes_per_segment = @as(f64, @floatFromInt(data.docs * T)) / segs;
+    }
     for (0..64) |i| {
         const w = @min(bin, T -| i * bin);
         res.by_pos[i] = if (w > 0) by_pos[i] / (@as(f64, @floatFromInt(data.docs * w)) * ln2) else std.math.nan(f64);
@@ -220,6 +292,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     switch (o.arch) {
         .flat => |c| try runModel(gpt.Model, c, gpa, io, o, log),
         .bdet => |c| try runModel(bdet.Model, c, gpa, io, o, log),
+        .hpgm => |c| try runModel(hpgm.Model, c, gpa, io, o, log),
     }
 }
 
@@ -229,6 +302,11 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
         const ctx_str = if (c.context) |w| try std.fmt.allocPrint(gpa, "{d}", .{w}) else try gpa.dupe(u8, "full");
         defer gpa.free(ctx_str);
         try log.print("model: flat, d={d} L={d} H={d} ff={d} context={s}, {d} params, {d:.2} MFLOP/byte fwd\n", .{ c.d_model, c.n_layers, c.n_heads, c.d_ff, ctx_str, n_params, forwardFlopsPerByte(c) * 1e-6 });
+    } else if (@TypeOf(cfg) == hc.HpgmConfig) {
+        const c = cfg;
+        try log.print("model: HPGM (L=1, B-res), d={d} H={d} ff={d} layers enc/post/main/dec {d}/{d}/{d}/{d}, windows {d}/{d}/{d}, d_z {d}, n_max {d}, lookahead {d}, z lookahead {d}, {d} params\n", .{
+            c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.post_layers, c.main_layers, c.dec_layers, c.enc_window, c.post_window, c.dec_window, c.d_z, c.n_max, c.lookahead, c.z_lookahead, n_params,
+        });
     } else {
         const c = cfg;
         try log.print("model: B-det, d={d} H={d} ff={d} layers enc/main/dec {d}/{d}/{d}, windows {d}/{d}, n_max {d}, target {d} B/chunk (weight {d}), {d} params\n", .{
@@ -251,6 +329,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     c.seq_len = @intCast(T);
     try c.validate();
     const is_bdet = M == bdet.Model;
+    const is_hpgm = M == hpgm.Model;
 
     const train = try loadSplit(gpa, io, o.data_dir, "train", T);
     defer gpa.free(train.bytes);
@@ -292,7 +371,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     var csv_buf: [4096]u8 = undefined;
     var csv_w = csv_file.writer(io, &csv_buf);
     const csv = &csv_w.interface;
-    try csv.writeAll("step,bytes_seen,lr,train_bpb,grad_norm,step_ms,bytes_per_s,bytes_per_chunk,ratio_loss,val_bpb\n");
+    try csv.writeAll("step,bytes_seen,lr,train_bpb,grad_norm,step_ms,bytes_per_s,bytes_per_chunk,ratio_loss,val_bpb,rate_d,rate_m,rate_z,beta_z,tau\n");
 
     // ---- training loop ----
     const B = o.batch;
@@ -336,6 +415,11 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         }
         makeBatch(train, ids[0..B], T, inputs, targets);
         try model.setBatch(inputs, targets);
+        const sched = o.hpgm.at(step, o.steps);
+        if (comptime is_hpgm) {
+            model.setSchedule(sched);
+            model.setNoiseSeed(trainNoiseSeed(o.seed, step));
+        }
         try model.forward(true);
         try model.backward();
         var hp = hp_base;
@@ -353,16 +437,23 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
 
         const do_log = (step + 1) % o.log_every == 0 or step + 1 == o.steps;
         const do_eval = (step + 1) % o.eval_every == 0 or step + 1 == o.steps;
+        var train_rates: [3]f64 = @splat(std.math.nan(f64));
         if (do_log or do_eval) {
             try model.getLosses(losses);
             var s: f64 = 0;
             for (losses) |x| s += x;
             acc_loss += s;
             acc_n += losses.len;
+            if (comptime is_hpgm) {
+                const st = try model.stats();
+                train_rates = .{ st.ce / std.math.ln2, st.klb / std.math.ln2, st.klz / std.math.ln2 };
+            }
         }
         var last_near: f64 = std.math.nan(f64);
+        var last_ev: EvalResult = .{ .bpb = std.math.nan(f64), .by_pos = undefined };
         if (do_eval) {
             const ev = try evaluate(gpa, &model, val, T, near, null);
+            last_ev = ev;
             last_val = ev.bpb;
             last_near = ev.near_bpb;
             best_val = @min(best_val, ev.bpb);
@@ -375,13 +466,16 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             const bytes_seen = (step + 1) * B * T;
             const bps = @as(f64, @floatFromInt(steps_in * B * T)) / dt;
             try csv.print("{d},{d},{e:.4},{d:.5},{d:.4},{d:.2},{d:.0},", .{ step + 1, bytes_seen, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), dt * 1e3 / @as(f64, @floatFromInt(steps_in)), bps });
-            if (is_bdet) try csv.print("{d:.3},{d:.4},", .{ model.bytesPerChunk(), model.ratio_loss }) else try csv.writeAll(",,");
-            if (do_eval) try csv.print("{d:.5}\n", .{last_val}) else try csv.writeAll("\n");
+            if (is_bdet) try csv.print("{d:.3},{d:.4},", .{ model.bytesPerChunk(), model.ratio_loss }) else if (is_hpgm) try csv.print("{d:.3},,", .{model.bytesPerChunk()}) else try csv.writeAll(",,");
+            if (do_eval) try csv.print("{d:.5},", .{last_val}) else try csv.writeAll(",");
+            if (is_hpgm) try csv.print("{d:.5},{d:.5},{d:.5},{d:.4},{d:.4}\n", .{ train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau }) else try csv.writeAll(",,,,\n");
             try csv.flush();
             try log.print("step {d:>6}  lr {e:.2}  train {d:.4}  |g| {d:.3}  {d:>7.0} B/s", .{ step + 1, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), bps });
             if (is_bdet) try log.print("  B/chunk {d:.2}", .{model.bytesPerChunk()});
+            if (is_hpgm) try log.print("  B/seg {d:.2}  D/R_M/R_z {d:.3}/{d:.3}/{d:.3}  beta_z {d:.2} tau {d:.2}", .{ model.bytesPerChunk(), train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau });
             if (do_eval) try log.print("  val {d:.4} (true {d:.4}, gap {d:.4})", .{ last_val, bench.splits.val.true_bpb, last_val - bench.splits.val.true_bpb });
             if (do_eval and near != null) try log.print("  near-start gap {d:.4}", .{last_near - true_near});
+            if (do_eval and is_hpgm) try log.print("  [val D/R_M/R_z {d:.3}/{d:.3}/{d:.3}, B/seg {d:.2}]", .{ last_ev.rate_d, last_ev.rate_m, last_ev.rate_z, last_ev.bytes_per_segment });
             try log.writeAll("\n");
             try log.flush();
             acc_loss = 0;
@@ -410,7 +504,30 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     try j.fieldStr("preset", bench.preset);
     try j.key("model");
     try j.beginObject();
-    if (comptime !is_bdet_type(M)) {
+    if (comptime M == hpgm.Model) {
+        try j.fieldStr("arch", "hpgm");
+        try j.fieldInt("d_model", c.d_model);
+        try j.fieldInt("n_layers", c.enc_layers + c.main_layers + c.dec_layers);
+        try j.fieldInt("enc_layers", c.enc_layers);
+        try j.fieldInt("post_layers", c.post_layers);
+        try j.fieldInt("main_layers", c.main_layers);
+        try j.fieldInt("dec_layers", c.dec_layers);
+        try j.fieldInt("n_heads", c.n_heads);
+        try j.fieldInt("d_ff", c.d_ff);
+        try j.fieldInt("seq_len", c.seq_len);
+        try j.fieldInt("enc_window", c.enc_window);
+        try j.fieldInt("post_window", c.post_window);
+        try j.fieldInt("dec_window", c.dec_window);
+        try j.fieldInt("d_z", c.d_z);
+        try j.fieldInt("d_hazard", c.d_hazard);
+        try j.fieldInt("n_max", c.n_max);
+        try j.fieldInt("lookahead", c.lookahead);
+        try j.fieldInt("z_lookahead", c.z_lookahead);
+        try j.fieldFloat("init_boundary_prob", c.init_boundary_prob);
+        try j.fieldInt("posterior_params", model.lay.countPosterior());
+        try j.key("context");
+        try j.str("full");
+    } else if (comptime !is_bdet_type(M)) {
         try j.fieldStr("arch", "flat");
         try j.fieldInt("d_model", c.d_model);
         try j.fieldInt("n_layers", c.n_layers);
@@ -448,9 +565,16 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.str("full");
     }
     try j.fieldInt("params", n_params);
-    const fwd_flops = if (comptime is_bdet_type(M)) bc.forwardFlopsPerByte(c, model.bytesPerChunk()) else forwardFlopsPerByte(c);
-    try j.fieldFloat("forward_flops_per_byte", fwd_flops);
-    try j.fieldFloat("train_flops_per_byte", 3 * fwd_flops);
+    if (comptime M == hpgm.Model) {
+        // generation cost (prior only) and training cost (prior and posterior), at the mean
+        // segment length of the final validation pass
+        try j.fieldFloat("forward_flops_per_byte", hc.generativeFlopsPerByte(c, ev.bytes_per_segment));
+        try j.fieldFloat("train_flops_per_byte", 3 * hc.trainingForwardFlopsPerByte(c, ev.bytes_per_segment));
+    } else {
+        const fwd_flops = if (comptime is_bdet_type(M)) bc.forwardFlopsPerByte(c, model.bytesPerChunk()) else forwardFlopsPerByte(c);
+        try j.fieldFloat("forward_flops_per_byte", fwd_flops);
+        try j.fieldFloat("train_flops_per_byte", 3 * fwd_flops);
+    }
     try j.endObject();
     try j.key("training");
     try j.beginObject();
@@ -464,12 +588,28 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     try j.fieldFloat("clip", o.clip);
     try j.fieldInt("seed", o.seed);
     try j.fieldBool("tf32", o.tf32);
+    if (comptime M == hpgm.Model) {
+        try j.fieldFloat("kl_warmup", o.hpgm.kl_warmup);
+        try j.fieldFloat("free_bits", o.hpgm.free_bits);
+        try j.fieldFloat("tau_start", o.hpgm.tau_start);
+        try j.fieldFloat("tau_end", o.hpgm.tau_end);
+        try j.fieldFloat("beta_m", o.hpgm.beta_m);
+    }
     try j.fieldFloat("seconds", train_secs);
     try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * T)) / train_secs);
     try j.endObject();
     try j.key("result");
     try j.beginObject();
     try j.fieldFloat("val_bpb", ev.bpb);
+    if (comptime M == hpgm.Model) {
+        // val_bpb is the negative ELBO (one sample per document): an upper bound on the code
+        // length of the model; `ahlm-bench iwae` gives tighter bounds
+        try j.fieldStr("val_bpb_kind", "elbo");
+        try j.fieldFloat("rate_d", ev.rate_d);
+        try j.fieldFloat("rate_m", ev.rate_m);
+        try j.fieldFloat("rate_z", ev.rate_z);
+        try j.fieldFloat("bytes_per_segment", ev.bytes_per_segment);
+    }
     try j.fieldFloat("best_val_bpb", @min(best_val, ev.bpb));
     try j.fieldFloat("true_val_bpb", bench.splits.val.true_bpb);
     try j.fieldFloat("gap_bpb", ev.bpb - bench.splits.val.true_bpb);

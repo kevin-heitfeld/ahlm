@@ -39,6 +39,25 @@ pub const Kernels = struct {
     ema_bwd: Kernel,
     dechunk_fwd: Kernel,
     dechunk_bwd: Kernel,
+    // HPGM (one latent level) kernels
+    hpgm_noise: Kernel,
+    hpgm_shift_rows: Kernel,
+    hpgm_shift_rows_bwd: Kernel,
+    hpgm_add_shift: Kernel,
+    hpgm_add_inplace: Kernel,
+    hpgm_scan: Kernel,
+    hpgm_zhat_fwd: Kernel,
+    hpgm_zbar_fwd: Kernel,
+    hpgm_zbar_bwd: Kernel,
+    hpgm_kl_fwd: Kernel,
+    hpgm_kl_bwd: Kernel,
+    hpgm_zhat_bwd: Kernel,
+    hpgm_boundary: Kernel,
+    hpgm_st_bwd: Kernel,
+    hpgm_count_bias_grad: Kernel,
+    hpgm_seg_bcast: Kernel,
+    hpgm_seg_sum: Kernel,
+    hpgm_code_len: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);
