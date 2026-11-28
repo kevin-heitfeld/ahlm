@@ -27,7 +27,7 @@ pub const Override = struct {
 };
 
 pub const Result = struct {
-    /// Training objective per byte (nats): (CE + beta_m KLB + beta_z KLZ_eff) / N.
+    /// Training objective per byte (nats): (CE + beta_m KLB + beta_z KLZ_eff + mu sum q) / N.
     loss: f64,
     /// Per byte (nats), beta = 1, without free bits: CE, boundary KL, latent KL.
     ce: f64,
@@ -258,7 +258,16 @@ pub const RefHpgm = struct {
         for (0..N) |i| for (0..d) |f| {
             yin[i * d + f] += p(params, lay.e_dpos)[(cnt[i] - 1) * d + f];
         };
-        const dec = try ref.stackForward(a, params, lay.dec, w_dec[0..lay.dec.len], dm, yin, B, T);
+        var dm_dec = dm;
+        if (c.dec_segment) |W| {
+            const lo = try a.alloc(usize, N);
+            for (0..B) |b| for (0..T) |t| {
+                const i = b * T + t;
+                lo[i] = starts[b * T + kid[i]] -| W;
+            };
+            dm_dec.lo = lo;
+        }
+        const dec = try ref.stackForward(a, params, lay.dec, w_dec[0..lay.dec.len], dm_dec, yin, B, T);
         const hf = try self.zeros(N * d);
         const rf = try self.zeros(N);
         ref.rmsnorm(dec.out, p(params, lay.gf), hf, rf, N, d, c.eps);
@@ -306,6 +315,10 @@ pub const RefHpgm = struct {
             const q = sigmoid(lq[i]);
             klb += q * (lq[i] - lp[i]) + logSigmoid(-lq[i]) - logSigmoid(-lp[i]);
         }
+        var qsum: f64 = 0;
+        for (0..N) |i| {
+            if (valid[i]) qsum += sigmoid(lq[i]);
+        }
         var klz: f64 = 0;
         var klz_eff: f64 = 0;
         for (0..N) |i| {
@@ -314,7 +327,7 @@ pub const RefHpgm = struct {
         }
         self.last = .{ .mend = mend, .lq = lq, .lp = lp, .kl = kl, .logits = logits, .mu_q = mu_q };
         const res: Result = .{
-            .loss = (ce + sched.beta_m * klb + sched.beta_z * klz_eff) / nf,
+            .loss = (ce + sched.beta_m * klb + sched.beta_z * klz_eff + sched.rate_mu * qsum) / nf,
             .ce = ce / nf,
             .klb = klb / nf,
             .klz = klz / nf,
@@ -330,7 +343,7 @@ pub const RefHpgm = struct {
         ref.matmulTB(dlogits, p(params, lay.wout), dhf, N, V, d);
         const ddec = try self.zeros(N * d);
         ref.rmsnormBwd(dec.out, p(params, lay.gf), rf, dhf, ddec, g(gr, lay.gf), N, d);
-        const dyin = try ref.stackBackward(a, params, gr, lay.dec, dm, dec, ddec);
+        const dyin = try ref.stackBackward(a, params, gr, lay.dec, dm_dec, dec, ddec);
         const dh_ = try self.zeros(N * d);
         const dU = try self.zeros(N * d);
         @memcpy(dh_, dyin);
@@ -350,7 +363,7 @@ pub const RefHpgm = struct {
             const q = sigmoid(lq[i]);
             const pp = sigmoid(lp[i]);
             dlp[i] = sched.beta_m * (pp - q) / nf;
-            dlq[i] = sched.beta_m * q * (1 - q) * (lq[i] - lp[i]) / nf;
+            dlq[i] = (sched.beta_m * (lq[i] - lp[i]) + sched.rate_mu) * q * (1 - q) / nf;
             g(gr, lay.b_p)[cnt[i] - 1] += dlp[i];
         }
         ref.matmulTA(Gl, dlp, g(gr, lay.w_h2), N, dh, 1);
@@ -528,6 +541,14 @@ pub const test_config: HpgmConfig = .{
     .seq_len = 13,
 };
 
+/// test_config with the segment-masked decoder and B-strict.
+pub const test_config_seg: HpgmConfig = blk: {
+    var c = test_config;
+    c.dec_segment = 1;
+    c.strict = true;
+    break :blk c;
+};
+
 /// Parameters for tests: standard init, then perturbations so that boundaries depend on the
 /// data, latent heads and norm gains are not at their trivial initial values.
 pub fn testParams(lay: *const Layout, c: HpgmConfig, out: []f64, seed: u64) void {
@@ -562,22 +583,27 @@ pub fn testNoise(rng: anytype, logi: []f64, eps: []f64) void {
     }
 }
 
-const test_sched: Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7 };
+const test_sched: Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7, .rate_mu = -0.3 };
 
 test "HPGM reference gradients match finite differences (relaxed mode, B-res)" {
-    try fdCheck(false);
+    try fdCheck(false, null);
 }
 
 test "HPGM reference gradients match finite differences (relaxed mode, B-strict)" {
-    try fdCheck(true);
+    try fdCheck(true, null);
 }
 
-fn fdCheck(strict: bool) !void {
+test "HPGM reference gradients match finite differences (B-strict, segment-masked decoder)" {
+    try fdCheck(true, 1);
+}
+
+fn fdCheck(strict: bool, dec_segment: ?u32) !void {
     const gpa = std.testing.allocator;
     const Rng = @import("../core/rng.zig").Rng;
     var c = test_config;
     c.relaxed = true;
     c.strict = strict;
+    c.dec_segment = dec_segment;
     var lay = try Layout.init(gpa, c);
     defer lay.deinit(gpa);
     const B = 2;

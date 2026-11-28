@@ -80,6 +80,7 @@ pub const Model = struct {
     mend: IBuf,
     start: IBuf,
     kid: IBuf,
+    dec_lo: IBuf,
     cstart: IBuf,
     ccount: IBuf,
     // latents
@@ -201,6 +202,8 @@ pub const Model = struct {
         self.mend = try a.i32s(N);
         self.start = try a.i32s(N);
         self.kid = try a.i32s(N);
+        self.dec_lo = try a.i32s(N);
+        if (c.dec_segment != null) self.dec.dims.lo = self.dec_lo;
         self.cstart = try a.i32s(N);
         self.ccount = try a.i32s(B);
         self.zhat = try a.f32s(N * dz);
@@ -324,6 +327,21 @@ pub const Model = struct {
         try self.dev.download(f32, host, self.code_len);
     }
 
+    /// Posterior expected boundary rate of the last forward pass: (forced ends + sum of q over
+    /// free positions) / N (downloads two per-position buffers).
+    pub fn expectedRate(self: *Model) !f64 {
+        const N = self.N;
+        const lq = try self.gpa.alloc(f32, N);
+        defer self.gpa.free(lq);
+        const valid = try self.gpa.alloc(i32, N);
+        defer self.gpa.free(valid);
+        try self.dev.download(f32, lq, self.lq);
+        try self.dev.download(i32, valid, self.valid);
+        var s: f64 = 0;
+        for (lq, valid) |x, v| s += if (v == 0) 1 else 1 / (1 + @exp(-@as(f64, x)));
+        return s / @as(f64, @floatFromInt(N));
+    }
+
     /// Mean segment length (bytes per segment) of the last forward pass.
     pub fn bytesPerChunk(self: *const Model) f64 {
         return @as(f64, @floatFromInt(self.N)) / @as(f64, @floatFromInt(@max(1, self.segments)));
@@ -393,6 +411,7 @@ pub const Model = struct {
             self.lq_raw.ptr, self.logi.ptr,  t(P, lay.b_q).ptr, self.lq.ptr,     self.cnt.ptr,    self.valid.ptr,
             self.y.ptr,      self.mend.ptr,  self.start.ptr,     self.kid.ptr,    self.cstart.ptr, self.ccount.ptr,
             ci(B),           ci(T),          ci(c.n_max),        self.sched.tau,
+            self.dec_lo.ptr, if (c.dec_segment) |w| ci(w) else @as(c_int, -1),
         });
         try dev.download(i32, self.host_counts, self.ccount);
         var Tc: usize = 1;
@@ -435,10 +454,11 @@ pub const Model = struct {
         try dev.launch(k.gelu_fwd, grid1(N * dh, 256), .{ 256, 1, 1 }, 0, .{ self.ha.ptr, self.hg.ptr, @as(i64, @intCast(N * dh)) });
         try dev.gemm(false, false, N, 1, dh, 1, self.hg, t(P, lay.w_h2), 0, self.lp_raw);
         const bscale: f32 = if (want_grad) self.sched.beta_m / nf else 0;
+        const rscale: f32 = if (want_grad) self.sched.rate_mu / nf else 0;
         try dev.launch(k.hpgm_boundary, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
             self.lq.ptr, self.lp_raw.ptr, t(P, lay.b_p).ptr, self.cnt.ptr, self.valid.ptr, self.mend.ptr,
-            bscale,      self.lp.ptr,     self.klb.ptr,      self.lwb.ptr, self.dlp.ptr,   self.dlq.ptr,
-            ci(N),
+            bscale,      rscale,          self.lp.ptr,       self.klb.ptr, self.lwb.ptr,   self.dlp.ptr,
+            self.dlq.ptr, ci(N),
         });
         try dev.launch(k.hpgm_code_len, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.loss_tok.ptr, self.klb.ptr, self.kl.ptr, self.start.ptr, self.code_len.ptr, ci(N) });
     }
@@ -557,20 +577,25 @@ const ref_hpgm = @import("ref_hpgm.zig");
 const Rng = @import("../core/rng.zig").Rng;
 
 test "HPGM GPU loss and gradients match the CPU reference (straight-through, B-res)" {
-    try gpuCheck(false, false);
+    try gpuCheck(false, false, null);
+}
+
+test "HPGM GPU loss and gradients match the CPU reference (B-strict, segment-masked decoder)" {
+    try gpuCheck(true, false, 1);
 }
 
 test "HPGM GPU loss and gradients match the CPU reference (B-strict, frozen boundaries)" {
-    try gpuCheck(true, true);
+    try gpuCheck(true, true, null);
 }
 
-fn gpuCheck(strict: bool, freeze: bool) !void {
+fn gpuCheck(strict: bool, freeze: bool, dec_segment: ?u32) !void {
     const gpa = testing.allocator;
     var dev = try gpu.testDevice();
     defer dev.deinit();
     try dev.setTf32(false);
     var c = ref_hpgm.test_config;
     c.strict = strict;
+    c.dec_segment = dec_segment;
     const B = 2;
     const T = ref_hpgm.test_config.seq_len;
     const N = B * T;
@@ -607,7 +632,7 @@ fn gpuCheck(strict: bool, freeze: bool) !void {
         a.* = @floatCast(b.*);
         b.* = a.*;
     }
-    const sched: hc.Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7, .freeze_boundaries = freeze };
+    const sched: hc.Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7, .freeze_boundaries = freeze, .rate_mu = -0.3 };
 
     var r = ref_hpgm.RefHpgm.init(gpa, c, lay, B, T);
     defer r.deinit();

@@ -49,11 +49,12 @@ const RunSummary = struct {
         z_lookahead: u32,
         init_boundary_prob: f32 = 0.25,
         strict: bool = false,
+        dec_segment: ?u32 = null,
     },
     result: struct { val_bpb: f64 },
 };
 
-fn seedOf(a: u64, b: u64, c: u64) u64 {
+pub fn seedOf(a: u64, b: u64, c: u64) u64 {
     var r = Rng.derive(a, b, c);
     return r.next();
 }
@@ -68,7 +69,7 @@ fn readFile(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: anyt
 }
 
 /// A trained HPGM run loaded onto the device, with its validation data.
-const Loaded = struct {
+pub const Loaded = struct {
     parsed: std.json.Parsed(RunSummary),
     c: hc.HpgmConfig,
     dev: gpu.Device,
@@ -76,14 +77,14 @@ const Loaded = struct {
     bytes: []u8,
     docs: usize,
 
-    fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
         self.model.deinit();
         self.dev.deinit();
         gpa.free(self.bytes);
         self.parsed.deinit();
     }
 
-    fn setDocs(self: *Loaded, doc: usize, n: usize, inputs: []i32, targets: []i32) !void {
+    pub fn setDocs(self: *Loaded, doc: usize, n: usize, inputs: []i32, targets: []i32) !void {
         const T: usize = self.c.seq_len;
         const B = self.model.B;
         for (0..B) |b| {
@@ -100,7 +101,8 @@ const Loaded = struct {
 };
 
 /// `self` must not move after this call (the model keeps a pointer to the device).
-fn load(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize) !void {
+/// `params_file` overrides runs/NAME/params.bin (e.g. a checkpoint params_step<N>.bin).
+pub fn load(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, params_file: ?[]const u8) !void {
     const sum_text = try readFile(gpa, io, "runs/{s}/summary.json", .{run_name});
     defer gpa.free(sum_text);
     self.parsed = try std.json.parseFromSlice(RunSummary, gpa, sum_text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
@@ -128,6 +130,7 @@ fn load(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8, bat
         .z_lookahead = m.z_lookahead,
         .init_boundary_prob = m.init_boundary_prob,
         .strict = m.strict,
+        .dec_segment = m.dec_segment,
         .seq_len = m.seq_len,
     };
     try self.c.validate();
@@ -140,7 +143,7 @@ fn load(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8, bat
     errdefer self.dev.deinit();
     self.model = try hpgm.Model.init(gpa, &self.dev, self.c, batch);
     errdefer self.model.deinit();
-    const params_raw = try readFile(gpa, io, "runs/{s}/params.bin", .{run_name});
+    const params_raw = try readFile(gpa, io, "runs/{s}/{s}", .{ run_name, params_file orelse "params.bin" });
     defer gpa.free(params_raw);
     if (params_raw.len != self.model.paramTotal() * @sizeOf(f32)) {
         std.log.err("params.bin has {d} bytes, the configuration needs {d}", .{ params_raw.len, self.model.paramTotal() * 4 });
@@ -226,7 +229,7 @@ fn writeStats(j: *Json, st: *const chunks.Stats, oracle: [chunks.n_levels]f64) !
 
 pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, log: *Io.Writer) !void {
     var L: Loaded = undefined;
-    try load(&L, gpa, io, run_name, batch);
+    try load(&L, gpa, io, run_name, batch, null);
     defer L.deinit(gpa);
     const c = L.c;
     const T: usize = c.seq_len;
@@ -320,7 +323,7 @@ fn logSumExp(xs: []const f64) f64 {
 
 pub fn iwae(gpa: std.mem.Allocator, io: Io, run_name: []const u8, ks: []const usize, docs_limit: ?usize, batch: usize, log: *Io.Writer) !void {
     var L: Loaded = undefined;
-    try load(&L, gpa, io, run_name, batch);
+    try load(&L, gpa, io, run_name, batch, null);
     defer L.deinit(gpa);
     const T: usize = L.c.seq_len;
     const B = batch;

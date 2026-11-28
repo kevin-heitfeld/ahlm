@@ -1,7 +1,8 @@
 // Kernels of the byte Transformer (compiled at runtime with NVRTC, see src/gpu/device.zig).
 // All tensors are row-major f32. N = B*T tokens, d = H*D model width.
 // qkv layout per token: [q (d) | k (d) | v (d)], head h occupies columns h*D .. h*D+D-1.
-// Attention: key j is visible to query t iff j <= t and t - j <= window (window >= T: full).
+// Attention: key j is visible to query t iff j <= t and t - j <= window (window >= T: full) and,
+// if lo != NULL, j >= lo[b*T + t] (a per-query lower bound, e.g. a segment start; lo[n] <= t).
 
 #define NEG_INF __int_as_float(0xff800000)
 
@@ -122,7 +123,7 @@ extern "C" __global__ void rope(float* qkv, int N, int T, int H, int D, float ba
 
 // grid (ceil(T/64), H, B), block 64: one thread per query row, online softmax over key tiles.
 template <int D>
-__device__ void attn_fwd_impl(const float* qkv, float* o, float* lse, int T, int H, int window) {
+__device__ void attn_fwd_impl(const float* qkv, float* o, float* lse, int T, int H, int window, const int* lo) {
     __shared__ float Ks[ATT_ROWS][D];
     __shared__ float Vs[ATT_ROWS][D];
     for (int e = threadIdx.x; e < ATT_CHUNK * D; e += ATT_BLOCK) {
@@ -141,6 +142,7 @@ __device__ void attn_fwd_impl(const float* qkv, float* o, float* lse, int T, int
         const float* qr = base + (long)t * 3 * d + h * D;
         for (int i = 0; i < D; i++) { q[i] = qr[i] * scale; acc[i] = 0.f; }
     }
+    int lot = (lo != nullptr && active) ? lo[(long)b * T + t] : 0;
     float m = NEG_INF, l = 0.f;
     int kmin = max(0, q0 - window);
     int kmax = min(T - 1, q0 + ATT_BLOCK - 1);
@@ -159,7 +161,7 @@ __device__ void attn_fwd_impl(const float* qkv, float* o, float* lse, int T, int
         }
         __syncthreads();
         if (!active) continue;
-        int jlo = max(k0, t - window), jhi = min(min(k0 + ATT_BLOCK - 1, kmax), t);
+        int jlo = max(max(k0, t - window), lot), jhi = min(min(k0 + ATT_BLOCK - 1, kmax), t);
         int rmax = jhi - k0;
         for (int j = jlo; j <= jhi; j += ATT_CHUNK) {
             int r = j - k0;
@@ -225,7 +227,7 @@ extern "C" __global__ void attn_bwd_pre(const float* o, const float* dO, float* 
 // One thread per query row: dq = sum_j p (dp - Dv) k * scale.
 template <int D>
 __device__ void attn_bwd_dq_impl(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,
-                                 int T, int H, int window) {
+                                 int T, int H, int window, const int* lo) {
     __shared__ float Ks[ATT_ROWS][D];
     __shared__ float Vs[ATT_ROWS][D];
     for (int e = threadIdx.x; e < ATT_CHUNK * D; e += ATT_BLOCK) {
@@ -248,6 +250,7 @@ __device__ void attn_bwd_dq_impl(const float* qkv, const float* dO, const float*
         L = lse[((long)b * H + h) * T + t];
         Dt = Dv[((long)b * H + h) * T + t];
     }
+    int lot = (lo != nullptr && active) ? lo[(long)b * T + t] : 0;
     int kmin = max(0, q0 - window);
     int kmax = min(T - 1, q0 + ATT_BLOCK - 1);
     for (int k0 = kmin; k0 <= kmax; k0 += ATT_BLOCK) {
@@ -265,7 +268,7 @@ __device__ void attn_bwd_dq_impl(const float* qkv, const float* dO, const float*
         }
         __syncthreads();
         if (!active) continue;
-        int jlo = max(k0, t - window), jhi = min(min(k0 + ATT_BLOCK - 1, kmax), t);
+        int jlo = max(max(k0, t - window), lot), jhi = min(min(k0 + ATT_BLOCK - 1, kmax), t);
         for (int j = jlo; j <= jhi; j++) {
             int r = j - k0;
             float s = 0.f, dp = 0.f;
@@ -285,11 +288,12 @@ __device__ void attn_bwd_dq_impl(const float* qkv, const float* dO, const float*
 // One thread per key row j: dv = sum_t p dO_t, dk = sum_t p (dp - Dv_t) q_t * scale.
 template <int D>
 __device__ void attn_bwd_dkv_impl(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,
-                                  int T, int H, int window) {
+                                  int T, int H, int window, const int* lo) {
     __shared__ float Qs[ATT_BLOCK][D];
     __shared__ float Gs[ATT_BLOCK][D];
     __shared__ float Ls[ATT_BLOCK];
     __shared__ float Ds[ATT_BLOCK];
+    __shared__ int Los[ATT_BLOCK];
     int b = blockIdx.z, h = blockIdx.y;
     int j0 = blockIdx.x * ATT_BLOCK;
     int j = j0 + threadIdx.x;
@@ -319,6 +323,7 @@ __device__ void attn_bwd_dkv_impl(const float* qkv, const float* dO, const float
             if (t <= tmax) {
                 Ls[threadIdx.x] = lse[((long)b * H + h) * T + t];
                 Ds[threadIdx.x] = Dv[((long)b * H + h) * T + t];
+                Los[threadIdx.x] = lo != nullptr ? lo[(long)b * T + t] : 0;
             }
         }
         __syncthreads();
@@ -328,7 +333,7 @@ __device__ void attn_bwd_dkv_impl(const float* qkv, const float* dO, const float
         int tlo = max(t0, j0), thi = min(t0 + ATT_BLOCK - 1, tmax);
         for (int t = tlo; t <= thi; t++) {
             int r = t - t0;
-            bool ok = t >= j && t - j <= window;
+            bool ok = t >= j && t - j <= window && j >= Los[r];
             float s = 0.f, dp = 0.f;
 #pragma unroll
             for (int i = 0; i < D; i++) { s += Qs[r][i] * k[i]; dp += Gs[r][i] * v[i]; }
@@ -346,18 +351,19 @@ __device__ void attn_bwd_dkv_impl(const float* qkv, const float* dO, const float
 
 #define ATT_INSTANCES(D)                                                                                         \
     extern "C" __global__ void __launch_bounds__(ATT_BLOCK) attn_fwd_##D(const float* qkv, float* o, float* lse, \
-                                                                         int T, int H, int window) {            \
-        attn_fwd_impl<D>(qkv, o, lse, T, H, window);                                                             \
+                                                                         int T, int H, int window,              \
+                                                                         const int* lo) {                       \
+        attn_fwd_impl<D>(qkv, o, lse, T, H, window, lo);                                                         \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(ATT_BLOCK)                                                      \
         attn_bwd_dq_##D(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv, int T, \
-                        int H, int window) {                                                                     \
-        attn_bwd_dq_impl<D>(qkv, dO, lse, Dv, dqkv, T, H, window);                                               \
+                        int H, int window, const int* lo) {                                                      \
+        attn_bwd_dq_impl<D>(qkv, dO, lse, Dv, dqkv, T, H, window, lo);                                           \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(ATT_BLOCK)                                                      \
         attn_bwd_dkv_##D(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,      \
-                         int T, int H, int window) {                                                             \
-        attn_bwd_dkv_impl<D>(qkv, dO, lse, Dv, dqkv, T, H, window);                                              \
+                         int T, int H, int window, const int* lo) {                                              \
+        attn_bwd_dkv_impl<D>(qkv, dO, lse, Dv, dqkv, T, H, window, lo);                                          \
     }
 
 ATT_INSTANCES(32)
@@ -662,7 +668,7 @@ __device__ __forceinline__ void tc_load_tile(float* dst, const float* src, long 
 
 // grid (ceil(T/64), H, B), block 128. Same contract as attn_fwd_impl (o, lse of scaled scores).
 template <int D>
-__device__ void attn_fwd_tc_impl(const float* qkv, float* o, float* lse, int T, int H, int window) {
+__device__ void attn_fwd_tc_impl(const float* qkv, float* o, float* lse, int T, int H, int window, const int* lo) {
     constexpr int KLD = D + 4;  // B operand indexed (n = key row, k = feature): conflict-free
     constexpr int VLD = D + 8;  // B operand indexed (k = key row, n = feature): conflict-free
     __shared__ __align__(16) float Ks[TC_BLOCK * KLD];
@@ -691,6 +697,8 @@ __device__ void attn_fwd_tc_impl(const float* qkv, float* o, float* lse, int T, 
 #pragma unroll
     for (int nf = 0; nf < D / 8; nf++) acc[nf][0] = acc[nf][1] = acc[nf][2] = acc[nf][3] = 0.f;
     float m0 = NEG_INF, m1 = NEG_INF, l0 = 0.f, l1 = 0.f;
+    int lo0 = (lo != nullptr && r0 < T) ? lo[(long)b * T + r0] : 0;
+    int lo1 = (lo != nullptr && r1 < T) ? lo[(long)b * T + r1] : 0;
 
     int kmin = max(0, q0 - window);
     int kmax = min(T - 1, q0 + TC_BLOCK - 1);
@@ -718,7 +726,7 @@ __device__ void attn_fwd_tc_impl(const float* qkv, float* o, float* lse, int T, 
             for (int e = 0; e < 4; e++) {
                 int row = e < 2 ? r0 : r1;
                 int key = k0 + nt * 8 + 2 * q + (e & 1);
-                bool ok = key <= row && row - key <= window && key <= kmax;
+                bool ok = key <= row && row - key <= window && key <= kmax && key >= (e < 2 ? lo0 : lo1);
                 if (!ok) s[nt][e] = NEG_INF;
             }
             mx0 = fmaxf(mx0, fmaxf(s[nt][0], s[nt][1]));
@@ -784,8 +792,8 @@ __device__ void attn_fwd_tc_impl(const float* qkv, float* o, float* lse, int T, 
 
 #define TC_INSTANCES(D)                                                                                    \
     extern "C" __global__ void __launch_bounds__(TC_THREADS)                                               \
-        attn_fwd_tc_##D(const float* qkv, float* o, float* lse, int T, int H, int window) {                \
-        attn_fwd_tc_impl<D>(qkv, o, lse, T, H, window);                                                    \
+        attn_fwd_tc_##D(const float* qkv, float* o, float* lse, int T, int H, int window, const int* lo) { \
+        attn_fwd_tc_impl<D>(qkv, o, lse, T, H, window, lo);                                                \
     }
 
 TC_INSTANCES(32)
@@ -837,7 +845,7 @@ __device__ __forceinline__ void tc_mm_pn(float out[D / 8][4], const float p[8][4
 // dQ: grid (ceil(T/64), H, B), block 128; same contract as attn_bwd_dq_impl.
 template <int D>
 __device__ void attn_bwd_dq_tc_impl(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,
-                                    int T, int H, int window) {
+                                    int T, int H, int window, const int* lo) {
     constexpr int LD = D + 4;
     __shared__ __align__(16) float Ks[TC_BLOCK * LD];
     __shared__ __align__(16) float Vs[TC_BLOCK * LD];
@@ -858,6 +866,8 @@ __device__ void attn_bwd_dq_tc_impl(const float* qkv, const float* dO, const flo
     long hb = ((long)b * H + h) * T;
     float L0 = r0 < T ? lse[hb + r0] : 0.f, L1 = r1 < T ? lse[hb + r1] : 0.f;
     float D0 = r0 < T ? Dv[hb + r0] : 0.f, D1 = r1 < T ? Dv[hb + r1] : 0.f;
+    int lo0 = (lo != nullptr && r0 < T) ? lo[(long)b * T + r0] : 0;
+    int lo1 = (lo != nullptr && r1 < T) ? lo[(long)b * T + r1] : 0;
     float dq[D / 8][4];
 #pragma unroll
     for (int nf = 0; nf < D / 8; nf++) dq[nf][0] = dq[nf][1] = dq[nf][2] = dq[nf][3] = 0.f;
@@ -879,7 +889,7 @@ __device__ void attn_bwd_dq_tc_impl(const float* qkv, const float* dO, const flo
             for (int e = 0; e < 4; e++) {
                 int row = e < 2 ? r0 : r1;
                 int key = k0 + nt * 8 + 2 * q + (e & 1);
-                bool ok = row < T && key <= row && row - key <= window && key <= kmax;
+                bool ok = row < T && key <= row && row - key <= window && key <= kmax && key >= (e < 2 ? lo0 : lo1);
                 float p = ok ? __expf(s[nt][e] - (e < 2 ? L0 : L1)) : 0.f;
                 s[nt][e] = p * (dp[nt][e] - (e < 2 ? D0 : D1));  // dS
             }
@@ -904,12 +914,13 @@ __device__ void attn_bwd_dq_tc_impl(const float* qkv, const float* dO, const flo
 // attn_bwd_dkv_impl. Scores are computed transposed (keys x queries).
 template <int D>
 __device__ void attn_bwd_dkv_tc_impl(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,
-                                     int T, int H, int window) {
+                                     int T, int H, int window, const int* lo) {
     constexpr int LD = D + 4;
     __shared__ __align__(16) float Qs[TC_BLOCK * LD];
     __shared__ __align__(16) float Gs[TC_BLOCK * LD];
     __shared__ float Ls[TC_BLOCK];
     __shared__ float Ds[TC_BLOCK];
+    __shared__ int Los[TC_BLOCK];
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int g = lane >> 2, q = lane & 3;
     int b = blockIdx.z, h = blockIdx.y;
@@ -942,6 +953,7 @@ __device__ void attn_bwd_dkv_tc_impl(const float* qkv, const float* dO, const fl
             int t = t0 + threadIdx.x;
             Ls[threadIdx.x] = t <= tmax ? lse[hb + t] : 0.f;
             Ds[threadIdx.x] = t <= tmax ? Dv[hb + t] : 0.f;
+            Los[threadIdx.x] = (lo != nullptr && t <= tmax) ? lo[(long)b * T + t] : 0;
         }
         __syncthreads();
         if (t0 + TC_BLOCK - 1 < wj0 || (long)t0 > (long)wj0 + 15 + window) continue;
@@ -955,7 +967,7 @@ __device__ void attn_bwd_dkv_tc_impl(const float* qkv, const float* dO, const fl
                 int key = e < 2 ? r0 : r1;
                 int c = nt * 8 + 2 * q + (e & 1);
                 int t = t0 + c;
-                bool ok = key < T && t >= key && t - key <= window && t <= tmax;
+                bool ok = key < T && t >= key && t - key <= window && t <= tmax && key >= Los[c];
                 float p = ok ? __expf(s[nt][e] - Ls[c]) : 0.f;
                 s[nt][e] = p;
                 dp[nt][e] = p * (dp[nt][e] - Ds[c]);  // dS^T
@@ -985,13 +997,13 @@ __device__ void attn_bwd_dkv_tc_impl(const float* qkv, const float* dO, const fl
 #define TC_BWD_INSTANCES(D)                                                                                     \
     extern "C" __global__ void __launch_bounds__(TC_THREADS)                                                    \
         attn_bwd_dq_tc_##D(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,   \
-                           int T, int H, int window) {                                                          \
-        attn_bwd_dq_tc_impl<D>(qkv, dO, lse, Dv, dqkv, T, H, window);                                           \
+                           int T, int H, int window, const int* lo) {                                           \
+        attn_bwd_dq_tc_impl<D>(qkv, dO, lse, Dv, dqkv, T, H, window, lo);                                       \
     }                                                                                                           \
     extern "C" __global__ void __launch_bounds__(TC_THREADS)                                                    \
         attn_bwd_dkv_tc_##D(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,  \
-                            int T, int H, int window) {                                                         \
-        attn_bwd_dkv_tc_impl<D>(qkv, dO, lse, Dv, dqkv, T, H, window);                                          \
+                            int T, int H, int window, const int* lo) {                                          \
+        attn_bwd_dkv_tc_impl<D>(qkv, dO, lse, Dv, dqkv, T, H, window, lo);                                      \
     }
 
 TC_BWD_INSTANCES(32)
@@ -1077,18 +1089,20 @@ extern "C" __global__ void hpgm_add_inplace(float* dst, const float* src, int n)
 // y[n] = sigmoid((lq + noise) / tau) is the relaxed sample for the straight-through gradient.
 extern "C" __global__ void hpgm_scan(const float* lq_raw, const float* logi, const float* bq, float* lq, int* cnt, int* valid,
                                      float* y, int* mend, int* start, int* kid, int* cstart, int* ccount, int B, int T,
-                                     int n_max, float tau) {
+                                     int n_max, float tau, int* lo, int lo_w) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
-    int c = 0, j = -1, prev_end = 1;
+    int c = 0, j = -1, prev_end = 1, seg0 = 0;
     for (int t = 0; t < T; t++) {
         int i = b * T + t;
         start[i] = prev_end;
         if (prev_end) {
             j++;
             cstart[b * T + j] = t;
+            seg0 = t;
         }
         kid[i] = j;
+        if (lo_w >= 0) lo[i] = max(0, seg0 - lo_w);  // segment-masked decoder (lo_w = W)
         c++;
         cnt[i] = c;
         int forced = (t == T - 1) || (c >= n_max);
@@ -1236,9 +1250,11 @@ extern "C" __global__ void hpgm_zhat_bwd(const float* QZ, const float* bqz, cons
 
 // Boundary terms per position: lp = lp_raw + bp[cnt - 1]; on free (valid) positions the
 // Bernoulli KL(q || p), the sampled log-ratio lwb = log p(m) - log q(m), and the gradients
-// dlp = scale (p - q), dlq = scale q (1 - q) (lq - lp) (written; scale = beta_m / N).
+// dlp = scale (p - q), dlq = (scale (lq - lp) + rate) q (1 - q) (written; scale = beta_m / N,
+// rate = mu / N, the gradient of the segment-rate term mu / N sum q).
 extern "C" __global__ void hpgm_boundary(const float* lq, const float* lp_raw, const float* bp, const int* cnt, const int* valid,
-                                         const int* mend, float scale, float* lp, float* klb, float* lwb, float* dlp, float* dlq, int N) {
+                                         const int* mend, float scale, float rate, float* lp, float* klb, float* lwb, float* dlp,
+                                         float* dlq, int N) {
     int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= N) return;
     float l = lp_raw[n] + bp[cnt[n] - 1];
@@ -1255,7 +1271,7 @@ extern "C" __global__ void hpgm_boundary(const float* lq, const float* lp_raw, c
     klb[n] = q * (a - l) + hpgm_logsig(-a) - hpgm_logsig(-l);
     lwb[n] = mend[n] ? hpgm_logsig(l) - hpgm_logsig(a) : hpgm_logsig(-l) - hpgm_logsig(-a);
     dlp[n] = scale * (p - q);
-    dlq[n] = scale * q * (1.f - q) * (a - l);
+    dlq[n] = (scale * (a - l) + rate) * q * (1.f - q);
 }
 
 // Straight-through: start[t+1] = mend[t], so dlq[t] += dys[t+1] y_t (1 - y_t) / tau on free t.

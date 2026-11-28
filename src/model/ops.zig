@@ -175,7 +175,7 @@ const testing = std.testing;
 /// Runs the f32 and the tensor-core attention kernels (forward and backward) on the same random
 /// qkv and dO. Returns the largest absolute differences of o and lse, and of dq and dk/dv
 /// relative to the largest f32 gradient entry (at least 1: with window 0 the true dq is 0).
-fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: usize, window: usize, seed: u64) ![4]f32 {
+fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: usize, window: usize, with_lo: bool, seed: u64) ![4]f32 {
     const gpa = testing.allocator;
     const d = H * D;
     const N = B * T;
@@ -195,6 +195,27 @@ fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: us
     try dev.upload(f32, dO, h_do);
     const grid = [3]u32{ @intCast((T + 63) / 64), @intCast(H), @intCast(B) };
     const w = ci(@min(window, T));
+    // optional per-query lower bound: random segment starts (runs of 1..12 positions)
+    var lo_ptr: u64 = 0;
+    if (with_lo) {
+        const h_lo = try gpa.alloc(i32, N);
+        defer gpa.free(h_lo);
+        for (0..B) |b| {
+            var s: usize = 0;
+            var left: usize = 0;
+            for (0..T) |t| {
+                if (left == 0) {
+                    s = t;
+                    left = 1 + rng.random().uintLessThan(usize, 12);
+                }
+                left -= 1;
+                h_lo[b * T + t] = @intCast(s -| 3);
+            }
+        }
+        const lo_b = try a.i32s(N);
+        try dev.upload(i32, lo_b, h_lo);
+        lo_ptr = lo_b.ptr;
+    }
 
     var o: [2][]f32 = undefined;
     var lse: [2][]f32 = undefined;
@@ -216,9 +237,9 @@ fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: us
         const gb = try a.f32s(N * 3 * d);
         try dev.zero(f32, gb);
         const tc = v == 1;
-        try dev.launch(if (tc) k.attn_fwd_tc else k.attn_fwd, grid, .{ if (tc) 128 else 64, 1, 1 }, 0, .{ qkv.ptr, ob.ptr, lb.ptr, ci(T), ci(H), w });
+        try dev.launch(if (tc) k.attn_fwd_tc else k.attn_fwd, grid, .{ if (tc) 128 else 64, 1, 1 }, 0, .{ qkv.ptr, ob.ptr, lb.ptr, ci(T), ci(H), w, lo_ptr });
         try dev.launch(k.attn_bwd_pre, grid1(N * H, 256), .{ 256, 1, 1 }, 0, .{ ob.ptr, dO.ptr, dv.ptr, ci(N), ci(T), ci(H), ci(D) });
-        const args = .{ qkv.ptr, dO.ptr, lb.ptr, dv.ptr, gb.ptr, ci(T), ci(H), w };
+        const args = .{ qkv.ptr, dO.ptr, lb.ptr, dv.ptr, gb.ptr, ci(T), ci(H), w, lo_ptr };
         try dev.launch(if (tc) k.attn_bwd_dq_tc else k.attn_bwd_dq, grid, .{ if (tc) 128 else 64, 1, 1 }, 0, args);
         try dev.launch(if (tc) k.attn_bwd_dkv_tc else k.attn_bwd_dkv, grid, .{ if (tc) 128 else 64, 1, 1 }, 0, args);
         try dev.download(f32, o[v], ob);
@@ -243,7 +264,9 @@ fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: us
 test "tensor-core attention matches the f32 kernels (forward and backward)" {
     var dev = try gpu.testDevice();
     defer dev.deinit();
-    const cases = [_]struct { D: usize, T: usize, window: usize }{
+    const cases = [_]struct { D: usize, T: usize, window: usize, lo: bool = false }{
+        .{ .D = 32, .T = 200, .window = 1 << 30, .lo = true },
+        .{ .D = 64, .T = 333, .window = 31, .lo = true },
         .{ .D = 32, .T = 200, .window = 1 << 30 },
         .{ .D = 64, .T = 200, .window = 1 << 30 },
         .{ .D = 32, .T = 333, .window = 31 },
@@ -255,7 +278,7 @@ test "tensor-core attention matches the f32 kernels (forward and backward)" {
     var ks: [2]Kernels = .{ try Kernels.load(&dev, 32), try Kernels.load(&dev, 64) };
     for (cases, 0..) |c, i| {
         const k = &ks[if (c.D == 32) 0 else 1];
-        const diff = try attnDiff(&dev, k, 2, c.T, 3, c.D, c.window, 100 + i);
+        const diff = try attnDiff(&dev, k, 2, c.T, 3, c.D, c.window, c.lo, 100 + i);
         // TF32 rounding of the mma inputs: errors of order 1e-3 on unit-scale data.
         if (diff[0] > 5e-3 or diff[1] > 5e-3 or diff[2] > 5e-3 or diff[3] > 5e-3) {
             std.debug.print("case {d} (D={d} T={d} window={d}): |do| {e}, |dlse| {e}, rel |ddq| {e}, rel |ddkv| {e}\n", .{ i, c.D, c.T, c.window, diff[0], diff[1], diff[2], diff[3] });

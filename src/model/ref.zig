@@ -16,7 +16,15 @@ pub fn g(grad: []f64, t: Tensor) []f64 {
     return grad[t.off..][0..t.len()];
 }
 
-pub const StackDims = struct { d: usize, ff: usize, H: usize, rope_base: f32, eps: f32 };
+pub const StackDims = struct {
+    d: usize,
+    ff: usize,
+    H: usize,
+    rope_base: f32,
+    eps: f32,
+    /// Optional per-query lower key bound [B*T]: query t sees keys lo[t] .. t only.
+    lo: ?[]const usize = null,
+};
 
 /// Forward caches of one layer stack call.
 pub const StackCache = struct {
@@ -58,7 +66,7 @@ pub fn stackForward(a: std.mem.Allocator, params: []const f64, layers: []const c
         };
         cc.p = try zeros(a, B * H * T * T);
         cc.o = try zeros(a, N * d);
-        attention(cc.qkv, cc.p, cc.o, B, T, H, D, windows[l]);
+        attentionLo(cc.qkv, cc.p, cc.o, B, T, H, D, windows[l], dm.lo);
         cc.x_mid = try zeros(a, N * d);
         @memcpy(cc.x_mid, x);
         matmulAcc(cc.o, p(params, lp.wo), cc.x_mid, N, d, d);
@@ -297,11 +305,16 @@ pub fn rope(v: []f64, t: usize, base: f32, sign: f64) void {
 }
 
 pub fn attention(qkv: []const f64, P: []f64, o: []f64, B: usize, T: usize, H: usize, D: usize, window: u32) void {
+    attentionLo(qkv, P, o, B, T, H, D, window, null);
+}
+
+pub fn attentionLo(qkv: []const f64, P: []f64, o: []f64, B: usize, T: usize, H: usize, D: usize, window: u32, lo: ?[]const usize) void {
     const d = H * D;
     const scale = 1.0 / @sqrt(@as(f64, @floatFromInt(D)));
     for (0..B) |b| for (0..H) |h| for (0..T) |t| {
         const q = qkv[(b * T + t) * 3 * d + h * D ..][0..D];
-        const j0 = if (window == std.math.maxInt(u32) or t < window) 0 else t - window;
+        const jw = if (window == std.math.maxInt(u32) or t < window) 0 else t - window;
+        const j0 = if (lo) |l| @max(jw, l[b * T + t]) else jw;
         const prow = P[((b * H + h) * T + t) * T ..][0..T];
         var m: f64 = -std.math.inf(f64);
         for (j0..t + 1) |j| {

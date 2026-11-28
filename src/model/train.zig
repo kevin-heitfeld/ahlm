@@ -53,6 +53,11 @@ pub const HpgmTraining = struct {
     /// Fraction of the steps over which beta_m rises linearly from 0 to beta_m (boundary
     /// warm-up: early on the boundaries move only by the straight-through usefulness signal).
     boundary_warmup: f32 = 0,
+    /// Target segment rate (segment ends per byte, forced ends included) of a signed
+    /// rate constraint on the posterior; 0 = off. Its multiplier follows dual ascent,
+    /// mu <- mu + rate_lr (rate - target), starting when the boundary freeze ends.
+    target_rate: f32 = 0,
+    rate_lr: f32 = 0.02,
     /// Fraction of the steps during which the posterior boundaries are frozen at their initial
     /// rate (warm start, v0.2 Section 3.4); boundary_warmup counts from its end.
     boundary_freeze: f32 = 0,
@@ -104,6 +109,8 @@ pub const Options = struct {
     tf32: bool = true,
     /// Profile GPU time per operation for this many steps (starting at step 5); 0 = off.
     profile_steps: usize = 0,
+    /// Write runs/<name>/params_step<N>.bin every this many steps (0 = off).
+    save_every: usize = 0,
     hpgm: HpgmTraining = .{},
 };
 
@@ -402,6 +409,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     var ids: [64]usize = undefined;
     if (B > ids.len) return error.BatchTooLarge;
 
+    var rate_mu: f32 = 0;
+    var last_rate: f64 = std.math.nan(f64);
     const hp_base: @import("ops.zig").AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
     const t_start = Io.Clock.awake.now(io);
     var t_log = t_start;
@@ -429,10 +438,18 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try model.setBatch(inputs, targets);
         const sched = o.hpgm.at(step, o.steps);
         if (comptime is_hpgm) {
-            model.setSchedule(sched);
+            var sch = sched;
+            sch.rate_mu = rate_mu;
+            model.setSchedule(sch);
             model.setNoiseSeed(trainNoiseSeed(o.seed, step));
         }
         try model.forward(true);
+        if (comptime is_hpgm) {
+            if (o.hpgm.target_rate > 0 and !sched.freeze_boundaries) {
+                last_rate = try model.expectedRate();
+                rate_mu += o.hpgm.rate_lr * @as(f32, @floatCast(last_rate - o.hpgm.target_rate));
+            }
+        }
         try model.backward();
         var hp = hp_base;
         hp.lr = lrAt(o, step);
@@ -449,6 +466,11 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
 
         const do_log = (step + 1) % o.log_every == 0 or step + 1 == o.steps;
         const do_eval = (step + 1) % o.eval_every == 0 or step + 1 == o.steps;
+        if (o.save_every > 0 and (step + 1) % o.save_every == 0) {
+            try model.getParams(params);
+            var nbuf: [64]u8 = undefined;
+            try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&nbuf, "params_step{d}.bin", .{step + 1}), .data = std.mem.sliceAsBytes(params) });
+        }
         var train_rates: [3]f64 = @splat(std.math.nan(f64));
         if (do_log or do_eval) {
             try model.getLosses(losses);
@@ -484,6 +506,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try csv.flush();
             try log.print("step {d:>6}  lr {e:.2}  train {d:.4}  |g| {d:.3}  {d:>7.0} B/s", .{ step + 1, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), bps });
             if (is_bdet) try log.print("  B/chunk {d:.2}", .{model.bytesPerChunk()});
+            if (is_hpgm and o.hpgm.target_rate > 0) try log.print("  rate {d:.3} mu {d:.3}", .{ last_rate, rate_mu });
             if (is_hpgm) try log.print("  B/seg {d:.2}  D/R_M/R_z {d:.3}/{d:.3}/{d:.3}  beta_z {d:.2} tau {d:.2}", .{ model.bytesPerChunk(), train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau });
             if (do_eval) try log.print("  val {d:.4} (true {d:.4}, gap {d:.4})", .{ last_val, bench.splits.val.true_bpb, last_val - bench.splits.val.true_bpb });
             if (do_eval and near != null) try log.print("  near-start gap {d:.4}", .{last_near - true_near});
@@ -537,6 +560,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldInt("z_lookahead", c.z_lookahead);
         try j.fieldFloat("init_boundary_prob", c.init_boundary_prob);
         try j.fieldBool("strict", c.strict);
+        if (c.dec_segment) |w| try j.fieldInt("dec_segment", w);
         try j.fieldInt("posterior_params", model.lay.countPosterior());
         try j.key("context");
         try j.str("full");
@@ -610,6 +634,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("beta_z", o.hpgm.beta_z);
         try j.fieldFloat("boundary_warmup", o.hpgm.boundary_warmup);
         try j.fieldFloat("boundary_freeze", o.hpgm.boundary_freeze);
+        try j.fieldFloat("target_rate", o.hpgm.target_rate);
+        try j.fieldFloat("rate_lr", o.hpgm.rate_lr);
     }
     try j.fieldFloat("seconds", train_secs);
     try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * T)) / train_secs);

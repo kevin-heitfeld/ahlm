@@ -15,6 +15,7 @@ const window = @import("synth/window.zig");
 const chunks = @import("model/chunks.zig");
 const lagoracle = @import("synth/lagoracle.zig");
 const segments = @import("model/segments.zig");
+const gradbias = @import("model/gradbias.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -37,6 +38,9 @@ const usage =
     \\           options: --run NAME  --batch N; writes runs/NAME/segments.json
     \\  iwae     HPGM run: importance-weighted bounds BPB_IWAE(K) on val (GPU)
     \\           options: --run NAME  --samples 1,16,128 (each must divide the largest)  --docs N
+    \\  gradbias HPGM run: straight-through boundary gradient vs. finite differences of the bound
+    \\           options: --run NAME  --params FILE (in runs/NAME, default params.bin)
+    \\                    --samples K (default 64)  --tau X (default 0.7)
     \\  eval     re-evaluate a trained flat run on val with another window (how far back does it look?)
     \\           options: --run NAME  --context W (total, split over layers) | --layer-window W (each layer)
     \\  help     show this text
@@ -69,6 +73,7 @@ const usage =
     \\  --steps N --warmup N --lr X --wd X --clip X               (default: 2000 100 1e-3 0.1 1.0)
     \\  --eval-every N --log-every N --seed N                    (default: 250 25 1)
     \\  --no-tf32           strict f32 GEMMs instead of TF32 tensor cores
+    \\  --save-every N      also write runs/NAME/params_step<N>.bin every N steps
     \\  --arch flat|bdet|hpgm  E1 flat Transformer (default), E2 B-det (learned chunking) or
     \\                      M4 HPGM with one latent level (B-res)
     \\  B-det: --enc-layers N --main-layers N --dec-layers N     (default: 1 2 1)
@@ -83,6 +88,8 @@ const usage =
     \\         --boundary-warmup F (fraction of steps over which beta_m rises from 0, default 0)
     \\         --boundary-freeze F (warm start: posterior boundaries frozen for this fraction, 0)
     \\         --strict (B-strict: the main network sees the past only through the latents)
+    \\         --dec-segment W (segment-masked decoder: current segment plus W earlier positions)
+    \\         --target-rate R (segment ends per byte, signed rate constraint, 0 = off) --rate-lr X (0.02)
     \\
 ;
 
@@ -122,6 +129,9 @@ const Args = struct {
     seed: u64 = 1,
     tf32: bool = true,
     profile: usize = 0,
+    save_every: usize = 0,
+    params_file: ?[]const u8 = null,
+    tau: f32 = 0.7,
     arch: []const u8 = "flat",
     enc_layers: u32 = 1,
     main_layers: u32 = 2,
@@ -145,6 +155,9 @@ const Args = struct {
     boundary_warmup: f32 = 0,
     boundary_freeze: f32 = 0,
     strict: bool = false,
+    target_rate: f32 = 0,
+    rate_lr: f32 = 0.02,
+    dec_segment: ?u32 = null,
     contexts: []const u8 = "1,4,16,64,256,1024",
     lags: []const u8 = "0,1,2,3,4,8,16,64",
     samples: []const u8 = "1,16,128",
@@ -290,6 +303,12 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.beta_z = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--boundary-warmup")) {
             a.boundary_warmup = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--dec-segment")) {
+            a.dec_segment = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--target-rate")) {
+            a.target_rate = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--rate-lr")) {
+            a.rate_lr = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--boundary-freeze")) {
             a.boundary_freeze = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--contexts")) {
@@ -301,6 +320,12 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         } else if (std.mem.eql(u8, opt, "--stride")) {
             a.stride = try parseInt(usize, opt, val);
             if (a.stride == 0) return error.InvalidArgs;
+        } else if (std.mem.eql(u8, opt, "--params")) {
+            a.params_file = val;
+        } else if (std.mem.eql(u8, opt, "--tau")) {
+            a.tau = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--save-every")) {
+            a.save_every = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--profile")) {
             a.profile = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--seed")) {
@@ -413,6 +438,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .lookahead = args.lookahead,
                 .z_lookahead = args.z_lookahead,
                 .strict = args.strict,
+                .dec_segment = args.dec_segment,
             } } else if (std.mem.eql(u8, args.arch, "flat")) .{ .flat = .{
                 .d_model = args.d_model,
                 .n_layers = args.layers,
@@ -434,6 +460,7 @@ pub fn main(init: std.process.Init) !u8 {
             .seed = args.seed,
             .tf32 = args.tf32,
             .profile_steps = args.profile,
+            .save_every = args.save_every,
             .hpgm = .{
                 .kl_warmup = args.kl_warmup,
                 .free_bits = args.free_bits,
@@ -442,6 +469,8 @@ pub fn main(init: std.process.Init) !u8 {
                 .beta_m = args.beta_m,
                 .boundary_warmup = args.boundary_warmup,
                 .boundary_freeze = args.boundary_freeze,
+                .target_rate = args.target_rate,
+                .rate_lr = args.rate_lr,
                 .beta_z = args.beta_z,
             },
         }, out);
@@ -494,6 +523,10 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     } else if (std.mem.eql(u8, args.command, "segments")) {
         try segments.segments(gpa, io, args.run, args.batch, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "gradbias")) {
+        const k = if (std.mem.eql(u8, args.samples, "1,16,128")) 64 else parseInt(usize, "--samples", args.samples) catch return 2;
+        try gradbias.run(gpa, io, args.run, args.params_file, k, args.tau, args.batch, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "iwae")) {
         var list: [16]usize = undefined;
@@ -766,5 +799,6 @@ test {
     _ = @import("model/ref_hpgm.zig");
     _ = @import("model/hpgm.zig");
     _ = @import("model/segments.zig");
+    _ = @import("model/gradbias.zig");
     _ = @import("model/train.zig");
 }

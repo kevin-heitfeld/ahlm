@@ -78,6 +78,12 @@ pub const HpgmConfig = struct {
     lookahead: u32 = 1,
     /// Bytes from the segment start that q(z_j) may see (>= 1).
     z_lookahead: u32 = 8,
+    /// Segment-masked decoder (v0.2 Eq. 3): decoder position t attends only to positions
+    /// a(t) - W .. t, a(t) = first byte of the segment of t, W = dec_segment (null = off; the
+    /// decoder window applies as well). Position a(t) holds the last byte of the previous
+    /// segment, so the decoder sees the current segment plus W + 1 earlier bytes (plus what the
+    /// encoder window adds).
+    dec_segment: ?u32 = null,
     /// B-strict (v0.2 Section 2.5): no deterministic byte summary in the main network input.
     strict: bool = false,
     /// Initial boundary probability of the count biases (prior and posterior).
@@ -112,6 +118,9 @@ pub const Schedule = struct {
     free_bits: f32 = 0,
     /// Concrete temperature of the straight-through boundary gradient.
     tau: f32 = 1,
+    /// Multiplier of the segment-rate term mu * (1/N) sum_{t free} q(m_t = 1) added to the
+    /// training loss (0 = off). The trainer adapts it by dual ascent towards a target rate.
+    rate_mu: f32 = 0,
     /// Warm start: no gradient into the posterior boundary logits (they stay at their initial
     /// near-constant rate) while the rest of the model adapts.
     freeze_boundaries: bool = false,
