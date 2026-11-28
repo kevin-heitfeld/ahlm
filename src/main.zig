@@ -13,6 +13,7 @@ const bench = @import("synth/bench.zig");
 const train = @import("model/train.zig");
 const window = @import("synth/window.zig");
 const chunks = @import("model/chunks.zig");
+const lagoracle = @import("synth/lagoracle.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -27,6 +28,8 @@ const usage =
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
     \\           options: --contexts 1,4,16,64,256,1024  --docs N (default 64)  --out DIR
+    \\  lagoracle  fixed-lag oracle boundary F1: P(end at j | b_0..b_j+k), the causal upper bound
+    \\           options: --lags 0,1,2,3,4,8,16,64  --docs N (default 64)  --stride S (default 16)  --out DIR
     \\  chunks   B-det run: learned chunk boundaries vs. true syllable/motif/regime ends (GPU)
     \\           options: --run NAME  --batch N; writes runs/NAME/chunks.json
     \\  help     show this text
@@ -107,7 +110,21 @@ const Args = struct {
     target_ratio: f32 = 4,
     ratio_weight: f32 = 0.03,
     contexts: []const u8 = "1,4,16,64,256,1024",
+    lags: []const u8 = "0,1,2,3,4,8,16,64",
+    stride: usize = 16,
 };
+
+/// Parse a comma-separated list of non-negative integers into `buf`.
+fn parseList(name: []const u8, text: []const u8, buf: []usize) ![]usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, text, ',');
+    while (it.next()) |tok| {
+        if (n == buf.len) return error.InvalidArgs;
+        buf[n] = try parseInt(usize, name, std.mem.trim(u8, tok, " "));
+        n += 1;
+    }
+    return buf[0..n];
+}
 
 fn parseArgs(argv: []const [:0]const u8) !Args {
     var a: Args = .{};
@@ -204,6 +221,11 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.ratio_weight = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--contexts")) {
             a.contexts = val;
+        } else if (std.mem.eql(u8, opt, "--lags")) {
+            a.lags = val;
+        } else if (std.mem.eql(u8, opt, "--stride")) {
+            a.stride = try parseInt(usize, opt, val);
+            if (a.stride == 0) return error.InvalidArgs;
         } else if (std.mem.eql(u8, opt, "--profile")) {
             a.profile = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--seed")) {
@@ -339,6 +361,23 @@ pub fn main(init: std.process.Init) !u8 {
             .doc_len = args.doc_len orelse 4096,
             .docs = args.docs orelse 64,
             .contexts = list[0..n],
+            .threads = threads,
+            .out_dir = out_dir,
+        }, out);
+    } else if (std.mem.eql(u8, args.command, "lagoracle")) {
+        var list: [32]usize = undefined;
+        const lags = parseList("--lags", args.lags, &list) catch return 2;
+        var out_name_buf: [256]u8 = undefined;
+        const out_dir = args.out orelse try std.fmt.bufPrint(&out_name_buf, "data/synth-{s}", .{args.preset});
+        try lagoracle.report(gpa, io, .{
+            .preset_name = args.preset,
+            .cfg = cfg,
+            .model_seed = args.model_seed,
+            .data_seed = args.data_seed,
+            .doc_len = args.doc_len orelse 4096,
+            .docs = args.docs orelse 64,
+            .lags = lags,
+            .stride = args.stride,
             .threads = threads,
             .out_dir = out_dir,
         }, out);
@@ -552,6 +591,7 @@ test {
     _ = @import("model/ref.zig");
     _ = @import("model/gpt.zig");
     _ = @import("model/chunks.zig");
+    _ = @import("synth/lagoracle.zig");
     _ = @import("model/stack.zig");
     _ = @import("model/bdet_config.zig");
     _ = @import("model/ref_bdet.zig");

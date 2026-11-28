@@ -466,11 +466,44 @@ The 3000-step run gives almost the same picture (motif F1 0.236, chance 0.239).
 - **The only signal above chance is shifted:** comparing with labels two bytes earlier gives motif
   F1 0.315. This fits a router that opens a chunk a few bytes *after* a motif starts, once
   enough of it has been seen. That reading is a hypothesis.
-- **Caveat on the oracle:** the oracle column is the exact posterior given the whole document, while
-  the router is causal and decides after seeing one byte past the predicted end. The fair upper
-  bound is a fixed-lag oracle P(end at j | b_0..b_{j+k}) for small k. It is not computed yet, so
-  part of the gap to 0.98 may be unattainable for any causal router. Chance level, however, is a
-  hard floor that does not depend on this.
+- **The gap is real, not a causality artefact.** The oracle column uses the whole document, while
+  the router decides after seeing one byte past the predicted end (lag 1). The fair bound is the
+  fixed-lag oracle below: at lag 1 it reaches motif F1 0.895, against B-det's 0.210.
+
+**Fixed-lag oracle** (`ahlm-bench lagoracle`, [src/synth/lagoracle.zig](src/synth/lagoracle.zig)).
+
+- **What it computes:** P(segment ends at j | b_0..b_{j+k}), the best possible boundary predictor
+  that may look k bytes past the boundary.
+- **Method:** the posterior treats the end of its input as an open cut, so one run on the prefix
+  b_0..b_{L−1} gives every lag at j = L−1−k. Prefix lengths are sampled with stride 16.
+- **Verification:** with a single full-length prefix it reproduces the full oracle exactly, and
+  with stride 1 it matches direct per-position prefix runs. An off-by-one mutation is caught.
+- **Cost:** 64 val docs take ≈ 6 min on 4 threads.
+
+F1 at threshold 0.5, `ambiguous`, 64 val docs (16,384 sampled positions per lag):
+
+| Lag k (bytes after the end) | syllable | motif | regime |
+|---|---|---|---|
+| 0 | 0.887 | 0.863 | 0.026 |
+| **1 (B-det's decision point)** | **0.936** | **0.895** | **0.084** |
+| 2 | 0.953 | 0.911 | 0.313 |
+| 3 | 0.965 | 0.924 | 0.485 |
+| 4 | 0.969 | 0.944 | 0.610 |
+| 8 | 0.981 | 0.967 | 0.739 |
+| 16 | 0.988 | 0.980 | 0.810 |
+| 64 | 0.990 | 0.984 | 0.826 |
+| full document | 0.989 | 0.982 | 0.830 |
+
+Reading:
+
+- **Motif boundaries are causally recoverable:** a causal predictor can reach F1 ≈ 0.9 at lag 1.
+  B-det's learned chunking (0.21, below chance) is therefore far from what the data allows.
+  E2 B-det as configured does not discover the source's mid-level structure. This is the
+  comparison point for M4, where a learned latent segmentation must beat chance clearly and
+  move towards this bound.
+- **Regime boundaries need look-ahead:** F1 is 0.08 at lag 1 and reaches 0.6 only at lag 4. A
+  causal chunker cannot place regime boundaries in time even in principle, so a top level has to
+  revise or delay its boundaries (or infer them retrospectively) to recover them.
 
 ### GPU performance (E1 default, batch 4 × 4096 bytes, RTX 3050 Ti Laptop)
 
@@ -569,8 +602,10 @@ M3, still open:
 - Done: E1 long runs (12,000 steps; W = 16, 64, 256, full).
 - Done: B-det first pass (3000 and 12,000 steps), see above.
 - Done: boundary analysis of the learned chunks (`chunks`): motif/regime F1 at chance level.
-- Next for B-det: fixed-lag oracle (fair causal upper bound for boundary F1); small sweep over
-  target ratio and layer split.
+- Done: fixed-lag oracle (`lagoracle`): motif F1 0.895 is attainable at lag 1, so B-det's
+  chance-level boundaries are a real failure to find the structure.
+- Next for B-det: small sweep over target ratio and layer split, to check whether any setting
+  moves boundary F1 above chance.
 - Running: a model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first Pareto points.
 - Seeds: 3 per point once the configurations are fixed.
 - Tensor-core (mma) attention kernels.
