@@ -412,6 +412,32 @@ Reading:
 - A model-size sweep (context 256, 6000 steps) is running to separate capacity from training
   time.
 
+### E2 B-det results, first pass (same data and training as E1)
+
+Default B-det (1 encoder / 2 main / 1 decoder layer, windows 31, target 4 bytes/chunk, 3.4 M
+parameters), compared with the flat models at equal steps. Wall-clock includes evaluation.
+
+| Model | steps | val BPB | gap to true | bytes/chunk | fwd MFLOP/byte | train bytes/s | wall-clock |
+|---|---|---|---|---|---|---|---|
+| B-det | 3000 | 1.3428 | 0.068 | 3.98 | 4.7 | 174k | 282 s |
+| B-det | 12,000 | 1.3169 | 0.042 | 4.07 | 4.6 | 149k | 1317 s |
+| flat W = 16 | 3000 / 12,000 | 1.3354 / 1.3246 | 0.060 / 0.049 | — | 6.4 | 118k | 417 / 1722 s |
+| flat W = 256 | 3000 / 12,000 | 1.3138 / 1.2952 | 0.039 / 0.020 | — | 6.7 | 107k | 461 / 2110 s |
+| flat full | 3000 / 12,000 | 1.3302 / 1.3006 | 0.055 / 0.025 | — | 14.8 | 38k | 1291 / 5128 s |
+
+Reading:
+
+- **The chunk rate is controlled:** the ratio loss holds 4.0 ± 0.1 bytes/chunk throughout.
+- **B-det is cheaper but not better:** it needs 30 % fewer FLOPs and runs 1.4× faster than flat
+  W = 256, yet it is behind at equal steps (0.029 at 3000, 0.022 at 12,000). Per wall-clock it is
+  behind too: flat W = 256 reaches 1.3138 in 461 s, B-det 1.3169 in 1317 s.
+- **It beats flat full context per wall-clock** (1.3169 in 1317 s vs 1.3302 in 1291 s), but that
+  comparison mainly reflects the cost of unrestricted attention, not the hierarchy.
+- **Not yet explained (open questions, not findings):** whether this is capacity (only 2 layers on
+  the byte path vs 4 in flat), whether the learned boundaries line up with the source's syllable
+  or motif boundaries, and how sensitive the result is to target ratio and window sizes. Boundary
+  F1 against the oracle labels is the next measurement.
+
 ### GPU performance (E1 default, batch 4 × 4096 bytes, RTX 3050 Ti Laptop)
 
 Per training step (16,384 predicted bytes), from `--profile`:
@@ -507,6 +533,9 @@ M3, still open:
 
 - Done: exact BPB(W) reference (`bpbw`), E2 B-det model.
 - Done: E1 long runs (12,000 steps; W = 16, 64, 256, full).
-- Running: B-det (3000 and 12,000 steps), then a model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first Pareto points.
+- Done: B-det first pass (3000 and 12,000 steps), see above.
+- Next for B-det: boundary F1 of the learned chunks against the source's syllable and motif
+  labels; small sweep over target ratio and layer split.
+- Running: a model-size sweep (context 256; d ∈ {128, 256, 384}, 2–4 layers) → first Pareto points.
 - Seeds: 3 per point once the configurations are fixed.
 - Tensor-core (mma) attention kernels.
