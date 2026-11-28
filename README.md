@@ -32,7 +32,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 |---|---|---|
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
 | **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
-| **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack and E1 model done, see [M3](#m3-byte-model-baselines) |
+| **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack, E1 model and first BPB(W) sweep done, see [M3](#m3-byte-model-baselines) |
 | M4 | HPGM with one latent level (E0, E3, E4; gates G0, G1) | — |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
 | M6 | Constraint study: decoder window, B-strict/B-res, compute price (E7) | — |
@@ -333,6 +333,38 @@ A pre-norm decoder-only byte Transformer ([src/model/config.zig](src/model/confi
     time, final and best val BPB, true val BPB, the gap, and val bits by position;
   - `params.bin`.
 
+### E1 results, first pass (`ambiguous`, 8192 train docs, single seed)
+
+All runs use the default model (d = 256, 4 layers, 3.3 M parameters) and identical training: 3000
+steps of 4 documents (49 MB seen, ≈ 1.5 epochs), lr 1e-3. `ahlm-bench runs` regenerates this table.
+
+| Context W (bytes) | val BPB | gap to true BPB (1.2752) | fwd MFLOP/byte | train bytes/s |
+|---|---|---|---|---|
+| 1 (bigram) | 1.7765 | 0.501 | 6.4 | 135k |
+| 4 | 1.5855 | 0.310 | 6.4 | 124k |
+| 16 | 1.3354 | 0.060 | 6.4 | 118k |
+| 64 | 1.3210 | 0.046 | 6.5 | 118k |
+| 256 | **1.3138** | **0.039** | 6.7 | 107k |
+| full (4096) | 1.3302 | 0.055 | 14.8 | 38k |
+
+Reading:
+
+- **Shape of the curve:** most of the predictable structure lies within about 16 bytes, i.e.
+  within a few motifs (τ₂ = 4.4 B). Beyond that the gains are small but real (W = 16 → 256:
+  −0.022 BPB). That is the regime and key-motif information at τ₃ ≈ 44 B and beyond, which a
+  hierarchy would have to carry past a small decoder window.
+- **These are not converged BPB(W) values.** Full context does *worse* than W = 256 at the same
+  budget. Information-theoretically this is impossible (a model with more context can ignore it),
+  so the curve mixes "information beyond W" with "how fast each model trains". All runs were
+  still improving at the end, and the full-context model learns slowest. The numbers are
+  baseline points at a fixed training budget, not estimates of the source's BPB(W).
+- **Every model stays above the true entropy:** the best has a 0.039 bits/byte (3 %) gap. The
+  synthetic source thus leaves measurable headroom for better models, including hierarchical
+  ones.
+
+To be done before these numbers enter any comparison: an exact, model-free BPB(W) reference
+(next steps), longer training to convergence, and several seeds.
+
 ### GPU performance (E1 default, batch 4 × 4096 bytes, RTX 3050 Ti Laptop)
 
 Per training step (16,384 predicted bytes), from `--profile`:
@@ -426,7 +458,10 @@ M2 is complete. What remains from it:
 
 M3, still open:
 
-- E1 results: full-context baseline and the BPB(W) curve (W = 1 … 4096).
+- **Exact BPB(W) reference:** extend the source's forward algorithm to score each byte from only
+  its last W bytes, starting from the prior state marginal at the window start. This gives the
+  model-free BPB(W) curve the trained models should approach.
+- E1 to convergence: longer runs, learning-rate check for full context, 3 seeds per point.
 - Model-size sweep for the first quality/compute Pareto points.
 - E2: B-det (deterministic learned hierarchy, H-Net-like) in the same codebase.
 - Tensor-core attention kernels.
