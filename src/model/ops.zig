@@ -176,7 +176,6 @@ pub fn adamwStep(dev: *Device, k: *const Kernels, tensors: []const Tensor, param
 
 const testing = std.testing;
 
-
 /// Runs the f32 and the tensor-core attention kernels (forward and backward) on the same random
 /// qkv and dO. Returns the largest absolute differences of o and lse, and of dq and dk/dv
 /// relative to the largest f32 gradient entry (at least 1: with window 0 the true dq is 0).

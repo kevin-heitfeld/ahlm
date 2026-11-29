@@ -427,10 +427,9 @@ pub const Model = struct {
         try dev.gemm(false, false, N, 2 * dz, d, 1, self.xz, t(P, lay.w_qz), 0, self.qz);
         // segmentation under q
         try dev.launch(k.hpgm_scan, grid1(B, 64), .{ 64, 1, 1 }, 0, .{
-            self.lq_raw.ptr, self.logi.ptr,  t(P, lay.b_q).ptr, self.lq.ptr,     self.cnt.ptr,    self.valid.ptr,
-            self.y.ptr,      self.mend.ptr,  self.start.ptr,     self.kid.ptr,    self.cstart.ptr, self.ccount.ptr,
-            ci(B),           ci(T),          ci(c.n_max),        self.sched.tau,
-            self.dec_lo.ptr, if (c.dec_segment) |w| ci(w) else @as(c_int, -1),
+            self.lq_raw.ptr,                                          self.logi.ptr,   t(P, lay.b_q).ptr, self.lq.ptr,    self.cnt.ptr,    self.valid.ptr,
+            self.y.ptr,                                               self.mend.ptr,   self.start.ptr,    self.kid.ptr,   self.cstart.ptr, self.ccount.ptr,
+            ci(B),                                                    ci(T),           ci(c.n_max),       self.sched.tau, self.dec_lo.ptr, if (c.dec_segment) |w| ci(w) else @as(c_int, -1),
             if (self.use_fixed) self.fixed_ends.ptr else @as(u64, 0), self.lq_own.ptr,
         });
         try dev.download(i32, self.host_counts, self.ccount);
@@ -479,8 +478,8 @@ pub const Model = struct {
         const bscale: f32 = if (want_grad) self.sched.beta_m / nf else 0;
         const rscale: f32 = if (want_grad) self.sched.rate_mu / nf else 0;
         try dev.launch(k.hpgm_boundary, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
-            self.lq.ptr, self.lp_raw.ptr, t(P, lay.b_p).ptr, self.cnt.ptr, self.valid.ptr, self.mend.ptr,
-            bscale,      rscale,          self.lp.ptr,       self.klb.ptr, self.lwb.ptr,   self.dlp.ptr,
+            self.lq.ptr,  self.lp_raw.ptr, t(P, lay.b_p).ptr, self.cnt.ptr, self.valid.ptr, self.mend.ptr,
+            bscale,       rscale,          self.lp.ptr,       self.klb.ptr, self.lwb.ptr,   self.dlp.ptr,
             self.dlq.ptr, ci(N),
         });
         try dev.launch(k.hpgm_code_len, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.loss_tok.ptr, self.klb.ptr, self.kl.ptr, self.start.ptr, self.code_len.ptr, ci(N) });
@@ -537,8 +536,8 @@ pub const Model = struct {
         try dev.launch(k.hpgm_pos_bwd, pos_blocks, .{ 128, 1, 1 }, 0, .{ self.dv.ptr, self.cnt.ptr, t(G, lay.e_hpos).ptr, ci(N), ci(d) });
         // latent KL: dqz (KL part), dpz, dys
         try dev.launch(k.hpgm_kl_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
-            self.qz.ptr, self.pz.ptr, t(P, lay.b_qz).ptr, t(P, lay.b_pz).ptr, self.kl.ptr, self.start.ptr,
-            self.sched.beta_z / nf, self.sched.free_bits, self.dqz.ptr, self.dpz.ptr, self.dys.ptr, ci(N),
+            self.qz.ptr,            self.pz.ptr,          t(P, lay.b_qz).ptr, t(P, lay.b_pz).ptr, self.kl.ptr,  self.start.ptr,
+            self.sched.beta_z / nf, self.sched.free_bits, self.dqz.ptr,       self.dpz.ptr,       self.dys.ptr, ci(N),
             ci(dz),
         });
         try dev.gemm(true, false, 1, 2 * dz, N, 1, self.ones, self.dpz, 0, t(G, lay.b_pz));
