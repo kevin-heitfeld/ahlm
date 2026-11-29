@@ -60,6 +60,7 @@ pub const Kernels = struct {
     hpgm_code_len: Kernel,
     hpgm_pos_add: Kernel,
     hpgm_pos_bwd: Kernel,
+    hpgm_imitate: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);

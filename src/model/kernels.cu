@@ -1089,7 +1089,7 @@ extern "C" __global__ void hpgm_add_inplace(float* dst, const float* src, int n)
 // y[n] = sigmoid((lq + noise) / tau) is the relaxed sample for the straight-through gradient.
 extern "C" __global__ void hpgm_scan(const float* lq_raw, const float* logi, const float* bq, float* lq, int* cnt, int* valid,
                                      float* y, int* mend, int* start, int* kid, int* cstart, int* ccount, int B, int T,
-                                     int n_max, float tau, int* lo, int lo_w, const int* fixed) {
+                                     int n_max, float tau, int* lo, int lo_w, const int* fixed, float* lq_own) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
     int c = 0, j = -1, prev_end = 1, seg0 = 0;
@@ -1108,7 +1108,9 @@ extern "C" __global__ void hpgm_scan(const float* lq_raw, const float* logi, con
         int forced = (t == T - 1) || (c >= n_max);
         valid[i] = !forced;
         // fixed != NULL: oracle segmentation, q is (nearly) a point mass on the given ends
-        float l = fixed != nullptr ? (fixed[i] ? 12.f : -12.f) : lq_raw[i] + bq[c - 1];
+        float own = lq_raw[i] + bq[c - 1];  // the posterior's own logit along this segmentation
+        lq_own[i] = own;
+        float l = fixed != nullptr ? (fixed[i] ? 12.f : -12.f) : own;
         lq[i] = l;
         int m;
         float yy;
@@ -1347,4 +1349,12 @@ extern "C" __global__ void hpgm_pos_bwd(const float* dsrc, const int* cnt, float
     for (int n = 0; n < N; n++)
         if (cnt[n] == c) acc += dsrc[(long)n * d + f];
     dtable[(long)(c - 1) * d + f] += acc;
+}
+
+// Oracle phase with imitation: dlq = scale (sigmoid(own) - fixed) on free positions (the gradient
+// of scale * BCE(q_own, fixed)), so the posterior learns to place the oracle's ends.
+extern "C" __global__ void hpgm_imitate(const float* lq_own, const int* fixed, const int* valid, float scale, float* dlq, int N) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= N) return;
+    dlq[n] = valid[n] ? scale * (1.f / (1.f + __expf(-lq_own[n])) - (float)fixed[n]) : 0.f;
 }

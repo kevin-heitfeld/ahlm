@@ -82,6 +82,7 @@ pub const Model = struct {
     kid: IBuf,
     dec_lo: IBuf,
     fixed_ends: IBuf,
+    lq_own: Buf,
     cstart: IBuf,
     ccount: IBuf,
     // latents
@@ -208,6 +209,7 @@ pub const Model = struct {
         self.kid = try a.i32s(N);
         self.dec_lo = try a.i32s(N);
         self.fixed_ends = try a.i32s(N);
+        self.lq_own = try a.f32s(N);
         if (c.dec_segment != null) self.dec.dims.lo = self.dec_lo;
         self.cstart = try a.i32s(N);
         self.ccount = try a.i32s(B);
@@ -425,7 +427,7 @@ pub const Model = struct {
             self.y.ptr,      self.mend.ptr,  self.start.ptr,     self.kid.ptr,    self.cstart.ptr, self.ccount.ptr,
             ci(B),           ci(T),          ci(c.n_max),        self.sched.tau,
             self.dec_lo.ptr, if (c.dec_segment) |w| ci(w) else @as(c_int, -1),
-            if (self.use_fixed) self.fixed_ends.ptr else @as(u64, 0),
+            if (self.use_fixed) self.fixed_ends.ptr else @as(u64, 0), self.lq_own.ptr,
         });
         try dev.download(i32, self.host_counts, self.ccount);
         var Tc: usize = 1;
@@ -550,7 +552,9 @@ pub const Model = struct {
         try dev.gemm(true, false, dz, d, N, 1, self.zprev, tmp, 0, t(G, lay.w_zm));
         // copy/update recursion, straight-through into the boundary logits
         try dev.launch(k.hpgm_zbar_bwd, grid1(B * 32, 64), .{ 64, 1, 1 }, 0, .{ self.dzb.ptr, self.dzprev.ptr, self.zhat.ptr, self.zbar.ptr, self.start.ptr, self.dzhat.ptr, self.dys.ptr, ci(B), ci(T), ci(dz) });
-        if (self.sched.freeze_boundaries)
+        if (self.use_fixed and self.sched.imitate)
+            try dev.launch(k.hpgm_imitate, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.lq_own.ptr, self.fixed_ends.ptr, self.valid.ptr, 1.0 / nf, self.dlq.ptr, ci(N) })
+        else if (self.sched.freeze_boundaries)
             try dev.zero(f32, self.dlq)
         else
             try dev.launch(k.hpgm_st_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.dys.ptr, self.y.ptr, self.valid.ptr, 1.0 / self.sched.tau, self.dlq.ptr, ci(B), ci(T) });

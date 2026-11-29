@@ -61,6 +61,9 @@ pub const HpgmTraining = struct {
     /// Diagnostic: fix the posterior boundaries to the true ends of this source level
     /// (1 syllable, 2 motif, 3 regime; 0 = off). Needs <data>/{train,val}.labels.
     oracle_level: u8 = 0,
+    /// With oracle_level: use the oracle only for this fraction of the steps, training the
+    /// posterior boundaries to imitate it, then release them (0 = oracle for the whole run).
+    oracle_until: f32 = 0,
     /// Fraction of the steps during which the posterior boundaries are frozen at their initial
     /// rate (warm start, v0.2 Section 3.4); boundary_warmup counts from its end.
     boundary_freeze: f32 = 0,
@@ -477,10 +480,22 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try model.setBatch(inputs, targets);
         const sched = o.hpgm.at(step, o.steps);
         if (comptime is_hpgm) {
+            // oracle phase ends: release the boundaries (evaluation follows suit)
+            if (train.ends != null and o.hpgm.oracle_until > 0 and @as(f32, @floatFromInt(step)) >= o.hpgm.oracle_until * @as(f32, @floatFromInt(o.steps))) {
+                gpa.free(train.ends.?);
+                train.ends = null;
+                gpa.free(val.ends.?);
+                val.ends = null;
+                model.use_fixed = false;
+                try log.print("step {d}: oracle phase over, posterior boundaries released\n", .{step});
+            }
             try setOracle(&model, train, ids[0..B], T, oracle_buf);
             var sch = sched;
             sch.rate_mu = rate_mu;
-            if (train.ends != null) sch.freeze_boundaries = true;
+            if (train.ends != null) {
+                sch.freeze_boundaries = true;
+                sch.imitate = o.hpgm.oracle_until > 0;
+            }
             model.setSchedule(sch);
             model.setNoiseSeed(trainNoiseSeed(o.seed, step));
         }
@@ -679,6 +694,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("target_rate", o.hpgm.target_rate);
         try j.fieldFloat("rate_lr", o.hpgm.rate_lr);
         try j.fieldInt("oracle_level", o.hpgm.oracle_level);
+        try j.fieldFloat("oracle_until", o.hpgm.oracle_until);
     }
     try j.fieldFloat("seconds", train_secs);
     try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * T)) / train_secs);

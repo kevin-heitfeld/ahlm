@@ -129,6 +129,9 @@ pub const Schedule = struct {
     /// Warm start: no gradient into the posterior boundary logits (they stay at their initial
     /// near-constant rate) while the rest of the model adapts.
     freeze_boundaries: bool = false,
+    /// With an oracle segmentation (Model.setFixedEnds): train the posterior boundary logits to
+    /// imitate the oracle ends (cross-entropy) instead of freezing them. Diagnostic only.
+    imitate: bool = false,
 };
 
 pub const Layout = struct {
