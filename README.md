@@ -49,6 +49,11 @@ zig build -Doptimize=ReleaseFast        # optimised binary: zig-out/bin/ahlm-ben
 zig build run -Doptimize=ReleaseFast -- help
 ```
 
+GPU support: Windows (nvcuda.dll; NVRTC and cuBLAS from `%CUDA_PATH%\bin\x64`) and Linux
+(libcuda.so.1; NVRTC and cuBLAS from `$CUDA_PATH/lib64`, default `/usr/local/cuda`). TF32
+tensor cores are used on sm_80+; older GPUs use strict f32. Training on Google Colab:
+[colab/README.md](colab/README.md).
+
 Build options:
 
 | Option | Default | Meaning |
@@ -1262,21 +1267,65 @@ Reading:
   - G0 holds from a labelled start, and best with the 3-layer posterior (motif F1 0.93).
   - G1 is not met. No run from scratch keeps informative boundaries.
 
+### Posterior capacity from scratch, matched B-det, target rate, seeds
+
+Same setup: 3000 steps, `ambiguous`. "p3" means 3 posterior layers (5.77 M parameters; the
+1-layer HPGM has 4.20 M). "From scratch" uses the schedule of m4sf-res: KL warm-up 50 %,
+boundary freeze 30 %, boundary warm-up 20 %, score-function gradient with H = 16.
+
+| Run | setup | val −ELBO | D / R_M / R_z | bytes/seg | motif F1 (chance) | train FLOP/byte |
+|---|---|---|---|---|---|---|
+| m4p3-res | p3, κ = 1, from scratch | 1.3675 | 0.888 / 0.478 / 0.002 | 3.92 | 0.262 (0.241) | 28.2 M |
+| m4p3-res-la8 | p3, κ = 8, from scratch | 1.3648 | 0.728 / 0.634 / 0.002 | 3.35 | 0.250 (0.259) | 28.9 M |
+| m4p3-res-tr23 | m4p3-res + target rate 0.23 | 1.4084 | 1.408 / 0.000 / 0.000 | 16 (all forced) | 0.098 (0.098) | 25.6 M |
+| m4p3-res-la8-tr23 | m4p3-res-la8 + target rate 0.23 | 1.3801 | 0.850 / 0.528 / 0.002 | 4.89 | 0.175 (0.216) | 27.4 M |
+| **bdet-m5** | B-det, 5 main layers (5.77 M params) | **1.3395** | — | 3.93 | — | 18.9 M |
+
+Release runs (κ = 8, true motif ends for 50 %, then learned), seeds 1 / 2 / 3:
+
+| posterior | val −ELBO | mean ± sd | motif F1 |
+|---|---|---|---|
+| 1 layer | 1.3595 / 1.3577 / 1.3611 | 1.3594 ± 0.0017 | 0.887 / 0.897 / 0.888 |
+| 3 layers | 1.3433 / 1.3419 / 1.3446 | 1.3433 ± 0.0014 | 0.926 / 0.927 / 0.921 |
+
+Reading:
+
+- **The 3-layer posterior's gain is real.** It is 0.016 bits/byte better across three
+  seeds, about ten times the seed-to-seed standard deviation. Its motif F1 is 0.92–0.93
+  against 0.89–0.90.
+- **From scratch, a stronger posterior builds a side channel instead of finding segments.**
+  - With κ = 1 the bound improves from 1.3848 (1 layer) to 1.3675, and with κ = 8 from
+    1.3763 to 1.3648. In both, R_M is large (0.48 / 0.63 bits/byte), D is small, and motif F1
+    is at chance.
+  - Even one byte of lookahead is enough: the 3-layer posterior places ends from the next byte,
+    and the decoder reads them back. The 1-layer posterior did not manage this at κ = 1.
+- **The target rate holds the number of boundaries, not their position.**
+  - κ = 8: the rate stays at 0.21 (target 0.23), but R_M stays at 0.53 and motif F1 is below
+    chance (0.18). The side channel adapts to the given rate.
+  - κ = 1: q collapses to no ends at all and the constraint does not bring it back. The
+    multiplier reaches μ = −2.0 at step 3000 with the rate at 0.063 (the n_max floor).
+- **B-det is ahead at equal parameters.** bdet-m5 (1.3395) beats every B-res run, including
+  the labelled-start p3 runs (1.3433 ± 0.0014), at two thirds of the training FLOPs per byte.
+  Only B-res with the true motif ends throughout (1.3200, 1-layer posterior) is better.
+- **Gates:**
+  - G0 holds from a labelled start (motif F1 0.92 with p3).
+  - G1 is further away than it looked. At matched parameters, B-det beats even the
+    labelled-start B-res. From scratch, B-res learns either no boundaries or a side channel.
+
 ### Next steps for M4
 
-1. **Posterior capacity from scratch.** The 3-layer posterior is the only change that clearly
-   helped after a release. Next:
-   - Run B-res from scratch with 3 posterior layers, at κ = 1 and κ = 8.
-   - Run B-det at matched parameters and FLOPs for the G1 comparison.
-2. **Repeat the release runs with 3 seeds.** The differences between runs in this section
-   (0.01–0.02 bits/byte) are within what a single seed can show.
-3. **Constrain the boundary rate, not its weight.** β_m does not work at κ = 8: it gives
-   either a side channel or no boundaries. Try a target boundary rate instead:
-   - `--target-rate` with a Lagrange multiplier (it already exists, `rate_lr`), at 0.15–0.25
-     ends per byte;
-   - or a cap on R_M.
-4. **Drop entropy ends as a warm start for B-res.** Their false ends cost the hazard and D,
-   with any context length. They remain useful only for the no-bytes decoder (m4e-nar).
+1. **Take away the boundaries' view of the future.** In every run from scratch where q could
+   see ahead with enough capacity, the boundaries carried information about the next bytes.
+   - With `--lookahead 0` (κ = 0; z keeps its own lookahead of 8), q(m_t) depends only on
+     b_0..b_t. The boundaries can then only carry information about past bytes outside the
+     decoder's 4-byte window.
+   - The lag-0 oracle still reaches motif F1 0.863, so the segments remain learnable.
+   - Runs: p3 and 1-layer posterior, from scratch, κ = 0. Then the release run with κ = 0, to
+     see whether the alignment survives.
+2. **Compare at matched FLOPs as well as parameters.** B-det with the training FLOPs of the
+   p3 HPGM (about 1.5× bdet-m5: a 4500-step run) to bound how far G1 is.
+3. **Faster turnaround.** Run the next batches on Colab ([colab/README.md](colab/README.md));
+   the laptop GPU was throttled to 10–25 kB/s for this round.
 
 ## Performance
 
