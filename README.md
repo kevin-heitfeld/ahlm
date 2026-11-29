@@ -33,7 +33,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
 | **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
 | **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack, E1 model and first BPB(W) sweep done, see [M3](#m3-byte-model-baselines) |
-| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; first runs collapse to forced segments with unused latents, see [M4](#m4-hpgm-with-one-latent-level) |
+| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; every configuration so far collapses to forced segments with unused latents; the bound itself prefers it (gradient diagnostic), see [M4](#m4-hpgm-with-one-latent-level) |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
 | M6 | Constraint study: decoder window, B-strict/B-res, compute price (E7) | — |
 | M7 | Generation and prompting (E8; gate G3) | — |
@@ -944,19 +944,126 @@ step count as `bdet-r4` (val 1.3428).
 - **Gates:** neither G0 (recover the hierarchy) nor G1 (R̄₁ > 0 robustly, B-res ≥ B-det) is
   met by M4 in its current form.
 
+### Is the collapse an estimator artefact? (`gradbias`)
+
+`ahlm-bench gradbias --run NAME --params params_step<N>.bin --samples K --tau X`
+([src/model/gradbias.zig](src/model/gradbias.zig)) compares two estimates of the directional
+derivative of the per-byte bound:
+
+- **ST:** the straight-through gradient the trainer uses (β = 1).
+- **FD:** central differences of the sampled bound with common random numbers (same
+  documents, same noise on both sides). Averaged over samples, FD converges to the derivative
+  of the expected bound up to O(δ²). It includes the effect of boundaries that flip, which is
+  exactly what straight-through approximates.
+
+It needs no score-function estimator: with thousands of boundary decisions per document,
+REINFORCE/VIMCO is far noisier. A pathwise direction (the output head, which no boundary
+depends on) serves as the control, where ST and FD must agree. `--save-every N` writes the
+checkpoints.
+
+Checkpoint: step 900 of a rerun of the B-res 3000-step run above. This is the moment the
+boundaries are released (3.5 bytes/segment, R_z ≈ 1 bit/byte; the rerun reproduces the final
+bound, 1.3984 vs. 1.3982). 64 samples of 4 val documents, τ = 0.697, strict f32. Derivative of
+the per-byte −ELBO in nats per unit step; positive = the bound gets worse as the parameter
+grows.
+
+| Direction | ST | FD, δ = 0.05 | FD, δ = 0.2 |
+|---|---|---|---|
+| control: output head (pathwise) | 0.153 ± 0.004 | 0.160 ± 0.004 | 0.244 ± 0.004 |
+| all count biases b_q (boundary rate) | 0.0991 ± 0.0002 | **0.0266 ± 0.0012** | 0.0271 ± 0.0006 |
+| b_q[c = 1] | 0.0709 | 0.0390 ± 0.0012 | 0.0402 |
+| b_q[c = 2] | 0.0680 | 0.0248 ± 0.0010 | 0.0237 |
+| b_q[c = 3] | 0.0603 | 0.0141 ± 0.0008 | 0.0148 |
+| b_q[c = 4] | 0.0512 | 0.0091 ± 0.0008 | 0.0091 |
+| b_q[c = 6] | 0.0300 | 0.0042 ± 0.0006 | 0.0040 |
+| mean ST direction on (w_qb, b_q) | 5.02 | 1.81 | 3.13 |
+
+- **The control agrees** at δ = 0.05; at δ = 0.2 curvature dominates, so δ = 0.05 is the
+  reference.
+- **Straight-through has the right sign but overstates the push towards fewer boundaries,**
+  by 3.7× for the overall rate and by 2× (one-byte segments) up to 7× (six-byte segments).
+- **The true derivative is positive too:** at this point, fewer boundaries genuinely improve
+  the bound. The collapse to forced segments is therefore a property of the objective for
+  this model, not an estimator artefact, and an unbiased estimator would not prevent it. The
+  remedies have to be constraints: the rate constraint and the segment-masked decoder below.
+
+
+### Constraints against the collapse
+
+New options:
+
+- **`--target-rate R --rate-lr η`:** a signed segment-rate constraint. It adds
+  μ · (1/N) Σ_t q(m_t = 1) to the training loss, and μ follows dual ascent,
+  μ ← μ + η (rate − R), from the end of the boundary freeze.
+  - It deviates from v0.2: the compute price of §5 is a one-sided budget and pushes towards
+    *fewer* segments, the direction of the collapse.
+- **`--dec-segment W`:** a segment-masked decoder. Decoder position t attends only to positions
+  a(t) − W … t, where a(t) is the first byte of the segment of t. This gives the "current
+  segment plus W earlier bytes" decoder of v0.2 Eq. 3.
+  - All six attention kernels (f32 and tensor-core, forward and backward) take an optional
+    per-query lower key bound.
+  - The f64 reference has the same bound. Finite differences, the GPU-vs-reference check and
+    a tensor-core-vs-f32 check cover it.
+- **`--dec-window`:** sets the decoder window separately from the encoder window.
+
+All runs: 3000 steps with the schedule of the 3000-step runs above (KL warm-up 50 %, free
+bits 1 nat, boundary freeze 30 %, boundary warm-up 20 %); single seed. The laptop GPU was
+power- and thermally throttled during this batch, so wall-clock times are not comparable.
+
+| Run | change against `m4-res-w4-long` | val −ELBO | R_z at the end | bytes/segment | motif F1 (chance) |
+|---|---|---|---|---|---|
+| m4-res-w4-long | — | 1.3982 | 0.0003 | 16 (all forced) | 0.098 (0.098) |
+| m4-nmax64 | n_max = 64 | 1.4039 | 0.00004 | 64 (all forced) | — |
+| m4-rate23 | target rate 0.23 (true motif rate), η = 0.02 | stopped at step 1600 | 0.024 | 16 (all forced) from step 1000 | — |
+| m4-rate23-fast | target rate 0.23, η = 0.5 | stopped at step 1200 | — | oscillates: 1.0 ↔ 16 | — |
+| m4-segdec | B-strict, encoder window 2, decoder: segment + 1 byte (`--dec-segment 0`, decoder window 31) | 1.4614 | 0.0003 | 16 (all forced) | 0.098 (0.098) |
+| m4-segdec-rate23 | m4-segdec + target rate 0.23, η = 0.05 | stopped at step 1300 | 0.22 (falling) | 16 (all forced) from step 1000 | — |
+
+Reading:
+
+- **Forced ends are an attractor.** With n_max = 64 the segments pile up at 64 instead of 16.
+- **The rate constraint cannot place boundaries; it only moves their overall level.**
+  - With a slow multiplier (η = 0.02 or 0.05) the posterior saturates (q ≈ 0) within ~100
+    steps of the release. After that the constraint gradient μ q (1 − q) vanishes: μ grows to
+    −3.3 while the rate stays at the forced 0.063.
+  - With a fast multiplier (η = 0.5) the rate oscillates between "every byte ends a segment"
+    and "forced only".
+  - At no point does the posterior prefer some positions over others. This matches the
+    gradient diagnostic: the bound gives no position-specific reason for a boundary.
+- **The segment-masked decoder does not change the outcome.** Inside a segment the decoder is
+  still autoregressive over the segment's own bytes. Long forced segments give it the most
+  context, and the segment content is not needed in z (R_z → 0.0003).
+
 ### Next steps for M4
 
-1. **Measure the bias of the boundary gradient.** Run v0.2's reference estimator (score
-   function with a multi-sample VIMCO baseline) on small runs, and compare its gradient with
-   the straight-through one at the same parameters.
-2. **Forced ends are free.** Test the spec's countermeasures: raise n_max (does the pile-up
-   move?) and add the compute price of §5, which charges the prior's expected segment count.
-   A target segment rate would make collapse to forced segments costly.
-3. **Constrain the autoregressive path harder** (Proposition 2, E7): a decoder that sees only
-   the current segment plus W bytes (segment-masked attention, W = 0 for B-strict).
-   Information about earlier segments would then have to pass through u and z.
-4. **Then, with a configuration that keeps R_z > 0 at β = 1:** E3 against B-det at equal
-   compute, E4 (lookahead κ ∈ {0, 1, 4}, explicit durations), IWAE gaps, and seeds.
+What the runs so far establish:
+
+- **The implementation is verified,** and the latent channel works.
+- **The bound itself prefers fewer boundaries.** The straight-through bias (2–7×) exaggerates
+  this but does not cause it.
+- **Constraints change the level, not the placement:** n_max, a rate constraint and the
+  segment-masked decoder all leave the boundaries without a position-specific incentive.
+- **When β_z reaches 1, the autoregressive decoder absorbs the information the latents carried
+  during warm-up.**
+
+The missing ingredient is a reason for the latent of a segment to describe *that* segment.
+Both options below change the v0.2 model, so they are decisions for the M1 specification
+review rather than tuning:
+
+1. **A within-segment decoder that is not (or only weakly) autoregressive.** A segment's bytes
+   would be predicted from z_j, u_j, the position in the segment and at most W bytes. The
+   segment content then has to pass through z_j, and a segmentation that matches the source's
+   motifs gives the shortest code. Proposition 2 makes the same point: the constraint has to
+   remove the bypass.
+2. **Exact marginalisation over boundaries for L = 1** (a segmental model with a dynamic
+   program, as in Wang et al. 2017 / Kawakami et al. 2019). Segment emissions would depend on
+   z_j and u_j but not on bytes of earlier segments. This removes the straight-through
+   estimator and gives exact boundary posteriors, at the price of the v0.2 neural contexts
+   across segments, or of an approximation for them.
+
+Lower priority: a rate constraint in logit space, or one active from the start, to avoid the
+saturation; it would still not create positional preference. E3 against B-det, E4, IWAE gaps
+and seeds only make sense once a configuration keeps R_z > 0 at β = 1.
 
 ## Performance
 

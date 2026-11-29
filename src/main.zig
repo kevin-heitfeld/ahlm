@@ -88,6 +88,7 @@ const usage =
     \\         --boundary-warmup F (fraction of steps over which beta_m rises from 0, default 0)
     \\         --boundary-freeze F (warm start: posterior boundaries frozen for this fraction, 0)
     \\         --strict (B-strict: the main network sees the past only through the latents)
+    \\         --dec-window W (decoder window, default: --window)
     \\         --dec-segment W (segment-masked decoder: current segment plus W earlier positions)
     \\         --target-rate R (segment ends per byte, signed rate constraint, 0 = off) --rate-lr X (0.02)
     \\
@@ -158,6 +159,7 @@ const Args = struct {
     target_rate: f32 = 0,
     rate_lr: f32 = 0.02,
     dec_segment: ?u32 = null,
+    dec_window: ?u32 = null,
     contexts: []const u8 = "1,4,16,64,256,1024",
     lags: []const u8 = "0,1,2,3,4,8,16,64",
     samples: []const u8 = "1,16,128",
@@ -303,6 +305,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.beta_z = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--boundary-warmup")) {
             a.boundary_warmup = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--dec-window")) {
+            a.dec_window = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--dec-segment")) {
             a.dec_segment = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--target-rate")) {
@@ -431,7 +435,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .dec_layers = args.dec_layers,
                 .enc_window = args.window,
                 .post_window = args.post_window orelse args.window,
-                .dec_window = args.window,
+                .dec_window = args.dec_window orelse args.window,
                 .d_z = args.d_z,
                 .d_hazard = args.d_hazard,
                 .n_max = args.n_max,
