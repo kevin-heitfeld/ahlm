@@ -93,6 +93,7 @@ const usage =
     \\           predicted from its latent, context and position only)
     \\         --dec-segment W (segment-masked decoder: current segment plus W earlier positions)
     \\         --oracle-level L (diagnostic: posterior boundaries = true ends of level L, 1-3)
+    \\         --sf-horizon H (boundary gradient: score function with an H-byte reward; 0 = ST)
     \\         --oracle-until F (oracle for this fraction of steps while q imitates it, then free)
     \\         --target-rate R (segment ends per byte, signed rate constraint, 0 = off) --rate-lr X (0.02)
     \\
@@ -167,6 +168,7 @@ const Args = struct {
     dec_bytes: bool = true,
     oracle_level: u8 = 0,
     oracle_until: f32 = 0,
+    sf_horizon: u32 = 0,
     contexts: []const u8 = "1,4,16,64,256,1024",
     lags: []const u8 = "0,1,2,3,4,8,16,64",
     samples: []const u8 = "1,16,128",
@@ -316,6 +318,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.beta_z = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--boundary-warmup")) {
             a.boundary_warmup = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--sf-horizon")) {
+            a.sf_horizon = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--oracle-until")) {
             a.oracle_until = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--oracle-level")) {
@@ -493,6 +497,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .rate_lr = args.rate_lr,
                 .oracle_level = args.oracle_level,
                 .oracle_until = args.oracle_until,
+                .sf_horizon = args.sf_horizon,
                 .beta_z = args.beta_z,
             },
         }, out);
@@ -548,7 +553,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     } else if (std.mem.eql(u8, args.command, "gradbias")) {
         const k = if (std.mem.eql(u8, args.samples, "1,16,128")) 64 else parseInt(usize, "--samples", args.samples) catch return 2;
-        try gradbias.run(gpa, io, args.run, args.params_file, k, args.tau, args.batch, out);
+        try gradbias.run(gpa, io, args.run, args.params_file, k, args.tau, args.sf_horizon, args.batch, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "iwae")) {
         var list: [16]usize = undefined;

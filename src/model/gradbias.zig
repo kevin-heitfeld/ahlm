@@ -50,7 +50,7 @@ const MeanSe = struct {
     }
 };
 
-pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, params_file: ?[]const u8, K: usize, tau: f32, batch: usize, log: *Io.Writer) !void {
+pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, params_file: ?[]const u8, K: usize, tau: f32, sf_horizon: u32, batch: usize, log: *Io.Writer) !void {
     var L: segments.Loaded = undefined;
     try segments.load(&L, gpa, io, run_name, batch, params_file);
     defer L.deinit(gpa);
@@ -77,7 +77,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, params_file: ?[
     defer gpa.free(targets);
     const losses = try gpa.alloc(f32, N);
     defer gpa.free(losses);
-    model.setSchedule(.{ .beta_m = 1, .beta_z = 1, .free_bits = 0, .tau = tau });
+    model.setSchedule(.{ .beta_m = 1, .beta_z = 1, .free_bits = 0, .tau = tau, .sf_horizon = sf_horizon });
     model.noise_mode = .sample;
 
     // ---- pass 1: straight-through gradients (kept for the boundary readout and the head)
@@ -202,7 +202,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, params_file: ?[
         run_name, params_file orelse "params.bin", K, B, tau, @as(f64, @floatFromInt(K * N)) / segs,
     });
     try log.writeAll("directional derivative of the per-byte -ELBO (nats), mean +- se over samples\n");
-    try log.print("{s:<44} {s:>22} {s:>22} {s:>22}\n", .{ "direction", "straight-through", "FD delta 0.05", "FD delta 0.2" });
+    var est_buf: [32]u8 = undefined;
+    const est = if (sf_horizon > 0) try std.fmt.bufPrint(&est_buf, "score fn (H={d})", .{sf_horizon}) else "straight-through";
+    try log.print("{s:<44} {s:>22} {s:>22} {s:>22}\n", .{ "direction", est, "FD delta 0.05", "FD delta 0.2" });
     for (dirs.items, 0..) |d, di| {
         try log.print("{s:<44} {e:>11.3} +- {e:<8.2}", .{ d.name, st[di].mean(), st[di].se() });
         for (0..deltas.len) |dj| {

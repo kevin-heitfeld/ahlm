@@ -132,6 +132,9 @@ pub const Schedule = struct {
     /// With an oracle segmentation (Model.setFixedEnds): train the posterior boundary logits to
     /// imitate the oracle ends (cross-entropy) instead of freezing them. Diagnostic only.
     imitate: bool = false,
+    /// Boundary gradient: 0 = straight-through (default); H > 0 = score function with the
+    /// code length of the next H bytes as the reward and a per-segment-length baseline.
+    sf_horizon: u32 = 0,
 };
 
 pub const Layout = struct {

@@ -83,6 +83,8 @@ pub const Model = struct {
     dec_lo: IBuf,
     fixed_ends: IBuf,
     lq_own: Buf,
+    sf_r: Buf,
+    sf_base: Buf,
     cstart: IBuf,
     ccount: IBuf,
     // latents
@@ -210,6 +212,8 @@ pub const Model = struct {
         self.dec_lo = try a.i32s(N);
         self.fixed_ends = try a.i32s(N);
         self.lq_own = try a.f32s(N);
+        self.sf_r = try a.f32s(N);
+        self.sf_base = try a.f32s(c.n_max);
         if (c.dec_segment != null) self.dec.dims.lo = self.dec_lo;
         self.cstart = try a.i32s(N);
         self.ccount = try a.i32s(B);
@@ -556,8 +560,12 @@ pub const Model = struct {
             try dev.launch(k.hpgm_imitate, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.lq_own.ptr, self.fixed_ends.ptr, self.valid.ptr, 1.0 / nf, self.dlq.ptr, ci(N) })
         else if (self.sched.freeze_boundaries)
             try dev.zero(f32, self.dlq)
-        else
-            try dev.launch(k.hpgm_st_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.dys.ptr, self.y.ptr, self.valid.ptr, 1.0 / self.sched.tau, self.dlq.ptr, ci(B), ci(T) });
+        else if (self.sched.sf_horizon > 0) {
+            // score function: dlq keeps the direct (analytic KL) part and gets the reward term
+            try dev.launch(k.hpgm_sf_reward, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.code_len.ptr, self.valid.ptr, self.sf_r.ptr, ci(B), ci(T), ci(self.sched.sf_horizon) });
+            try dev.launch(k.hpgm_sf_baseline, .{ c.n_max, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.sf_r.ptr, self.cnt.ptr, self.valid.ptr, self.sf_base.ptr, ci(N) });
+            try dev.launch(k.hpgm_sf_apply, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.sf_r.ptr, self.sf_base.ptr, self.lq.ptr, self.mend.ptr, self.cnt.ptr, self.valid.ptr, 1.0 / nf, self.dlq.ptr, ci(N) });
+        } else try dev.launch(k.hpgm_st_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.dys.ptr, self.y.ptr, self.valid.ptr, 1.0 / self.sched.tau, self.dlq.ptr, ci(B), ci(T) });
         // posterior heads
         try dev.launch(k.hpgm_zhat_bwd, grid1(N * dz, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.eps.ptr, self.dzhat.ptr, self.dqz.ptr, ci(N), ci(dz) });
         try dev.gemm(true, false, 1, 2 * dz, N, 1, self.ones, self.dqz, 0, t(G, lay.b_qz));
@@ -784,5 +792,69 @@ test "HPGM GPU oracle segmentation: segment ends follow the given ends" {
             try testing.expectEqual(@as(i32, @intFromBool(ends[i] != 0 or forced)), mend[i]);
             if (mend[i] != 0) len = 0;
         }
+    }
+}
+
+test "HPGM GPU score-function boundary gradient matches a CPU computation" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    const c = ref_hpgm.test_config;
+    const B = 2;
+    const T = c.seq_len;
+    const N = B * T;
+    const H = 3;
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+    const k = &model.k;
+    var rng = Rng.init(21);
+    var code: [N]f32 = undefined;
+    var lq: [N]f32 = undefined;
+    var dlq0: [N]f32 = undefined;
+    var valid: [N]i32 = undefined;
+    var cnt: [N]i32 = undefined;
+    var mend: [N]i32 = undefined;
+    for (0..N) |i| {
+        code[i] = @floatCast(rng.uniform() * 3);
+        lq[i] = @floatCast(rng.uniform() * 4 - 2);
+        dlq0[i] = @floatCast(rng.uniform() - 0.5);
+        valid[i] = @intFromBool(i % T != T - 1 and rng.uniform() < 0.9);
+        cnt[i] = @intCast(1 + rng.below(c.n_max - 1));
+        mend[i] = @intFromBool(rng.uniform() < 0.3);
+    }
+    try dev.upload(f32, model.code_len, &code);
+    try dev.upload(f32, model.lq, &lq);
+    try dev.upload(f32, model.dlq, &dlq0);
+    try dev.upload(i32, model.valid, &valid);
+    try dev.upload(i32, model.cnt, &cnt);
+    try dev.upload(i32, model.mend, &mend);
+    const nf: f32 = @floatFromInt(N);
+    try dev.launch(k.hpgm_sf_reward, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ model.code_len.ptr, model.valid.ptr, model.sf_r.ptr, ci(B), ci(T), ci(H) });
+    try dev.launch(k.hpgm_sf_baseline, .{ c.n_max, 1, 1 }, .{ 256, 1, 1 }, 0, .{ model.sf_r.ptr, model.cnt.ptr, model.valid.ptr, model.sf_base.ptr, ci(N) });
+    try dev.launch(k.hpgm_sf_apply, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ model.sf_r.ptr, model.sf_base.ptr, model.lq.ptr, model.mend.ptr, model.cnt.ptr, model.valid.ptr, 1.0 / nf, model.dlq.ptr, ci(N) });
+    var got: [N]f32 = undefined;
+    try dev.download(f32, &got, model.dlq);
+    // CPU
+    var R: [N]f64 = @splat(0);
+    for (0..B) |b| for (0..T) |t| {
+        const i = b * T + t;
+        if (valid[i] == 0) continue;
+        var u = t + 1;
+        while (u <= @min(t + H, T - 1)) : (u += 1) R[i] += code[b * T + u];
+    };
+    var sum: [4]f64 = @splat(0);
+    var num: [4]f64 = @splat(0);
+    for (0..N) |i| if (valid[i] != 0) {
+        sum[@intCast(cnt[i] - 1)] += R[i];
+        num[@intCast(cnt[i] - 1)] += 1;
+    };
+    for (0..N) |i| {
+        var want: f64 = dlq0[i];
+        if (valid[i] != 0) {
+            const ci_: usize = @intCast(cnt[i] - 1);
+            const q = 1 / (1 + @exp(-@as(f64, lq[i])));
+            want += (@as(f64, @floatFromInt(mend[i])) - q) * (R[i] - sum[ci_] / num[ci_]) / @as(f64, @floatFromInt(N));
+        }
+        try testing.expectApproxEqAbs(want, @as(f64, got[i]), 1e-5);
     }
 }

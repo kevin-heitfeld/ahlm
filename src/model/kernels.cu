@@ -1358,3 +1358,56 @@ extern "C" __global__ void hpgm_imitate(const float* lq_own, const int* fixed, c
     if (n >= N) return;
     dlq[n] = valid[n] ? scale * (1.f / (1.f + __expf(-lq_own[n])) - (float)fixed[n]) : 0.f;
 }
+
+// ---------------------------------------------------------------- score-function boundary gradient
+// Decision m_t (free t) changes the code length of the bytes after t. Reward-to-go over a horizon
+// of H bytes: R_t = sum_{u = t+1}^{min(t+H, T-1)} code_len[u]. With a baseline b[c] per segment
+// length c, the gradient of E[cost] with respect to the boundary logit is
+// (m_t - q_t) (R_t - b[c_t]) / N (added to dlq). Kernel 1: R_t (0 on forced positions).
+extern "C" __global__ void hpgm_sf_reward(const float* code_len, const int* valid, float* R, int B, int T, int H) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= B * T) return;
+    int t = n % T;
+    float s = 0.f;
+    if (valid[n]) {
+        int hi = min(t + H, T - 1);
+        for (int u = t + 1; u <= hi; u++) s += code_len[n - t + u];
+    }
+    R[n] = s;
+}
+
+// Kernel 2: per segment length c (block c - 1), the mean of R over free positions with cnt == c,
+// written to base[c - 1]. Grid (n_max), block 256.
+extern "C" __global__ void hpgm_sf_baseline(const float* R, const int* cnt, const int* valid, float* base, int N) {
+    __shared__ float sh[2][32];
+    int c = blockIdx.x + 1;
+    float s = 0.f, k = 0.f;
+    for (int n = threadIdx.x; n < N; n += blockDim.x)
+        if (cnt[n] == c && valid[n]) {
+            s += R[n];
+            k += 1.f;
+        }
+    s = warp_sum(s);
+    k = warp_sum(k);
+    if ((threadIdx.x & 31) == 0) {
+        sh[0][threadIdx.x >> 5] = s;
+        sh[1][threadIdx.x >> 5] = k;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < (blockDim.x >> 5) ? sh[0][threadIdx.x] : 0.f;
+        k = threadIdx.x < (blockDim.x >> 5) ? sh[1][threadIdx.x] : 0.f;
+        s = warp_sum(s);
+        k = warp_sum(k);
+        if (threadIdx.x == 0) base[c - 1] = k > 0.f ? s / k : 0.f;
+    }
+}
+
+// Kernel 3: dlq += scale (m - q) (R - base[c]) on free positions (scale = 1 / N).
+extern "C" __global__ void hpgm_sf_apply(const float* R, const float* base, const float* lq, const int* mend, const int* cnt,
+                                         const int* valid, float scale, float* dlq, int N) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= N || !valid[n]) return;
+    float q = 1.f / (1.f + __expf(-lq[n]));
+    dlq[n] += scale * ((float)mend[n] - q) * (R[n] - base[cnt[n] - 1]);
+}

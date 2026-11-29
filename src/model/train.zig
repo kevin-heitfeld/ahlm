@@ -64,6 +64,9 @@ pub const HpgmTraining = struct {
     /// With oracle_level: use the oracle only for this fraction of the steps, training the
     /// posterior boundaries to imitate it, then release them (0 = oracle for the whole run).
     oracle_until: f32 = 0,
+    /// Boundary gradient: 0 = straight-through; H > 0 = score function, reward = code length
+    /// of the next H bytes.
+    sf_horizon: u32 = 0,
     /// Fraction of the steps during which the posterior boundaries are frozen at their initial
     /// rate (warm start, v0.2 Section 3.4); boundary_warmup counts from its end.
     boundary_freeze: f32 = 0,
@@ -492,6 +495,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try setOracle(&model, train, ids[0..B], T, oracle_buf);
             var sch = sched;
             sch.rate_mu = rate_mu;
+            sch.sf_horizon = o.hpgm.sf_horizon;
             if (train.ends != null) {
                 sch.freeze_boundaries = true;
                 sch.imitate = o.hpgm.oracle_until > 0;
@@ -695,6 +699,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("rate_lr", o.hpgm.rate_lr);
         try j.fieldInt("oracle_level", o.hpgm.oracle_level);
         try j.fieldFloat("oracle_until", o.hpgm.oracle_until);
+        try j.fieldInt("sf_horizon", o.hpgm.sf_horizon);
     }
     try j.fieldFloat("seconds", train_secs);
     try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * T)) / train_secs);
