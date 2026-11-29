@@ -50,6 +50,7 @@ const RunSummary = struct {
         init_boundary_prob: f32 = 0.25,
         strict: bool = false,
         dec_segment: ?u32 = null,
+        dec_bytes: bool = true,
     },
     result: struct { val_bpb: f64 },
 };
@@ -131,6 +132,7 @@ pub fn load(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8,
         .init_boundary_prob = m.init_boundary_prob,
         .strict = m.strict,
         .dec_segment = m.dec_segment,
+        .dec_bytes = m.dec_bytes,
         .seq_len = m.seq_len,
     };
     try self.c.validate();

@@ -252,7 +252,7 @@ pub const RefHpgm = struct {
         // ---- decoder ----
         const yin = try self.zeros(N * d);
         for (0..N) |i| for (0..d) |f| {
-            yin[i * d + f] = h[i * d + f] + U[i * d + f];
+            yin[i * d + f] = (if (c.dec_bytes) h[i * d + f] else 0) + U[i * d + f];
         };
         ref.matmulAcc(zbar, p(params, lay.w_zd), yin, N, dz, d);
         for (0..N) |i| for (0..d) |f| {
@@ -346,7 +346,7 @@ pub const RefHpgm = struct {
         const dyin = try ref.stackBackward(a, params, gr, lay.dec, dm_dec, dec, ddec);
         const dh_ = try self.zeros(N * d);
         const dU = try self.zeros(N * d);
-        @memcpy(dh_, dyin);
+        if (c.dec_bytes) @memcpy(dh_, dyin);
         @memcpy(dU, dyin);
         const dzb = try self.zeros(N * dz);
         ref.matmulTB(dyin, p(params, lay.w_zd), dzb, N, d, dz);
@@ -586,24 +586,37 @@ pub fn testNoise(rng: anytype, logi: []f64, eps: []f64) void {
 const test_sched: Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7, .rate_mu = -0.3 };
 
 test "HPGM reference gradients match finite differences (relaxed mode, B-res)" {
-    try fdCheck(false, null);
+    try fdCheck(.{});
 }
 
 test "HPGM reference gradients match finite differences (relaxed mode, B-strict)" {
-    try fdCheck(true, null);
+    try fdCheck(.{ .strict = true });
 }
 
 test "HPGM reference gradients match finite differences (B-strict, segment-masked decoder)" {
-    try fdCheck(true, 1);
+    try fdCheck(.{ .strict = true, .dec_segment = 1 });
 }
 
-fn fdCheck(strict: bool, dec_segment: ?u32) !void {
+test "HPGM reference gradients match finite differences (decoder without bytes)" {
+    try fdCheck(.{ .dec_bytes = false });
+}
+
+/// Variant switches of the gradient tests.
+pub const Variant = struct {
+    strict: bool = false,
+    dec_segment: ?u32 = null,
+    dec_bytes: bool = true,
+    freeze: bool = false,
+};
+
+fn fdCheck(vr: Variant) !void {
     const gpa = std.testing.allocator;
     const Rng = @import("../core/rng.zig").Rng;
     var c = test_config;
     c.relaxed = true;
-    c.strict = strict;
-    c.dec_segment = dec_segment;
+    c.strict = vr.strict;
+    c.dec_segment = vr.dec_segment;
+    c.dec_bytes = vr.dec_bytes;
     var lay = try Layout.init(gpa, c);
     defer lay.deinit(gpa);
     const B = 2;

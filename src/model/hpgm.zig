@@ -437,7 +437,10 @@ pub const Model = struct {
         try dev.gemm(false, false, N, 2 * dz, d, 1, self.un, t(P, lay.w_pz), 0, self.pz);
         try dev.launch(k.hpgm_kl_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, self.pz.ptr, t(P, lay.b_qz).ptr, t(P, lay.b_pz).ptr, self.eps.ptr, self.zhat.ptr, self.kl.ptr, self.lwz.ptr, ci(N), ci(dz) });
         // decoder
-        try dev.launch(k.hpgm_add_shift, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.u_bc.ptr, h.ptr, self.dec.input().ptr, ci(B), ci(T), ci(d), ci(0) });
+        if (c.dec_bytes)
+            try dev.launch(k.hpgm_add_shift, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.u_bc.ptr, h.ptr, self.dec.input().ptr, ci(B), ci(T), ci(d), ci(0) })
+        else
+            try dev.copy(f32, self.dec.input(), self.u_bc);
         try dev.gemm(false, false, N, d, dz, 1, self.zbar, t(P, lay.w_zd), 1, self.dec.input());
         try dev.launch(k.hpgm_pos_add, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.dec.input().ptr, t(P, lay.e_dpos).ptr, self.cnt.ptr, ci(N), ci(d) });
         try self.dec.forward(dev, k, P);
@@ -492,7 +495,7 @@ pub const Model = struct {
         try dev.zero(f32, self.dx);
         try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.dec.output().ptr, t(P, lay.gf).ptr, self.rf.ptr, self.dh.ptr, self.dx.ptr, t(G, lay.gf).ptr, ci(N), ci(d) });
         try self.dec.backward(dev, k, P, G, self.ws, self.dx);
-        try dev.copy(f32, self.dh, self.dx);
+        if (c.dec_bytes) try dev.copy(f32, self.dh, self.dx) else try dev.zero(f32, self.dh);
         try dev.copy(f32, self.du, self.dx);
         try dev.gemm(false, true, N, dz, d, 1, self.dx, t(P, lay.w_zd), 0, self.dzb);
         try dev.gemm(true, false, dz, d, N, 1, self.zbar, self.dx, 0, t(G, lay.w_zd));
@@ -577,25 +580,30 @@ const ref_hpgm = @import("ref_hpgm.zig");
 const Rng = @import("../core/rng.zig").Rng;
 
 test "HPGM GPU loss and gradients match the CPU reference (straight-through, B-res)" {
-    try gpuCheck(false, false, null);
+    try gpuCheck(.{});
 }
 
 test "HPGM GPU loss and gradients match the CPU reference (B-strict, segment-masked decoder)" {
-    try gpuCheck(true, false, 1);
+    try gpuCheck(.{ .strict = true, .dec_segment = 1 });
 }
 
 test "HPGM GPU loss and gradients match the CPU reference (B-strict, frozen boundaries)" {
-    try gpuCheck(true, true, null);
+    try gpuCheck(.{ .strict = true, .freeze = true });
 }
 
-fn gpuCheck(strict: bool, freeze: bool, dec_segment: ?u32) !void {
+test "HPGM GPU loss and gradients match the CPU reference (decoder without bytes)" {
+    try gpuCheck(.{ .dec_bytes = false });
+}
+
+fn gpuCheck(vr: ref_hpgm.Variant) !void {
     const gpa = testing.allocator;
     var dev = try gpu.testDevice();
     defer dev.deinit();
     try dev.setTf32(false);
     var c = ref_hpgm.test_config;
-    c.strict = strict;
-    c.dec_segment = dec_segment;
+    c.strict = vr.strict;
+    c.dec_segment = vr.dec_segment;
+    c.dec_bytes = vr.dec_bytes;
     const B = 2;
     const T = ref_hpgm.test_config.seq_len;
     const N = B * T;
@@ -632,7 +640,7 @@ fn gpuCheck(strict: bool, freeze: bool, dec_segment: ?u32) !void {
         a.* = @floatCast(b.*);
         b.* = a.*;
     }
-    const sched: hc.Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7, .freeze_boundaries = freeze, .rate_mu = -0.3 };
+    const sched: hc.Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7, .freeze_boundaries = vr.freeze, .rate_mu = -0.3 };
 
     var r = ref_hpgm.RefHpgm.init(gpa, c, lay, B, T);
     defer r.deinit();

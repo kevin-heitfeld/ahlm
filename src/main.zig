@@ -89,6 +89,8 @@ const usage =
     \\         --boundary-freeze F (warm start: posterior boundaries frozen for this fraction, 0)
     \\         --strict (B-strict: the main network sees the past only through the latents)
     \\         --dec-window W (decoder window, default: --window)
+    \\         --no-dec-bytes (decoder input without byte content: bytes of a segment are
+    \\           predicted from its latent, context and position only)
     \\         --dec-segment W (segment-masked decoder: current segment plus W earlier positions)
     \\         --target-rate R (segment ends per byte, signed rate constraint, 0 = off) --rate-lr X (0.02)
     \\
@@ -160,6 +162,7 @@ const Args = struct {
     rate_lr: f32 = 0.02,
     dec_segment: ?u32 = null,
     dec_window: ?u32 = null,
+    dec_bytes: bool = true,
     contexts: []const u8 = "1,4,16,64,256,1024",
     lags: []const u8 = "0,1,2,3,4,8,16,64",
     samples: []const u8 = "1,16,128",
@@ -199,6 +202,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--strict")) {
             a.strict = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--no-dec-bytes")) {
+            a.dec_bytes = false;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -443,6 +450,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .z_lookahead = args.z_lookahead,
                 .strict = args.strict,
                 .dec_segment = args.dec_segment,
+                .dec_bytes = args.dec_bytes,
             } } else if (std.mem.eql(u8, args.arch, "flat")) .{ .flat = .{
                 .d_model = args.d_model,
                 .n_layers = args.layers,

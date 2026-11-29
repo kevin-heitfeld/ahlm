@@ -84,6 +84,11 @@ pub const HpgmConfig = struct {
     /// segment, so the decoder sees the current segment plus W + 1 earlier bytes (plus what the
     /// encoder window adds).
     dec_segment: ?u32 = null,
+    /// false: the decoder input carries no byte content (y_t = u_{k_t} + W_zd zbar_t + E_d[c_t]),
+    /// so a segment's bytes are predicted from its latent, its context and the position only
+    /// (non-autoregressive within the segment; with dec_window 0 the decoder cannot mix
+    /// positions either). The hazard, main network and posterior still see the bytes via h.
+    dec_bytes: bool = true,
     /// B-strict (v0.2 Section 2.5): no deterministic byte summary in the main network input.
     strict: bool = false,
     /// Initial boundary probability of the count biases (prior and posterior).

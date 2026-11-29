@@ -560,6 +560,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldInt("z_lookahead", c.z_lookahead);
         try j.fieldFloat("init_boundary_prob", c.init_boundary_prob);
         try j.fieldBool("strict", c.strict);
+        try j.fieldBool("dec_bytes", c.dec_bytes);
         if (c.dec_segment) |w| try j.fieldInt("dec_segment", w);
         try j.fieldInt("posterior_params", model.lay.countPosterior());
         try j.key("context");
