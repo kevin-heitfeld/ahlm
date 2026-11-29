@@ -81,6 +81,7 @@ pub const Model = struct {
     start: IBuf,
     kid: IBuf,
     dec_lo: IBuf,
+    fixed_ends: IBuf,
     cstart: IBuf,
     ccount: IBuf,
     // latents
@@ -131,6 +132,8 @@ pub const Model = struct {
     // per-step host state
     sched: hc.Schedule = .{},
     noise_mode: NoiseMode = .sample,
+    /// Oracle segmentation (diagnostic): the posterior boundaries are the uploaded ends.
+    use_fixed: bool = false,
     noise_seed: u64 = 1,
     Tc: usize = 1,
     segments: usize = 0,
@@ -151,6 +154,7 @@ pub const Model = struct {
         self.step = 0;
         self.sched = .{};
         self.noise_mode = .sample;
+        self.use_fixed = false;
         self.noise_seed = 1;
         self.Tc = 1;
         self.segments = 0;
@@ -203,6 +207,7 @@ pub const Model = struct {
         self.start = try a.i32s(N);
         self.kid = try a.i32s(N);
         self.dec_lo = try a.i32s(N);
+        self.fixed_ends = try a.i32s(N);
         if (c.dec_segment != null) self.dec.dims.lo = self.dec_lo;
         self.cstart = try a.i32s(N);
         self.ccount = try a.i32s(B);
@@ -304,6 +309,14 @@ pub const Model = struct {
         std.debug.assert(inputs.len == self.N and targets.len == self.N);
         try self.dev.upload(i32, self.inputs, inputs);
         try self.dev.upload(i32, self.targets, targets);
+    }
+
+    /// Oracle segmentation: q puts (nearly) all mass on these segment ends (1 = a segment
+    /// ends with byte t), so the bound stays valid; forced ends still apply. The posterior
+    /// boundary parameters get no gradient while this is on (the trainer freezes them).
+    pub fn setFixedEnds(self: *Model, ends: []const i32) !void {
+        try self.dev.upload(i32, self.fixed_ends, ends);
+        self.use_fixed = true;
     }
 
     pub fn setSchedule(self: *Model, s: hc.Schedule) void {
@@ -412,6 +425,7 @@ pub const Model = struct {
             self.y.ptr,      self.mend.ptr,  self.start.ptr,     self.kid.ptr,    self.cstart.ptr, self.ccount.ptr,
             ci(B),           ci(T),          ci(c.n_max),        self.sched.tau,
             self.dec_lo.ptr, if (c.dec_segment) |w| ci(w) else @as(c_int, -1),
+            if (self.use_fixed) self.fixed_ends.ptr else @as(u64, 0),
         });
         try dev.download(i32, self.host_counts, self.ccount);
         var Tc: usize = 1;
@@ -725,4 +739,46 @@ test "HPGM GPU noise is reproducible and has the right moments" {
     const nl: f64 = @floatFromInt(N);
     // n = 16384: sd of the mean 0.014, of the second moment 0.046
     try testing.expect(@abs(m1 / nl) < 0.06 and @abs(m2 / nl - std.math.pi * std.math.pi / 3.0) < 0.2);
+}
+
+test "HPGM GPU oracle segmentation: segment ends follow the given ends" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    const c = ref_hpgm.test_config;
+    const B = 2;
+    const T = c.seq_len;
+    const N = B * T;
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+    const p32 = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p32);
+    model.initParams(p32, 3);
+    try model.setParams(p32);
+    var inputs: [N]u32 = undefined;
+    var targets: [N]u32 = undefined;
+    var rng = Rng.init(8);
+    ref.testBatch(&rng, &inputs, &targets, B, T);
+    var in32: [N]i32 = undefined;
+    var tg32: [N]i32 = undefined;
+    for (&in32, inputs) |*a, b| a.* = @intCast(b);
+    for (&tg32, targets) |*a, b| a.* = @intCast(b);
+    try model.setBatch(&in32, &tg32);
+    var ends: [N]i32 = @splat(0);
+    for ([_]usize{ 1, 2, 5, 13 + 3, 13 + 4, 13 + 7 }) |e| ends[e] = 1;
+    try model.setFixedEnds(&ends);
+    model.setNoiseSeed(99);
+    try model.forward(false);
+    var mend: [N]i32 = undefined;
+    try dev.download(i32, &mend, model.mend);
+    for (0..B) |b| {
+        var len: usize = 0;
+        for (0..T) |t| {
+            const i = b * T + t;
+            len += 1;
+            const forced = t == T - 1 or len >= c.n_max;
+            try testing.expectEqual(@as(i32, @intFromBool(ends[i] != 0 or forced)), mend[i]);
+            if (mend[i] != 0) len = 0;
+        }
+    }
 }

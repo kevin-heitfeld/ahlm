@@ -58,6 +58,9 @@ pub const HpgmTraining = struct {
     /// mu <- mu + rate_lr (rate - target), starting when the boundary freeze ends.
     target_rate: f32 = 0,
     rate_lr: f32 = 0.02,
+    /// Diagnostic: fix the posterior boundaries to the true ends of this source level
+    /// (1 syllable, 2 motif, 3 regime; 0 = off). Needs <data>/{train,val}.labels.
+    oracle_level: u8 = 0,
     /// Fraction of the steps during which the posterior boundaries are frozen at their initial
     /// rate (warm start, v0.2 Section 3.4); boundary_warmup counts from its end.
     boundary_freeze: f32 = 0,
@@ -125,7 +128,33 @@ const BenchSummary = struct {
 const Data = struct {
     bytes: []u8,
     docs: usize,
+    /// Oracle segmentation (HPGM diagnostic): 1 where a true segment of the chosen level ends.
+    ends: ?[]i32 = null,
 };
+
+fn loadEnds(gpa: std.mem.Allocator, io: Io, dir: []const u8, split: []const u8, n_bytes: usize, level: u8) ![]i32 {
+    const sampler = @import("../synth/sampler.zig");
+    var buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/{s}.labels", .{ dir, split });
+    const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+    defer gpa.free(raw);
+    if (raw.len != n_bytes * @sizeOf(sampler.Label)) return error.BadDataFile;
+    const flag: u8 = switch (level) {
+        1 => sampler.flag_end_l1,
+        2 => sampler.flag_end_l2,
+        3 => sampler.flag_end_l3,
+        else => return error.InvalidArgs,
+    };
+    const ends = try gpa.alloc(i32, n_bytes);
+    for (ends, 0..) |*e, i| e.* = @intFromBool(raw[i * @sizeOf(sampler.Label) + 5] & flag != 0);
+    return ends;
+}
+
+fn setOracle(model: anytype, data: Data, doc_ids: []const usize, T: usize, buf: []i32) !void {
+    const ends = data.ends orelse return;
+    for (doc_ids, 0..) |doc, b| @memcpy(buf[b * T ..][0..T], ends[doc * T ..][0..T]);
+    try model.setFixedEnds(buf);
+}
 
 /// Bytes after a regime start that count as "near" (as in `bpbw`).
 pub const near_bytes = 16;
@@ -260,6 +289,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
         for (0..B) |b| ids[b] = doc + @min(b, n - 1); // pad a short last batch by repetition
         makeBatch(data, ids[0..B], T, inputs, targets);
         try model.setBatch(inputs, targets);
+        if (comptime has_rates) try setOracle(model, data, ids[0..B], T, inputs);
         if (comptime has_rates) model.setNoiseSeed(evalNoiseSeed(batch_i));
         batch_i += 1;
         try model.forward(false);
@@ -350,10 +380,19 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     const is_bdet = M == bdet.Model;
     const is_hpgm = M == hpgm.Model;
 
-    const train = try loadSplit(gpa, io, o.data_dir, "train", T);
+    var train = try loadSplit(gpa, io, o.data_dir, "train", T);
     defer gpa.free(train.bytes);
-    const val = try loadSplit(gpa, io, o.data_dir, "val", T);
+    var val = try loadSplit(gpa, io, o.data_dir, "val", T);
     defer gpa.free(val.bytes);
+    if (is_hpgm and o.hpgm.oracle_level > 0) {
+        train.ends = try loadEnds(gpa, io, o.data_dir, "train", train.bytes.len, o.hpgm.oracle_level);
+        val.ends = try loadEnds(gpa, io, o.data_dir, "val", val.bytes.len, o.hpgm.oracle_level);
+        try log.print("oracle segmentation: posterior boundaries fixed to the true level-{d} ends\n", .{o.hpgm.oracle_level});
+    }
+    defer if (train.ends) |e| gpa.free(e);
+    defer if (val.ends) |e| gpa.free(e);
+    const oracle_buf = try gpa.alloc(i32, o.batch * T);
+    defer gpa.free(oracle_buf);
     var near = try loadNear(gpa, io, o.data_dir, val.bytes.len);
     defer if (near) |*nr| nr.deinit(gpa);
     const true_near: f64 = if (near) |nr| nr.true_bits / @as(f64, @floatFromInt(nr.count)) else std.math.nan(f64);
@@ -438,8 +477,10 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try model.setBatch(inputs, targets);
         const sched = o.hpgm.at(step, o.steps);
         if (comptime is_hpgm) {
+            try setOracle(&model, train, ids[0..B], T, oracle_buf);
             var sch = sched;
             sch.rate_mu = rate_mu;
+            if (train.ends != null) sch.freeze_boundaries = true;
             model.setSchedule(sch);
             model.setNoiseSeed(trainNoiseSeed(o.seed, step));
         }
@@ -637,6 +678,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("boundary_freeze", o.hpgm.boundary_freeze);
         try j.fieldFloat("target_rate", o.hpgm.target_rate);
         try j.fieldFloat("rate_lr", o.hpgm.rate_lr);
+        try j.fieldInt("oracle_level", o.hpgm.oracle_level);
     }
     try j.fieldFloat("seconds", train_secs);
     try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * T)) / train_secs);

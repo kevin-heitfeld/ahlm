@@ -1089,7 +1089,7 @@ extern "C" __global__ void hpgm_add_inplace(float* dst, const float* src, int n)
 // y[n] = sigmoid((lq + noise) / tau) is the relaxed sample for the straight-through gradient.
 extern "C" __global__ void hpgm_scan(const float* lq_raw, const float* logi, const float* bq, float* lq, int* cnt, int* valid,
                                      float* y, int* mend, int* start, int* kid, int* cstart, int* ccount, int B, int T,
-                                     int n_max, float tau, int* lo, int lo_w) {
+                                     int n_max, float tau, int* lo, int lo_w, const int* fixed) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
     int c = 0, j = -1, prev_end = 1, seg0 = 0;
@@ -1107,7 +1107,8 @@ extern "C" __global__ void hpgm_scan(const float* lq_raw, const float* logi, con
         cnt[i] = c;
         int forced = (t == T - 1) || (c >= n_max);
         valid[i] = !forced;
-        float l = lq_raw[i] + bq[c - 1];
+        // fixed != NULL: oracle segmentation, q is (nearly) a point mass on the given ends
+        float l = fixed != nullptr ? (fixed[i] ? 12.f : -12.f) : lq_raw[i] + bq[c - 1];
         lq[i] = l;
         int m;
         float yy;

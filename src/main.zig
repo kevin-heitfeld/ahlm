@@ -92,6 +92,7 @@ const usage =
     \\         --no-dec-bytes (decoder input without byte content: bytes of a segment are
     \\           predicted from its latent, context and position only)
     \\         --dec-segment W (segment-masked decoder: current segment plus W earlier positions)
+    \\         --oracle-level L (diagnostic: posterior boundaries = true ends of level L, 1-3)
     \\         --target-rate R (segment ends per byte, signed rate constraint, 0 = off) --rate-lr X (0.02)
     \\
 ;
@@ -163,6 +164,7 @@ const Args = struct {
     dec_segment: ?u32 = null,
     dec_window: ?u32 = null,
     dec_bytes: bool = true,
+    oracle_level: u8 = 0,
     contexts: []const u8 = "1,4,16,64,256,1024",
     lags: []const u8 = "0,1,2,3,4,8,16,64",
     samples: []const u8 = "1,16,128",
@@ -312,6 +314,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.beta_z = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--boundary-warmup")) {
             a.boundary_warmup = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--oracle-level")) {
+            a.oracle_level = try parseInt(u8, opt, val);
         } else if (std.mem.eql(u8, opt, "--dec-window")) {
             a.dec_window = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--dec-segment")) {
@@ -483,6 +487,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .boundary_freeze = args.boundary_freeze,
                 .target_rate = args.target_rate,
                 .rate_lr = args.rate_lr,
+                .oracle_level = args.oracle_level,
                 .beta_z = args.beta_z,
             },
         }, out);
