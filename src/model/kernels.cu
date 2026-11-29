@@ -621,17 +621,28 @@ extern "C" __global__ void dechunk_bwd(const float* dy, const float* zs, const i
 #define TC_BLOCK 64
 #define TC_THREADS 128
 
+// TF32 mma needs sm_80+. On older GPUs (e.g. T4, sm_75) the module still compiles, the host
+// turns TF32 off (Device.init) and these kernels are never launched; if they are, they trap.
 __device__ __forceinline__ unsigned to_tf32(float x) {
+#if __CUDA_ARCH__ >= 800
     unsigned r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
     return r;
+#else
+    __trap();
+    return 0u;
+#endif
 }
 
 __device__ __forceinline__ void mma_tf32(float c[4], const unsigned a[4], unsigned b0, unsigned b1) {
+#if __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    __trap();
+#endif
 }
 
 // Accumulator tile (16x8, C layout) -> A fragment (16x8, rounded to TF32).

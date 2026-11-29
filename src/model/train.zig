@@ -442,6 +442,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     try log.print("device: {s} (sm_{d}{d}, {d} SMs), model memory {d:.0} MiB, free {d:.0} MiB\n", .{
         dev.deviceName(), dev.cc_major, dev.cc_minor, dev.sm_count, @as(f64, @floatFromInt(model.deviceBytes())) / (1 << 20), @as(f64, @floatFromInt(mem.free)) / (1 << 20),
     });
+    if (o.tf32 and !dev.tf32) try log.print("TF32 tensor cores need sm_80+: strict f32 GEMMs and attention\n", .{});
     try log.print("data: {s} (preset {s}), {d} train / {d} val docs of {d} B, true val BPB {d:.4}\n", .{ o.data_dir, bench.preset, train.docs, val.docs, T, bench.splits.val.true_bpb });
     try describeModel(c, n_params, gpa, log);
     try log.flush();

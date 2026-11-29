@@ -269,6 +269,7 @@ fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: us
 test "tensor-core attention matches the f32 kernels (forward and backward)" {
     var dev = try gpu.testDevice();
     defer dev.deinit();
+    if (!dev.hasTf32()) return error.SkipZigTest; // mma.sync TF32 needs sm_80+
     const cases = [_]struct { D: usize, T: usize, window: usize, lo: bool = false }{
         .{ .D = 32, .T = 200, .window = 1 << 30, .lo = true },
         .{ .D = 64, .T = 333, .window = 31, .lo = true },

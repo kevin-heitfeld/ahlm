@@ -5,7 +5,10 @@
 //! the host except explicit downloads and `sync`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const api = @import("api.zig");
+
+const is_windows = builtin.os.tag == .windows;
 
 extern "kernel32" fn GetEnvironmentVariableW(name: [*:0]const u16, buf: ?[*]u16, size: u32) callconv(.winapi) u32;
 
@@ -80,22 +83,24 @@ pub const Device = struct {
         self.prof = null;
         self.tf32 = true;
 
-        self.lib_cuda = api.Library.open(gpa, "nvcuda.dll") catch return error.NoDevice;
+        self.lib_cuda = api.Library.open(gpa, if (is_windows) "nvcuda.dll" else "libcuda.so.1") catch return error.NoDevice;
         errdefer self.lib_cuda.close();
         self.cu = try self.lib_cuda.bind(api.Driver);
 
-        self.cuda_path = try getEnv(gpa, "CUDA_PATH");
+        // Windows: %CUDA_PATH%\bin\x64\{nvrtc64_,cublas64_}*.dll (CUDA_PATH required).
+        // Linux: $CUDA_PATH/lib64/{libnvrtc,libcublas}.so* (default /usr/local/cuda), else
+        // the versioned sonames through the loader's search path.
+        self.cuda_path = getEnv(gpa, "CUDA_PATH") catch |e| switch (e) {
+            error.EnvironmentVariableNotFound => if (is_windows) return e else try gpa.dupe(u8, "/usr/local/cuda"),
+            else => return e,
+        };
         errdefer gpa.free(self.cuda_path);
-        const bin = try std.fs.path.join(gpa, &.{ self.cuda_path, "bin", "x64" });
-        defer gpa.free(bin);
-        const nvrtc_path = try findDll(gpa, io, bin, "nvrtc64_");
-        defer gpa.free(nvrtc_path);
-        const cublas_path = try findDll(gpa, io, bin, "cublas64_");
-        defer gpa.free(cublas_path);
-        self.lib_nvrtc = try api.Library.open(gpa, nvrtc_path);
+        const lib_dir = try std.fs.path.join(gpa, if (is_windows) &.{ self.cuda_path, "bin", "x64" } else &.{ self.cuda_path, "lib64" });
+        defer gpa.free(lib_dir);
+        self.lib_nvrtc = try openCudaLib(gpa, io, lib_dir, if (is_windows) "nvrtc64_" else "libnvrtc.so", &.{ "libnvrtc.so.12", "libnvrtc.so" });
         errdefer self.lib_nvrtc.close();
         self.rtc = try self.lib_nvrtc.bind(api.Nvrtc);
-        self.lib_cublas = try api.Library.open(gpa, cublas_path);
+        self.lib_cublas = try openCudaLib(gpa, io, lib_dir, if (is_windows) "cublas64_" else "libcublas.so", &.{ "libcublas.so.12", "libcublas.so" });
         errdefer self.lib_cublas.close();
         self.blas = try self.lib_cublas.bind(api.Cublas);
 
@@ -115,14 +120,21 @@ pub const Device = struct {
         try self.check(self.cu.cuCtxSetCurrent(self.ctx));
 
         try self.checkBlas(self.blas.cublasCreate_v2(&self.blas_handle));
-        try self.checkBlas(self.blas.cublasSetMathMode(self.blas_handle, api.CUBLAS_TF32_TENSOR_OP_MATH));
+        try self.setTf32(true);
         return self;
     }
 
-    /// Switch between TF32 tensor-core math and strict f32 (GEMMs and attention).
+    /// TF32 tensor cores (cuBLAS math mode and the mma.sync attention kernels) need sm_80+.
+    pub fn hasTf32(self: *const Device) bool {
+        return self.cc_major >= 8;
+    }
+
+    /// Switch between TF32 tensor-core math and strict f32 (GEMMs and attention). Below
+    /// sm_80 TF32 stays off.
     pub fn setTf32(self: *Device, on: bool) Error!void {
-        try self.checkBlas(self.blas.cublasSetMathMode(self.blas_handle, if (on) api.CUBLAS_TF32_TENSOR_OP_MATH else api.CUBLAS_DEFAULT_MATH));
-        self.tf32 = on;
+        const use = on and self.hasTf32();
+        try self.checkBlas(self.blas.cublasSetMathMode(self.blas_handle, if (use) api.CUBLAS_TF32_TENSOR_OP_MATH else api.CUBLAS_DEFAULT_MATH));
+        self.tf32 = use;
     }
 
     pub fn deinit(self: *Device) void {
@@ -225,7 +237,7 @@ pub const Device = struct {
     pub fn compile(self: *Device, name: []const u8, source: []const u8) !Module {
         var arch_buf: [64]u8 = undefined;
         const arch = try std.fmt.bufPrintSentinel(&arch_buf, "--gpu-architecture=sm_{d}{d}", .{ self.cc_major, self.cc_minor }, 0);
-        const inc = try std.fmt.allocPrintSentinel(self.gpa, "-I{s}\\include", .{self.cuda_path}, 0);
+        const inc = try std.fmt.allocPrintSentinel(self.gpa, "-I{s}{c}include", .{ self.cuda_path, std.fs.path.sep }, 0);
         defer self.gpa.free(inc);
         const opts = [_][*:0]const u8{ arch.ptr, "-std=c++17", "-default-device", "-lineinfo", inc.ptr };
 
@@ -471,25 +483,44 @@ pub const GpuProfiler = struct {
 };
 
 fn getEnv(gpa: std.mem.Allocator, name: []const u8) ![]u8 {
-    const wname = try std.unicode.wtf8ToWtf16LeAllocZ(gpa, name);
-    defer gpa.free(wname);
-    var buf: [1024]u16 = undefined;
-    const n = GetEnvironmentVariableW(wname.ptr, &buf, buf.len);
-    if (n == 0 or n >= buf.len) return error.EnvironmentVariableNotFound;
-    return std.unicode.wtf16LeToWtf8Alloc(gpa, buf[0..n]);
+    if (is_windows) {
+        const wname = try std.unicode.wtf8ToWtf16LeAllocZ(gpa, name);
+        defer gpa.free(wname);
+        var buf: [1024]u16 = undefined;
+        const n = GetEnvironmentVariableW(wname.ptr, &buf, buf.len);
+        if (n == 0 or n >= buf.len) return error.EnvironmentVariableNotFound;
+        return std.unicode.wtf16LeToWtf8Alloc(gpa, buf[0..n]);
+    } else {
+        const z = try gpa.dupeSentinel(u8, name, 0);
+        defer gpa.free(z);
+        const v = std.c.getenv(z.ptr) orelse return error.EnvironmentVariableNotFound;
+        return gpa.dupe(u8, std.mem.sliceTo(v, 0));
+    }
 }
 
-/// Find the first file in `dir` whose name starts with `prefix` and ends with ".dll".
-fn findDll(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, prefix: []const u8) ![]u8 {
+/// Open the first library in `dir_path` whose name starts with `prefix` (Windows: and ends
+/// with ".dll"). If there is none (or the directory is missing), Linux falls back to the
+/// bare `sonames` through the dynamic loader's search path.
+fn openCudaLib(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, prefix: []const u8, sonames: []const []const u8) !api.Library {
+    if (findLib(gpa, io, dir_path, prefix)) |path| {
+        defer gpa.free(path);
+        if (api.Library.open(gpa, path)) |lib| return lib else |e| if (is_windows) return e;
+    } else |e| if (is_windows) return e;
+    for (sonames) |s| return api.Library.open(gpa, s) catch continue;
+    std.log.err("no {s}* in {s} and none of the sonames found by the loader", .{ prefix, dir_path });
+    return error.LibraryNotFound;
+}
+
+fn findLib(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, prefix: []const u8) ![]u8 {
     var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |e| {
-        if (std.mem.startsWith(u8, e.name, prefix) and std.mem.endsWith(u8, e.name, ".dll")) {
+        if (std.mem.startsWith(u8, e.name, prefix) and (!is_windows or std.mem.endsWith(u8, e.name, ".dll"))) {
             return std.fs.path.join(gpa, &.{ dir_path, e.name });
         }
     }
-    std.log.err("no {s}*.dll in {s}", .{ prefix, dir_path });
+    if (is_windows) std.log.err("no {s}*.dll in {s}", .{ prefix, dir_path });
     return error.LibraryNotFound;
 }
 

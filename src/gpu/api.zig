@@ -1,14 +1,25 @@
-//! Dynamically loaded CUDA APIs: driver API (nvcuda.dll), NVRTC and cuBLAS.
+//! Dynamically loaded CUDA APIs: driver API, NVRTC and cuBLAS.
 //!
-//! Nothing CUDA-related is needed at build time; the libraries are located at runtime
-//! (driver from the system, NVRTC and cuBLAS from %CUDA_PATH%\bin\x64). Only the functions
-//! listed in the tables below are bound. All CUDA functions use the C calling convention.
+//! Nothing CUDA-related is needed at build time; the libraries are located at runtime.
+//! Windows: nvcuda.dll from the system, NVRTC and cuBLAS from %CUDA_PATH%\bin\x64.
+//! Linux (libc linked): libcuda.so.1 from the system, NVRTC and cuBLAS from
+//! $CUDA_PATH/lib64 (default /usr/local/cuda) or the loader's search path.
+//! Only the functions listed in the tables below are bound. All CUDA functions use the
+//! C calling convention.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
+const is_windows = builtin.os.tag == .windows;
+
+comptime {
+    if (!is_windows and builtin.os.tag != .linux) @compileError("GPU support is implemented for Windows and Linux only");
+}
+
 // ------------------------------------------------------------------------------------
-// Minimal Windows dynamic loading (std.DynLib does not support Windows in Zig 0.17).
+// Minimal dynamic loading: LoadLibraryExW on Windows (std.DynLib does not support Windows
+// in Zig 0.17), dlopen on Linux (std.DynLib's own ELF loader cannot load libcuda, which
+// depends on glibc).
 // ------------------------------------------------------------------------------------
 
 const HMODULE = *opaque {};
@@ -21,21 +32,31 @@ const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x00000100;
 const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = 0x00001000;
 
 pub const Library = struct {
-    handle: HMODULE,
+    handle: *anyopaque,
 
-    /// `path` is either a bare DLL name (system search) or an absolute path.
+    /// `path` is either a bare library name (system search) or an absolute path.
     pub fn open(gpa: std.mem.Allocator, path: []const u8) !Library {
-        if (builtin.os.tag != .windows) @compileError("GPU support is implemented for Windows only");
-        const wide = try std.unicode.wtf8ToWtf16LeAllocZ(gpa, path);
-        defer gpa.free(wide);
-        const absolute = std.fs.path.isAbsolute(path);
-        const flags: u32 = if (absolute) LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS else 0;
-        const h = LoadLibraryExW(wide.ptr, null, flags) orelse return error.LibraryNotFound;
-        return .{ .handle = h };
+        if (is_windows) {
+            const wide = try std.unicode.wtf8ToWtf16LeAllocZ(gpa, path);
+            defer gpa.free(wide);
+            const absolute = std.fs.path.isAbsolute(path);
+            const flags: u32 = if (absolute) LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS else 0;
+            const h = LoadLibraryExW(wide.ptr, null, flags) orelse return error.LibraryNotFound;
+            return .{ .handle = h };
+        } else {
+            const z = try gpa.dupeSentinel(u8, path, 0);
+            defer gpa.free(z);
+            const h = std.c.dlopen(z.ptr, .{ .NOW = true }) orelse return error.LibraryNotFound;
+            return .{ .handle = h };
+        }
     }
 
     pub fn close(self: Library) void {
-        _ = FreeLibrary(self.handle);
+        if (is_windows) _ = FreeLibrary(@ptrCast(self.handle)) else _ = std.c.dlclose(self.handle);
+    }
+
+    fn symbol(self: Library, name: [*:0]const u8) ?*anyopaque {
+        return if (is_windows) GetProcAddress(@ptrCast(self.handle), name) else std.c.dlsym(self.handle, name);
     }
 
     /// Fill every field of the function table `T` by symbol name.
@@ -43,7 +64,7 @@ pub const Library = struct {
         var table: T = undefined;
         const info = @typeInfo(T).@"struct";
         inline for (info.field_names, info.field_types) |name, FT| {
-            const sym = GetProcAddress(self.handle, name ++ "") orelse {
+            const sym = self.symbol(name ++ "") orelse {
                 std.log.err("missing symbol {s}", .{name});
                 return error.MissingSymbol;
             };

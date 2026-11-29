@@ -1,0 +1,39 @@
+# Running AHLM on Google Colab
+
+The GPU code runs on Linux as well as Windows: on Linux, `ahlm-bench` links libc and loads
+`libcuda.so.1`, NVRTC and cuBLAS with `dlopen`. NVRTC and cuBLAS come from `$CUDA_PATH/lib64`
+(default `/usr/local/cuda`), or from the loader's search path as `libnvrtc.so.12` /
+`libcublas.so.12`. Colab images ship CUDA 12 in `/usr/local/cuda`.
+
+GPUs:
+
+- **A100 / L4 (sm_80 / sm_89):** TF32 tensor cores, as on the RTX 3050 Ti.
+- **T4 (sm_75):** works, but with strict f32 GEMMs and the f32 attention kernels. The TF32
+  `mma.sync` kernels need sm_80, so `Device` turns TF32 off and the log says so. Losses can
+  differ slightly from TF32 runs.
+
+## Steps
+
+1. **Pack locally** (commit first: only `git HEAD` is packed):
+
+   ```sh
+   sh colab/pack.sh                    # -> colab-upload/ahlm-src.tar.gz, data-synth-ambiguous.tar.gz
+   sh colab/pack.sh colab-upload synth-ambiguous synth-long-range   # several data packages
+   ```
+
+2. **Upload** the files in `colab-upload/` to `MyDrive/ahlm/` in Google Drive. Also upload
+   `colab/jobs.sh` there as `MyDrive/ahlm/jobs.sh`, and edit the job list. Runs that read
+   another run (`--ends-from FLAT`) need `runs/FLAT/` copied to `MyDrive/ahlm/runs/FLAT/`.
+3. **Open `colab/ahlm.ipynb`** in Colab (File → Upload notebook), pick a GPU runtime and run
+   all cells. The notebook:
+   - mounts Drive;
+   - installs Zig 0.17.1 (checksum from ziglang.org's `index.json`);
+   - unpacks the source and data to `/content/ahlm`;
+   - links `runs/` and `.kcache/` to Drive;
+   - builds `-Doptimize=ReleaseFast`, runs the tests, and runs `MyDrive/ahlm/jobs.sh`.
+4. **Results** are in `MyDrive/ahlm/runs/NAME/`, with the train log at `runs/NAME.log`. Copy
+   the run directories to the local `runs/` to use `ahlm-bench runs`, `segments` or `iwae`
+   locally (a run directory holds `params.bin`).
+
+After a disconnect, run all cells again: `jobs.sh` skips runs that have `summary.json`. A run
+that was interrupted starts again from step 0.

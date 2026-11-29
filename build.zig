@@ -15,6 +15,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        // Linux loads the CUDA libraries with dlopen (src/gpu/api.zig), which needs libc.
+        .link_libc = target.result.os.tag == .linux,
     });
     mod.addOptions("build_options", options);
 
