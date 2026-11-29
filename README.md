@@ -33,7 +33,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
 | **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
 | **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack, E1 model and first BPB(W) sweep done, see [M3](#m3-byte-model-baselines) |
-| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; every configuration so far collapses to forced segments with unused latents; the bound itself prefers it (gradient diagnostic), see [M4](#m4-hpgm-with-one-latent-level) |
+| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; with true segments the model beats B-det (1.320 vs 1.343); straight-through had the wrong sign and is replaced by a score-function gradient; learning the segments from scratch is open, see [M4](#m4-hpgm-with-one-latent-level) |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
 | M6 | Constraint study: decoder window, B-strict/B-res, compute price (E7) | — |
 | M7 | Generation and prompting (E8; gate G3) | — |
@@ -1034,36 +1034,100 @@ Reading:
   still autoregressive over the segment's own bytes. Long forced segments give it the most
   context, and the segment content is not needed in z (R_z → 0.0003).
 
+### Option 1: a decoder without byte content, oracle segments, and a corrected boundary gradient
+
+New options:
+
+- **`--no-dec-bytes`:** the decoder input is u_{k_t} + W_zd z̄_t + E_d[c_t]. The bytes of a
+  segment are predicted from its latent, its context and the position only; with
+  `--dec-window 0` the decoder cannot mix positions either. The hazard, main network and
+  posterior still see the bytes.
+- **`--oracle-level L`** (diagnostic): the posterior boundaries are the true level-L ends,
+  as a point mass (q-logits ±12), so the bound stays valid. `--oracle-until F` uses the oracle
+  only for a fraction F of the steps; meanwhile the posterior's own boundary logits are trained
+  to imitate it (cross-entropy), and then they are released.
+- **`--sf-horizon H`:** a score-function boundary gradient instead of straight-through. The
+  update is (m_t − q_t)(R_t − b_c), where R_t is the code length of the next H bytes after
+  decision t and b_c the mean of R over positions with the same segment length c. It keeps the
+  exact gradient of the analytic boundary KL. Truncating to H bytes ignores longer effects
+  through the main network.
+
+All options are covered by finite differences and GPU-vs-reference tests (the
+score-function kernels by a CPU comparison).
+
+All runs: 3000 steps, window 4, KL warm-up 50 %, free bits 1 nat; boundary freeze 30 % and
+boundary warm-up 20 % unless an oracle is used.
+
+| Run | decoder | boundaries | gradient | val −ELBO | D / R_M / R_z | bytes/seg | motif F1 (chance) |
+|---|---|---|---|---|---|---|---|
+| m4n-nar-long | no bytes | learned | ST | 1.8019 | 1.613 / 0.000 / 0.189 | 16 (forced) | 0.098 (0.098) |
+| m4n-nar-oracle2 | no bytes | **true motif ends** | — | 1.4437 | 0.558 / 0.124 / 0.762 | 4.38 | (1) |
+| m4-res-oracle2 | with bytes (B-res) | **true motif ends** | — | **1.3200** | 1.111 / 0.136 / 0.073 | 4.38 | (1) |
+| m4n-nar-orel (ST) | no bytes | oracle 50 %, then learned | ST | — | collapses within 100 steps of the release (1.489 → 1.886) | 16 | — |
+| m4sf-nar-orel | no bytes | oracle 50 %, then learned | SF, H = 16 | 1.5032 | 0.890 / 0.018 / 0.596 | 3.97 | **0.658** (0.239) |
+| m4sf-nar | no bytes | learned | SF, H = 16 | 1.4645 | 0.686 / 0.424 / 0.354 | 3.92 | 0.262 (0.241) |
+| m4sf-res | with bytes (B-res) | learned | SF, H = 16 | 1.3848 | 1.384 / 0.000 / 0.000 | 2.38 (q < ½ everywhere) | — |
+
+References at 3000 steps: B-det 1.3428, flat W = 256 1.3138, B-res with straight-through
+1.3982. In the 600-step runs with the short schedule, the no-bytes decoder and a decoder
+seeing one byte stay at the unigram / bigram level (1.875 / 1.776), with unused latents.
+
+**The straight-through gradient has the wrong sign at the aligned solution.** `gradbias` on
+m4n-nar-orel at step 1500: the oracle phase is over, the imitating posterior is free and makes
+segments of 4.3 bytes, τ = 0.548, 64 samples.
+
+| Direction | ST | SF, H = 16 | FD, δ = 0.05 |
+|---|---|---|---|
+| control: output head | 0.2085 | 0.2085 | 0.2052 |
+| b_q, all counts | 0.0574 | 0.0166 ± 0.0008 | 0.0146 ± 0.0036 |
+| b_q[c = 1] | 0.110 | 0.113 | 0.111 |
+| b_q[c = 2] | 0.071 | 0.064 | 0.062 |
+| **b_q[c = 3]** | **+0.037** | −0.025 ± 0.002 | −0.026 ± 0.003 |
+| **b_q[c = 4]** | **+0.017** | −0.019 ± 0.001 | −0.023 ± 0.003 |
+| **b_q[c = 5]** | **+0.011** | −0.010 ± 0.001 | −0.010 ± 0.002 |
+| b_q[c = 6] | −0.008 | −0.034 ± 0.001 | −0.034 ± 0.002 |
+
+Reading:
+
+- **The generative model is good when the segments are right.** With the true motif ends,
+  B-res reaches 1.3200 at 3000 steps: better than B-det (1.3428) and close to the best flat
+  model (1.3138), with the smallest near-regime-start gap of any model on this source (0.046).
+  The bound is valid for any q, so this is an upper bound on the model's own code length.
+  Inference is what fails.
+- **Without byte content in the decoder, the latents become necessary,** and with true
+  segments the rate decomposition resembles the source's own: R_z 0.76 bits/byte, against the
+  source's choice bits of 0.643 (motif) + 0.237 (syllable).
+- **Straight-through was the reason the hierarchy could not survive.**
+  - For segments of 3–5 bytes, the most common motif lengths, it has the wrong sign.
+  - It sees the effect of a boundary only through z̄ and the latent price. It misses the reset
+    of the position in the segment, the new context u and the hazard counts.
+  - Released from the oracle, straight-through destroys the aligned solution within 100
+    steps. The score-function gradient matches the finite differences in every direction and
+    keeps it: motif F1 0.658 against chance 0.239 (B-det: 0.21–0.24; lag-1 oracle 0.895).
+- **From scratch, the score-function gradient avoids the collapse but does not find the
+  motifs.**
+  - With the no-bytes decoder it settles on its own segmentation: 3.9 bytes per segment,
+    motif F1 0.262 (chance 0.241), large boundary bits (R_M 0.42). That gives 1.4645, close to
+    the oracle's 1.4437, so alignment buys little in this model.
+  - With bytes in the decoder (B-res), posterior and prior boundaries become the same
+    uninformative random process (R_M ≈ R_z ≈ 0, q < ½ everywhere). The bound is 1.3848,
+    against 1.3200 with true segments.
+- **Gates:** G1 (R̄₁ > 0 robustly) holds only for the no-bytes decoder, and then BPB is worse
+  than B-det. G0 (recover the hierarchy) holds only when the aligned solution is reached from
+  the oracle.
+
 ### Next steps for M4
 
-What the runs so far establish:
-
-- **The implementation is verified,** and the latent channel works.
-- **The bound itself prefers fewer boundaries.** The straight-through bias (2–7×) exaggerates
-  this but does not cause it.
-- **Constraints change the level, not the placement:** n_max, a rate constraint and the
-  segment-masked decoder all leave the boundaries without a position-specific incentive.
-- **When β_z reaches 1, the autoregressive decoder absorbs the information the latents carried
-  during warm-up.**
-
-The missing ingredient is a reason for the latent of a segment to describe *that* segment.
-Both options below change the v0.2 model, so they are decisions for the M1 specification
-review rather than tuning:
-
-1. **A within-segment decoder that is not (or only weakly) autoregressive.** A segment's bytes
-   would be predicted from z_j, u_j, the position in the segment and at most W bytes. The
-   segment content then has to pass through z_j, and a segmentation that matches the source's
-   motifs gives the shortest code. Proposition 2 makes the same point: the constraint has to
-   remove the bypass.
-2. **Exact marginalisation over boundaries for L = 1** (a segmental model with a dynamic
-   program, as in Wang et al. 2017 / Kawakami et al. 2019). Segment emissions would depend on
-   z_j and u_j but not on bytes of earlier segments. This removes the straight-through
-   estimator and gives exact boundary posteriors, at the price of the v0.2 neural contexts
-   across segments, or of an approximation for them.
-
-Lower priority: a rate constraint in logit space, or one active from the start, to avoid the
-saturation; it would still not create positional preference. E3 against B-det, E4, IWAE gaps
-and seeds only make sense once a configuration keeps R_z > 0 at β = 1.
+1. **Unsupervised warm start into the aligned basin** (v0.2 §3.4, "entropy" heuristic). A flat
+   byte model's surprisal is high where a motif begins (the lag-0 oracle reaches F1 0.86). Its
+   ends seed the posterior through the existing imitation phase (`--oracle-until` with ends
+   from a file instead of labels). Then release with the score-function gradient. The oracle
+   release shows that an aligned start is kept.
+2. **For B-res, segments matter even though z carries little** (1.320 vs. 1.385). The gain
+   comes through the segment-level context and the position embeddings. Step 1 applies here
+   too.
+3. **Score-function variance and horizon:** H = 16 was used throughout. Check H ∈ {4, 32}, and
+   whether a hybrid (score function for b_q and w_qb, straight-through elsewhere) is needed.
 
 ## Performance
 
