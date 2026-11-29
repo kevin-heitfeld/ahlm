@@ -135,7 +135,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, params_file: ?[
     }
     {
         // mean ST gradient on (b_q, w_qb), and on the head
-        const vb = try mk.f(gpa, &dirs, total, "mean ST gradient on (w_qb, b_q)");
+        const vb = try mk.f(gpa, &dirs, total, "mean estimated gradient on (w_qb, b_q)");
         const vh = try mk.f(gpa, &dirs, total, "control: mean gradient on the output head");
         for (0..K) |k| {
             const g = gk[k * sel_len ..][0..sel_len];
