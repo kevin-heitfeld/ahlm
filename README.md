@@ -1201,20 +1201,82 @@ Reading:
 - **Gates:** unchanged. G0 holds only from a labelled start, now also for B-res with κ = 8.
   G1 is not met.
 
+### Gradual release, side channel, short-context entropy ends, SF horizon
+
+New flag: **`train --release-over R`** (with `--oracle-until F`). Between F and F + R, the
+posterior boundary logit is (1 − α) · oracle + α · own, with α rising linearly from 0 to 1.
+The own logit gets α times the boundary gradient plus (1 − α) times the imitation gradient
+(kernel `hpgm_mix_grad`). The bound stays valid throughout.
+
+Same setup as above: 3000 steps, `ambiguous`, one seed each.
+
+| Run | change against the reference run | val −ELBO | D / R_M / R_z | bytes/seg | motif F1 (chance) |
+|---|---|---|---|---|---|
+| m4sf-res-orel-la8-ramp | m4sf-res-orel-la8 + gradual release 50 → 70 % | 1.3592 | 1.186 / 0.155 / 0.000 | 4.67 | 0.904 (0.221) |
+| m4sf-res-orel-la8-p3 | m4sf-res-orel-la8 + 3-layer posterior (5.77 M params) | **1.3433** | 1.181 / 0.143 / 0.000 | 4.54 | **0.926** (0.225) |
+| m4sf-res-la8-bm2 | m4sf-res-la8 + β_m = 2 | 1.4011 | 1.382 / 0.000 / 0.000 | 16.0 (all forced) | 0.098 (0.098) |
+| m4e16-res-fixed | m4e-res-fixed with ends from e1-w16-long | 1.5251 | 1.303 / 0.180 / 0.014 | 3.92 | (0.734) |
+| m4sf-res-h4 | m4sf-res with H = 4 | 1.3988 | 1.380 / 0.000 / 0.000 | 16.0 (all forced) | 0.098 (0.098) |
+| m4sf-res-h32 | m4sf-res with H = 32 | 1.3978 | 1.380 / 0.000 / 0.000 | 15.0 (all forced) | 0.098 (0.098) |
+
+The reference runs: m4sf-res-orel-la8 1.3595 (F1 0.887), m4sf-res-la8 1.3763, m4e-res-fixed
+1.5453, and m4sf-res (H = 16) 1.3848. Other references: B-det 1.3428, and B-res with the true
+motif ends throughout 1.3200.
+
+Reading:
+
+- **A gradual release does not help.**
+  - The final bound is unchanged (1.3592 against 1.3595 for the abrupt release).
+  - The val bound rises as α goes to 1: 1.334 at 50 %, 1.331 at 58 %, 1.361 at 67 %, and
+    1.382 at 75 %. It then recovers to 1.359.
+  - So the problem is not how abrupt the switch is. q's own boundaries are worse than the
+    oracle's.
+- **A larger posterior closes most of the gap after the release.**
+  - With 3 posterior layers instead of 1, the bound rises less at the release (1.336 → 1.380)
+    and recovers to 1.3433. It was still falling at step 3000.
+  - Motif F1 is 0.926, close to the lag-8 oracle (0.967).
+  - This is level with B-det (1.3428). But the run starts from labels and has more
+    parameters, so it says nothing about G1.
+  - Reading: the 1-layer posterior (window 31) is too small to reproduce the motif ends
+    sharply. Its uncertain q pays for sampled wrong boundaries in D.
+- **β_m = 2 does not close the side channel at κ = 8 in a useful way.**
+  - The boundary rate briefly rises to 0.6 bits/byte at 1000 steps. Then q stops placing
+    ends: every segment is forced at n_max = 16, and R_M = 0.
+  - The bound is 1.401, worse than with β_m = 1 (1.376). A single weight on R_M has no
+    setting between a side channel and no boundaries.
+- **Short-context entropy ends are only slightly cheaper for the hazard.**
+  - The flat model with W = 16 finds motifs as well as W = 256 (F1 0.734 against 0.741 at
+    0.25 ends/byte).
+  - As a fixed segmentation, the boundaries cost 0.18 bits/byte instead of 0.22, and the
+    bound is 1.525 instead of 1.545. Both are far from the true ends (R_M 0.14, 1.320).
+  - So the hazard's cost is not mainly a matter of context length. The entropy ends differ
+    from the true ends in ways the hazard cannot predict (motif P 0.70, so 30 % false ends).
+    Their segments do not help D either (1.30 against 1.18 with the true ends).
+- **The score-function horizon is not the bottleneck.**
+  - With H = 4 and H = 32, B-res from scratch collapses to no boundaries at all. All segments
+    are forced at 16 bytes, and the bound is 1.399 / 1.398.
+  - With H = 16, m4sf-res reached an uninformative random segmentation (1.385, 2.4 bytes per
+    sampled segment). The difference is the collapse mode, and with one seed per run it is
+    likely noise. No horizon finds the segments.
+- **Gates:** unchanged.
+  - G0 holds from a labelled start, and best with the 3-layer posterior (motif F1 0.93).
+  - G1 is not met. No run from scratch keeps informative boundaries.
+
 ### Next steps for M4
 
-1. **Release more gently.** The bound rises at every release, even when the segmentation is
-   kept (κ = 8). Mix the oracle and q over a phase (e.g. q-logit = (1 − α) · oracle + α ·
-   own logits), or sharpen q with a temperature, instead of switching at once.
-2. **Close the side channel at κ = 8.** In the run from scratch, R_M is large and useless.
-   Options: a cap or a higher β_m on the boundary rate, or a lookahead that grows during
-   training (κ = 1 to find the segments, then κ = 8 to keep them).
-3. **A warm start the hazard can predict.** Entropy ends from the 256-byte flat model cost
-   0.22 bits/byte under the hazard. Ends from a short-context flat model (W = 4–16, closer to
-   what the hazard sees), or the HPGM's own prior hazard after a phase with κ = 8, may be
-   cheaper. Measure the cost with a fixed segmentation (as in m4e-res-fixed) before the
-   release runs.
-4. **Score-function variance and horizon** (unchanged): H = 16 throughout; check H ∈ {4, 32}.
+1. **Posterior capacity from scratch.** The 3-layer posterior is the only change that clearly
+   helped after a release. Next:
+   - Run B-res from scratch with 3 posterior layers, at κ = 1 and κ = 8.
+   - Run B-det at matched parameters and FLOPs for the G1 comparison.
+2. **Repeat the release runs with 3 seeds.** The differences between runs in this section
+   (0.01–0.02 bits/byte) are within what a single seed can show.
+3. **Constrain the boundary rate, not its weight.** β_m does not work at κ = 8: it gives
+   either a side channel or no boundaries. Try a target boundary rate instead:
+   - `--target-rate` with a Lagrange multiplier (it already exists, `rate_lr`), at 0.15–0.25
+     ends per byte;
+   - or a cap on R_M.
+4. **Drop entropy ends as a warm start for B-res.** Their false ends cost the hazard and D,
+   with any context length. They remain useful only for the no-bytes decoder (m4e-nar).
 
 ## Performance
 
