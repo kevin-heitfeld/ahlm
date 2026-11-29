@@ -1411,3 +1411,24 @@ extern "C" __global__ void hpgm_sf_apply(const float* R, const float* base, cons
     float q = 1.f / (1.f + __expf(-lq[n]));
     dlq[n] += scale * ((float)mend[n] - q) * (R[n] - base[cnt[n] - 1]);
 }
+
+// ---------------------------------------------------------------- predictive entropy (M4 warm start)
+// H[n] = entropy (nats) of softmax(logits row n); one warp per row.
+extern "C" __global__ void row_entropy(const float* logits, float* H, int N, int V) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    const float* row = logits + (long)warp * V;
+    float m = NEG_INF;
+    for (int i = lane; i < V; i += 32) m = fmaxf(m, row[i]);
+    m = warp_max(m);
+    float s = 0.f, sx = 0.f;
+    for (int i = lane; i < V; i += 32) {
+        float e = __expf(row[i] - m);
+        s += e;
+        sx += e * (row[i] - m);
+    }
+    s = warp_sum(s);
+    sx = warp_sum(sx);
+    if (lane == 0) H[warp] = logf(s) - sx / s;
+}

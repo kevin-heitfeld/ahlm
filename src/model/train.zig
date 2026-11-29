@@ -64,6 +64,9 @@ pub const HpgmTraining = struct {
     /// With oracle_level: use the oracle only for this fraction of the steps, training the
     /// posterior boundaries to imitate it, then release them (0 = oracle for the whole run).
     oracle_until: f32 = 0,
+    /// Instead of the true ends: an unsupervised segmentation from runs/<ends_from>/{train,val}.ends
+    /// (written by `ahlm-bench entropy`), used like an oracle (with oracle_until: warm start).
+    ends_from: ?[]const u8 = null,
     /// Boundary gradient: 0 = straight-through; H > 0 = score function, reward = code length
     /// of the next H bytes.
     sf_horizon: u32 = 0,
@@ -153,6 +156,18 @@ fn loadEnds(gpa: std.mem.Allocator, io: Io, dir: []const u8, split: []const u8, 
     };
     const ends = try gpa.alloc(i32, n_bytes);
     for (ends, 0..) |*e, i| e.* = @intFromBool(raw[i * @sizeOf(sampler.Label) + 5] & flag != 0);
+    return ends;
+}
+
+/// Segment ends from runs/RUN/<split>.ends (one u8 per byte).
+fn loadEndsFile(gpa: std.mem.Allocator, io: Io, run_name: []const u8, split: []const u8, n_bytes: usize) ![]i32 {
+    var buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "runs/{s}/{s}.ends", .{ run_name, split });
+    const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+    defer gpa.free(raw);
+    if (raw.len != n_bytes) return error.BadDataFile;
+    const ends = try gpa.alloc(i32, n_bytes);
+    for (ends, raw) |*e, r| e.* = @intFromBool(r != 0);
     return ends;
 }
 
@@ -390,7 +405,12 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     defer gpa.free(train.bytes);
     var val = try loadSplit(gpa, io, o.data_dir, "val", T);
     defer gpa.free(val.bytes);
-    if (is_hpgm and o.hpgm.oracle_level > 0) {
+    if (is_hpgm and o.hpgm.ends_from != null) {
+        if (o.hpgm.oracle_level > 0) return error.InvalidArgs;
+        train.ends = try loadEndsFile(gpa, io, o.hpgm.ends_from.?, "train", train.bytes.len);
+        val.ends = try loadEndsFile(gpa, io, o.hpgm.ends_from.?, "val", val.bytes.len);
+        try log.print("posterior boundaries fixed to the ends in runs/{s}/{{train,val}}.ends\n", .{o.hpgm.ends_from.?});
+    } else if (is_hpgm and o.hpgm.oracle_level > 0) {
         train.ends = try loadEnds(gpa, io, o.data_dir, "train", train.bytes.len, o.hpgm.oracle_level);
         val.ends = try loadEnds(gpa, io, o.data_dir, "val", val.bytes.len, o.hpgm.oracle_level);
         try log.print("oracle segmentation: posterior boundaries fixed to the true level-{d} ends\n", .{o.hpgm.oracle_level});
@@ -699,6 +719,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("rate_lr", o.hpgm.rate_lr);
         try j.fieldInt("oracle_level", o.hpgm.oracle_level);
         try j.fieldFloat("oracle_until", o.hpgm.oracle_until);
+        if (o.hpgm.ends_from) |r| try j.fieldStr("ends_from", r);
         try j.fieldInt("sf_horizon", o.hpgm.sf_horizon);
     }
     try j.fieldFloat("seconds", train_secs);

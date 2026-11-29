@@ -597,6 +597,10 @@ test "HPGM reference gradients match finite differences (B-strict, segment-maske
     try fdCheck(.{ .strict = true, .dec_segment = 1 });
 }
 
+test "HPGM reference gradients match finite differences (boundary lookahead 3)" {
+    try fdCheck(.{ .lookahead = 3 });
+}
+
 test "HPGM reference gradients match finite differences (decoder without bytes)" {
     try fdCheck(.{ .dec_bytes = false });
 }
@@ -607,6 +611,7 @@ pub const Variant = struct {
     dec_segment: ?u32 = null,
     dec_bytes: bool = true,
     freeze: bool = false,
+    lookahead: u32 = 1,
 };
 
 fn fdCheck(vr: Variant) !void {
@@ -617,6 +622,7 @@ fn fdCheck(vr: Variant) !void {
     c.strict = vr.strict;
     c.dec_segment = vr.dec_segment;
     c.dec_bytes = vr.dec_bytes;
+    c.lookahead = vr.lookahead;
     var lay = try Layout.init(gpa, c);
     defer lay.deinit(gpa);
     const B = 2;

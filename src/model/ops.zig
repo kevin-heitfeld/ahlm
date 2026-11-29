@@ -27,6 +27,7 @@ pub const Kernels = struct {
     gelu_fwd: Kernel,
     gelu_bwd: Kernel,
     xent: Kernel,
+    row_entropy: Kernel,
     sumsq: Kernel,
     adamw: Kernel,
     // B-det (hierarchy) kernels
@@ -288,5 +289,39 @@ test "tensor-core attention matches the f32 kernels (forward and backward)" {
             std.debug.print("case {d} (D={d} T={d} window={d}): |do| {e}, |dlse| {e}, rel |ddq| {e}, rel |ddkv| {e}\n", .{ i, c.D, c.T, c.window, diff[0], diff[1], diff[2], diff[3] });
             return error.TestUnexpectedResult;
         }
+    }
+}
+
+test "row_entropy matches a CPU computation" {
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    const k = try Kernels.load(&dev, 32);
+    const N = 7;
+    const V = 256;
+    var logits: [N * V]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(42);
+    const r = prng.random();
+    for (&logits, 0..) |*x, i| x.* = (r.float(f32) - 0.5) * @as(f32, @floatFromInt(1 + 2 * (i / V))); // sharper rows later
+    logits[3 * V + 17] = 30; // a nearly deterministic row
+    const dl = try dev.alloc(f32, N * V);
+    defer dev.free(dl);
+    const dh = try dev.alloc(f32, N);
+    defer dev.free(dh);
+    try dev.upload(f32, dl, &logits);
+    try dev.launch(k.row_entropy, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, .{ dl.ptr, dh.ptr, @as(c_int, N), @as(c_int, V) });
+    var h: [N]f32 = undefined;
+    try dev.download(f32, &h, dh);
+    for (0..N) |n| {
+        const row = logits[n * V ..][0..V];
+        var m: f64 = -std.math.inf(f64);
+        for (row) |x| m = @max(m, x);
+        var s: f64 = 0;
+        for (row) |x| s += @exp(x - m);
+        var want: f64 = 0;
+        for (row) |x| {
+            const p = @exp(x - m) / s;
+            if (p > 0) want -= p * @log(p);
+        }
+        try std.testing.expectApproxEqAbs(want, h[n], 1e-4);
     }
 }

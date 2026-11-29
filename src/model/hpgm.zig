@@ -617,6 +617,10 @@ test "HPGM GPU loss and gradients match the CPU reference (B-strict, frozen boun
     try gpuCheck(.{ .strict = true, .freeze = true });
 }
 
+test "HPGM GPU loss and gradients match the CPU reference (boundary lookahead 3)" {
+    try gpuCheck(.{ .lookahead = 3 });
+}
+
 test "HPGM GPU loss and gradients match the CPU reference (decoder without bytes)" {
     try gpuCheck(.{ .dec_bytes = false });
 }
@@ -630,6 +634,7 @@ fn gpuCheck(vr: ref_hpgm.Variant) !void {
     c.strict = vr.strict;
     c.dec_segment = vr.dec_segment;
     c.dec_bytes = vr.dec_bytes;
+    c.lookahead = vr.lookahead;
     const B = 2;
     const T = ref_hpgm.test_config.seq_len;
     const N = B * T;

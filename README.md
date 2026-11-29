@@ -858,6 +858,7 @@ Training options: `--kl-warmup F` (β_z rises from 0 over a fraction F of the st
 ./zig-out/bin/ahlm-bench train --arch hpgm --run NAME --steps 3000 [options above]
 ./zig-out/bin/ahlm-bench segments --run NAME      # segment ends vs. true ends -> runs/NAME/segments.json
 ./zig-out/bin/ahlm-bench iwae --run NAME --samples 1,16,128   # -> runs/NAME/iwae.json
+./zig-out/bin/ahlm-bench entropy --run FLAT [--rule abs --rate 0.25]  # entropy ends -> runs/FLAT/{train,val}.ends
 ```
 
 - **Validation BPB of an HPGM run** is the negative ELBO with one posterior sample per document.
@@ -1116,18 +1117,104 @@ Reading:
   than B-det. G0 (recover the hierarchy) holds only when the aligned solution is reached from
   the oracle.
 
+### Warm start from an entropy segmentation, and the posterior lookahead
+
+New tools:
+
+- **`ahlm-bench entropy --run FLAT`** ([src/model/entropy.zig](src/model/entropy.zig)): a
+  trained flat model gives, per byte, the predictive entropy H_t = H(b_t | b_<t) and the
+  surprisal. The command scores boundary rules on val against the true ends. With
+  `--rule abs --rate R` it writes `runs/FLAT/{train,val}.ends`, where a segment ends at byte j
+  if H_{j+1} exceeds the val quantile that gives R ends per byte. The rule depends on
+  b_0..b_j only.
+- **`train --ends-from FLAT`:** these ends replace the true ends of `--oracle-level`. With
+  `--oracle-until F`, the posterior imitates them for a fraction F of the steps and is then
+  released. This is a warm start without labels.
+
+The flat model is e1-w256-long (val BPB 1.295; mean entropy 1.287, so it is calibrated). Its
+motif F1 on val:
+
+| signal | ends / byte | motif F1 | chance |
+|---|---|---|---|
+| entropy, abs | 0.20 / **0.25** / 0.30 | 0.684 / **0.741** / 0.738 | 0.213 / 0.239 / 0.259 |
+| entropy, rise (H_{j+1} − H_j) | 0.20 | 0.692 | 0.213 |
+| surprisal, abs | 0.50 (best) | 0.584 | 0.313 |
+
+Surprisal is a poor detector, even the source's exact surprisal (`val.nll`): best motif F1
+0.59, at 0.48 ends per byte. The largest surprisals are mostly not at motif starts. The
+warm-start runs use entropy, abs, 0.25 ends per byte.
+
+Runs: 3000 steps, window 4, posterior window 31, free bits 1 nat, score-function gradient
+(H = 16) after the release, KL warm-up 50 % unless noted. κ is the boundary lookahead of the
+posterior.
+
+| Run | decoder, κ | boundaries | val −ELBO | D / R_M / R_z | bytes/seg | motif F1 (chance) |
+|---|---|---|---|---|---|---|
+| m4e-res-fixed | B-res, 1 | entropy ends, fixed | 1.5453 | 1.308 / 0.218 / 0.019 | 3.97 | (0.741) |
+| m4e-res | B-res, 1 | entropy ends 50 %, then learned | 1.3813 | 1.380 / 0.001 / 0.000 | 8.80 | 0.422 (0.152) |
+| m4e-nar | no bytes, 1 | entropy ends 50 %, then learned | 1.4111 | 1.032 / 0.002 / 0.377 | 2.12 | 0.514 (0.308) |
+| m4sf-res-orel | B-res, 1 | true motif ends 50 %, then learned | 1.3699 | 1.360 / 0.009 / 0.000 | 3.70 | 0.597 (0.247) |
+| m4sf-res-orel-kw | B-res, 1; KL warm-up 25 % | true motif ends 50 %, then learned | 1.3637 | 1.355 / 0.009 / 0.000 | 3.97 | 0.613 (0.239) |
+| m4sf-res-orel-la8 | B-res, **8**; KL warm-up 25 % | true motif ends 50 %, then learned | 1.3595 | 1.211 / 0.148 / 0.000 | 4.85 | **0.887** (0.217) |
+| m4sf-res-la8 | B-res, **8** | learned (boundary freeze 30 %) | 1.3763 | 0.695 / 0.679 / 0.002 | 3.25 | 0.313 (0.262) |
+
+References: B-res with the true motif ends throughout 1.3200, B-res from scratch with κ = 1
+1.3848, B-det 1.3428, no-bytes decoder from scratch 1.4645. The motif F1 is that of the
+thresholded posterior. For m4e-res-fixed the posterior is not trained, so the F1 in brackets
+is that of the entropy ends themselves.
+
+Reading:
+
+- **The entropy ends find motifs, but B-res cannot use them.**
+  - As a fixed segmentation they give B-res only 1.545, worse than learning from scratch.
+  - The boundaries cost 0.22 bits/byte (true ends: 0.14), so the prior hazard predicts them
+    poorly.
+  - The latents barely help (D 1.31 against 1.11 with true ends).
+  - After the release, B-res drops them: 1.381, the same as from scratch.
+- **For the no-bytes decoder the warm start helps:** 1.411, below both its from-scratch
+  result (1.465) and its result with fixed true motif ends (1.444). It uses its latents
+  (R_z 0.38) on short, roughly syllable-sized segments (2.1 bytes; syllable F1 0.65 against
+  chance 0.54). It is still worse than B-det.
+- **With lookahead 1, B-res loses even a true-motif start.**
+  - At the release the boundary rate falls to ~0.01 bits/byte, so the posterior moves towards
+    the prior. Motif F1 drops to 0.6, and the bound to 1.36–1.37 instead of the 1.32 of the
+    run with the oracle throughout.
+  - The KL schedule is not the cause. With the KL warm-up finished by 25 %, the latents are
+    already unused before the release (R_z < 0.01 at step 1000), and the result is the same.
+  - With true ends and unused latents, D is 1.18. The gain over the released model (1.36)
+    comes from the segment structure itself: the position in the segment, the segment
+    context and the hazard.
+- **Lookahead 8 keeps the true-motif segmentation after the release.**
+  - With lookahead 1, q cannot be sure where a motif ends; the lag-1 oracle reaches F1 0.895.
+    With lookahead 8 the lag-8 oracle reaches 0.967.
+  - Released from the true ends, κ = 8 keeps the boundaries (motif F1 0.887, R_M 0.148). This
+    is the first B-res run whose posterior stays aligned without labels.
+  - The bound still rises at the release (1.334 → 1.401) and only recovers to 1.360. The
+    sampled boundaries of a q that is not a point mass cost D (1.18 → 1.21).
+- **From scratch, lookahead 8 turns the boundaries into a side channel.**
+  - The boundary rate rises to 0.68 bits/byte and D falls to 0.70: q places ends according
+    to the next 8 bytes, and the decoder reads them back.
+  - The sum (1.376) is no better than the other runs from scratch, and the segments are not
+    motifs (F1 0.31).
+  - This is Proposition 2 in practice: the bound does not prefer information in z, in m or in
+    D.
+- **Gates:** unchanged. G0 holds only from a labelled start, now also for B-res with κ = 8.
+  G1 is not met.
+
 ### Next steps for M4
 
-1. **Unsupervised warm start into the aligned basin** (v0.2 §3.4, "entropy" heuristic). A flat
-   byte model's surprisal is high where a motif begins (the lag-0 oracle reaches F1 0.86). Its
-   ends seed the posterior through the existing imitation phase (`--oracle-until` with ends
-   from a file instead of labels). Then release with the score-function gradient. The oracle
-   release shows that an aligned start is kept.
-2. **For B-res, segments matter even though z carries little** (1.320 vs. 1.385). The gain
-   comes through the segment-level context and the position embeddings. Step 1 applies here
-   too.
-3. **Score-function variance and horizon:** H = 16 was used throughout. Check H ∈ {4, 32}, and
-   whether a hybrid (score function for b_q and w_qb, straight-through elsewhere) is needed.
+1. **Release more gently.** The bound rises at every release, even when the segmentation is
+   kept (κ = 8). Mix the oracle and q over a phase (e.g. q-logit = (1 − α) · oracle + α ·
+   own logits), or sharpen q with a temperature, instead of switching at once.
+2. **Close the side channel at κ = 8.** In the run from scratch, R_M is large and useless.
+   Options: a cap or a higher β_m on the boundary rate, or a lookahead that grows during
+   training (κ = 1 to find the segments, then κ = 8 to keep them).
+3. **A warm start the hazard can predict.** Entropy ends from the 256-byte flat model cost
+   0.22 bits/byte under the hazard. Ends from a short-context flat model (W = 4–16, closer to
+   what the hazard sees), or the HPGM's own prior hazard after a phase with κ = 8, may be
+   cheaper. Measure the cost with a fixed segmentation (as in m4e-res-fixed) before the
+   release runs.
+4. **Score-function variance and horizon** (unchanged): H = 16 throughout; check H ∈ {4, 32}.
 
 ## Performance
 

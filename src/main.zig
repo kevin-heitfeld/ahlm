@@ -16,6 +16,7 @@ const chunks = @import("model/chunks.zig");
 const lagoracle = @import("synth/lagoracle.zig");
 const segments = @import("model/segments.zig");
 const gradbias = @import("model/gradbias.zig");
+const entropy = @import("model/entropy.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -41,6 +42,9 @@ const usage =
     \\  gradbias HPGM run: straight-through boundary gradient vs. finite differences of the bound
     \\           options: --run NAME  --params FILE (in runs/NAME, default params.bin)
     \\                    --samples K (default 64)  --tau X (default 0.7)
+    \\  entropy  flat run: segment ends where the predictive entropy of the next byte is high (M4
+    \\           warm start); scores rules on val vs. true ends, writes runs/NAME/val.{entropy,surprisal}.f32
+    \\           options: --run NAME  [--rule abs|rise --rate R: also write runs/NAME/{train,val}.ends]
     \\  eval     re-evaluate a trained flat run on val with another window (how far back does it look?)
     \\           options: --run NAME  --context W (total, split over layers) | --layer-window W (each layer)
     \\  help     show this text
@@ -95,6 +99,8 @@ const usage =
     \\         --oracle-level L (diagnostic: posterior boundaries = true ends of level L, 1-3)
     \\         --sf-horizon H (boundary gradient: score function with an H-byte reward; 0 = ST)
     \\         --oracle-until F (oracle for this fraction of steps while q imitates it, then free)
+    \\         --ends-from RUN (like --oracle-level, but the ends of runs/RUN/{train,val}.ends,
+    \\           e.g. from `entropy`: unsupervised warm start with --oracle-until F)
     \\         --target-rate R (segment ends per byte, signed rate constraint, 0 = off) --rate-lr X (0.02)
     \\
 ;
@@ -173,6 +179,9 @@ const Args = struct {
     lags: []const u8 = "0,1,2,3,4,8,16,64",
     samples: []const u8 = "1,16,128",
     stride: ?usize = null,
+    rule: []const u8 = "abs",
+    rate: ?f64 = null,
+    ends_from: ?[]const u8 = null,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -343,6 +352,12 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         } else if (std.mem.eql(u8, opt, "--stride")) {
             a.stride = try parseInt(usize, opt, val);
             if (a.stride == 0) return error.InvalidArgs;
+        } else if (std.mem.eql(u8, opt, "--rule")) {
+            a.rule = val;
+        } else if (std.mem.eql(u8, opt, "--rate")) {
+            a.rate = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--ends-from")) {
+            a.ends_from = val;
         } else if (std.mem.eql(u8, opt, "--params")) {
             a.params_file = val;
         } else if (std.mem.eql(u8, opt, "--tau")) {
@@ -497,6 +512,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .rate_lr = args.rate_lr,
                 .oracle_level = args.oracle_level,
                 .oracle_until = args.oracle_until,
+                .ends_from = args.ends_from,
                 .sf_horizon = args.sf_horizon,
                 .beta_z = args.beta_z,
             },
@@ -559,6 +575,13 @@ pub fn main(init: std.process.Init) !u8 {
         var list: [16]usize = undefined;
         const ks = parseList("--samples", args.samples, &list) catch return 2;
         try segments.iwae(gpa, io, args.run, ks, args.docs, args.batch, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "entropy")) {
+        const rule = std.meta.stringToEnum(entropy.Rule, args.rule) orelse {
+            std.log.err("unknown --rule '{s}' (abs | rise)", .{args.rule});
+            return 2;
+        };
+        try entropy.run(gpa, io, args.run, rule, args.rate, args.batch, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "eval")) {
         try train.evalRun(gpa, io, args.run, args.context, args.layer_window, args.batch, out);
