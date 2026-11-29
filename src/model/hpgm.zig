@@ -622,6 +622,10 @@ test "HPGM GPU loss and gradients match the CPU reference (boundary lookahead 3)
     try gpuCheck(.{ .lookahead = 3 });
 }
 
+test "HPGM GPU loss and gradients match the CPU reference (boundary lookahead 0)" {
+    try gpuCheck(.{ .lookahead = 0 });
+}
+
 test "HPGM GPU loss and gradients match the CPU reference (decoder without bytes)" {
     try gpuCheck(.{ .dec_bytes = false });
 }

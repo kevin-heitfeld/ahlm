@@ -601,6 +601,10 @@ test "HPGM reference gradients match finite differences (boundary lookahead 3)" 
     try fdCheck(.{ .lookahead = 3 });
 }
 
+test "HPGM reference gradients match finite differences (boundary lookahead 0)" {
+    try fdCheck(.{ .lookahead = 0 });
+}
+
 test "HPGM reference gradients match finite differences (decoder without bytes)" {
     try fdCheck(.{ .dec_bytes = false });
 }
