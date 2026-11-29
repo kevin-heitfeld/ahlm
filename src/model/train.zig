@@ -67,6 +67,9 @@ pub const HpgmTraining = struct {
     /// Instead of the true ends: an unsupervised segmentation from runs/<ends_from>/{train,val}.ends
     /// (written by `ahlm-bench entropy`), used like an oracle (with oracle_until: warm start).
     ends_from: ?[]const u8 = null,
+    /// With oracle_until: release gradually over this fraction of the steps (the boundary
+    /// logit moves linearly from the oracle to the posterior's own); 0 = release at once.
+    release_over: f32 = 0,
     /// Boundary gradient: 0 = straight-through; H > 0 = score function, reward = code length
     /// of the next H bytes.
     sf_horizon: u32 = 0,
@@ -504,7 +507,11 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         const sched = o.hpgm.at(step, o.steps);
         if (comptime is_hpgm) {
             // oracle phase ends: release the boundaries (evaluation follows suit)
-            if (train.ends != null and o.hpgm.oracle_until > 0 and @as(f32, @floatFromInt(step)) >= o.hpgm.oracle_until * @as(f32, @floatFromInt(o.steps))) {
+            const fstep: f32 = @floatFromInt(step);
+            const fsteps: f32 = @floatFromInt(o.steps);
+            const rel0 = o.hpgm.oracle_until * fsteps;
+            const rel1 = (o.hpgm.oracle_until + o.hpgm.release_over) * fsteps;
+            if (train.ends != null and o.hpgm.oracle_until > 0 and fstep >= rel1) {
                 gpa.free(train.ends.?);
                 train.ends = null;
                 gpa.free(val.ends.?);
@@ -519,6 +526,12 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             if (train.ends != null) {
                 sch.freeze_boundaries = true;
                 sch.imitate = o.hpgm.oracle_until > 0;
+                if (o.hpgm.oracle_until > 0 and fstep >= rel0) {
+                    // gradual release: the boundary gradient flows (weighted) into q's own logits
+                    sch.freeze_boundaries = false;
+                    sch.oracle_mix = @min(1, (fstep - rel0 + 1) / @max(1, rel1 - rel0));
+                    if (step == @as(usize, @intFromFloat(@ceil(rel0)))) try log.print("step {d}: gradual release starts\n", .{step});
+                }
             }
             model.setSchedule(sch);
             model.setNoiseSeed(trainNoiseSeed(o.seed, step));
@@ -720,6 +733,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldInt("oracle_level", o.hpgm.oracle_level);
         try j.fieldFloat("oracle_until", o.hpgm.oracle_until);
         if (o.hpgm.ends_from) |r| try j.fieldStr("ends_from", r);
+        try j.fieldFloat("release_over", o.hpgm.release_over);
         try j.fieldInt("sf_horizon", o.hpgm.sf_horizon);
     }
     try j.fieldFloat("seconds", train_secs);

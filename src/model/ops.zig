@@ -62,6 +62,7 @@ pub const Kernels = struct {
     hpgm_pos_add: Kernel,
     hpgm_pos_bwd: Kernel,
     hpgm_imitate: Kernel,
+    hpgm_mix_grad: Kernel,
     hpgm_sf_reward: Kernel,
     hpgm_sf_baseline: Kernel,
     hpgm_sf_apply: Kernel,

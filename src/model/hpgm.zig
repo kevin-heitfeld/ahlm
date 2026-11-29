@@ -427,10 +427,10 @@ pub const Model = struct {
         try dev.gemm(false, false, N, 2 * dz, d, 1, self.xz, t(P, lay.w_qz), 0, self.qz);
         // segmentation under q
         try dev.launch(k.hpgm_scan, grid1(B, 64), .{ 64, 1, 1 }, 0, .{
-            self.lq_raw.ptr,                                          self.logi.ptr,   t(P, lay.b_q).ptr, self.lq.ptr,    self.cnt.ptr,    self.valid.ptr,
-            self.y.ptr,                                               self.mend.ptr,   self.start.ptr,    self.kid.ptr,   self.cstart.ptr, self.ccount.ptr,
-            ci(B),                                                    ci(T),           ci(c.n_max),       self.sched.tau, self.dec_lo.ptr, if (c.dec_segment) |w| ci(w) else @as(c_int, -1),
-            if (self.use_fixed) self.fixed_ends.ptr else @as(u64, 0), self.lq_own.ptr,
+            self.lq_raw.ptr,                                          self.logi.ptr,   t(P, lay.b_q).ptr,     self.lq.ptr,    self.cnt.ptr,    self.valid.ptr,
+            self.y.ptr,                                               self.mend.ptr,   self.start.ptr,        self.kid.ptr,   self.cstart.ptr, self.ccount.ptr,
+            ci(B),                                                    ci(T),           ci(c.n_max),           self.sched.tau, self.dec_lo.ptr, if (c.dec_segment) |w| ci(w) else @as(c_int, -1),
+            if (self.use_fixed) self.fixed_ends.ptr else @as(u64, 0), self.lq_own.ptr, self.sched.oracle_mix,
         });
         try dev.download(i32, self.host_counts, self.ccount);
         var Tc: usize = 1;
@@ -555,7 +555,8 @@ pub const Model = struct {
         try dev.gemm(true, false, dz, d, N, 1, self.zprev, tmp, 0, t(G, lay.w_zm));
         // copy/update recursion, straight-through into the boundary logits
         try dev.launch(k.hpgm_zbar_bwd, grid1(B * 32, 64), .{ 64, 1, 1 }, 0, .{ self.dzb.ptr, self.dzprev.ptr, self.zhat.ptr, self.zbar.ptr, self.start.ptr, self.dzhat.ptr, self.dys.ptr, ci(B), ci(T), ci(dz) });
-        if (self.use_fixed and self.sched.imitate)
+        const mixing = self.use_fixed and self.sched.imitate and self.sched.oracle_mix > 0;
+        if (self.use_fixed and self.sched.imitate and !mixing)
             try dev.launch(k.hpgm_imitate, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.lq_own.ptr, self.fixed_ends.ptr, self.valid.ptr, 1.0 / nf, self.dlq.ptr, ci(N) })
         else if (self.sched.freeze_boundaries)
             try dev.zero(f32, self.dlq)
@@ -565,6 +566,7 @@ pub const Model = struct {
             try dev.launch(k.hpgm_sf_baseline, .{ c.n_max, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.sf_r.ptr, self.cnt.ptr, self.valid.ptr, self.sf_base.ptr, ci(N) });
             try dev.launch(k.hpgm_sf_apply, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.sf_r.ptr, self.sf_base.ptr, self.lq.ptr, self.mend.ptr, self.cnt.ptr, self.valid.ptr, 1.0 / nf, self.dlq.ptr, ci(N) });
         } else try dev.launch(k.hpgm_st_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.dys.ptr, self.y.ptr, self.valid.ptr, 1.0 / self.sched.tau, self.dlq.ptr, ci(B), ci(T) });
+        if (mixing) try dev.launch(k.hpgm_mix_grad, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.lq_own.ptr, self.fixed_ends.ptr, self.valid.ptr, self.sched.oracle_mix, 1.0 / nf, self.dlq.ptr, ci(N) });
         // posterior heads
         try dev.launch(k.hpgm_zhat_bwd, grid1(N * dz, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.eps.ptr, self.dzhat.ptr, self.dqz.ptr, ci(N), ci(dz) });
         try dev.gemm(true, false, 1, 2 * dz, N, 1, self.ones, self.dqz, 0, t(G, lay.b_qz));
@@ -796,6 +798,33 @@ test "HPGM GPU oracle segmentation: segment ends follow the given ends" {
             try testing.expectEqual(@as(i32, @intFromBool(ends[i] != 0 or forced)), mend[i]);
             if (mend[i] != 0) len = 0;
         }
+    }
+    // gradual release: l = (1 - a) * oracle + a * own, own unchanged along the same segmentation
+    var own0: [N]f32 = undefined;
+    try dev.download(f32, &own0, model.lq_own);
+    model.setSchedule(.{ .oracle_mix = 0.25 });
+    try model.forward(false);
+    var lq: [N]f32 = undefined;
+    var own: [N]f32 = undefined;
+    var valid: [N]i32 = undefined;
+    try dev.download(f32, &lq, model.lq);
+    try dev.download(f32, &own, model.lq_own);
+    try dev.download(i32, &valid, model.valid);
+    for (0..N) |i| {
+        const o: f32 = if (ends[i] != 0) 12 else -12;
+        try testing.expectApproxEqAbs(0.75 * o + 0.25 * own[i], lq[i], 1e-4);
+    }
+    // gradient blend: alpha * dlq + (1 - alpha) * scale * (sigmoid(own) - fixed) on free positions
+    var dlq0: [N]f32 = undefined;
+    for (&dlq0, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 7)) * 0.1 - 0.3;
+    try dev.upload(f32, model.dlq, &dlq0);
+    try dev.launch(model.k.hpgm_mix_grad, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ model.lq_own.ptr, model.fixed_ends.ptr, model.valid.ptr, @as(f32, 0.25), @as(f32, 0.5), model.dlq.ptr, ci(N) });
+    var got: [N]f32 = undefined;
+    try dev.download(f32, &got, model.dlq);
+    for (0..N) |i| {
+        var want: f32 = 0.25 * dlq0[i];
+        if (valid[i] != 0) want += 0.75 * 0.5 * (1 / (1 + @exp(-own[i])) - @as(f32, @floatFromInt(ends[i])));
+        try testing.expectApproxEqAbs(want, got[i], 1e-5);
     }
 }
 

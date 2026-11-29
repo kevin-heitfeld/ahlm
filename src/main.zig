@@ -101,6 +101,8 @@ const usage =
     \\         --oracle-until F (oracle for this fraction of steps while q imitates it, then free)
     \\         --ends-from RUN (like --oracle-level, but the ends of runs/RUN/{train,val}.ends,
     \\           e.g. from `entropy`: unsupervised warm start with --oracle-until F)
+    \\         --release-over R (with --oracle-until F: move q from the oracle to its own logits
+    \\           linearly over the fraction R of the steps after F, instead of at once)
     \\         --target-rate R (segment ends per byte, signed rate constraint, 0 = off) --rate-lr X (0.02)
     \\
 ;
@@ -182,6 +184,7 @@ const Args = struct {
     rule: []const u8 = "abs",
     rate: ?f64 = null,
     ends_from: ?[]const u8 = null,
+    release_over: f32 = 0,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -356,6 +359,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.rule = val;
         } else if (std.mem.eql(u8, opt, "--rate")) {
             a.rate = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--release-over")) {
+            a.release_over = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--ends-from")) {
             a.ends_from = val;
         } else if (std.mem.eql(u8, opt, "--params")) {
@@ -513,6 +518,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .oracle_level = args.oracle_level,
                 .oracle_until = args.oracle_until,
                 .ends_from = args.ends_from,
+                .release_over = args.release_over,
                 .sf_horizon = args.sf_horizon,
                 .beta_z = args.beta_z,
             },

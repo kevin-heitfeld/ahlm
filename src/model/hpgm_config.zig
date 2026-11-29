@@ -132,6 +132,11 @@ pub const Schedule = struct {
     /// With an oracle segmentation (Model.setFixedEnds): train the posterior boundary logits to
     /// imitate the oracle ends (cross-entropy) instead of freezing them. Diagnostic only.
     imitate: bool = false,
+    /// Gradual release of an oracle segmentation: the posterior boundary logit is
+    /// (1 - oracle_mix) * oracle + oracle_mix * own (0 = pure oracle). With imitate and
+    /// oracle_mix > 0, the boundary gradient flows into the own logit with weight oracle_mix
+    /// and the imitation gradient with weight 1 - oracle_mix.
+    oracle_mix: f32 = 0,
     /// Boundary gradient: 0 = straight-through (default); H > 0 = score function with the
     /// code length of the next H bytes as the reward and a per-segment-length baseline.
     sf_horizon: u32 = 0,

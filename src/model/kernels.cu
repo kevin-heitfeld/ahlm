@@ -1089,7 +1089,7 @@ extern "C" __global__ void hpgm_add_inplace(float* dst, const float* src, int n)
 // y[n] = sigmoid((lq + noise) / tau) is the relaxed sample for the straight-through gradient.
 extern "C" __global__ void hpgm_scan(const float* lq_raw, const float* logi, const float* bq, float* lq, int* cnt, int* valid,
                                      float* y, int* mend, int* start, int* kid, int* cstart, int* ccount, int B, int T,
-                                     int n_max, float tau, int* lo, int lo_w, const int* fixed, float* lq_own) {
+                                     int n_max, float tau, int* lo, int lo_w, const int* fixed, float* lq_own, float mix) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
     int c = 0, j = -1, prev_end = 1, seg0 = 0;
@@ -1107,10 +1107,11 @@ extern "C" __global__ void hpgm_scan(const float* lq_raw, const float* logi, con
         cnt[i] = c;
         int forced = (t == T - 1) || (c >= n_max);
         valid[i] = !forced;
-        // fixed != NULL: oracle segmentation, q is (nearly) a point mass on the given ends
+        // fixed != NULL: oracle segmentation, q is (nearly) a point mass on the given ends;
+        // during a gradual release the logit is (1 - mix) * oracle + mix * own
         float own = lq_raw[i] + bq[c - 1];  // the posterior's own logit along this segmentation
         lq_own[i] = own;
-        float l = fixed != nullptr ? (fixed[i] ? 12.f : -12.f) : own;
+        float l = fixed != nullptr ? (1.f - mix) * (fixed[i] ? 12.f : -12.f) + mix * own : own;
         lq[i] = l;
         int m;
         float yy;
@@ -1431,4 +1432,15 @@ extern "C" __global__ void row_entropy(const float* logits, float* H, int N, int
     s = warp_sum(s);
     sx = warp_sum(sx);
     if (lane == 0) H[warp] = logf(s) - sx / s;
+}
+
+// Gradual release (oracle logit mixed with the posterior's own, weight mix = alpha): dlq holds
+// d(loss)/d(l); the own logit gets alpha * dlq plus (1 - alpha) * the imitation gradient.
+extern "C" __global__ void hpgm_mix_grad(const float* lq_own, const int* fixed, const int* valid, float alpha, float scale,
+                                         float* dlq, int N) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= N) return;
+    float g = alpha * dlq[n];
+    if (valid[n]) g += (1.f - alpha) * scale * (1.f / (1.f + __expf(-lq_own[n])) - (float)fixed[n]);
+    dlq[n] = g;
 }
