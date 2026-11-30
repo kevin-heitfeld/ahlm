@@ -33,7 +33,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
 | **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
 | **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack, E1 model and first BPB(W) sweep done, see [M3](#m3-byte-model-baselines) |
-| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; with true segments the model beats B-det (1.320 vs 1.343); straight-through had the wrong sign and is replaced by a score-function gradient; learning the segments from scratch is open, see [M4](#m4-hpgm-with-one-latent-level) |
+| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; with true segments the model beats B-det (1.320 vs 1.343); straight-through had the wrong sign and is replaced by a score-function gradient; from scratch the boundaries become a side channel (with lookahead) or carry nothing (without), and B-det wins at matched compute (1.332 vs 1.343): **G1 not met**, decision on the v0.2 fallback pending, see [G1 decision point](#g1-decision-point) |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
 | M6 | Constraint study: decoder window, B-strict/B-res, compute price (E7) | — |
 | M7 | Generation and prompting (E8; gate G3) | — |
@@ -1312,20 +1312,78 @@ Reading:
   - G1 is further away than it looked. At matched parameters, B-det beats even the
     labelled-start B-res. From scratch, B-res learns either no boundaries or a side channel.
 
-### Next steps for M4
+### Boundary lookahead 0, and B-det at matched FLOPs (Colab, T4)
 
-1. **Take away the boundaries' view of the future.** In every run from scratch where q could
-   see ahead with enough capacity, the boundaries carried information about the next bytes.
-   - With `--lookahead 0` (κ = 0; z keeps its own lookahead of 8), q(m_t) depends only on
-     b_0..b_t. The boundaries can then only carry information about past bytes outside the
-     decoder's 4-byte window.
-   - The lag-0 oracle still reaches motif F1 0.863, so the segments remain learnable.
-   - Runs: p3 and 1-layer posterior, from scratch, κ = 0. Then the release run with κ = 0, to
-     see whether the alignment survives.
-2. **Compare at matched FLOPs as well as parameters.** B-det with the training FLOPs of the
-   p3 HPGM (about 1.5× bdet-m5: a 4500-step run) to bound how far G1 is.
-3. **Faster turnaround.** Run the next batches on Colab ([colab/README.md](colab/README.md));
-   the laptop GPU was throttled to 10–25 kB/s for this round.
+These runs used Google Colab on a Tesla T4 (sm_75). It runs strict f32, without TF32 tensor
+cores ([colab/README.md](colab/README.md)), at 70–150 kB/s against 10–25 kB/s on the
+throttled laptop. The B-det reference reproduces on it: colab-bdet-r4 reaches 1.3408, and
+bdet-r4 reached 1.3428 locally with TF32.
+
+| Run | setup | val −ELBO | D / R_M / R_z | bytes/seg | motif F1 (chance) |
+|---|---|---|---|---|---|
+| m4sf-res-la0 | 1-layer posterior, κ = 0, from scratch | 1.3847 | 1.384 / 0.000 / 0.000 | 2.37 (q < ½ everywhere) | 0.098 (0.098) |
+| m4p3-res-la0 | p3, κ = 0, from scratch | 1.3966 | 1.396 / 0.001 / 0.000 | 9.02 | 0.141 (0.143) |
+| m4sf-res-orel-la0-p3 | p3, κ = 0, true motif ends 50 %, then learned | 1.3684 | 1.368 / 0.000 / 0.000 | 3.72 | 0.595 (0.247) |
+| **bdet-m5-4500** | B-det, 5 main layers, 4500 steps | **1.3315** | — | — | — |
+
+bdet-m5-4500 has the parameters of the p3 HPGM (5.77 M). It also has the same training FLOPs:
+19.0 M FLOP/byte × 4500 steps against 28.2 M × 3000.
+
+Reading:
+
+- **Without lookahead the boundaries carry no information.** R_M falls to ≈ 0 in all three
+  runs, so q copies the prior hazard.
+  - This is expected, not a training failure. At κ = 0, q(m_t) and the prior both condition
+    on b_0..b_t. The bound-optimal q is then the prior's own conditional, and R_M = 0.
+  - From scratch, the 1-layer run lands in the same uninformative random segmentation as
+    m4sf-res (1.3848). The p3 run nearly stops placing ends (9 bytes/segment, 29 % forced).
+  - Released from the true ends, the segments stay roughly motif-like: F1 0.595, the same as
+    the κ = 1 release, carried by the hazard that learned them during the oracle phase. But
+    the bound degrades from 1.337 (end of the oracle phase) to 1.368.
+- **The boundary dilemma.**
+  - Informative boundaries (R_M > 0) need lookahead.
+  - With lookahead and enough posterior capacity, the boundaries become a side channel to the
+    decoder (R_M 0.48–0.63 at κ = 1 and 8 with p3).
+  - Across all runs, the bound never prefers the source's segmentation from scratch. This is
+    Proposition 2 in its sharpest form.
+- **B-det at matched compute.** With equal parameters and equal training FLOPs, B-det
+  (1.3315) is:
+  - 0.012 better than B-res with a labelled start (p3, κ = 8: 1.3433 ± 0.0014);
+  - 0.033 better than the best B-res from scratch (1.3648).
+  - Only B-res with the true motif ends throughout (1.3200) beats it, and those ends are not
+    available without labels.
+- **The latents z stay unused in every B-res run** (R_z < 0.01). The decoder predicts from
+  the bytes and the segment structure alone. In this setup the stochastic latents contribute
+  nothing to the bound.
+
+### G1 decision point
+
+G1 asks that R̄₁ > 0 robustly and that B-res ≥ B-det at equal compute. It is **not met**:
+
+- R_M > 0 only as a side channel or from a labelled start;
+- R_z ≈ 0 throughout;
+- B-det is better at equal parameters and FLOPs.
+
+All this comes from about 50 M4 runs, at 3000 steps on `ambiguous`, mostly with a single seed.
+The release runs had 3 seeds, with a seed-to-seed sd of about 0.0015.
+
+Plan v0.2 prescribes the fallback for this case: *"stochastic latents do not pay; fall back to
+Architecture A/C on top of B-det"*.
+
+- **A:** byte output, with multiscale latent prediction as an auxiliary loss.
+- **C:** independent predictive heads per level.
+
+Before falling back, the remaining open question is whether the result depends on scale. All
+runs are 3000-step, 4–6 M-parameter models on one synthetic source. Options:
+
+1. **Accept G1 as failed and move to the fallback** (recommended). The mechanism is
+   understood (boundary dilemma, Proposition 2), and the comparisons are at matched compute.
+   - M4 then ends as a documented negative result for Architecture B at this scale.
+   - Its tools carry over to A/C on top of B-det: oracle segmentations, the entropy ends,
+     `segments` and the lag oracles.
+2. **One scale check first.** Rerun the key comparison with 12,000 steps on Colab: B-det-m5
+   against B-res p3 with κ = 8 and a labelled start. This shows whether the 0.012 gap closes
+   with training.
 
 ## Performance
 

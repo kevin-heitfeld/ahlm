@@ -8,9 +8,11 @@ The GPU code runs on Linux as well as Windows: on Linux, `ahlm-bench` links libc
 GPUs:
 
 - **A100 / L4 (sm_80 / sm_89):** TF32 tensor cores, as on the RTX 3050 Ti.
-- **T4 (sm_75):** works, but with strict f32 GEMMs and the f32 attention kernels. The TF32
-  `mma.sync` kernels need sm_80, so `Device` turns TF32 off and the log says so. Losses can
-  differ slightly from TF32 runs.
+- **T4 (sm_75):** works, with strict f32 GEMMs and the f32 attention kernels. The TF32
+  `mma.sync` kernels need sm_80, so `Device` turns TF32 off and the log says so.
+  - Measured: 70–150 kB/s (HPGM 70–106, B-det 104–153). The laptop does 110–170 when not
+    throttled and 10–25 when throttled.
+  - B-det bdet-r4 gives 1.3408 on the T4, against 1.3428 with TF32 locally.
 
 ## Steps
 

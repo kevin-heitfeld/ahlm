@@ -2,7 +2,11 @@
 	"folders":
 	[
 		{
-			"path": ".."
-		}
+			"path": "..",
+		},
+		{
+			"path": "G:/Meine Ablage/ahlm",
+			"name": "ahlm (Google Drive)",
+		},
 	]
 }
