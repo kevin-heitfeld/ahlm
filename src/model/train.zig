@@ -719,7 +719,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     try j.fieldFloat("weight_decay", o.weight_decay);
     try j.fieldFloat("clip", o.clip);
     try j.fieldInt("seed", o.seed);
-    try j.fieldBool("tf32", o.tf32);
+    try j.fieldBool("tf32", dev.tf32); // as used: off below sm_80 even if requested
+    try j.fieldStr("device", dev.deviceName());
     if (comptime M == hpgm.Model) {
         try j.fieldFloat("kl_warmup", o.hpgm.kl_warmup);
         try j.fieldFloat("free_bits", o.hpgm.free_bits);
