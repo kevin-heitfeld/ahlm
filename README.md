@@ -33,7 +33,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
 | **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
 | **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack, E1 model and first BPB(W) sweep done, see [M3](#m3-byte-model-baselines) |
-| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; with true segments the model beats B-det (1.320 vs 1.343); straight-through had the wrong sign and is replaced by a score-function gradient; from scratch the boundaries become a side channel (with lookahead) or carry nothing (without), and B-det wins at matched compute (1.332 vs 1.343): **G1 not met**, decision on the v0.2 fallback pending, see [G1 decision point](#g1-decision-point) |
+| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; with true segments the model beats B-det (1.320 vs 1.343); straight-through had the wrong sign and is replaced by a score-function gradient; from scratch the boundaries become a side channel (with lookahead) or carry nothing (without), and B-det wins at matched compute (12k steps: 1.310 vs 1.314 with a labelled start); with the true segments B-res wins (1.306 at 63 % of the FLOPs): **G1 not met without labels**, decision on the v0.2 fallback pending, see [G1 decision point](#g1-decision-point) |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
 | M6 | Constraint study: decoder window, B-strict/B-res, compute price (E7) | — |
 | M7 | Generation and prompting (E8; gate G3) | — |
@@ -1384,6 +1384,53 @@ runs are 3000-step, 4–6 M-parameter models on one synthetic source. Options:
 2. **One scale check first.** Rerun the key comparison with 12,000 steps on Colab: B-det-m5
    against B-res p3 with κ = 8 and a labelled start. This shows whether the 0.012 gap closes
    with training.
+
+### Scale check: 12,000 steps (Colab, T4)
+
+This is the check of option 2 above. The B-res runs train for 12,000 steps instead of 3000.
+B-det gets the same training FLOPs: 18,000 steps, because a B-det step costs 19.2 M FLOP per
+byte against 27.7 M for the p3 HPGM. Schedule fractions are unchanged, so the release comes at
+step 6000. One seed each. At 3000 steps the seed-to-seed sd of the release runs was 0.0015.
+The runs see the 32 MB of training data 6–9 times. Train and val BPB stay within 0.01 of each
+other, so there is no clear overfitting.
+
+| Run | setup | steps | train FLOP (rel.) | val BPB / −ELBO | D / R_M / R_z | motif F1 |
+|---|---|---|---|---|---|---|
+| bdet-m5-18k | B-det, 5 main layers (5.77 M params) | 18,000 | 1.00 | **1.3104** | — | — |
+| m4sf-res-orel-la8-p3-12k | B-res p3, κ = 8, true motif ends 50 %, then learned | 12,000 | 0.96 | 1.3143 | 1.175 / 0.122 / 0.000 | 0.936 |
+| m4-res-oracle2-12k | B-res, 1-layer posterior, true motif ends throughout | 12,000 | 0.63 | **1.3063** | 1.076 / 0.128 / 0.087 | (true ends) |
+
+The same runs at 3000 steps: bdet-m5-4500 1.3315, the p3 release 1.3433 ± 0.0014 over 3
+seeds, and m4-res-oracle2 1.3200.
+
+The val bound of the p3 release run:
+
+| step | 3000 | 4500 | 6000 (release) | 7500 | 9000 | 10,500 | 12,000 |
+|---|---|---|---|---|---|---|---|
+| val −ELBO | 1.3600 | 1.3212 | 1.3145 | 1.3316 | 1.3241 | 1.3169 | 1.3143 |
+
+Reading:
+
+- **The gap to B-det shrinks with training but does not close.**
+  - B-res with a labelled start is 0.004 behind B-det at equal compute. At 3000 steps it was
+    0.012 behind.
+  - With one seed per run, 0.004 is about 2.5 seed-to-seed sds, so it is probably real but
+    small.
+  - The released run ends exactly where its oracle phase ended (1.3145 at step 6000). The
+    whole second half only recovers the cost of the release (+0.017).
+- **With the true segments, B-res beats B-det.**
+  - m4-res-oracle2-12k reaches 1.3063, 0.004 better than B-det, with 63 % of B-det's training
+    FLOPs and fewer parameters (4.20 M against 5.77 M).
+  - It is the only B-res run in which the latents are used: R_z 0.087 bits/byte, and R_z
+    stays at that level from step 7500 to the end.
+- **The posterior keeps the segmentation after the release.** Motif F1 is 0.936, close to the
+  lag-8 oracle (0.967). But q is not a point mass, so the sampled boundaries cost D. The
+  latents are dead again (R_z < 0.0001).
+- **G1 at this scale:**
+  - Not met without labels: B-res is 0.004 behind B-det at equal compute, and R_z ≈ 0.
+  - Met with the true segments: B-res is better at less compute, and R_z > 0.
+  - So the hierarchy pays off. What fails is learning the segmentation without labels, and
+    keeping a sharp q after a labelled start.
 
 ## Performance
 
