@@ -1690,6 +1690,53 @@ gate is met, 12,000 steps.
   - `aux_val_cos` and `aux_val_cos_const` in the summary, together with the head FLOPs.
 - `chunks`, `entropy` and `eval` reload runs with heads.
 
+### Architecture A and C, round 1 (Colab, T4)
+
+3000 steps, seed 1, warm-up 150. A uses horizons {1, 2, 4} unless noted. The baselines reproduce
+the local runs: B-det 1.3394 (local 1.3395), flat 1.3137 (local 1.3138).
+
+The probe runs train exactly like the baseline, only not bitwise reproducibly. Their difference
+to the baseline therefore measures the run-to-run noise at a fixed seed: 0.0018 for B-det (its
+discrete chunk boundaries amplify small differences) and 0.0003 for flat.
+
+| Run | val BPB | Δ to baseline | val cos k = 1 / 2 / 4 | const | motif F1 (chance) |
+|---|---|---|---|---|---|
+| a-bdet (B-det, 5 main layers) | 1.3394 | — | — | — | 0.136 (0.242) |
+| a-bdet-probe (C) | 1.3412 | +0.0018 (noise) | 0.457 / 0.392 / 0.380 | 0.374 | 0.233 (0.240) |
+| a-bdet-w0.1 | 1.3403 | +0.0009 | 0.525 / 0.456 / 0.437 | 0.424 | 0.156 (0.243) |
+| a-bdet-w0.3 | 1.3413 | +0.0019 | 0.528 / 0.442 / 0.423 | 0.413 | 0.167 (0.242) |
+| a-bdet-w1 | 1.3551 | +0.0157 | 0.559 / 0.479 / 0.462 | 0.453 | 0.130 (0.241) |
+| a-bdet-w0.3-k1 (k = 1 only) | 1.3541 | +0.0147 | 0.536 | 0.438 | 0.262 (0.236) |
+| a-flat (W = 256) | 1.3137 | — | — | — | — |
+| a-flat-probe (C) | 1.3134 | −0.0003 (noise) | 0.614 / 0.577 / 0.569 | 0.566 | — |
+| a-flat-w0.1 | 1.3122 | −0.0015 | 0.612 / 0.567 / 0.559 | 0.556 | — |
+| a-flat-w0.3 | 1.3120 | −0.0017 | 0.598 / 0.544 / 0.532 | 0.529 | — |
+| a-flat-w1 | 1.3161 | +0.0024 | 0.627 / 0.577 / 0.569 | 0.574 | — |
+| a-flat-w0.3-k1 (k = 1 only) | 1.3115 | **−0.0022** | 0.607 | 0.527 | — |
+
+Training FLOPs per byte: B-det 18.9 (with heads 19.3–19.5), flat 20.1 (with heads 20.2–20.4).
+
+Reading:
+
+- **A does not help B-det.** With weights 0.1 and 0.3 the result is within the noise. With weight
+  1, or with all of the weight on k = 1, it is 0.015 worse. The chunk boundaries stay at chance
+  against the motifs.
+- **On the flat model, A gives a small gain at moderate weight.**
+  - The gain is 0.0015–0.0022 for weights 0.1–0.3, the largest with k = 1 only. That is 5–7
+    times the fixed-seed noise, but below the gate's 0.003, and it is one seed.
+  - Selecting the best of 4 variants on one seed also favours a lucky draw.
+- **There is little to predict beyond the next row.** The probes, and A as well, beat the
+  constant baseline clearly only at k = 1:
+  - B-det probe: +0.083 at k = 1, +0.018 at k = 2, +0.006 at k = 4;
+  - flat probe: +0.048, +0.011 and +0.003.
+
+  This matches the source. Beyond the next motif, its content depends on the past only through
+  the regime, so there is almost nothing for a longer horizon to learn. The auxiliary loss mostly
+  asks for the next chunk, and the byte loss already asks for that.
+- **Q2:** B-det stays 0.026 behind the flat model at about equal FLOPs (1.3394 against 1.3115–1.3137).
+- **Next (round 2):** seeds 2 and 3 for a-flat, a-flat-w0.3-k1 and a-flat-w0.3, for the gate.
+  The B-det arm is closed: no variant is outside the noise in the good direction.
+
 ## Performance
 
 ### Instrumentation
