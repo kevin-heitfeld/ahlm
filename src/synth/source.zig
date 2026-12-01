@@ -77,6 +77,11 @@ pub const Config = struct {
     topic_switch_prob: f64 = 0,
     topic_succ_prob: f64 = 0,
 
+    /// Per-document lexicon (`doclex`, doclex.zig): every document draws its own motif pool
+    /// and spells it out in a header before the body. The regime lexicons stay global (over
+    /// motif ids), so a model must look up a motif's spelling in the document.
+    doc_lexicon: bool = false,
+
     /// Primary E0 source: genuinely ambiguous boundaries at every level.
     pub const ambiguous: Config = .{};
 
@@ -145,6 +150,21 @@ pub const Config = struct {
         break :blk c;
     };
 
+    /// Long-range source: `ambiguous` with a per-document motif pool, spelled out in a header
+    /// (~550 B) at the start of each document. Predicting a motif needs its spelling, which
+    /// lies in the header or in an earlier occurrence, often thousands of bytes back.
+    pub const doclex: Config = .{
+        .doc_lexicon = true,
+    };
+
+    /// Tiny per-document lexicon source (2 motifs) for exhaustive verification.
+    pub const tiny_doclex: Config = blk: {
+        var c = tiny;
+        c.n_motifs = 2;
+        c.doc_lexicon = true;
+        break :blk c;
+    };
+
     /// Stronger and longer-range top level: more regimes with larger, more overlapping
     /// lexicons, frequent key repeats and long regimes. Most regime information lies far
     /// beyond a small decoder window (experiment E7, W sweep).
@@ -192,9 +212,11 @@ pub const Config = struct {
         .{ .name = "no-regime", .cfg = no_regime, .description = "control: uninformative level 3 (1 regime, no repeats)" },
         .{ .name = "wide", .cfg = wide, .description = "ambiguous with longer syllables and motifs" },
         .{ .name = "topics", .cfg = topics, .description = "ambiguous + level-4 topics (30) over 8 geometric regimes" },
+        .{ .name = "doclex", .cfg = doclex, .description = "ambiguous with a per-document motif pool spelled out in a header" },
         .{ .name = "tiny", .cfg = tiny, .description = "exhaustive-verification source for unit tests" },
         .{ .name = "tiny-topics", .cfg = tiny_topics, .description = "tiny with a topic level (unit tests)" },
         .{ .name = "tiny-geometric", .cfg = tiny_geometric, .description = "tiny-topics, geometric regime durations (unit tests)" },
+        .{ .name = "tiny-doclex", .cfg = tiny_doclex, .description = "tiny with a per-document lexicon (unit tests)" },
     };
 
     pub fn preset(name: []const u8) ?Config {
@@ -229,6 +251,8 @@ pub const Config = struct {
             if (seen[ch]) return error.InvalidConfig;
             seen[ch] = true;
         }
+        // The doclex header separators must not be alphabet bytes.
+        if (c.doc_lexicon) for ([_]u8{ '/', '.', ';', 10 }) |ch| if (seen[ch]) return error.InvalidConfig;
     }
 
     fn inUnit(p: f64) bool {

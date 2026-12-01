@@ -227,6 +227,69 @@ fn loadNear(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize) !?N
     return .{ .mask = mask, .count = count, .true_bits = true_bits };
 }
 
+/// doclex packages (with val.hdr): every val byte in one of four classes, to show where a model
+/// pays for distant information: the header, body motifs that occur for the first time in the
+/// body (their spelling is only in the header), and recurrences whose previous occurrence starts
+/// at most / more than `recur_window` bytes earlier.
+pub const recur_window = 256;
+pub const n_classes = 4;
+pub const class_names = [n_classes][]const u8{ "header", "body_first", "body_recur_near", "body_recur_far" };
+
+const Classes = struct {
+    cls: []u8,
+    count: [n_classes]usize,
+    /// Exact bits per class (NaN without val.nll).
+    true_bits: [n_classes]f64,
+
+    fn deinit(self: *Classes, gpa: std.mem.Allocator) void {
+        gpa.free(self.cls);
+    }
+};
+
+fn loadClasses(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize, doc_len: usize) !?Classes {
+    const sampler = @import("../synth/sampler.zig");
+    var buf: [512]u8 = undefined;
+    const hdr = Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "{s}/val.hdr", .{dir}), gpa, .unlimited) catch return null;
+    defer gpa.free(hdr);
+    const lab = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "{s}/val.labels", .{dir}), gpa, .unlimited);
+    defer gpa.free(lab);
+    const docs = n_bytes / doc_len;
+    const L = @sizeOf(sampler.Label);
+    if (hdr.len != docs * 4 or lab.len != n_bytes * L) return error.BadDataFile;
+    const cls = try gpa.alloc(u8, n_bytes);
+    errdefer gpa.free(cls);
+    var last = try gpa.alloc(usize, 65536);
+    defer gpa.free(last);
+    for (0..docs) |d| {
+        const H: usize = std.mem.readInt(u32, hdr[d * 4 ..][0..4], .little);
+        const base = d * doc_len;
+        @memset(cls[base..][0..H], 0);
+        @memset(last, std.math.maxInt(usize));
+        var t = H;
+        while (t < doc_len) {
+            // one motif instance: from t to the next motif end
+            const motif = std.mem.readInt(u16, lab[(base + t) * L + 2 ..][0..2], .little);
+            var e = t;
+            while (e + 1 < doc_len and lab[(base + e) * L + 5] & sampler.flag_end_l2 == 0) e += 1;
+            const prev = last[motif];
+            const c: u8 = if (prev == std.math.maxInt(usize)) 1 else if (t - prev <= recur_window) 2 else 3;
+            @memset(cls[base + t .. base + e + 1], c);
+            last[motif] = t;
+            t = e + 1;
+        }
+    }
+    var res: Classes = .{ .cls = cls, .count = @splat(0), .true_bits = @splat(std.math.nan(f64)) };
+    for (cls) |c| res.count[c] += 1;
+    if (Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "{s}/val.nll", .{dir}), gpa, .unlimited)) |nll_bytes| {
+        defer gpa.free(nll_bytes);
+        if (nll_bytes.len == n_bytes * 4) {
+            res.true_bits = @splat(0);
+            for (0..n_bytes) |i| res.true_bits[cls[i]] += @as(f32, @bitCast(nll_bytes[i * 4 ..][0..4].*));
+        }
+    } else |_| {}
+    return res;
+}
+
 fn loadSplit(gpa: std.mem.Allocator, io: Io, dir: []const u8, split: []const u8, doc_len: usize) !Data {
     var buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, "{s}/{s}.bytes", .{ dir, split });
@@ -288,6 +351,8 @@ const EvalResult = struct {
     near_bpb: f64 = std.math.nan(f64),
     /// Auxiliary prediction heads (Architecture A / C probes): val cosine per horizon.
     aux: auxmod.EvalStats = .{},
+    /// doclex: bits per byte per byte class (header, body first / near / far recurrence).
+    cls_bpb: [n_classes]f64 = @splat(std.math.nan(f64)),
 };
 
 /// The auxiliary prediction module of a model, if it has active heads.
@@ -297,7 +362,7 @@ fn auxOf(model: anytype) ?*auxmod.Aux {
 }
 
 /// Validation BPB. `nll_out` (optional, one entry per byte) receives per-byte bits.
-fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: ?Near, nll_out: ?[]f32) !EvalResult {
+fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: ?Near, classes: ?*const Classes, nll_out: ?[]f32) !EvalResult {
     const z = perf.zone("train.evaluate");
     defer z.end();
     const B = model.B;
@@ -310,6 +375,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
     var ids: [64]usize = undefined;
     var total: f64 = 0;
     var near_total: f64 = 0;
+    var cls_total: [n_classes]f64 = @splat(0);
     var by_pos: [64]f64 = @splat(0);
     const bin = (T + 63) / 64;
     const has_rates = @hasDecl(@TypeOf(model.*), "stats");
@@ -345,6 +411,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                 if (near) |nr| {
                     if (nr.mask[base + t]) near_total += x;
                 }
+                if (classes) |cl| cls_total[cl.cls[base + t]] += x;
                 if (nll_out) |o| o[base + t] = @floatCast(x / std.math.ln2);
             }
         }
@@ -353,6 +420,9 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
     const ln2 = std.math.ln2;
     var res: EvalResult = .{ .bpb = total / (@as(f64, @floatFromInt(data.docs * T)) * ln2), .by_pos = undefined };
     if (near) |nr| res.near_bpb = near_total / (@as(f64, @floatFromInt(nr.count)) * ln2);
+    if (classes) |cl| for (0..n_classes) |c| {
+        if (cl.count[c] > 0) res.cls_bpb[c] = cls_total[c] / (@as(f64, @floatFromInt(cl.count[c])) * ln2);
+    };
     if (auxOf(model)) |ax| res.aux = try ax.evalStats(model.dev);
     if (comptime has_rates) {
         const batches = @as(f64, @floatFromInt(data.docs)) / @as(f64, @floatFromInt(B));
@@ -467,6 +537,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     var near = try loadNear(gpa, io, o.data_dir, val.bytes.len);
     defer if (near) |*nr| nr.deinit(gpa);
     const true_near: f64 = if (near) |nr| nr.true_bits / @as(f64, @floatFromInt(nr.count)) else std.math.nan(f64);
+    var classes = try loadClasses(gpa, io, o.data_dir, val.bytes.len, T);
+    defer if (classes) |*cl| cl.deinit(gpa);
+    const cls_ptr: ?*const Classes = if (classes) |*cl| cl else null;
 
     // ---- device and model ----
     var dev = try gpu.Device.init(gpa, io);
@@ -625,7 +698,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         var last_near: f64 = std.math.nan(f64);
         var last_ev: EvalResult = .{ .bpb = std.math.nan(f64), .by_pos = undefined };
         if (do_eval) {
-            const ev = try evaluate(gpa, &model, val, T, near, null);
+            const ev = try evaluate(gpa, &model, val, T, near, cls_ptr, null);
             last_ev = ev;
             last_val = ev.bpb;
             last_near = ev.near_bpb;
@@ -673,7 +746,15 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     // ---- final evaluation and outputs ----
     const val_nll = try gpa.alloc(f32, val.bytes.len);
     defer gpa.free(val_nll);
-    const ev = try evaluate(gpa, &model, val, T, near, val_nll);
+    const ev = try evaluate(gpa, &model, val, T, near, cls_ptr, val_nll);
+    if (classes) |cl| {
+        try log.writeAll("val bits/byte by class (model / exact, share of bytes):");
+        for (0..n_classes) |ci_| try log.print("  {s} {d:.4} / {d:.4} ({d:.1} %)", .{
+            class_names[ci_], ev.cls_bpb[ci_], cl.true_bits[ci_] / @as(f64, @floatFromInt(@max(1, cl.count[ci_]))),
+            100 * @as(f64, @floatFromInt(cl.count[ci_])) / @as(f64, @floatFromInt(val.bytes.len)),
+        });
+        try log.writeAll("\n");
+    }
     try dir.writeFile(io, .{ .sub_path = "val_nll.f32", .data = std.mem.sliceAsBytes(val_nll) });
     try model.getParams(params);
     try dir.writeFile(io, .{ .sub_path = "params.bin", .data = std.mem.sliceAsBytes(params) });
@@ -830,6 +911,20 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("true_val_near_bpb", true_near);
         try j.fieldFloat("near_gap_bpb", ev.near_bpb - true_near);
     }
+    if (classes) |cl| {
+        try j.key("val_bpb_by_class");
+        try j.beginObject();
+        for (0..n_classes) |ci_| {
+            try j.key(class_names[ci_]);
+            try j.beginObject();
+            try j.fieldFloat("share", @as(f64, @floatFromInt(cl.count[ci_])) / @as(f64, @floatFromInt(val.bytes.len)));
+            try j.fieldFloat("model", ev.cls_bpb[ci_]);
+            try j.fieldFloat("exact", cl.true_bits[ci_] / @as(f64, @floatFromInt(@max(1, cl.count[ci_]))));
+            try j.endObject();
+        }
+        try j.fieldInt("recur_window", recur_window);
+        try j.endObject();
+    }
     try j.key("val_bits_by_position");
     try j.floatArray(&ev.by_pos);
     try j.endObject();
@@ -897,7 +992,7 @@ pub fn evalRun(gpa: std.mem.Allocator, io: Io, run_name: []const u8, context: ?u
 
     const nll = try gpa.alloc(f32, val.bytes.len);
     defer gpa.free(nll);
-    const ev = try evaluate(gpa, &model, val, T, near, nll);
+    const ev = try evaluate(gpa, &model, val, T, near, null, nll);
 
     var tag_buf: [64]u8 = undefined;
     const tag = if (layer_window) |w|

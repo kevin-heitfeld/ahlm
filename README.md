@@ -81,6 +81,7 @@ src/
   synth/                M2 synthetic benchmark
     source.zig          source definition (single source of truth for all probabilities)
     sampler.zig         ancestral sampler + per-byte ground-truth labels
+    doclex.zig          per-document lexicon source: pool, header code, exact scoring
     forward.zig         exact likelihood (semi-Markov forward), brute-force verifier
     posterior.zig       exact posterior boundary marginals (forward-backward), brute-force verifier
     stats.zig           per-level statistics, histograms, oracle boundary metrics
@@ -374,7 +375,7 @@ results.
 | mean children per segment (levels 1/2/3) | 1.58 bytes / 2.77 syllables / 9.96 motifs |
 | oracle boundary F1 syllable / motif / regime | 0.989 / 0.983 / 0.835 |
 
-### Design: per-document lexicon source (`doclex`, not yet implemented)
+### Per-document lexicon source (`doclex`)
 
 **Why.** M4 closed negative on `ambiguous`. The probes showed the reason: beyond the next motif,
 a 256-byte flat model already sees nearly everything that is predictable. The `topics` preset
@@ -418,15 +419,32 @@ likelihood stays exact.
    noise) with the document's pool, until the document reaches `doc_len` = 4096 bytes. The body
    never contains separators.
 
-**Expected sizes** (estimates from the construction; `gen` measures them):
+**Known answers** (`gen --preset doclex --train-docs 8192`, model seed 1, data seed 1; val,
+256 documents of 4 KiB):
 
-- **Header:** about 11.4 bytes per motif, about 550 bytes in all (13 % of a document).
-- **Pool entropy:** about 20 bits per motif, about 975 bits per document. The header costs
-  about 1.8 bits/byte, and no model can do better there.
-- **Long-range bound:** a predictor whose context excludes the header can miss at most the pool
-  entropy. That is about 0.28 bits per body byte, against 0.0048 for the topic level of
-  `topics`, so about 60× more room. How much of it a W = 256 window actually misses depends on
-  how often a motif recurs within the window. That is measured, not computed (see below).
+| Quantity | Value |
+|---|---|
+| header | 569 B per document (13.9 % of the bytes), 970 pool bits (design estimate: 550 B, 975 bits) |
+| true BPB: all / header / body | **1.2659** ± 0.0035 / 1.7048 / 1.1952 (test: 1.2705 / 1.7031 / 1.2000) |
+| H(z \| b) | 0.062 bits/byte |
+| oracle boundary F1, body: syllable / motif / regime | 0.991 / 0.985 / 0.857 (`ambiguous`: 0.989 / 0.983 / 0.835) |
+| fixed-lag oracle motif F1, lag 0 / 1 / 4 / 8 | 0.875 / 0.907 / 0.955 / 0.977 (64 docs) |
+| long-range bound | 970 bits over 3527 body bytes: at most 0.28 bits per body byte for a context without the header (`topics`: 0.0048) |
+
+Val bytes by class (`train` reports a model's bits per class; "recurrence" means the motif occurred
+earlier in the body, measured from start to start):
+
+| class | share of bytes | exact bits/byte |
+|---|---|---|
+| header | 13.9 % | 1.705 |
+| body, first occurrence of the motif (spelling only in the header) | 4.1 % | 1.407 |
+| body, recurrence ≤ 256 B back | 68.1 % | 1.138 |
+| body, recurrence > 256 B back | 13.9 % | 1.411 |
+
+A model limited to 256 bytes can only lose information in the body classes "first occurrence"
+and "recurrence > 256 B" (18 % of the bytes). The header's motifs are drawn independently, so the
+header needs no distant context. The exact model pays more on these classes too, because rarer
+motifs cost more choice bits. The measure is therefore the model-minus-exact gap per class.
 
 **What stays exact:**
 
@@ -441,11 +459,14 @@ likelihood stays exact.
 
 **Verification** (as for the other presets):
 
-- brute-force enumeration on a tiny variant (`tiny-doclex`: 2 regimes, 3 motifs of 1–2 slots,
-  3 syllables), covering header and body;
-- the header probabilities sum to 1 over all pools of the tiny source;
-- the sampled header parses back to the sampled pool;
-- causality and calibration of the posteriors as before.
+- **Tiny source** (`tiny-doclex`: 2 regimes, 2 motifs of 1–2 slots, 3 syllables):
+  - the header probabilities sum to 1 over all 8100 pools, to 1e-12 (every valid header is
+    enumerated byte by byte);
+  - exact document bits equal the header bits plus a brute-force enumeration of the body.
+- **`doclex`:**
+  - sampled headers parse back to the sampled pool;
+  - the per-byte header code lengths sum to the pool's choice bits.
+- **Calibration** of the body posteriors is part of `summary.json`, as for the other presets.
 
 **Measuring the realised long-range effect.** Since BPB(W) is not exact, models measure it:
 
@@ -485,21 +506,22 @@ likelihood stays exact.
 - **Plain copy tasks (random strings repeated verbatim):** exact, but without a hierarchy, so
   boundary recovery and the level structure could not be studied.
 
-**Implementation outline:**
+**Implementation** ([src/synth/doclex.zig](src/synth/doclex.zig)):
 
-- `source.zig`:
-  - `Config.doc_lexicon`;
-  - a pool sampler and the header code (serialise, parse, sequential probabilities);
-  - `Source.withPool` builds the per-document motif tables, sharing everything else.
-- `sampler.zig`: per document, pool, then header, then body.
-- `forward.zig`, `posterior.zig`, `lagoracle.zig`: header code lengths, and the body with the
-  document's `Source`.
-- `bench.zig`:
-  - the preset `doclex` and `tiny-doclex`;
-  - `{split}.hdr`;
-  - summary fields: header, body and all-byte BPB, and pool bits.
-- `train.zig`: per-byte bits split into header and body, and body bits by recurrence distance.
-  Model code needs no change: the separators are ordinary bytes.
+- `samplePool`: a document's source, sharing all tables of the base source except the motif
+  pool (own arena).
+- `writeHeader` and `parseHeader`. The parser rebuilds the document source and gives the exact
+  per-byte code lengths of the header.
+- `sampleDoc`: pool, header, then the body with `sampler.sampleDoc`. `score`: the header code
+  lengths, plus the body with the forward pass, or forward-backward for posteriors. Both use a
+  per-document layout and workspace.
+- `gen` writes `{split}.hdr` and the summary fields `true_bpb_header`, `true_bpb_body`,
+  `header_bytes_per_doc` and `pool_bits_per_doc`.
+  - Header bytes carry the label flag `header` (bit 7), with `motif` = the id being spelled.
+  - Oracle metrics cover the body only.
+- `lagoracle`, `sample` and `score` support the preset; `bpbw` and `perf` refuse it.
+- `train`: `val_bpb_by_class` in the summary and the log, with model and exact bits per class.
+  Model code is unchanged: the separators are ordinary bytes.
 
 ## M3: byte-model baselines
 
@@ -1999,4 +2021,4 @@ Open after M3:
   mostly the regime, which a 256-byte flat model already tracks, so there is little for a
   hierarchy to carry here.
   Next: a source with a high-entropy, document-long latent; see the
-  [design](#design-per-document-lexicon-source-doclex-not-yet-implemented).
+  [`doclex`](#per-document-lexicon-source-doclex).

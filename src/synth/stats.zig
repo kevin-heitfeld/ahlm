@@ -90,9 +90,13 @@ pub const DocResult = struct {
     choice_bits: [n_levels]f64 = @splat(0),
     /// Number of segments that start inside the document (index 1..4; index 0 = bytes).
     segments: [n_levels]u32 = @splat(0),
+    /// doclex: header length and -log2 P(pool) (the header's exact code length, which is also
+    /// its joint code length: the header determines the pool).
+    header_len: u32 = 0,
+    header_bits: f64 = 0,
 
     pub fn bitsJoint(r: DocResult) f64 {
-        var s: f64 = 0;
+        var s: f64 = r.header_bits;
         for (r.choice_bits) |b| s += b;
         return s;
     }
@@ -106,6 +110,12 @@ pub const Accum = struct {
     /// Histograms of complete segments: number of children / length in bytes.
     hist_children: [n_levels][]u64,
     hist_bytes: [n_levels][]u64,
+
+    /// doclex headers (all documents / scored documents).
+    header_bytes: u64 = 0,
+    header_bits: f64 = 0,
+    scored_header_bytes: u64 = 0,
+    scored_header_bits: f64 = 0,
 
     scored_docs: u64 = 0,
     bits_marginal: f64 = 0,
@@ -126,7 +136,9 @@ pub const Accum = struct {
         // Geometric regime and topic durations are unbounded; their histograms are capped.
         const n3: usize = if (cfg.regime_geometric) 256 else cfg.regime_len_max;
         const max_children = [n_levels]usize{ 0, cfg.syllable_len_max, cfg.motif_slots_max, n3, 256 };
-        const max_bytes = [n_levels]usize{ 0, cfg.syllable_len_max, src.max_motif_len, n3 * src.max_motif_len, doc_len };
+        // per-document pools (doclex) can have longer motifs than the global one
+        const max_motif = if (cfg.doc_lexicon) cfg.motif_slots_max * cfg.syllable_len_max else src.max_motif_len;
+        const max_bytes = [n_levels]usize{ 0, cfg.syllable_len_max, max_motif, n3 * max_motif, doc_len };
         var self: Accum = .{
             .hist_children = undefined,
             .hist_bytes = undefined,
@@ -162,12 +174,16 @@ pub const Accum = struct {
     pub fn addDoc(self: *Accum, r: DocResult, doc_len: usize, nll: ?[]const f32) void {
         self.docs += 1;
         self.bytes += doc_len;
+        self.header_bytes += r.header_len;
+        self.header_bits += r.header_bits;
         for (0..n_levels) |l| {
             self.choice_bits[l] += r.choice_bits[l];
             self.segments[l] += r.segments[l];
         }
         if (nll) |v| {
             self.scored_docs += 1;
+            self.scored_header_bytes += r.header_len;
+            self.scored_header_bits += r.header_bits;
             self.bits_marginal += r.bits_marginal;
             const bpb = r.bits_marginal / @as(f64, @floatFromInt(doc_len));
             self.bits_marginal_sq_per_doc += bpb * bpb;
@@ -189,6 +205,10 @@ pub const Accum = struct {
             for (self.hist_children[l], o.hist_children[l]) |*a, b| a.* += b;
             for (self.hist_bytes[l], o.hist_bytes[l]) |*a, b| a.* += b;
         }
+        self.header_bytes += o.header_bytes;
+        self.header_bits += o.header_bits;
+        self.scored_header_bytes += o.scored_header_bytes;
+        self.scored_header_bits += o.scored_header_bits;
         self.scored_docs += o.scored_docs;
         self.bits_marginal += o.bits_marginal;
         self.bits_marginal_sq_per_doc += o.bits_marginal_sq_per_doc;

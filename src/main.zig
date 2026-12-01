@@ -7,6 +7,7 @@ const perf = @import("core/perf.zig");
 const parallel = @import("core/parallel.zig");
 const Rng = @import("core/rng.zig").Rng;
 const source = @import("synth/source.zig");
+const doclex = @import("synth/doclex.zig");
 const sampler = @import("synth/sampler.zig");
 const forward = @import("synth/forward.zig");
 const bench = @import("synth/bench.zig");
@@ -558,6 +559,10 @@ pub fn main(init: std.process.Init) !u8 {
             },
         }, out);
     } else if (std.mem.eql(u8, args.command, "bpbw")) {
+        if (cfg.doc_lexicon) {
+            std.log.err("bpbw: the context-limited BPB of a per-document lexicon source is not exactly computable (a window without the header would have to marginalise the pool)", .{});
+            return 2;
+        }
         var list: [32]usize = undefined;
         var n: usize = 0;
         var it = std.mem.splitScalar(u8, args.contexts, ',');
@@ -645,6 +650,10 @@ pub fn main(init: std.process.Init) !u8 {
         const rc = try cmdScore(gpa, io, out, cfg, args, threads);
         if (rc != 0) return rc;
     } else if (std.mem.eql(u8, args.command, "perf")) {
+        if (cfg.doc_lexicon) {
+            std.log.err("perf: not supported for per-document lexicon sources", .{});
+            return 2;
+        }
         try cmdPerf(gpa, io, out, cfg, args, threads);
     } else {
         try out.writeAll(usage);
@@ -741,8 +750,8 @@ fn cmdSample(gpa: std.mem.Allocator, out: *Io.Writer, cfg: source.Config, args: 
 
     for (0..n_docs) |d| {
         var rng = Rng.derive(args.data_seed, 1, d); // same documents as the val split
-        const res = sampler.sampleDoc(&src, &rng, bytes, labels, null);
-        const exact = fw.run(bytes, null).bits;
+        const res = if (cfg.doc_lexicon) try doclex.sampleDoc(&src, gpa, &rng, bytes, labels, null) else sampler.sampleDoc(&src, &rng, bytes, labels, null);
+        const exact = if (cfg.doc_lexicon) (try doclex.score(&src, gpa, bytes, null, null)).bits else fw.run(bytes, null).bits;
         const nf: f64 = @floatFromInt(N);
         try out.print("--- doc {d}: true {d:.4} bits/byte, joint {d:.4} bits/byte\n", .{ d, exact / nf, res.bitsJoint() / nf });
         for (bytes, labels, 0..) |b, l, i| {
@@ -792,13 +801,20 @@ fn cmdScore(gpa: std.mem.Allocator, io: Io, out: *Io.Writer, cfg: source.Config,
         n: usize,
         bits: []f64,
         fws: []forward.Forward,
+        src: *const source.Source,
         fn run(c: *const @This(), i: usize, w: usize) void {
             const lo = i * c.n;
             const hi = @min(c.data.len, lo + c.n);
-            c.bits[i] = c.fws[w].run(c.data[lo..hi], null).bits;
+            c.bits[i] = if (c.src.cfg.doc_lexicon)
+                (doclex.score(c.src, std.heap.smp_allocator, c.data[lo..hi], null, null) catch {
+                    c.bits[i] = std.math.nan(f64);
+                    return;
+                }).bits
+            else
+                c.fws[w].run(c.data[lo..hi], null).bits;
         }
     };
-    const ctx: Ctx = .{ .data = data, .n = N, .bits = bits, .fws = fws };
+    const ctx: Ctx = .{ .data = data, .n = N, .bits = bits, .fws = fws, .src = &src };
     try parallel.forEach(threads, n_docs, &ctx, Ctx.run);
 
     try out.writeAll("doc,bytes,bits,bits_per_byte\n");
@@ -877,6 +893,7 @@ test {
     _ = @import("core/parallel.zig");
     _ = @import("core/json.zig");
     _ = @import("synth/source.zig");
+    _ = @import("synth/doclex.zig");
     _ = @import("synth/sampler.zig");
     _ = @import("synth/forward.zig");
     _ = @import("synth/posterior.zig");

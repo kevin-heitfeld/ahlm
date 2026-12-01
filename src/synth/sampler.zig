@@ -31,6 +31,7 @@ pub const flag_noise: u8 = 1 << 3; // byte differs from the intended character
 pub const flag_repeat: u8 = 1 << 4; // motif was produced by the key-repeat branch
 pub const flag_regime_start: u8 = 1 << 5; // first byte of a regime
 pub const flag_end_l4: u8 = 1 << 6; // a topic (level-4 segment) ends with this byte
+pub const flag_header: u8 = 1 << 7; // doclex: byte of the document header (motif = id spelled)
 
 comptime {
     std.debug.assert(@sizeOf(Label) == 6);

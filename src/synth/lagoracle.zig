@@ -20,6 +20,7 @@ const posterior = @import("posterior.zig");
 const Posterior = posterior.Posterior;
 const Marginals = posterior.Marginals;
 const sampler = @import("sampler.zig");
+const doclex = @import("doclex.zig");
 const Rng = @import("../core/rng.zig").Rng;
 const parallel = @import("../core/parallel.zig");
 const Json = @import("../core/json.zig").Writer;
@@ -108,7 +109,8 @@ pub fn report(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void
     defer gpa.free(posts);
     var n_posts: usize = 0;
     defer for (posts[0..n_posts]) |*p| p.deinit();
-    while (n_posts < nt) : (n_posts += 1) {
+    // (doclex documents get per-document workspaces instead)
+    while (!src.cfg.doc_lexicon and n_posts < nt) : (n_posts += 1) {
         posts[n_posts] = try Posterior.init(gpa, &lay);
         try posts[n_posts].ensureCapacity(N);
     }
@@ -139,6 +141,7 @@ pub fn report(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void
             const m = c.marg[w * n ..][0..n];
             const cnt = c.counts[w * (c.o.lags.len + 1) ..][0 .. c.o.lags.len + 1];
             var rng = Rng.derive(c.o.data_seed, 1, d); // validation split stream
+            if (c.src.cfg.doc_lexicon) return c.runDocLex(&rng, b, lab, m, cnt);
             _ = sampler.sampleDoc(c.src, &rng, b, lab, null);
             addDoc(&c.posts[w], b, lab, c.o.lags, c.o.stride, m, cnt[0..c.o.lags.len]) catch {
                 c.failed.store(true, .monotonic);
@@ -149,9 +152,53 @@ pub fn report(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void
                 c.failed.store(true, .monotonic);
                 return;
             };
+            fullCounts(m, lab, &cnt[c.o.lags.len]);
+        }
+
+        /// doclex: the oracle over the body, with the document's source (from its header).
+        fn runDocLex(c: *@This(), rng: *Rng, b: []u8, lab: []sampler.Label, m: []Marginals, cnt: [][n_levels]Counts) void {
+            const al = std.heap.smp_allocator;
+            const res = doclex.sampleDoc(c.src, al, rng, b, lab, null) catch {
+                c.failed.store(true, .monotonic);
+                return;
+            };
+            const H: usize = res.header_len;
+            var parsed = doclex.parseHeader(c.src, al, b, null) catch {
+                c.failed.store(true, .monotonic);
+                return;
+            };
+            defer parsed.doc.deinit();
+            var dlay = forward.Layout.init(al, &parsed.doc.src) catch {
+                c.failed.store(true, .monotonic);
+                return;
+            };
+            defer dlay.deinit();
+            var post = Posterior.init(al, &dlay) catch {
+                c.failed.store(true, .monotonic);
+                return;
+            };
+            defer post.deinit();
+            const nb = b.len - H;
+            post.ensureCapacity(nb) catch {
+                c.failed.store(true, .monotonic);
+                return;
+            };
+            addDoc(&post, b[H..], lab[H..], c.o.lags, c.o.stride, m[0..nb], cnt[0..c.o.lags.len]) catch {
+                c.failed.store(true, .monotonic);
+                return;
+            };
+            _ = post.run(b[H..], null, m[0..nb]) catch {
+                c.failed.store(true, .monotonic);
+                return;
+            };
+            fullCounts(m[0..nb], lab[H..], &cnt[c.o.lags.len]);
+        }
+
+        fn fullCounts(m: []const Marginals, lab: []const sampler.Label, cnt: *[n_levels]Counts) void {
+            const n = m.len;
             for (0..n) |j| for (0..n_levels) |l| {
                 if (l == 2 and j + 1 == n) continue;
-                cnt[c.o.lags.len][l].add(m[j][l] >= 0.5, lab[j].flags & level_flags[l] != 0);
+                cnt[l].add(m[j][l] >= 0.5, lab[j].flags & level_flags[l] != 0);
             };
         }
     };

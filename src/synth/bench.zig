@@ -11,6 +11,7 @@
 //!   <split>.post       4 x f32 per byte: exact posterior P(level-1/2/3/4 segment ends at t | b)
 //!                      (scored splits, unless disabled)
 //!   <split>.docs.csv   per-document exact and joint code lengths, segment counts
+//!   <split>.hdr        doclex only: u32 header length per document
 
 const std = @import("std");
 const Io = std.Io;
@@ -25,6 +26,7 @@ const sampler = @import("sampler.zig");
 const forward = @import("forward.zig");
 const posterior = @import("posterior.zig");
 const stats = @import("stats.zig");
+const doclex = @import("doclex.zig");
 
 pub const format_version = 2; // 2: level 4 (topic) in .post, labels and summary
 pub const n_pos_bins = 64;
@@ -73,6 +75,7 @@ const Worker = struct {
     failed: *std.atomic.Value(bool),
 
     fn run(self: *const Worker, i: usize, worker: usize) void {
+        if (self.src.cfg.doc_lexicon) return self.runDocLex(i, worker);
         const N = self.doc_len;
         const b = self.bytes[i * N ..][0..N];
         const l = self.labels[i * N ..][0..N];
@@ -97,6 +100,35 @@ const Worker = struct {
             } else {
                 res.bits_marginal = pw.fw.run(b, nll_doc).bits;
             }
+        }
+        self.results[i] = res;
+        acc.addDoc(res, N, nll_doc);
+    }
+
+    /// doclex: per-document pool and header; the body is scored with the document's source
+    /// (per-document layout and workspaces, allocated with the thread-safe smp allocator).
+    fn runDocLex(self: *const Worker, i: usize, worker: usize) void {
+        const N = self.doc_len;
+        const b = self.bytes[i * N ..][0..N];
+        const l = self.labels[i * N ..][0..N];
+        var rng = Rng.derive(self.data_seed, self.split_id, i);
+        const acc = &self.accs[worker];
+        const gpa = std.heap.smp_allocator;
+        var res = doclex.sampleDoc(self.src, gpa, &rng, b, l, acc) catch {
+            self.failed.store(true, .monotonic);
+            return;
+        };
+        var nll_doc: ?[]f32 = null;
+        if (self.nll) |v| {
+            nll_doc = v[i * N ..][0..N];
+            const out: ?[]posterior.Marginals = if (self.post) |all| all[i * N ..][0..N] else null;
+            const sc = doclex.score(self.src, gpa, b, nll_doc, out) catch {
+                self.failed.store(true, .monotonic);
+                return;
+            };
+            res.bits_marginal = sc.bits;
+            const H = sc.header_len;
+            if (out) |o| acc.addOracle(o[H..], l[H..], self.src.cfg.n_topics > 1);
         }
         self.results[i] = res;
         acc.addDoc(res, N, nll_doc);
@@ -142,7 +174,10 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
     defer gpa.free(posts);
     var n_post: usize = 0;
     defer for (posts[0..n_post]) |*p| p.deinit();
-    while (n_post < n_threads) : (n_post += 1) posts[n_post] = try posterior.Posterior.init(gpa, &lay);
+    // (doclex documents get per-document workspaces instead)
+    if (!src.cfg.doc_lexicon) {
+        while (n_post < n_threads) : (n_post += 1) posts[n_post] = try posterior.Posterior.init(gpa, &lay);
+    }
 
     var results: std.ArrayList(SplitResult) = .empty;
     defer {
@@ -165,7 +200,7 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
         defer if (nll) |v| gpa.free(v);
         const post: ?[]posterior.Marginals = if (spec.score and opts.posterior) try gpa.alloc(posterior.Marginals, total) else null;
         defer if (post) |v| gpa.free(v);
-        if (post != null) for (posts) |*p| try p.ensureCapacity(opts.doc_len);
+        if (post != null) for (posts[0..n_post]) |*p| try p.ensureCapacity(opts.doc_len);
         var failed: std.atomic.Value(bool) = .init(false);
         const docs = try gpa.alloc(stats.DocResult, spec.docs);
         errdefer gpa.free(docs);
@@ -195,7 +230,7 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
             defer z.end();
             try parallel.forEach(n_threads, spec.docs, &ctx, Worker.run);
         }
-        if (failed.load(.monotonic)) return error.OutOfMemory;
+        if (failed.load(.monotonic)) return if (src.cfg.doc_lexicon) error.DocLexFailed else error.OutOfMemory;
         const t_compute = seconds(io, t_split);
 
         var merged = try stats.Accum.init(gpa, &src, opts.doc_len, n_pos_bins);
@@ -205,7 +240,7 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
         {
             const z = perf.zone("synth.write_split");
             defer z.end();
-            try writeSplitFiles(io, dir, spec, bytes, labels, nll, post, docs);
+            try writeSplitFiles(io, dir, spec, bytes, labels, nll, post, docs, src.cfg.doc_lexicon);
         }
 
         const secs = seconds(io, t_split);
@@ -214,8 +249,13 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
         });
         if (spec.score) {
             try log.print("  true BPB {d:.5}", .{merged.bits_marginal / @as(f64, @floatFromInt(merged.scoredBytes(opts.doc_len)))});
+            if (src.cfg.doc_lexicon) try log.print(" (header {d:.4} over {d:.0} B/doc, body {d:.5})", .{
+                merged.scored_header_bits / @as(f64, @floatFromInt(merged.scored_header_bytes)),
+                @as(f64, @floatFromInt(merged.scored_header_bytes)) / @as(f64, @floatFromInt(merged.scored_docs)),
+                (merged.bits_marginal - merged.scored_header_bits) / @as(f64, @floatFromInt(merged.scoredBytes(opts.doc_len) - merged.scored_header_bytes)),
+            });
         }
-        try log.print("  joint BPB {d:.5}\n", .{sumBits(merged.choice_bits) / @as(f64, @floatFromInt(merged.bytes))});
+        try log.print("  joint BPB {d:.5}\n", .{(sumBits(merged.choice_bits) + merged.header_bits) / @as(f64, @floatFromInt(merged.bytes))});
         if (post != null) {
             try log.writeAll("         oracle boundary F1 (syllable / motif / regime / topic):");
             for (&merged.oracle) |*o| if (o.positions > 0) try log.print(" {d:.4}", .{o.f1()});
@@ -251,8 +291,16 @@ fn writeSplitFiles(
     nll: ?[]const f32,
     post: ?[]const posterior.Marginals,
     docs: []const stats.DocResult,
+    doc_lexicon: bool,
 ) !void {
     var buf: [1 << 16]u8 = undefined;
+    if (doc_lexicon) {
+        var f = try createFile(io, dir, "{s}.hdr", .{spec.name});
+        defer f.close(io);
+        var w = f.writer(io, &buf);
+        for (docs) |d| try w.interface.writeInt(u32, d.header_len, .little);
+        try w.interface.flush();
+    }
     {
         var f = try createFile(io, dir, "{s}.bytes", .{spec.name});
         defer f.close(io);
@@ -286,13 +334,13 @@ fn writeSplitFiles(
         defer f.close(io);
         var w = f.writer(io, &buf);
         const o = &w.interface;
-        try o.writeAll("doc,bits_marginal,bits_joint,bits_l0_bytes,bits_l1_syllable,bits_l2_motif,bits_l3_regime,bits_l4_topic,segments_l1,segments_l2,segments_l3,segments_l4\n");
+        try o.writeAll("doc,bits_marginal,bits_joint,bits_l0_bytes,bits_l1_syllable,bits_l2_motif,bits_l3_regime,bits_l4_topic,segments_l1,segments_l2,segments_l3,segments_l4,header_bytes,header_bits\n");
         for (docs, 0..) |d, i| {
             try o.print("{d},", .{i});
             if (std.math.isFinite(d.bits_marginal)) try o.print("{d:.6}", .{d.bits_marginal});
-            try o.print(",{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d},{d},{d},{d}\n", .{
+            try o.print(",{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d},{d},{d},{d},{d},{d:.6}\n", .{
                 d.bitsJoint(), d.choice_bits[0], d.choice_bits[1], d.choice_bits[2], d.choice_bits[3], d.choice_bits[4],
-                d.segments[1], d.segments[2],    d.segments[3],    d.segments[4],
+                d.segments[1], d.segments[2],    d.segments[3],    d.segments[4],    d.header_len,     d.header_bits,
             });
         }
         try o.flush();
@@ -432,7 +480,10 @@ fn writeSummaryJson(
     try j.fieldInt("noise", sampler.flag_noise);
     try j.fieldInt("repeat", sampler.flag_repeat);
     try j.fieldInt("regime_start", sampler.flag_regime_start);
+    try j.fieldInt("end_l4_topic", sampler.flag_end_l4);
+    try j.fieldInt("header", sampler.flag_header);
     try j.endObject();
+    try j.fieldBool("doc_lexicon", src.cfg.doc_lexicon);
     try j.fieldInt("max_motif_len", src.max_motif_len);
     try j.fieldInt("forward_motif_positions", lay.n_pos);
     try j.fieldFloat("seconds_total", total_seconds);
@@ -450,7 +501,11 @@ fn writeSummaryJson(
         try j.fieldFloat("seconds_compute", res.seconds_sample);
         try j.fieldFloat("seconds_total", res.seconds_total);
 
-        const joint_bpb = sumBits(a.choice_bits) / bytes_f;
+        const joint_bpb = (sumBits(a.choice_bits) + a.header_bits) / bytes_f;
+        if (src.cfg.doc_lexicon) {
+            try j.fieldFloat("header_bytes_per_doc", @as(f64, @floatFromInt(a.header_bytes)) / @as(f64, @floatFromInt(a.docs)));
+            try j.fieldFloat("pool_bits_per_doc", a.header_bits / @as(f64, @floatFromInt(a.docs)));
+        }
         try j.fieldFloat("joint_bpb", joint_bpb);
         if (res.spec.score and a.scored_docs > 0) {
             const nd: f64 = @floatFromInt(a.scored_docs);
@@ -459,6 +514,11 @@ fn writeSummaryJson(
             try j.fieldFloat("true_bpb", mean);
             try j.fieldFloat("true_bpb_stderr", @sqrt(variance / nd));
             try j.fieldFloat("true_bpb_second_half", a.bits_second_half / @as(f64, @floatFromInt(a.bytes_second_half)));
+            if (src.cfg.doc_lexicon) {
+                const hb: f64 = @floatFromInt(a.scored_header_bytes);
+                try j.fieldFloat("true_bpb_header", a.scored_header_bits / hb);
+                try j.fieldFloat("true_bpb_body", (a.bits_marginal - a.scored_header_bits) / (nd * @as(f64, @floatFromInt(N)) - hb));
+            }
             try j.fieldFloat("posterior_entropy_bpb", joint_bpb - mean);
             try j.key("true_bits_by_position");
             try j.beginObject();
