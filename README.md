@@ -1571,6 +1571,103 @@ Reading:
   - **G1 is not met.** Per plan v0.2, M4 moves to the fallback: Architecture A/C on top of
     B-det.
 
+
+### Fallback: Architecture A on top of B-det (design, not yet implemented)
+
+Plan v0.2 defines the fallback only in one table row each:
+
+- **A:** byte output, multiscale internal prediction. Latent predictions are auxiliary; only the
+  byte head generates.
+- **C:** independent predictive heads. Each level predicts its own future latent; a separate
+  byte head. Marked in the plan as a diagnostic tool and ablation.
+
+This section makes both concrete for B-det, which has one chunk level.
+
+**Baselines, and what A has to show.**
+
+| model | steps | train FLOP | val BPB |
+|---|---|---|---|
+| flat W = 256 (e1-w256-long, 3 seeds) | 12,000 | 3.9e15 | 1.2953 ± 0.0004 |
+| B-det, 5 main layers (bdet-m5-18k) | 18,000 | 5.7e15 | 1.3104 |
+| B-det, 5 main layers (bdet-m5, local, TF32) | 3000 | 0.9e15 | 1.3395 |
+
+B-det itself is off the compute/quality front: the flat model with a 256-byte window is 0.015
+better with 30 % less compute. The two models cost about the same per byte (19–20 MFLOP
+training), so equal steps are close to equal FLOPs. A is therefore judged on two questions:
+
+1. **Q1 (gate):** does the auxiliary prediction make B-det better? Compare A against B-det with
+   the same configuration and steps. The heads cost < 0.5 % of the training FLOPs and nothing at
+   inference.
+2. **Q2 (reported):** does it bring B-det to the flat front? Compare against flat W = 256 at
+   equal FLOPs.
+
+**Model A.**
+
+- **Prediction:** the main network's output ẑ_j for chunk j, before smoothing, passes through
+  one linear head W_k (d × d) per horizon k.
+- **Target:** x_{j+k}, the main network's input for chunk j + k. That is the encoder state at
+  the chunk's first byte, with the gradient stopped.
+- **Horizons:** k ∈ {1, 2, 4} by default.
+  - x_{j+1} summarises the bytes of chunk j (encoder window 31), which the byte loss already
+    asks ẑ_j to predict. So k = 1 mostly duplicates the byte loss.
+  - k ≥ 2 asks ẑ_j about content the byte loss never asks it about.
+- **Loss:** L_aux = mean over horizons k of the mean, over all chunk pairs (j, j + k) inside a
+  sequence, of 1 − cos(W_k ẑ_j, sg(x_{j+k})).
+- **Total:** cross-entropy + w · ratio loss + λ · L_aux. λ is swept.
+- **Why a cosine with a stopped target:** the auxiliary loss cannot move the target, so it cannot
+  collapse the representations. The cosine is scale-free.
+  - To read the numbers, the cosine of the best constant prediction (the mean target direction)
+    is reported alongside.
+  - If that baseline is already high, the targets share a common direction, and the fallback is a
+    contrastive loss (InfoNCE over the chunks of the batch).
+- **Gradient path:** the auxiliary gradient flows into the main network, and through the chunk
+  inputs into the encoder. It reaches the router only indirectly.
+- **Causality:** ẑ_j depends only on chunks ≤ j. Future chunks appear only as loss targets, so
+  generation is unchanged and the heads are dropped.
+
+**C (diagnostic):** the same heads, trained as probes with the gradient into ẑ stopped.
+
+- The model is then exactly B-det: same seed, same BPB. That doubles as a check of the
+  implementation.
+- The probes measure how much the chunk states know about the chunks 1, 2 and 4 ahead.
+- Run on A as well, they show what the auxiliary loss changed in ẑ.
+
+**Metrics:**
+
+- val BPB;
+- val cosine per horizon, with its constant-prediction baseline;
+- chunk motif F1 (`chunks`);
+- FLOPs.
+
+**Runs** (Colab T4, 3000 steps, seed 1 unless noted):
+
+1. bdet-m5 on the T4: the same-device baseline.
+2. C probes on bdet-m5. It must reproduce run 1 exactly.
+3. A with λ ∈ {0.1, 0.3, 1}, horizons {1, 2, 4}.
+4. A at the best λ with horizon {1} only: does the long horizon matter?
+5. The best A and bdet-m5 with seeds 2 and 3.
+6. If Q1 is met: both at 12,000 steps, compared with flat W = 256 at 12,000 steps on the T4.
+
+**Gate (fixed before the runs).**
+
+- A pays if, over 3 seeds at 3000 steps, its val BPB is at least 0.003 (about 2 seed standard
+  deviations) better than B-det, and the gain holds at 12,000 steps.
+- If A does not pay either, then on this source and at this scale neither latent generation nor
+  auxiliary latent prediction improves the chunked model. M4 then closes with that negative
+  result, and the next decision is about the benchmark and scale (M8), not about another
+  architecture variant.
+
+**Implementation:**
+
+- `BdetConfig`: `aux_horizons`, `aux_weight`, `aux_probe`; the heads W_k in the layout.
+- A fused cosine-loss kernel over the packed [B, Tc, d] chunk tensor, which gives the loss and
+  dP per row. Two GEMMs per horizon for dW_k and dẑ. In probe mode, dẑ is skipped.
+- The f64 reference in `ref_bdet.zig` gets the same term. GPU-against-CPU gradient tests are
+  added for A and for the probe mode.
+- `train`:
+  - flags `--aux-weight`, `--aux-horizons`, `--aux-probe`;
+  - the auxiliary loss in the log and CSV;
+  - the val cosines and their baselines in the summary.
 ## Performance
 
 ### Instrumentation
@@ -1671,4 +1768,4 @@ Open after M3:
 - M4: the latent-segmentation model, judged against B-det on boundary F1 (bound: the fixed-lag
   oracle) as well as on BPB. Architecture B is done as a negative result: G1 is not met without
   labels (see [M4](#m4-hpgm-with-one-latent-level)). Next is the v0.2 fallback, Architecture
-  A/C on top of B-det.
+  A/C on top of B-det; see the [design](#fallback-architecture-a-on-top-of-b-det-design-not-yet-implemented).
