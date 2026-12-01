@@ -864,6 +864,8 @@ Training options: `--kl-warmup F` (β_z rises from 0 over a fraction F of the st
 ./zig-out/bin/ahlm-bench segments --run NAME      # segment ends vs. true ends -> runs/NAME/segments.json
 ./zig-out/bin/ahlm-bench iwae --run NAME --samples 1,16,128   # -> runs/NAME/iwae.json
 ./zig-out/bin/ahlm-bench entropy --run FLAT [--rule abs --rate 0.25]  # entropy ends -> runs/FLAT/{train,val}.ends
+./zig-out/bin/ahlm-bench ends --run NAME --out OUT     # q's thresholded ends -> runs/OUT/{train,val}.ends
+python tools/lexseg.py data/synth-ambiguous --write OUT  # unsupervised lexicon ends -> runs/OUT/{train,val}.ends
 ```
 
 - **Validation BPB of an HPGM run** is the negative ELBO with one posterior sample per document.
@@ -1431,6 +1433,63 @@ Reading:
   - Met with the true segments: B-res is better at less compute, and R_z > 0.
   - So the hierarchy pays off. What fails is learning the segmentation without labels, and
     keeping a sharp q after a labelled start.
+
+### Option 2: unsupervised lexicon segmentation (Colab, T4)
+
+After the scale check, M4 continues with a fixed, limited effort on learning the segmentation
+without labels. The runs so far show that the bound strongly prefers the true segmentation
+(1.3200 against 1.365 for the best side channel). But approximate segmentations are much
+worse: the entropy ends (F1 0.74, 30 % false ends) give 1.545 when held fixed. So the good
+optimum is narrow, and gradient training of q does not reach it.
+
+**Lexicon segmenter** ([tools/lexseg.py](tools/lexseg.py), Python prototype, no labels):
+- A unigram language model over substrings of up to 8 bytes, trained with variational-Bayes EM
+  (sparse Dirichlet prior, α = 10⁻⁴) on 512 training documents, then Viterbi decoding.
+- It converges after about 25 iterations, at a lexicon of about 2400 strings.
+- Val motif F1 0.827 (P 0.927, R 0.746); train 0.825.
+- Its errors are mostly missing ends: adjacent motifs, often a repeated one (`dbbdbb`), merge
+  into one lexicon entry. A copy-previous-unit transition does not change this (F1 0.829; the
+  learned copy probability stays at 0.03).
+
+**`ahlm-bench ends --run NAME --out OUT`** writes an HPGM run's thresholded posterior ends for
+train and val to `runs/OUT/{train,val}.ends`, for self-training with `--ends-from OUT`.
+
+| Run | boundaries | steps | val −ELBO | D / R_M / R_z | bytes/seg | motif F1 (chance) |
+|---|---|---|---|---|---|---|
+| m4lex-res-fixed | lexicon ends, fixed | 3000 | 1.3682 | 1.145 / 0.199 / 0.024 | 5.44 | (0.827) |
+| m4lex-res-rel-la8-p3 | lexicon ends 50 %, then learned (p3, κ = 8) | 3000 | **1.3537** | 1.211 / 0.143 / 0.000 | 5.06 | **0.887** (0.214) |
+| m4lex-res-fixed-12k | lexicon ends, fixed | 12,000 | 1.3434 | 0.954 / 0.186 / 0.203 | 5.44 | (0.827) |
+
+References:
+
+| setup | 3000 steps | 12,000 steps |
+|---|---|---|
+| true ends, fixed | 1.3200 | 1.3063 |
+| true ends 50 %, then learned (p3, κ = 8) | 1.3433 | 1.3143 |
+| entropy ends, fixed | 1.5453 | — |
+| best B-res from scratch | 1.3648 | — |
+| B-det at the FLOPs of the p3 HPGM | 1.3315 | 1.3104 |
+
+Reading:
+
+- **The lexicon segmentation is the first unsupervised one that B-res can use.**
+  - Held fixed, it gives 1.368, against 1.545 for the entropy ends. It is still 0.048 worse
+    than the true ends: missing ends leave segments too long (5.4 bytes against 4.4).
+  - At 12,000 steps the latents carry 0.20 bits/byte, more than with the true ends (0.09).
+    The merged segments leave more for z. The bound (1.343) is 0.037 worse than with the true
+    ends and 0.033 worse than B-det.
+- **Released, the posterior improves on the lexicon.**
+  - q's thresholded ends reach motif F1 0.887 (P 0.946, R 0.836), above the lexicon's 0.827.
+    Recall rises: q splits merged motifs.
+  - The bound, 1.3537, is the best B-res without labels so far. It is 0.010 behind the
+    true-ends start (1.3433) and 0.022 behind B-det at the same FLOPs (1.3315).
+- **Next: self-training.** q's ends are better than the ends it started from, so iterate:
+  1. write q's ends (`ends`);
+  2. warm-start a new run from them, then release;
+  3. repeat.
+
+  Round 2 (on Colab) runs two such iterations, plus the lexicon start at 12,000 steps for the
+  G1 comparison.
 
 ## Performance
 
