@@ -374,6 +374,133 @@ results.
 | mean children per segment (levels 1/2/3) | 1.58 bytes / 2.77 syllables / 9.96 motifs |
 | oracle boundary F1 syllable / motif / regime | 0.989 / 0.983 / 0.835 |
 
+### Design: per-document lexicon source (`doclex`, not yet implemented)
+
+**Why.** M4 closed negative on `ambiguous`. The probes showed the reason: beyond the next motif,
+a 256-byte flat model already sees nearly everything that is predictable. The `topics` preset
+could not change that. In this family, all far-back information passes through one long-lived
+discrete state, so it is bounded by log₂ T bits per lifetime (0.0031 bits/byte at W = 256). A
+hierarchy can only show its claimed advantage, cheap access to distant context, on a source
+where distant context carries much more information. That source should still be exact, and
+keep the three-level structure and the M2 tools.
+
+**Idea:** a high-entropy latent that lives for the whole document, made observable so that the
+likelihood stays exact.
+
+- Every document gets its own motif pool. Motif id i has a new spelling in every document.
+- The regime lexicons (which ids a regime uses, with which Zipf weights), the syllable
+  inventory, durations and noise stay global, as in `ambiguous`. A model can learn them in its
+  weights.
+- A header at the start of the document spells out the pool. The body then follows the
+  `ambiguous` process with that pool.
+- To predict a motif in the body, a model must therefore know its spelling. That spelling is in
+  the header or in an earlier occurrence, often thousands of bytes back.
+
+**Generative process** (per document, from its own random stream):
+
+1. **Pool.** For i = 1..M (M = 48), motif i is drawn by the `ambiguous` construction:
+   - 2–4 slots (uniform);
+   - per slot 1 variant (p = 0.65), or 2–3;
+   - variant syllables distinct within a slot, from the global inventory of 10;
+   - main-variant weight 0.7.
+
+   Unlike the global build, duplicate motifs are *not* rejected. They are rare, and rejection
+   would make the header probabilities non-local.
+2. **Header.** It serialises the pool in id order with separator bytes outside the alphabet
+   `abcd`:
+   - `/` between the variants of a slot, `.` between slots, `;` after each motif, `\n` after
+     the last one;
+   - main variant first; no noise.
+
+   Example: `ab/c.d;ca.b.dd;…\n`. The serialisation is prefix-free and in the order of the
+   draws, so every header byte reveals one step of the construction.
+3. **Body:** the `ambiguous` process (regimes, key repeats, Zipf lexicons, variants, 5 %
+   noise) with the document's pool, until the document reaches `doc_len` = 4096 bytes. The body
+   never contains separators.
+
+**Expected sizes** (estimates from the construction; `gen` measures them):
+
+- **Header:** about 11.4 bytes per motif, about 550 bytes in all (13 % of a document).
+- **Pool entropy:** about 20 bits per motif, about 975 bits per document. The header costs
+  about 1.8 bits/byte, and no model can do better there.
+- **Long-range bound:** a predictor whose context excludes the header can miss at most the pool
+  entropy. That is about 0.28 bits per body byte, against 0.0048 for the topic level of
+  `topics`, so about 60× more room. How much of it a W = 256 window actually misses depends on
+  how often a motif recurs within the window. That is measured, not computed (see below).
+
+**What stays exact:**
+
+| Quantity | How |
+|---|---|
+| log p(b), per-byte code lengths (header) | sequential: each header byte's probability follows from the construction step it reveals (slot count, variant count, syllable without replacement, prefix sums over syllables sharing a prefix) |
+| log p(b), per-byte code lengths (body) | the existing forward algorithm with a per-document `Source` (pool tables rebuilt per document; the other tables are shared) |
+| oracle boundary posteriors, lag oracle | the same, per document; body positions only |
+| labels | as now for the body; header positions are marked, and `{split}.hdr` stores each header length |
+| true BPB | reported for all bytes, the header, and the body |
+| exact BPB(W) | **not computable**: a window that excludes the header would have to marginalise the pool, which couples all motif occurrences. `bpbw` refuses this preset. |
+
+**Verification** (as for the other presets):
+
+- brute-force enumeration on a tiny variant (`tiny-doclex`: 2 regimes, 3 motifs of 1–2 slots,
+  3 syllables), covering header and body;
+- the header probabilities sum to 1 over all pools of the tiny source;
+- the sampled header parses back to the sampled pool;
+- causality and calibration of the posteriors as before.
+
+**Measuring the realised long-range effect.** Since BPB(W) is not exact, models measure it:
+
+- flat W ∈ {64, 256, 1024, full} at 3000 and 12,000 steps (Colab);
+- the curve minus the exact full-context BPB shows how much far-back information models can
+  actually use at this scale;
+- body bits split by the distance since the motif's last occurrence: header only, or > 256
+  bytes, against ≤ 256 bytes. This uses the labels.
+
+**Gate for using the source (fixed before the runs):**
+
+- **Long-range effect:** at 12,000 steps, flat full must beat flat W = 256 by at least 0.02
+  bits/byte. That is 6× the `topics` excess and about 15 model-seed standard deviations.
+- **If not:** adjust once (M = 96 with documents of 8 KiB, or a longer body), otherwise drop
+  the source.
+
+**Then the comparison it is built for**, at equal training FLOPs against the flat compute front:
+
+- B-det, whose main network attends globally over chunks, and therefore over the header, at
+  roughly the cost of a W = 256 flat model;
+- B-det + A, and flat + A.
+- **Claim under test:** a learned chunk level gives cheap access to distant context.
+- **Gate:** some hierarchical variant is ≥ 0.003 better than the flat front at equal FLOPs, over
+  3 seeds.
+- **Diagnostics:** boundary F1 (body), and bits per body byte split by recurrence distance. The
+  advantage should show where the spelling lies more than 256 bytes back.
+
+**Alternatives considered:**
+
+- **More topics or shorter topics:** bounded by log₂ T per topic lifetime; already measured
+  (above).
+- **A per-document lexicon spelled at first use, without a header:** the most natural form, but
+  the exact likelihood would have to marginalise the pool over all occurrences and
+  segmentations. Not tractable.
+- **A header with main variants only:** the unrevealed variants couple all occurrences, so not
+  exact either.
+- **Plain copy tasks (random strings repeated verbatim):** exact, but without a hierarchy, so
+  boundary recovery and the level structure could not be studied.
+
+**Implementation outline:**
+
+- `source.zig`:
+  - `Config.doc_lexicon`;
+  - a pool sampler and the header code (serialise, parse, sequential probabilities);
+  - `Source.withPool` builds the per-document motif tables, sharing everything else.
+- `sampler.zig`: per document, pool, then header, then body.
+- `forward.zig`, `posterior.zig`, `lagoracle.zig`: header code lengths, and the body with the
+  document's `Source`.
+- `bench.zig`:
+  - the preset `doclex` and `tiny-doclex`;
+  - `{split}.hdr`;
+  - summary fields: header, body and all-byte BPB, and pool bits.
+- `train.zig`: per-byte bits split into header and body, and body bits by recurrence distance.
+  Model code needs no change: the separators are ordinary bytes.
+
 ## M3: byte-model baselines
 
 M3 provides the reference points HPGM has to beat (E1, E2): flat and context-limited byte
@@ -1871,3 +1998,5 @@ Open after M3:
 - Open: the benchmark and scale decision (M8). The source's structure beyond the next motif is
   mostly the regime, which a 256-byte flat model already tracks, so there is little for a
   hierarchy to carry here.
+  Next: a source with a high-entropy, document-long latent; see the
+  [design](#design-per-document-lexicon-source-doclex-not-yet-implemented).
