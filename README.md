@@ -33,7 +33,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
 | **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
 | **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack, E1 model and first BPB(W) sweep done, see [M3](#m3-byte-model-baselines) |
-| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; with true segments the model beats B-det (1.320 vs 1.343); straight-through had the wrong sign and is replaced by a score-function gradient; from scratch the boundaries become a side channel (with lookahead) or carry nothing (without), and B-det wins at matched compute (12k steps: 1.310 vs 1.314 with a labelled start); with the true segments B-res wins (1.306 at 63 % of the FLOPs); unsupervised lexicon segmentation and self-training close the gap to 0.010 (1.320) but not further, because unsupervised boundaries are expensive under the causal prior: **G1 not met**, option 2 closed, next is the v0.2 fallback (A/C on top of B-det), see [round 3](#option-2-round-3-self-trained-ends-held-fixed-option-2-closed-colab-t4) |
+| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **closed, negative result**: model, verification and evaluation tools done; with true segments the model beats B-det (1.320 vs 1.343); straight-through had the wrong sign and is replaced by a score-function gradient; from scratch the boundaries become a side channel (with lookahead) or carry nothing (without), and B-det wins at matched compute (12k steps: 1.310 vs 1.314 with a labelled start); with the true segments B-res wins (1.306 at 63 % of the FLOPs); unsupervised lexicon segmentation and self-training close the gap to 0.010 (1.320) but not further, because unsupervised boundaries are expensive under the causal prior: **G1 not met**, option 2 closed; v0.2 fallback A (auxiliary multi-horizon latent prediction): no gain on B-det, 0.0021 ± 0.0006 on flat W = 256 over 3 seeds, below the 0.003 gate; see [the conclusion](#architecture-a-round-2-seeds-colab-t4-gate-not-met-m4-closed) |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
 | M6 | Constraint study: decoder window, B-strict/B-res, compute price (E7) | — |
 | M7 | Generation and prompting (E8; gate G3) | — |
@@ -1734,8 +1734,38 @@ Reading:
   the regime, so there is almost nothing for a longer horizon to learn. The auxiliary loss mostly
   asks for the next chunk, and the byte loss already asks for that.
 - **Q2:** B-det stays 0.026 behind the flat model at about equal FLOPs (1.3394 against 1.3115–1.3137).
-- **Next (round 2):** seeds 2 and 3 for a-flat, a-flat-w0.3-k1 and a-flat-w0.3, for the gate.
-  The B-det arm is closed: no variant is outside the noise in the good direction.
+- **Round 2:** seeds 2 and 3 for a-flat, a-flat-w0.3-k1 and a-flat-w0.3, for the gate (see
+  below). The B-det arm is closed: no variant is outside the noise in the good direction.
+
+### Architecture A, round 2: seeds (Colab, T4); gate not met, M4 closed
+
+Flat W = 256, 3000 steps, seeds 1–3. Paired differences are against the baseline with the same
+seed.
+
+| Config | seed 1 | seed 2 | seed 3 | mean ± sd | paired Δ, mean ± sd |
+|---|---|---|---|---|---|
+| a-flat (baseline) | 1.3137 | 1.3130 | 1.3125 | 1.3131 ± 0.0007 | — |
+| a-flat-w0.3-k1 (k = 1) | 1.3115 | 1.3104 | 1.3111 | 1.3110 ± 0.0006 | **−0.0021 ± 0.0006** |
+| a-flat-w0.3 (k = 1, 2, 4) | 1.3120 | 1.3108 | 1.3108 | 1.3112 ± 0.0007 | −0.0018 ± 0.0003 |
+
+Reading:
+
+- **The gain is real, but small.**
+  - All six paired differences are negative (−0.0014 to −0.0026).
+  - The heads cost about 1 % more training FLOPs. On the flat front that would buy about
+    0.0002, so the gain is not a compute artefact.
+  - It is about 6 % of the remaining gap to the exact BPB(256) (0.036).
+- **The gate is not met.** The preregistered threshold was 0.003. The best variant reaches
+  0.0021; the long horizons add nothing over k = 1.
+- **Conclusion of M4 (gates G0/G1 and the v0.2 fallback):** on this source and at this scale, no
+  form of hierarchy tested pays.
+  - **Latent generation (B-res):** beats B-det only with labelled segment ends.
+  - **Learned deterministic chunking (B-det):** 0.026 behind the flat model at equal FLOPs.
+  - **Auxiliary latent prediction (A):** no gain on B-det, and 0.002 on the flat model.
+  - The probes (C) show why there is little for a hierarchy to carry. Beyond the next chunk, the
+    states' predictive content is close to that of a constant: the source's structure beyond
+    the next motif is mostly the regime, which a 256-byte flat model already tracks.
+- The next decision concerns the benchmark and scale (M8), not another architecture variant.
 
 ## Performance
 
@@ -1835,6 +1865,9 @@ Open after M3:
 - Open: a larger long-range effect needs a source whose exact BPB(W) is not computable (e.g. a
   document header that fixes per-document lexicons).
 - M4: the latent-segmentation model, judged against B-det on boundary F1 (bound: the fixed-lag
-  oracle) as well as on BPB. Architecture B is done as a negative result: G1 is not met without
-  labels (see [M4](#m4-hpgm-with-one-latent-level)). Next is the v0.2 fallback, Architecture
-  A/C on top of B-det; see the [design](#fallback-architecture-a-on-top-of-b-det-and-of-the-flat-model).
+  oracle) as well as on BPB. Closed as a negative result: G1 is not met without labels, and the v0.2
+  fallback (Architecture A) stays below its gate (0.0021 on the flat model, nothing on B-det);
+  see [the conclusion](#architecture-a-round-2-seeds-colab-t4-gate-not-met-m4-closed).
+- Open: the benchmark and scale decision (M8). The source's structure beyond the next motif is
+  mostly the regime, which a 256-byte flat model already tracks, so there is little for a
+  hierarchy to carry here.
