@@ -33,7 +33,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 | M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
 | **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
 | **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack, E1 model and first BPB(W) sweep done, see [M3](#m3-byte-model-baselines) |
-| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; with true segments the model beats B-det (1.320 vs 1.343); straight-through had the wrong sign and is replaced by a score-function gradient; from scratch the boundaries become a side channel (with lookahead) or carry nothing (without), and B-det wins at matched compute (12k steps: 1.310 vs 1.314 with a labelled start); with the true segments B-res wins (1.306 at 63 % of the FLOPs): **G1 not met without labels**, decision on the v0.2 fallback pending, see [G1 decision point](#g1-decision-point) |
+| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **in progress**: model, verification and evaluation tools done; with true segments the model beats B-det (1.320 vs 1.343); straight-through had the wrong sign and is replaced by a score-function gradient; from scratch the boundaries become a side channel (with lookahead) or carry nothing (without), and B-det wins at matched compute (12k steps: 1.310 vs 1.314 with a labelled start); with the true segments B-res wins (1.306 at 63 % of the FLOPs); unsupervised lexicon segmentation and self-training close the gap to 0.010 (1.320) but not further, because unsupervised boundaries are expensive under the causal prior: **G1 not met**, option 2 closed, next is the v0.2 fallback (A/C on top of B-det), see [round 3](#option-2-round-3-self-trained-ends-held-fixed-option-2-closed-colab-t4) |
 | M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
 | M6 | Constraint study: decoder window, B-strict/B-res, compute price (E7) | — |
 | M7 | Generation and prompting (E8; gate G3) | — |
@@ -1400,7 +1400,7 @@ other, so there is no clear overfitting.
 |---|---|---|---|---|---|---|
 | bdet-m5-18k | B-det, 5 main layers (5.77 M params) | 18,000 | 1.00 | **1.3104** | — | — |
 | m4sf-res-orel-la8-p3-12k | B-res p3, κ = 8, true motif ends 50 %, then learned | 12,000 | 0.96 | 1.3143 | 1.175 / 0.122 / 0.000 | 0.936 |
-| m4-res-oracle2-12k | B-res, 1-layer posterior, true motif ends throughout | 12,000 | 0.63 | **1.3063** | 1.076 / 0.128 / 0.087 | (true ends) |
+| m4-res-oracle2-12k | B-res, 1-layer posterior, true motif ends throughout | 12,000 | 0.63 | **1.3063** | 1.086 / 0.132 / 0.088 | (true ends) |
 
 The same runs at 3000 steps: bdet-m5-4500 1.3315, the p3 release 1.3433 ± 0.0014 over 3
 seeds, and m4-res-oracle2 1.3200.
@@ -1535,6 +1535,42 @@ Reading:
   - Stop criterion for option 2: if the fixed self-trained ends do not beat B-det at 12k
     (1.3104), close option 2 and take the v0.2 fallback.
 
+### Option 2, round 3: self-trained ends held fixed; option 2 closed (Colab, T4)
+
+The ends of m4self2-res-rel-la8-p3 (`ends --out self3`) are held fixed as a point mass
+throughout, with the same B-res setup as the lexicon and true-ends fixed runs (1-layer posterior,
+κ = 1, no release). Val motif F1 of these ends: 0.903 (P 0.940, R 0.868), 4.75 bytes per segment.
+
+| boundaries, fixed | motif F1 | bytes/seg | 3000 steps | 12,000 steps | D / R_M / R_z at 12k | D + R_z at 12k |
+|---|---|---|---|---|---|---|
+| lexicon (m4lex-res-fixed) | 0.827 | 5.44 | 1.3682 | 1.3434 | 0.954 / 0.186 / 0.203 | 1.158 |
+| self-trained (m4self3-res-fixed) | 0.903 | 4.75 | 1.3727 | 1.3550 | 1.164 / 0.190 / 0.001 | 1.165 |
+| *true motif ends (m4-res-oracle2), labels* | *1.0* | *4.38* | *1.3200* | *1.3063* | *1.086 / 0.132 / 0.088* | *1.174* |
+| *B-det at equal FLOPs* | | | *1.3315* | *1.3104* | | |
+
+Reading:
+
+- **The stop criterion is met: option 2 is closed.** The self-trained ends give 1.3550 at 12k,
+  0.045 behind B-det. They are even worse than the lexicon ends they descend from, although
+  their F1 is higher.
+- **The whole deficit is the boundary rate R_M, not the content.**
+  - Given the segmentation, the content costs about the same for all three (D + R_z 1.158 /
+    1.165 / 1.174). The unsupervised ones are even slightly cheaper.
+  - But their boundaries cost 0.19 bits/byte under the causal prior hazard, against 0.13 for
+    the true ends.
+  - The true motif ends are what the source generates, so they are predictable from the past.
+    The lexicon (Viterbi over the whole document) and q (lookahead κ = 8) place their ends
+    using future bytes, and the causal prior cannot predict those ends.
+- **Motif F1 against the truth is therefore the wrong target for the segmenter.** What the
+  bound needs is a segmentation that is good for the content *and* cheap under a causal prior.
+  Optimising exactly this is what training q does. Done jointly, it falls into the boundary
+  dilemma (side channel with lookahead, R_M → 0 without; Proposition 2).
+- **Final M4 numbers without labels:** the best B-res is the lexicon start, released, at 12k:
+  1.3204, 0.010 behind B-det (1.3104) at equal compute. Its latents are unused (R_z ≈ 0).
+  - With labels, B-res wins: true ends held fixed give 1.3063 at 63 % of B-det's FLOPs.
+  - **G1 is not met.** Per plan v0.2, M4 moves to the fallback: Architecture A/C on top of
+    B-det.
+
 ## Performance
 
 ### Instrumentation
@@ -1633,5 +1669,6 @@ Open after M3:
 - Open: a larger long-range effect needs a source whose exact BPB(W) is not computable (e.g. a
   document header that fixes per-document lexicons).
 - M4: the latent-segmentation model, judged against B-det on boundary F1 (bound: the fixed-lag
-  oracle) as well as on BPB. Started; see [M4](#m4-hpgm-with-one-latent-level) for the state
-  and the next steps.
+  oracle) as well as on BPB. Architecture B is done as a negative result: G1 is not met without
+  labels (see [M4](#m4-hpgm-with-one-latent-level)). Next is the v0.2 fallback, Architecture
+  A/C on top of B-det.
