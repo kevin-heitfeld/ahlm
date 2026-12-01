@@ -1491,6 +1491,50 @@ Reading:
   Round 2 (on Colab) runs two such iterations, plus the lexicon start at 12,000 steps for the
   G1 comparison.
 
+### Option 2, round 2: self-training (Colab, T4)
+
+Each round writes the previous run's thresholded posterior ends (`ends`). A fresh model is then
+warm-started from them: 50 % with these ends fixed, then released (p3, κ = 8, 3000 steps). No
+labels are used at any point.
+
+| Run | start segmentation (val motif F1) | val −ELBO | D / R_M / R_z | q's motif F1 after the release |
+|---|---|---|---|---|
+| m4lex-res-rel-la8-p3 | lexicon (0.827) | 1.3537 | 1.211 / 0.143 / 0.000 | 0.887 |
+| m4self1-res-rel-la8-p3 | ends of the run above (0.887) | 1.3494 | 1.200 / 0.149 / 0.000 | 0.896 |
+| m4self2-res-rel-la8-p3 | ends of the run above (0.896) | 1.3484 | 1.199 / 0.149 / 0.000 | 0.903 |
+| *m4sf-res-orel-la8-p3* | *true ends (1.0), labels* | *1.3433 ± 0.0014* | | *0.92–0.93* |
+
+The lexicon start at 12,000 steps:
+
+| Run | val −ELBO | D / R_M / R_z | motif F1 |
+|---|---|---|---|
+| m4lex-res-rel-la8-p3-12k | 1.3204 | 1.176 / 0.124 / 0.000 | 0.923 |
+| *true-ends start, 12k (labels)* | *1.3143* | *1.175 / 0.122 / 0.000* | *0.936* |
+| *B-det, equal FLOPs (18k steps)* | *1.3104* | | |
+
+Reading:
+
+- **Self-training converges.** The F1 of the posterior ends goes 0.827 → 0.887 → 0.896 →
+  0.903, and the bound goes 1.3537 → 1.3494 → 1.3484. The steps shrink each round.
+  - At 3000 steps, the unsupervised start is 0.005 behind the true-ends start, about three
+    seed standard deviations.
+  - At 12,000 steps, the lexicon start alone (without self-training) reaches F1 0.923 and is
+    0.006 behind.
+- **Without labels, B-res is now 0.010 behind B-det at equal compute** (1.3204 against
+  1.3104). Before option 2, the best unsupervised B-res was 0.033 behind (1.3648 against
+  1.3315 at 3000 steps).
+- **The remaining gap is now mostly the release, not the segmentation.**
+  - Even from the true ends, the released B-res is 0.004 behind B-det.
+  - With the true ends fixed throughout, it is 0.004 ahead, and its latents are used (R_z
+    0.087).
+  - After a release, q is not a point mass. The sampled boundaries cost D, and the latents die
+    (R_z ≈ 0).
+- **Round 3 (last) tests this configuration without labels.** The self-trained segmentation
+  (the ends of m4self2, val F1 ≈ 0.90) is held fixed as a point mass, at 3000 and 12,000 steps.
+  - For reference: the lexicon ends held fixed (F1 0.83) gave 1.3434 at 12k.
+  - Stop criterion for option 2: if the fixed self-trained ends do not beat B-det at 12k
+    (1.3104), close option 2 and take the v0.2 fallback.
+
 ## Performance
 
 ### Instrumentation
