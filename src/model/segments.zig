@@ -229,6 +229,77 @@ fn writeStats(j: *Json, st: *const chunks.Stats, oracle: [chunks.n_levels]f64) !
     try j.endObject();
 }
 
+/// Thresholded posterior ends (q > 1/2, forced ends included) of an HPGM run on the train and
+/// val splits, written as runs/OUT/{train,val}.ends (one u8 per byte) for `train --ends-from
+/// OUT`: one round of self-training from the model's own segmentation. Val is scored against
+/// the true motif ends.
+pub fn writeEnds(gpa: std.mem.Allocator, io: Io, run_name: []const u8, out_run: []const u8, batch: usize, log: *Io.Writer) !void {
+    var L: Loaded = undefined;
+    try load(&L, gpa, io, run_name, batch, null);
+    defer L.deinit(gpa);
+    const T: usize = L.c.seq_len;
+    const B = batch;
+    const data_dir = L.parsed.value.data_dir;
+    const inputs = try gpa.alloc(i32, B * T);
+    defer gpa.free(inputs);
+    const targets = try gpa.alloc(i32, B * T);
+    defer gpa.free(targets);
+    const mend = try gpa.alloc(i32, B * T);
+    defer gpa.free(mend);
+
+    var dbuf: [512]u8 = undefined;
+    const out_dir = try std.fmt.bufPrint(&dbuf, "runs/{s}", .{out_run});
+    try Io.Dir.cwd().createDirPath(io, out_dir);
+    var dir = try Io.Dir.cwd().openDir(io, out_dir, .{});
+    defer dir.close(io);
+
+    const val_bytes = L.bytes;
+    defer L.bytes = val_bytes; // L.deinit frees the val bytes
+    for ([_][]const u8{ "train", "val" }) |split| {
+        const bytes = if (std.mem.eql(u8, split, "val")) val_bytes else try readFile(gpa, io, "{s}/{s}.bytes", .{ data_dir, split });
+        defer if (bytes.ptr != val_bytes.ptr) gpa.free(bytes);
+        if (bytes.len % T != 0) return error.BadDataFile;
+        L.bytes = bytes;
+        const docs = bytes.len / T;
+        const ends = try gpa.alloc(u8, bytes.len);
+        defer gpa.free(ends);
+        var doc: usize = 0;
+        while (doc < docs) {
+            const n = @min(B, docs - doc);
+            try L.setDocs(doc, n, inputs, targets);
+            L.model.noise_mode = .mean;
+            try L.model.forward(false);
+            try L.dev.download(i32, mend, L.model.mend);
+            for (0..n) |b| {
+                for (ends[(doc + b) * T ..][0..T], mend[b * T ..][0..T]) |*e, m| e.* = @intFromBool(m != 0);
+            }
+            doc += n;
+        }
+        var nbuf: [64]u8 = undefined;
+        try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&nbuf, "{s}.ends", .{split}), .data = ends });
+        var count: usize = 0;
+        for (ends) |e| count += e;
+        try log.print("{s}: {d} docs, 1 end per {d:.2} bytes -> runs/{s}/{s}.ends\n", .{ split, docs, @as(f64, @floatFromInt(bytes.len)) / @as(f64, @floatFromInt(@max(1, count))), out_run, split });
+        if (std.mem.eql(u8, split, "val")) {
+            const label_raw = try readFile(gpa, io, "{s}/val.labels", .{data_dir});
+            defer gpa.free(label_raw);
+            if (label_raw.len != bytes.len * @sizeOf(sampler.Label)) return error.BadDataFile;
+            const labels = try gpa.alloc(sampler.Label, bytes.len);
+            defer gpa.free(labels);
+            @memcpy(std.mem.sliceAsBytes(labels), label_raw);
+            const e32 = try gpa.alloc(i32, T);
+            defer gpa.free(e32);
+            var st: chunks.Stats = .{};
+            for (0..docs) |d| {
+                for (e32, ends[d * T ..][0..T]) |*x, e| x.* = e;
+                st.addEnds(e32, labels[d * T ..][0..T], L.c.n_max);
+            }
+            try printStats(log, "val ends", &st, lagOracleF1(gpa, io, data_dir, L.c.lookahead), "lag orc");
+        }
+        try log.flush();
+    }
+}
+
 pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, log: *Io.Writer) !void {
     var L: Loaded = undefined;
     try load(&L, gpa, io, run_name, batch, null);

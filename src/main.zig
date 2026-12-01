@@ -37,6 +37,8 @@ const usage =
     \\           options: --run NAME  --batch N; writes runs/NAME/chunks.json
     \\  segments HPGM run: learned segment ends (posterior and prior hazard) vs. true ends (GPU)
     \\           options: --run NAME  --batch N; writes runs/NAME/segments.json
+    \\  ends     HPGM run: thresholded posterior ends on train and val -> runs/OUT/{train,val}.ends
+    \\           (self-training: `train --ends-from OUT`); options: --run NAME --out OUT --batch N
     \\  iwae     HPGM run: importance-weighted bounds BPB_IWAE(K) on val (GPU)
     \\           options: --run NAME  --samples 1,16,128 (each must divide the largest)  --docs N
     \\  gradbias HPGM run: straight-through boundary gradient vs. finite differences of the bound
@@ -572,6 +574,13 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     } else if (std.mem.eql(u8, args.command, "segments")) {
         try segments.segments(gpa, io, args.run, args.batch, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "ends")) {
+        const out_run = args.out orelse {
+            std.log.err("ends needs --out RUN (writes runs/RUN/{{train,val}}.ends)", .{});
+            return 2;
+        };
+        try segments.writeEnds(gpa, io, args.run, out_run, args.batch, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "gradbias")) {
         const k = if (std.mem.eql(u8, args.samples, "1,16,128")) 64 else parseInt(usize, "--samples", args.samples) catch return 2;
