@@ -10,6 +10,7 @@ const gpu = @import("../gpu/device.zig");
 const ops = @import("ops.zig");
 const stackmod = @import("stack.zig");
 const bc = @import("bdet_config.zig");
+const auxmod = @import("auxpred.zig");
 const perf = @import("../core/perf.zig");
 const Device = gpu.Device;
 const Buf = ops.Buf;
@@ -55,6 +56,7 @@ pub const Model = struct {
     dx: Buf,
     dh: Buf,
     scalar: Buf,
+    aux: auxmod.Aux,
     step: u64 = 0,
     // per-step host state
     Tc: usize = 1,
@@ -126,12 +128,15 @@ pub const Model = struct {
         self.dx = try a.f32s(N * d);
         self.dh = try a.f32s(N * d);
         self.scalar = try a.f32s(1);
+        self.aux = try auxmod.Aux.init(gpa, a, c.aux, d, N, self.lay.aux);
+        errdefer self.aux.deinit();
         try dev.zero(f32, self.adam_m);
         try dev.zero(f32, self.adam_v);
         return self;
     }
 
     pub fn deinit(self: *Model) void {
+        self.aux.deinit();
         self.enc.deinit(self.gpa);
         self.main.deinit(self.gpa);
         self.dec.deinit(self.gpa);
@@ -221,6 +226,7 @@ pub const Model = struct {
         self.main.dims.T = Tc;
         try dev.launch(k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try self.main.forward(dev, k, P);
+        if (self.aux.nh > 0) try self.aux.forward(dev, k, P, self.main.output(), self.main.input(), self.ccount, self.host_counts, B, Tc, want_grad);
         try dev.launch(k.ema_fwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ self.main.output().ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.zs.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try dev.launch(k.dechunk_fwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.zs.ptr, self.cid.ptr, self.dec.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try self.dec.forward(dev, k, P);
@@ -274,6 +280,7 @@ pub const Model = struct {
         // smoothing -> d(main output) into dx (reused as chunk gradient buffer [B, Tc, d])
         const dmain = self.dx.slice(0, B * Tc * d);
         try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ self.main.output().ptr, self.zs.ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.dzs.ptr, dmain.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+        if (self.aux.nh > 0) try self.aux.backward(dev, P, G, self.main.output(), dmain, B * Tc);
         try self.main.backward(dev, k, P, G, self.ws, dmain);
         try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         // routing (dq -> qr buffer is still needed: write dq/dk into ws scratch)
@@ -294,7 +301,9 @@ pub const Model = struct {
         const z = perf.zone("bdet.optimizer");
         defer z.end();
         self.step += 1;
-        return ops.adamwStep(self.dev, &self.k, self.lay.tensors, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, hp);
+        var h = hp;
+        if (self.c.aux.probe) h.norm_len = self.lay.aux_off; // probes do not affect the model
+        return ops.adamwStep(self.dev, &self.k, self.lay.tensors, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, h);
     }
 };
 
@@ -307,11 +316,22 @@ const ref_bdet = @import("ref_bdet.zig");
 const Rng = @import("../core/rng.zig").Rng;
 
 test "B-det GPU loss and gradients match the CPU reference" {
+    try compareWithReference(ref_bdet.test_config);
+}
+
+test "B-det GPU matches the CPU reference with auxiliary prediction (A) and probes (C)" {
+    var c = ref_bdet.test_config;
+    c.aux = .{ .weight = 0.7, .horizons = .{ 1, 2, 0, 0 } };
+    try compareWithReference(c);
+    c.aux.probe = true;
+    try compareWithReference(c);
+}
+
+fn compareWithReference(c: bc.BdetConfig) !void {
     const gpa = testing.allocator;
     var dev = try gpu.testDevice();
     defer dev.deinit();
     try dev.setTf32(false);
-    const c = ref_bdet.test_config;
     const B = 2;
     const T = c.seq_len;
     var model = try Model.init(gpa, &dev, c, B);
@@ -351,7 +371,12 @@ test "B-det GPU loss and gradients match the CPU reference" {
     for (losses) |x| ce += x;
     ce /= @floatFromInt(B * T);
     try testing.expectApproxEqRel(res.ce, ce, 1e-5);
-    try testing.expectApproxEqRel(res.loss - res.ce, c.ratio_weight * model.ratio_loss, 1e-5);
+    const aux_in_loss = if (c.aux.probe) 0 else res.aux;
+    try testing.expectApproxEqRel(res.loss - res.ce - aux_in_loss, c.ratio_weight * model.ratio_loss, 1e-5);
+    if (c.aux.enabled()) {
+        try testing.expect(res.aux > 0);
+        try testing.expectApproxEqRel(res.aux, model.aux.weightedLoss(), 1e-5);
+    }
 
     const g32 = try gpa.alloc(f32, lay.total);
     defer gpa.free(g32);

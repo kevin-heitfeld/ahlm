@@ -28,7 +28,7 @@ pub const Rule = enum { abs, rise };
 
 const Summary = struct {
     data_dir: []const u8,
-    model: struct { arch: []const u8 = "flat", d_model: u32, n_layers: u32, n_heads: u32, d_ff: u32, seq_len: u32, context: std.json.Value },
+    model: struct { arch: []const u8 = "flat", d_model: u32, n_layers: u32, n_heads: u32, d_ff: u32, seq_len: u32, context: std.json.Value, aux: ?@import("auxpred.zig").SummaryAux = null },
 };
 
 fn readFile(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: anytype) ![]u8 {
@@ -137,7 +137,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, rule: Rule, rat
         std.log.err("run {s} is not a flat run (arch {s})", .{ run_name, m.arch });
         return error.NotFlat;
     }
-    var c: cfgmod.Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = m.seq_len };
+    var c: cfgmod.Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = m.seq_len, .aux = try @import("auxpred.zig").SummaryAux.config(m.aux) };
     c.context = switch (m.context) {
         .integer => |w| @intCast(w),
         else => null,

@@ -22,6 +22,7 @@ const bdet = @import("bdet.zig");
 const bc = @import("bdet_config.zig");
 const hpgm = @import("hpgm.zig");
 const hc = @import("hpgm_config.zig");
+const auxmod = @import("auxpred.zig");
 const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
 const Rng = @import("../core/rng.zig").Rng;
@@ -285,7 +286,15 @@ const EvalResult = struct {
     by_pos: [64]f64,
     /// Mean bits per byte near regime starts (NaN without labels).
     near_bpb: f64 = std.math.nan(f64),
+    /// Auxiliary prediction heads (Architecture A / C probes): val cosine per horizon.
+    aux: auxmod.EvalStats = .{},
 };
+
+/// The auxiliary prediction module of a model, if it has active heads.
+fn auxOf(model: anytype) ?*auxmod.Aux {
+    if (comptime !@hasField(@TypeOf(model.*), "aux")) return null;
+    return if (model.aux.nh > 0) &model.aux else null;
+}
 
 /// Validation BPB. `nll_out` (optional, one entry per byte) receives per-byte bits.
 fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: ?Near, nll_out: ?[]f32) !EvalResult {
@@ -308,6 +317,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
     var segs: f64 = 0;
     var batch_i: usize = 0;
     var doc: usize = 0;
+    if (auxOf(model)) |ax| try ax.evalReset(model.dev);
     while (doc < data.docs) {
         const n = @min(B, data.docs - doc);
         for (0..B) |b| ids[b] = doc + @min(b, n - 1); // pad a short last batch by repetition
@@ -343,6 +353,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
     const ln2 = std.math.ln2;
     var res: EvalResult = .{ .bpb = total / (@as(f64, @floatFromInt(data.docs * T)) * ln2), .by_pos = undefined };
     if (near) |nr| res.near_bpb = near_total / (@as(f64, @floatFromInt(nr.count)) * ln2);
+    if (auxOf(model)) |ax| res.aux = try ax.evalStats(model.dev);
     if (comptime has_rates) {
         const batches = @as(f64, @floatFromInt(data.docs)) / @as(f64, @floatFromInt(B));
         res.rate_d = rates[0] / (batches * ln2);
@@ -386,6 +397,37 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
             c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.main_layers, c.dec_layers, c.enc_window, c.dec_window, c.n_max, c.target_ratio, c.ratio_weight, n_params,
         });
     }
+}
+
+fn describeAux(a: auxmod.AuxConfig, flat: bool, log: *Io.Writer) !void {
+    if (!a.enabled()) return;
+    try log.print("auxiliary prediction ({s}): horizons", .{if (a.probe) "C, probes" else "A"});
+    for (a.horizons[0..a.count()]) |k| try log.print(" {d}", .{k});
+    try log.print(" {s}", .{if (flat) "patches" else "chunks"});
+    if (flat) try log.print(" of {d} B", .{a.stride});
+    try log.print(", weight {d}\n", .{a.lossWeight()});
+}
+
+/// Training FLOPs per byte of the auxiliary heads (forward GEMM, head gradient and, unless
+/// probing, the gradient into the model), at `bytes_per_row` bytes per row.
+fn auxTrainFlopsPerByte(a: auxmod.AuxConfig, d: u32, bytes_per_row: f64) f64 {
+    const dd: f64 = @floatFromInt(d);
+    const gemms: f64 = if (a.probe) 2 else 3;
+    return @as(f64, @floatFromInt(a.count())) * gemms * 2 * dd * dd / bytes_per_row;
+}
+
+fn auxJson(j: *Json, a: auxmod.AuxConfig, flat: bool) !void {
+    if (!a.enabled()) return;
+    try j.key("aux");
+    try j.beginObject();
+    try j.fieldFloat("weight", a.weight);
+    try j.key("horizons");
+    try j.beginArray();
+    for (a.horizons[0..a.count()]) |k| try j.int(k);
+    try j.endArray();
+    try j.fieldBool("probe", a.probe);
+    if (flat) try j.fieldInt("stride", a.stride);
+    try j.endObject();
 }
 
 fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
@@ -445,6 +487,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     if (o.tf32 and !dev.tf32) try log.print("TF32 tensor cores need sm_80+: strict f32 GEMMs and attention\n", .{});
     try log.print("data: {s} (preset {s}), {d} train / {d} val docs of {d} B, true val BPB {d:.4}\n", .{ o.data_dir, bench.preset, train.docs, val.docs, T, bench.splits.val.true_bpb });
     try describeModel(c, n_params, gpa, log);
+    if (comptime M != hpgm.Model) try describeAux(c.aux, M == gpt.Model, log);
     try log.flush();
 
     // ---- output directory ----
@@ -459,7 +502,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     var csv_buf: [4096]u8 = undefined;
     var csv_w = csv_file.writer(io, &csv_buf);
     const csv = &csv_w.interface;
-    try csv.writeAll("step,bytes_seen,lr,train_bpb,grad_norm,step_ms,bytes_per_s,bytes_per_chunk,ratio_loss,val_bpb,rate_d,rate_m,rate_z,beta_z,tau\n");
+    try csv.writeAll("step,bytes_seen,lr,train_bpb,grad_norm,step_ms,bytes_per_s,bytes_per_chunk,ratio_loss,val_bpb,rate_d,rate_m,rate_z,beta_z,tau,aux_loss\n");
 
     // ---- training loop ----
     const B = o.batch;
@@ -486,6 +529,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     var acc_loss: f64 = 0;
     var acc_n: usize = 0;
     var acc_gn: f64 = 0;
+    var acc_aux: f64 = 0;
     var last_val: f64 = std.math.nan(f64);
     var best_val: f64 = std.math.inf(f64);
 
@@ -538,6 +582,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             model.setNoiseSeed(trainNoiseSeed(o.seed, step));
         }
         try model.forward(true);
+        if (auxOf(&model)) |ax| acc_aux += ax.weightedLoss() / ax.c.lossWeight();
         if (comptime is_hpgm) {
             if (o.hpgm.target_rate > 0 and !sched.freeze_boundaries) {
                 last_rate = try model.expectedRate();
@@ -596,7 +641,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try csv.print("{d},{d},{e:.4},{d:.5},{d:.4},{d:.2},{d:.0},", .{ step + 1, bytes_seen, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), dt * 1e3 / @as(f64, @floatFromInt(steps_in)), bps });
             if (is_bdet) try csv.print("{d:.3},{d:.4},", .{ model.bytesPerChunk(), model.ratio_loss }) else if (is_hpgm) try csv.print("{d:.3},,", .{model.bytesPerChunk()}) else try csv.writeAll(",,");
             if (do_eval) try csv.print("{d:.5},", .{last_val}) else try csv.writeAll(",");
-            if (is_hpgm) try csv.print("{d:.5},{d:.5},{d:.5},{d:.4},{d:.4}\n", .{ train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau }) else try csv.writeAll(",,,,\n");
+            if (is_hpgm) try csv.print("{d:.5},{d:.5},{d:.5},{d:.4},{d:.4},", .{ train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau }) else try csv.writeAll(",,,,,");
+            const aux_mean = acc_aux / @as(f64, @floatFromInt(steps_in));
+            if (auxOf(&model) != null) try csv.print("{d:.5}\n", .{aux_mean}) else try csv.writeAll("\n");
             try csv.flush();
             try log.print("step {d:>6}  lr {e:.2}  train {d:.4}  |g| {d:.3}  {d:>7.0} B/s", .{ step + 1, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), bps });
             if (is_bdet) try log.print("  B/chunk {d:.2}", .{model.bytesPerChunk()});
@@ -604,12 +651,21 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             if (is_hpgm) try log.print("  B/seg {d:.2}  D/R_M/R_z {d:.3}/{d:.3}/{d:.3}  beta_z {d:.2} tau {d:.2}", .{ model.bytesPerChunk(), train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau });
             if (do_eval) try log.print("  val {d:.4} (true {d:.4}, gap {d:.4})", .{ last_val, bench.splits.val.true_bpb, last_val - bench.splits.val.true_bpb });
             if (do_eval and near != null) try log.print("  near-start gap {d:.4}", .{last_near - true_near});
+            if (auxOf(&model)) |ax| {
+                try log.print("  aux {d:.4}", .{aux_mean});
+                if (do_eval) {
+                    try log.writeAll("  [val cos");
+                    for (0..ax.nh) |h| try log.print(" k{d} {d:.3}", .{ ax.c.horizons[h], last_ev.aux.cos[h] });
+                    try log.print(", const {d:.3}]", .{last_ev.aux.baseline});
+                }
+            }
             if (do_eval and is_hpgm) try log.print("  [val D/R_M/R_z {d:.3}/{d:.3}/{d:.3}, B/seg {d:.2}]", .{ last_ev.rate_d, last_ev.rate_m, last_ev.rate_z, last_ev.bytes_per_segment });
             try log.writeAll("\n");
             try log.flush();
             acc_loss = 0;
             acc_n = 0;
             acc_gn = 0;
+            acc_aux = 0;
         }
     }
     const train_secs = seconds(io, t_start);
@@ -677,6 +733,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             if (w == std.math.maxInt(u32)) try j.int(-1) else try j.int(w);
         }
         try j.endArray();
+        try auxJson(&j, c.aux, true);
     } else {
         try j.fieldStr("arch", "bdet");
         try j.fieldInt("d_model", c.d_model);
@@ -695,6 +752,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("bytes_per_chunk", model.bytesPerChunk());
         try j.key("context");
         try j.str("full");
+        try auxJson(&j, c.aux, false);
     }
     try j.fieldInt("params", n_params);
     if (comptime M == hpgm.Model) {
@@ -705,7 +763,11 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     } else {
         const fwd_flops = if (comptime is_bdet_type(M)) bc.forwardFlopsPerByte(c, model.bytesPerChunk()) else forwardFlopsPerByte(c);
         try j.fieldFloat("forward_flops_per_byte", fwd_flops);
-        try j.fieldFloat("train_flops_per_byte", 3 * fwd_flops);
+        // the auxiliary heads are training-only
+        const bytes_per_row: f64 = if (comptime is_bdet_type(M)) model.bytesPerChunk() else @floatFromInt(c.aux.stride);
+        const aux_flops = if (c.aux.enabled()) auxTrainFlopsPerByte(c.aux, c.d_model, bytes_per_row) else 0;
+        try j.fieldFloat("train_flops_per_byte", 3 * fwd_flops + aux_flops);
+        if (c.aux.enabled()) try j.fieldFloat("aux_train_flops_per_byte", aux_flops);
     }
     try j.endObject();
     try j.key("training");
@@ -753,6 +815,11 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("rate_z", ev.rate_z);
         try j.fieldFloat("bytes_per_segment", ev.bytes_per_segment);
     }
+    if (auxOf(&model)) |ax| {
+        try j.key("aux_val_cos");
+        try j.floatArray(ev.aux.cos[0..ax.nh]);
+        try j.fieldFloat("aux_val_cos_const", ev.aux.baseline);
+    }
     try j.fieldFloat("best_val_bpb", @min(best_val, ev.bpb));
     try j.fieldFloat("true_val_bpb", bench.splits.val.true_bpb);
     try j.fieldFloat("gap_bpb", ev.bpb - bench.splits.val.true_bpb);
@@ -782,7 +849,7 @@ fn is_bdet_type(comptime M: type) bool {
 pub fn evalRun(gpa: std.mem.Allocator, io: Io, run_name: []const u8, context: ?u32, layer_window: ?u32, batch: usize, log: *Io.Writer) !void {
     const Summary = struct {
         data_dir: []const u8,
-        model: struct { arch: []const u8, d_model: u32, n_layers: u32, n_heads: u32, d_ff: u32, seq_len: u32, context: std.json.Value },
+        model: struct { arch: []const u8, d_model: u32, n_layers: u32, n_heads: u32, d_ff: u32, seq_len: u32, context: std.json.Value, aux: ?auxmod.SummaryAux = null },
     };
     var buf: [512]u8 = undefined;
     const sum_text = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "runs/{s}/summary.json", .{run_name}), gpa, .limited(16 << 20));
@@ -794,7 +861,7 @@ pub fn evalRun(gpa: std.mem.Allocator, io: Io, run_name: []const u8, context: ?u
         std.log.err("run {s} is not a flat run (arch {s})", .{ run_name, m.arch });
         return error.NotFlat;
     }
-    var c: Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = m.seq_len };
+    var c: Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = m.seq_len, .aux = try auxmod.SummaryAux.config(m.aux) };
     c.context = switch (m.context) {
         .integer => |w| @intCast(w),
         else => null,

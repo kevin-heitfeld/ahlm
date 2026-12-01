@@ -151,6 +151,7 @@ const RunSummary = struct {
         n_max: u32 = 0,
         target_ratio: f32 = 0,
         ratio_weight: f32 = 0,
+        aux: ?@import("auxpred.zig").SummaryAux = null,
     },
     result: struct { val_bpb: f64 },
 };
@@ -207,6 +208,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
         .target_ratio = m.target_ratio,
         .ratio_weight = m.ratio_weight,
         .seq_len = m.seq_len,
+        .aux = try @import("auxpred.zig").SummaryAux.config(m.aux),
     };
     try c.validate();
     const T: usize = c.seq_len;

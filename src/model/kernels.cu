@@ -1455,3 +1455,43 @@ extern "C" __global__ void hpgm_mix_grad(const float* lq_own, const int* fixed, 
     if (valid[n]) g += (1.f - alpha) * scale * (1.f / (1.f + __expf(-lq_own[n])) - (float)fixed[n]);
     dlq[n] = g;
 }
+
+// Auxiliary latent prediction (Architecture A / C probes, auxpred.zig). P [B, Tn, d] holds the
+// predictions W_k zhat_j on entry and d(loss)/dP on exit (scale = weight / (horizons * pairs);
+// 0 = evaluation, dP = 0). Row (b, j) is a pair if j + k < ccount[b]; its target is X[b, j + k].
+// loss = 1 - cos(P_j, X_{j+k}), summed into acc[0].
+extern "C" __global__ void aux_cos(float* P, const float* X, const int* ccount, float* acc, int B, int Tn, int d, int k, float scale) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= B * Tn) return;
+    int b = warp / Tn, j = warp % Tn;
+    float* pr = P + (long)warp * d;
+    if (j + k >= ccount[b]) {
+        for (int i = lane; i < d; i += 32) pr[i] = 0.f;
+        return;
+    }
+    const float* xr = X + ((long)warp + k) * d;
+    float px = 0.f, pp = 0.f, xx = 0.f;
+    for (int i = lane; i < d; i += 32) { px += pr[i] * xr[i]; pp += pr[i] * pr[i]; xx += xr[i] * xr[i]; }
+    px = warp_sum(px); pp = warp_sum(pp); xx = warp_sum(xx);
+    float np = sqrtf(fmaxf(pp, 1e-12f)), nx = sqrtf(fmaxf(xx, 1e-12f));
+    float cs = px / (np * nx);
+    if (lane == 0) atomicAdd(acc, 1.f - cs);
+    float a = -scale / (np * nx), c = scale * cs / (np * np);
+    for (int i = lane; i < d; i += 32) pr[i] = a * xr[i] + c * pr[i];
+}
+
+// sum[f] += X[b, j, f] / |X[b, j]| over the rows j < ccount[b] (constant-prediction baseline).
+extern "C" __global__ void aux_nsum(const float* X, const int* ccount, float* sum, int B, int Tn, int d) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= B * Tn) return;
+    int b = warp / Tn, j = warp % Tn;
+    if (j >= ccount[b]) return;
+    const float* xr = X + (long)warp * d;
+    float xx = 0.f;
+    for (int i = lane; i < d; i += 32) xx += xr[i] * xr[i];
+    xx = warp_sum(xx);
+    float inv = 1.f / sqrtf(fmaxf(xx, 1e-12f));
+    for (int i = lane; i < d; i += 32) atomicAdd(&sum[i], xr[i] * inv);
+}

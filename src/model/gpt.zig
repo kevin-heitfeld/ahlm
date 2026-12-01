@@ -9,6 +9,7 @@ const api = @import("../gpu/api.zig");
 const cfgmod = @import("config.zig");
 const ops = @import("ops.zig");
 const stackmod = @import("stack.zig");
+const auxmod = @import("auxpred.zig");
 const perf = @import("../core/perf.zig");
 const Config = cfgmod.Config;
 const Layout = cfgmod.Layout;
@@ -47,6 +48,15 @@ pub const Model = struct {
     dx: Buf,
     dh: Buf,
     scalar: Buf,
+    aux: auxmod.Aux,
+    /// Auxiliary prediction rows: patch j starts at byte stride * j (Tn patches per sequence).
+    Tn: usize,
+    pstart: IBuf,
+    pcount: IBuf,
+    host_pcount: []i32,
+    zrows: Buf,
+    xrows: Buf,
+    dzrows: Buf,
     step: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, dev: *Device, c: Config, B: usize) !Model {
@@ -101,12 +111,38 @@ pub const Model = struct {
         self.dx = try a.f32s(N * d);
         self.dh = try a.f32s(N * d);
         self.scalar = try a.f32s(1);
+        const s: usize = c.aux.stride;
+        self.Tn = if (c.aux.enabled()) (self.T + s - 1) / s else 1;
+        const Tn = self.Tn;
+        self.host_pcount = try gpa.alloc(i32, B);
+        errdefer gpa.free(self.host_pcount);
+        @memset(self.host_pcount, @intCast(Tn));
+        self.pcount = try a.i32s(B);
+        try dev.upload(i32, self.pcount, self.host_pcount);
+        self.pstart = try a.i32s(B * self.T);
+        {
+            const host = try gpa.alloc(i32, B * self.T);
+            defer gpa.free(host);
+            @memset(host, 0);
+            for (0..B) |b| for (0..Tn) |j| {
+                host[b * self.T + j] = @intCast(j * s);
+            };
+            try dev.upload(i32, self.pstart, host);
+        }
+        const rows = if (c.aux.enabled()) B * Tn else 1;
+        self.zrows = try a.f32s(rows * d);
+        self.xrows = try a.f32s(rows * d);
+        self.dzrows = try a.f32s(rows * d);
+        self.aux = try auxmod.Aux.init(gpa, a, c.aux, d, rows, self.lay.aux);
+        errdefer self.aux.deinit();
         try dev.zero(f32, self.adam_m);
         try dev.zero(f32, self.adam_v);
         return self;
     }
 
     pub fn deinit(self: *Model) void {
+        self.aux.deinit();
+        self.gpa.free(self.host_pcount);
         self.stack.deinit(self.gpa);
         self.arena.deinit();
         self.gpa.free(self.tensors);
@@ -171,6 +207,14 @@ pub const Model = struct {
         const P = self.params;
         try dev.launch(k.embed_fwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, t(P, self.lay.emb).ptr, self.stack.input().ptr, ci(N), ci(d) });
         try self.stack.forward(dev, k, P);
+        if (self.aux.nh > 0) {
+            const B = self.B;
+            const T = self.T;
+            const Tn = self.Tn;
+            try dev.launch(k.gather_rows, grid1(B * Tn * d, 256), .{ 256, 1, 1 }, 0, .{ self.stack.output().ptr, self.pstart.ptr, self.pcount.ptr, self.zrows.ptr, ci(B), ci(T), ci(Tn), ci(d) });
+            try dev.launch(k.gather_rows, grid1(B * Tn * d, 256), .{ 256, 1, 1 }, 0, .{ self.stack.xs[1].ptr, self.pstart.ptr, self.pcount.ptr, self.xrows.ptr, ci(B), ci(T), ci(Tn), ci(d) });
+            try self.aux.forward(dev, k, P, self.zrows, self.xrows, self.pcount, self.host_pcount, B, Tn, want_grad);
+        }
         try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.stack.output().ptr, t(P, self.lay.gf).ptr, self.hf.ptr, self.rf.ptr, ci(N), ci(d), c.eps });
         try dev.gemm(false, false, N, c.vocab_out, d, 1, self.hf, t(P, self.lay.wout), 0, self.logits);
         const gscale: f32 = if (want_grad) 1.0 / @as(f32, @floatFromInt(N)) else 0;
@@ -198,6 +242,14 @@ pub const Model = struct {
         try dev.gemm(false, true, N, d, V, 1, self.logits, t(P, lay.wout), 0, self.dh);
         try dev.zero(f32, self.dx);
         try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.stack.output().ptr, t(P, lay.gf).ptr, self.rf.ptr, self.dh.ptr, self.dx.ptr, t(G, lay.gf).ptr, ci(N), ci(d) });
+        if (self.aux.nh > 0) {
+            const B = self.B;
+            const T = self.T;
+            const Tn = self.Tn;
+            try dev.zero(f32, self.dzrows);
+            try self.aux.backward(dev, P, G, self.zrows, self.dzrows, B * Tn);
+            if (!c.aux.probe) try dev.launch(k.scatter_add_rows, grid1(B * Tn * d, 256), .{ 256, 1, 1 }, 0, .{ self.dzrows.ptr, self.pstart.ptr, self.pcount.ptr, self.dx.ptr, ci(B), ci(T), ci(Tn), ci(d) });
+        }
         try self.stack.backward(dev, k, P, G, self.ws, self.dx);
         const emb_blocks = [3]u32{ c.vocab_in, @intCast((d + 127) / 128), 1 };
         try dev.launch(k.embed_bwd, emb_blocks, .{ 128, 1, 1 }, 0, .{ self.inputs.ptr, self.dx.ptr, t(G, lay.emb).ptr, ci(N), ci(d) });
@@ -208,7 +260,9 @@ pub const Model = struct {
         const z = perf.zone("gpt.optimizer");
         defer z.end();
         self.step += 1;
-        return ops.adamwStep(self.dev, &self.k, self.tensors, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, hp);
+        var h = hp;
+        if (self.c.aux.probe) h.norm_len = self.lay.aux_off; // probes do not affect the model
+        return ops.adamwStep(self.dev, &self.k, self.tensors, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, h);
     }
 };
 
@@ -257,7 +311,7 @@ fn compareWithReference(c: Config, B: usize, scale: f32, tol: f64) !void {
     defer r.deinit();
     const g64 = try gpa.alloc(f64, lay.total);
     defer gpa.free(g64);
-    const loss_ref = try r.lossAndGrad(p64, inputs, targets, g64);
+    const loss_ref = try r.lossAndGrad(p64, inputs, targets, g64) - (if (c.aux.probe) 0 else r.last_aux);
 
     try model.setParams(p32);
     try model.setBatch(in32, tg32);
@@ -270,6 +324,10 @@ fn compareWithReference(c: Config, B: usize, scale: f32, tol: f64) !void {
     for (losses) |x| loss_gpu += x;
     loss_gpu /= @floatFromInt(B * T);
     try testing.expectApproxEqRel(loss_ref, loss_gpu, 1e-5);
+    if (c.aux.enabled()) {
+        try testing.expect(r.last_aux > 0);
+        try testing.expectApproxEqRel(r.last_aux, model.aux.weightedLoss(), 1e-5);
+    }
 
     const g32 = try gpa.alloc(f32, lay.total);
     defer gpa.free(g32);
@@ -297,6 +355,15 @@ test "GPU loss and gradients match the CPU reference (head dim 32, full attentio
 test "GPU loss and gradients match the CPU reference (windowed attention)" {
     var c = ref.test_config;
     c.context = 4;
+    try compareWithReference(c, 2, 5, 1e-4);
+}
+
+test "GPU loss and gradients match the CPU reference (auxiliary prediction, A and C probes)" {
+    var c = ref.test_config;
+    c.context = 6;
+    c.aux = .{ .weight = 0.7, .horizons = .{ 1, 2, 0, 0 }, .stride = 3 };
+    try compareWithReference(c, 2, 5, 1e-4);
+    c.aux.probe = true;
     try compareWithReference(c, 2, 5, 1e-4);
 }
 

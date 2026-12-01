@@ -7,6 +7,7 @@ const cfgmod = @import("config.zig");
 const Config = cfgmod.Config;
 const Layout = cfgmod.Layout;
 const Tensor = cfgmod.Tensor;
+const auxmod = @import("auxpred.zig");
 
 pub fn p(params: []const f64, t: Tensor) []const f64 {
     return params[t.off..][0..t.len()];
@@ -154,6 +155,13 @@ pub const Ref = struct {
     lay: *const Layout,
     B: usize,
     T: usize,
+    /// Auxiliary loss of the last call (weight * L_aux; included in the returned loss unless
+    /// the heads are probes).
+    last_aux: f64 = 0,
+    /// Auxiliary targets of the last call, and an override for finite-difference tests (the
+    /// targets are stop-gradient, so the check holds them fixed).
+    last_targets: []const []const f64 = &.{},
+    fixed_targets: ?[]const []const f64 = null,
 
     pub fn init(gpa: std.mem.Allocator, c: Config, lay: *const Layout, B: usize, T: usize) Ref {
         return .{ .arena = .init(gpa), .c = c, .lay = lay, .B = B, .T = T };
@@ -169,8 +177,9 @@ pub const Ref = struct {
         return s;
     }
 
-    /// Mean cross-entropy in nats over all B*T positions. If `grad` is given, it receives
-    /// d loss / d params (same layout as `params`, overwritten).
+    /// Mean cross-entropy in nats over all B*T positions (plus the auxiliary loss, see
+    /// `last_aux`). If `grad` is given, it receives d loss / d params (same layout as `params`,
+    /// overwritten).
     pub fn lossAndGrad(self: *Ref, params: []const f64, inputs: []const u32, targets: []const u32, grad: ?[]f64) !f64 {
         _ = self.arena.reset(.retain_capacity);
         const c = self.c;
@@ -214,6 +223,29 @@ pub const Ref = struct {
             dlogits[n * V + targets[n]] -= 1.0 / @as(f64, @floatFromInt(N));
         }
         loss /= @floatFromInt(N);
+        // auxiliary prediction rows: patch j starts at byte stride * j
+        const aux_on = c.aux.enabled();
+        const s: usize = c.aux.stride;
+        const Tn = (T + s - 1) / s;
+        const zs = try self.arena.allocator().alloc([]f64, B);
+        const xs = try self.arena.allocator().alloc([]f64, B);
+        const dzs = try self.arena.allocator().alloc([]f64, B);
+        if (aux_on) {
+            for (0..B) |b| {
+                zs[b] = try self.alloc(Tn * d);
+                xs[b] = try self.alloc(Tn * d);
+                dzs[b] = try self.alloc(Tn * d);
+                for (0..Tn) |j| {
+                    const row = (b * T + j * s) * d;
+                    @memcpy(zs[b][j * d ..][0..d], x[row..][0..d]);
+                    @memcpy(xs[b][j * d ..][0..d], stack.layers[1].x_in[row..][0..d]);
+                }
+            }
+        }
+        self.last_targets = xs;
+        const targ: []const []const f64 = self.fixed_targets orelse xs;
+        self.last_aux = if (aux_on) auxmod.refLoss(c.aux, lay.aux, params, null, d, zs, targ, dzs) else 0;
+        if (!c.aux.probe) loss += self.last_aux;
         const gr = grad orelse return loss;
         @memset(gr, 0);
 
@@ -223,6 +255,13 @@ pub const Ref = struct {
         matmulTB(dlogits, p(params, lay.wout), dhf, N, V, d);
         var dx = try self.alloc(N * d);
         rmsnormBwd(x, p(params, lay.gf), rf, dhf, dx, g(gr, lay.gf), N, d);
+        if (aux_on) {
+            _ = auxmod.refLoss(c.aux, lay.aux, params, gr, d, zs, targ, dzs);
+            for (0..B) |b| for (0..Tn) |j| {
+                const row = (b * T + j * s) * d;
+                for (0..d) |f| dx[row + f] += dzs[b][j * d + f];
+            };
+        }
 
         dx = try stackBackward(self.arena.allocator(), params, gr, lay.layers, dims, stack, dx);
         const demb = g(gr, lay.emb);
@@ -408,9 +447,10 @@ pub fn testBatch(rng: anytype, inputs: []u32, targets: []u32, B: usize, T: usize
 test "reference gradients match finite differences (full and windowed attention)" {
     const gpa = std.testing.allocator;
     const Rng = @import("../core/rng.zig").Rng;
-    for ([_]?u32{ null, 4 }) |context| {
+    for ([_]?u32{ null, 4, 5 }) |context| {
         var c = test_config;
         c.context = context;
+        if (context == 5) c.aux = .{ .weight = 0.7, .horizons = .{ 1, 2, 0, 0 }, .stride = 3 }; // Architecture A
         var lay = try Layout.init(gpa, c);
         defer lay.deinit(gpa);
         const B = 2;
@@ -433,6 +473,14 @@ test "reference gradients match finite differences (full and windowed attention)
         var targets: [B * 11]u32 = undefined;
         testBatch(&rng, &inputs, &targets, B, T);
         _ = try ref.lossAndGrad(params, &inputs, &targets, grad);
+        // hold the (stop-gradient) auxiliary targets fixed
+        var targ_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer targ_arena.deinit();
+        if (c.aux.enabled()) {
+            const targ = try targ_arena.allocator().alloc([]const f64, ref.last_targets.len);
+            for (targ, ref.last_targets) |*dst, src| dst.* = try targ_arena.allocator().dupe(f64, src);
+            ref.fixed_targets = targ;
+        }
 
         // check random coordinates of every tensor
         const Ctx = struct {

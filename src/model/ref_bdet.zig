@@ -8,12 +8,14 @@ const ref = @import("ref.zig");
 const bc = @import("bdet_config.zig");
 const BdetConfig = bc.BdetConfig;
 const Layout = bc.Layout;
+const auxmod = @import("auxpred.zig");
 const p = ref.p;
 const g = ref.g;
 
 pub const Result = struct {
-    loss: f64, // cross-entropy + ratio_weight * ratio loss
+    loss: f64, // cross-entropy + ratio_weight * ratio loss (+ aux unless probing)
     ce: f64, // mean cross-entropy (nats)
+    aux: f64 = 0, // aux weight * L_aux
     chunks: usize,
 };
 
@@ -25,6 +27,10 @@ pub const RefBdet = struct {
     T: usize,
     /// Boundary pattern of the last forward pass (B*T), for tests.
     last_bnd: []u8 = &.{},
+    /// Auxiliary targets of the last forward pass (per sequence), and an override for
+    /// finite-difference tests: the targets are stop-gradient, so the check holds them fixed.
+    last_targets: []const []const f64 = &.{},
+    fixed_targets: ?[]const []const f64 = null,
 
     pub fn init(gpa: std.mem.Allocator, c: BdetConfig, lay: *const Layout, B: usize, T: usize) RefBdet {
         return .{ .arena = .init(gpa), .c = c, .lay = lay, .B = B, .T = T };
@@ -119,11 +125,13 @@ pub const RefBdet = struct {
         // ---- main network per sequence, EMA smoothing ----
         const zs = try a.alloc([]f64, B);
         const zhat = try a.alloc([]f64, B);
+        const xcs = try a.alloc([]f64, B);
         const mains = try a.alloc(ref.StackCache, B);
         for (0..B) |b| {
             const K = kcount[b];
             const xc = try self.zeros(K * d);
             for (0..K) |j| @memcpy(xc[j * d ..][0..d], h[(b * T + starts[b * T + j]) * d ..][0..d]);
+            xcs[b] = xc;
             mains[b] = try ref.stackForward(a, params, lay.main, w_main[0..lay.main.len], dm, xc, 1, K);
             zhat[b] = mains[b].out;
             zs[b] = try self.zeros(K * d);
@@ -172,9 +180,15 @@ pub const RefBdet = struct {
         for (prob) |v| G += v;
         G /= nf;
         const ratio = R / (R - 1) * ((R - 1) * F * G + (1 - F) * (1 - G));
-        const res: Result = .{ .loss = ce + c.ratio_weight * ratio, .ce = ce, .chunks = chunks };
+        const dzaux = try a.alloc([]f64, B);
+        for (0..B) |b| dzaux[b] = try self.zeros(kcount[b] * d);
+        self.last_targets = xcs;
+        const targ: []const []const f64 = self.fixed_targets orelse xcs;
+        const aux = auxmod.refLoss(c.aux, lay.aux, params, null, d, zhat, targ, dzaux);
+        const res: Result = .{ .loss = ce + c.ratio_weight * ratio + (if (c.aux.probe) 0 else aux), .ce = ce, .aux = aux, .chunks = chunks };
         const gr = grad orelse return res;
         @memset(gr, 0);
+        _ = auxmod.refLoss(c.aux, lay.aux, params, gr, d, zhat, targ, dzaux);
 
         // ---------------- backward ----------------
         ref.matmulTA(hf, dlogits, g(gr, lay.wout), N, d, V);
@@ -215,6 +229,7 @@ pub const RefBdet = struct {
                     carry[f] = (1 - P) * gv;
                 }
             }
+            for (dz, dzaux[b]) |*u, v| u.* += v;
             const dxc = try ref.stackBackward(a, params, gr, lay.main, dm, mains[b], dz);
             for (0..K) |jj| {
                 const row = (b * T + starts[b * T + jj]) * d;
@@ -294,9 +309,19 @@ pub fn testParams(lay: *const Layout, c: BdetConfig, out: []f64, seed: u64) void
 }
 
 test "B-det reference gradients match finite differences (exact confidence)" {
+    try fdCheck(test_config);
+}
+
+test "B-det reference gradients match finite differences (auxiliary prediction, A)" {
+    var c = test_config;
+    c.aux = .{ .weight = 0.7, .horizons = .{ 1, 2, 0, 0 } };
+    try fdCheck(c);
+}
+
+fn fdCheck(c_in: BdetConfig) !void {
     const gpa = std.testing.allocator;
     const Rng = @import("../core/rng.zig").Rng;
-    var c = test_config;
+    var c = c_in;
     c.exact_confidence = true;
     var lay = try Layout.init(gpa, c);
     defer lay.deinit(gpa);
@@ -317,6 +342,12 @@ test "B-det reference gradients match finite differences (exact confidence)" {
     try std.testing.expect(res.chunks > B and res.chunks < B * T); // non-trivial segmentation
     const bnd0 = try gpa.dupe(u8, r.last_bnd);
     defer gpa.free(bnd0);
+    // hold the (stop-gradient) auxiliary targets fixed
+    var targ_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer targ_arena.deinit();
+    const targ = try targ_arena.allocator().alloc([]const f64, r.last_targets.len);
+    for (targ, r.last_targets) |*dst, src| dst.* = try targ_arena.allocator().dupe(f64, src);
+    r.fixed_targets = targ;
 
     var checked: usize = 0;
     for (lay.tensors) |t| {

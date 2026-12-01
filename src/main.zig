@@ -85,6 +85,10 @@ const usage =
     \\  B-det: --enc-layers N --main-layers N --dec-layers N     (default: 1 2 1)
     \\         --window W (encoder/decoder attention window, default 31) --n-max N (default 16)
     \\         --target-ratio R (bytes per chunk, default 4) --ratio-weight X (default 0.03)
+    \\  Auxiliary latent prediction (Architecture A, flat and B-det; auxpred.zig):
+    \\         --aux-horizons LIST (e.g. 1,2,4: rows ahead; B-det rows are chunks, flat rows
+    \\           patches of --aux-stride bytes, default 4) --aux-weight X (weight of the loss)
+    \\         --aux-probe (C: heads trained as probes, no gradient into the model)
     \\  HPGM:  --enc-layers --main-layers --dec-layers --window --n-max as for B-det, and
     \\         --post-layers N (posterior encoder, default 1) --post-window W (default: --window)
     \\         --d-z N (latent dimension, 32) --d-hazard N (hazard MLP width, 256)
@@ -156,6 +160,10 @@ const Args = struct {
     n_max: u32 = 16,
     target_ratio: f32 = 4,
     ratio_weight: f32 = 0.03,
+    aux_horizons: [4]u8 = @splat(0),
+    aux_weight: f32 = 0,
+    aux_probe: bool = false,
+    aux_stride: u32 = 4,
     post_layers: u32 = 1,
     post_window: ?u32 = null,
     d_z: u32 = 32,
@@ -222,6 +230,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--strict")) {
             a.strict = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--aux-probe")) {
+            a.aux_probe = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--no-dec-bytes")) {
@@ -306,6 +318,15 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.target_ratio = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--ratio-weight")) {
             a.ratio_weight = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--aux-horizons")) {
+            a.aux_horizons = @import("model/auxpred.zig").AuxConfig.parseHorizons(val) catch {
+                std.log.err("--aux-horizons: comma-separated list of up to 4 positive horizons, got '{s}'", .{val});
+                return error.InvalidArgs;
+            };
+        } else if (std.mem.eql(u8, opt, "--aux-weight")) {
+            a.aux_weight = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--aux-stride")) {
+            a.aux_stride = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--post-layers")) {
             a.post_layers = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--post-window")) {
@@ -451,6 +472,15 @@ pub fn main(init: std.process.Init) !u8 {
             std.log.err("--context must be at least 1", .{});
             return 2;
         };
+        const aux_cfg: @import("model/auxpred.zig").AuxConfig = .{ .weight = args.aux_weight, .horizons = args.aux_horizons, .probe = args.aux_probe, .stride = args.aux_stride };
+        aux_cfg.validate() catch {
+            std.log.err("auxiliary prediction: --aux-horizons needs --aux-weight > 0 or --aux-probe (and vice versa)", .{});
+            return 2;
+        };
+        if (aux_cfg.enabled() and std.mem.eql(u8, args.arch, "hpgm")) {
+            std.log.err("--aux-* applies to --arch flat and bdet only", .{});
+            return 2;
+        }
         try train.run(gpa, io, .{
             .data_dir = args.data,
             .run_name = args.run,
@@ -466,6 +496,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .n_max = args.n_max,
                 .target_ratio = args.target_ratio,
                 .ratio_weight = args.ratio_weight,
+                .aux = aux_cfg,
             } } else if (std.mem.eql(u8, args.arch, "hpgm")) .{ .hpgm = .{
                 .d_model = args.d_model,
                 .n_heads = args.heads,
@@ -491,6 +522,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .n_heads = args.heads,
                 .d_ff = args.d_ff,
                 .context = args.context,
+                .aux = aux_cfg,
             } } else {
                 std.log.err("unknown --arch '{s}' (flat | bdet | hpgm)", .{args.arch});
                 return 2;
@@ -857,6 +889,7 @@ test {
     _ = @import("model/ops.zig");
     _ = @import("synth/lagoracle.zig");
     _ = @import("model/stack.zig");
+    _ = @import("model/auxpred.zig");
     _ = @import("model/bdet_config.zig");
     _ = @import("model/ref_bdet.zig");
     _ = @import("model/bdet.zig");

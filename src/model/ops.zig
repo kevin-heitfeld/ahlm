@@ -66,6 +66,9 @@ pub const Kernels = struct {
     hpgm_sf_reward: Kernel,
     hpgm_sf_baseline: Kernel,
     hpgm_sf_apply: Kernel,
+    // auxiliary latent prediction (auxpred.zig)
+    aux_cos: Kernel,
+    aux_nsum: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);
@@ -145,16 +148,20 @@ pub const AdamW = struct {
     weight_decay: f32 = 0.1,
     /// Global gradient-norm clipping threshold (0 = off).
     clip: f32 = 1.0,
+    /// The clipping norm covers the first `norm_len` gradient entries (0 = all). Models set it to
+    /// leave out auxiliary probe heads, so that they do not change the model's own updates.
+    norm_len: usize = 0,
 };
 
 const Tensor = @import("config.zig").Tensor;
 
 /// One AdamW update over all `tensors` (weight decay where `tensor.decay`), with global-norm
-/// clipping over the whole gradient buffer. `step` is the 1-based step count after this update.
+/// clipping over the gradient buffer (or its first `hp.norm_len` entries). `step` is the 1-based step count after this update.
 /// Returns the gradient norm before clipping.
 pub fn adamwStep(dev: *Device, k: *const Kernels, tensors: []const Tensor, params: Buf, grads: Buf, m: Buf, v: Buf, scalar: Buf, step: u64, hp: AdamW) !f32 {
     try dev.zero(f32, scalar);
-    try dev.launch(k.sumsq, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ grads.ptr, @as(i64, @intCast(grads.len)), scalar.ptr });
+    const nl = if (hp.norm_len > 0) @min(hp.norm_len, grads.len) else grads.len;
+    try dev.launch(k.sumsq, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ grads.ptr, @as(i64, @intCast(nl)), scalar.ptr });
     var sq: [1]f32 = undefined;
     try dev.download(f32, &sq, scalar);
     const norm = @sqrt(sq[0]);

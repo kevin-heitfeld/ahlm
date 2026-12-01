@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const cfgmod = @import("config.zig");
+const auxmod = @import("auxpred.zig");
 const Tensor = cfgmod.Tensor;
 const LayerParams = cfgmod.LayerParams;
 
@@ -41,6 +42,9 @@ pub const BdetConfig = struct {
     /// CPU reference only: multiply by the exact confidence c_t in the forward pass (a smooth
     /// function, checkable by finite differences) instead of the straight-through estimator.
     exact_confidence: bool = false,
+    /// Auxiliary latent prediction (Architecture A / C probes, auxpred.zig): the main network
+    /// output of chunk j predicts the main network input of chunk j + k.
+    aux: auxmod.AuxConfig = .{},
 
     pub fn headDim(c: BdetConfig) u32 {
         return c.d_model / c.n_heads;
@@ -52,6 +56,7 @@ pub const BdetConfig = struct {
             c.enc_layers > 0 and c.main_layers > 0 and c.dec_layers > 0 and c.n_max >= 1 and c.target_ratio > 1 and
             c.enc_layers + c.main_layers + c.dec_layers <= 64;
         if (!ok) return error.InvalidConfig;
+        try c.aux.validate();
     }
 };
 
@@ -64,6 +69,10 @@ pub const Layout = struct {
     dec: []LayerParams,
     gf: Tensor,
     wout: Tensor,
+    /// Auxiliary prediction heads [d, d] (first `aux_n`), after all model tensors.
+    aux: [auxmod.max_horizons]Tensor,
+    aux_n: usize,
+    aux_off: usize,
     total: usize,
     tensors: []Tensor,
 
@@ -104,6 +113,10 @@ pub const Layout = struct {
         errdefer gpa.free(self.dec);
         self.gf = try T.t(&off, &list, gpa, 1, d, false);
         self.wout = try T.t(&off, &list, gpa, d, 256, true);
+        self.aux_off = off;
+        self.aux_n = c.aux.count();
+        self.aux = @splat(.{ .off = off, .rows = 0, .cols = 0, .decay = false });
+        for (self.aux[0..self.aux_n]) |*h| h.* = try T.t(&off, &list, gpa, d, d, false);
         self.total = off;
         self.tensors = try list.toOwnedSlice(gpa);
         return self;

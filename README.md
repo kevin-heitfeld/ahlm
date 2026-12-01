@@ -1572,7 +1572,7 @@ Reading:
     B-det.
 
 
-### Fallback: Architecture A on top of B-det (design, not yet implemented)
+### Fallback: Architecture A on top of B-det and of the flat model
 
 Plan v0.2 defines the fallback only in one table row each:
 
@@ -1596,7 +1596,7 @@ better with 30 % less compute. The two models cost about the same per byte (19�
 training), so equal steps are close to equal FLOPs. A is therefore judged on two questions:
 
 1. **Q1 (gate):** does the auxiliary prediction make B-det better? Compare A against B-det with
-   the same configuration and steps. The heads cost < 0.5 % of the training FLOPs and nothing at
+   the same configuration and steps. The heads cost about 1 % of the training FLOPs and nothing at
    inference.
 2. **Q2 (reported):** does it bring B-det to the flat front? Compare against flat W = 256 at
    equal FLOPs.
@@ -1625,49 +1625,71 @@ training), so equal steps are close to equal FLOPs. A is therefore judged on two
 - **Causality:** ẑ_j depends only on chunks ≤ j. Future chunks appear only as loss targets, so
   generation is unchanged and the heads are dropped.
 
+**A on the flat model.** Since the flat model is the stronger baseline, A is tested on it too,
+with the same loss.
+
+- The rows are fixed patches of 4 bytes (B-det's mean chunk length): row j starts at byte 4j.
+- ẑ_j is the top-layer state at the patch's first byte.
+- The target x_j is the state after layer 1 at that byte. That matches B-det's 1-layer encoder.
+- Horizons k ∈ {1, 2, 4} patches correspond to 4, 8 and 16 bytes ahead.
+- The context limit is unchanged, because ẑ_j only sees what the byte head at that position sees.
+
 **C (diagnostic):** the same heads, trained as probes with the gradient into ẑ stopped.
 
-- The model is then exactly B-det: same seed, same BPB. That doubles as a check of the
-  implementation.
-- The probes measure how much the chunk states know about the chunks 1, 2 and 4 ahead.
-- Run on A as well, they show what the auxiliary loss changed in ẑ.
+- The heads are left out of the clipping norm, so the model trains exactly as without them.
+  - Training is not bitwise deterministic: two identical runs differ after about 50 steps, at
+    the fourth decimal.
+  - A probe run matches the plain run to the same level (tested on the flat model, 60 steps).
+- The probes measure how much the chunk or patch states know about the rows 1, 2 and 4 ahead.
 
 **Metrics:**
 
 - val BPB;
 - val cosine per horizon, with its constant-prediction baseline;
-- chunk motif F1 (`chunks`);
-- FLOPs.
+- chunk motif F1 (`chunks`, B-det);
+- FLOPs (the heads add about 0.19 MFLOP per byte to training, about 1 %).
 
-**Runs** (Colab T4, 3000 steps, seed 1 unless noted):
+**Runs** (Colab T4, 3000 steps, seed 1, warm-up 150 as in the baselines), for each of B-det
+(5 main layers) and flat W = 256:
 
-1. bdet-m5 on the T4: the same-device baseline.
-2. C probes on bdet-m5. It must reproduce run 1 exactly.
-3. A with λ ∈ {0.1, 0.3, 1}, horizons {1, 2, 4}.
-4. A at the best λ with horizon {1} only: does the long horizon matter?
-5. The best A and bdet-m5 with seeds 2 and 3.
-6. If Q1 is met: both at 12,000 steps, compared with flat W = 256 at 12,000 steps on the T4.
+1. the baseline on the T4;
+2. C probes on it;
+3. A with λ ∈ {0.1, 0.3, 1}, horizons {1, 2, 4};
+4. A with λ = 0.3 and horizon {1} only: does the long horizon matter?
+
+Then, for an arm that improves: the best A and its baseline with seeds 2 and 3, and if the
+gate is met, 12,000 steps.
 
 **Gate (fixed before the runs).**
 
-- A pays if, over 3 seeds at 3000 steps, its val BPB is at least 0.003 (about 2 seed standard
-  deviations) better than B-det, and the gain holds at 12,000 steps.
-- If A does not pay either, then on this source and at this scale neither latent generation nor
-  auxiliary latent prediction improves the chunked model. M4 then closes with that negative
-  result, and the next decision is about the benchmark and scale (M8), not about another
-  architecture variant.
+- A pays on a model if, over 3 seeds at 3000 steps, its val BPB is at least 0.003 (about 2 seed
+  standard deviations) better than the same model without heads, and the gain holds at 12,000
+  steps.
+- Q2 compares the best B-det variant with the best flat variant at equal FLOPs.
+- If A pays on neither model, then on this source and at this scale neither latent generation
+  nor auxiliary latent prediction helps. M4 then closes with that negative result, and the
+  next decision is about the benchmark and scale (M8), not about another architecture variant.
 
-**Implementation:**
+**Implementation** ([src/model/auxpred.zig](src/model/auxpred.zig)):
 
-- `BdetConfig`: `aux_horizons`, `aux_weight`, `aux_probe`; the heads W_k in the layout.
-- A fused cosine-loss kernel over the packed [B, Tc, d] chunk tensor, which gives the loss and
-  dP per row. Two GEMMs per horizon for dW_k and dẑ. In probe mode, dẑ is skipped.
-- The f64 reference in `ref_bdet.zig` gets the same term. GPU-against-CPU gradient tests are
-  added for A and for the probe mode.
+- `AuxConfig` in `BdetConfig` and in the flat `Config`. The heads W_k are appended after all
+  model tensors, so the initialisation of the model itself is unchanged. They have no weight
+  decay, since the cosine is scale-invariant.
+- Kernel `aux_cos`: one warp per row, which gives the loss and dP in place. Then GEMMs for dW_k
+  and, unless probing, dẑ.
+  - B-det works on the packed [B, Tc, d] chunk tensor.
+  - The flat model gathers the patch rows (`gather_rows`) and scatters dẑ back.
+- `aux_nsum` sums the normalised targets for the constant baseline, which is
+  |mean of the normalised targets|.
+- f64 references in `ref.zig` and `ref_bdet.zig`:
+  - Finite-difference tests hold the stop-gradient targets fixed.
+  - GPU-against-CPU tests for A and C on both models.
 - `train`:
-  - flags `--aux-weight`, `--aux-horizons`, `--aux-probe`;
-  - the auxiliary loss in the log and CSV;
-  - the val cosines and their baselines in the summary.
+  - flags `--aux-horizons 1,2,4`, `--aux-weight X`, `--aux-probe`, `--aux-stride S` (flat);
+  - `aux_loss` (the mean 1 − cos) in the log and CSV;
+  - `aux_val_cos` and `aux_val_cos_const` in the summary, together with the head FLOPs.
+- `chunks`, `entropy` and `eval` reload runs with heads.
+
 ## Performance
 
 ### Instrumentation
@@ -1768,4 +1790,4 @@ Open after M3:
 - M4: the latent-segmentation model, judged against B-det on boundary F1 (bound: the fixed-lag
   oracle) as well as on BPB. Architecture B is done as a negative result: G1 is not met without
   labels (see [M4](#m4-hpgm-with-one-latent-level)). Next is the v0.2 fallback, Architecture
-  A/C on top of B-det; see the [design](#fallback-architecture-a-on-top-of-b-det-design-not-yet-implemented).
+  A/C on top of B-det; see the [design](#fallback-architecture-a-on-top-of-b-det-and-of-the-flat-model).

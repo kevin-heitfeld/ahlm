@@ -15,6 +15,7 @@
 //! per-layer window of W would leak up to L*W bytes of context.
 
 const std = @import("std");
+const auxmod = @import("auxpred.zig");
 
 pub const bos: u32 = 256;
 
@@ -33,6 +34,9 @@ pub const Config = struct {
     layer_window: ?u32 = null,
     rope_base: f32 = 10000,
     eps: f32 = 1e-5,
+    /// Auxiliary latent prediction (Architecture A / C probes, auxpred.zig) over patches of
+    /// `aux.stride` bytes: the top-layer state predicts the layer-1 state k patches ahead.
+    aux: auxmod.AuxConfig = .{},
 
     pub fn headDim(c: Config) u32 {
         return c.d_model / c.n_heads;
@@ -52,6 +56,8 @@ pub const Config = struct {
             c.n_layers > 0 and c.d_ff > 0 and c.seq_len > 0 and c.vocab_in == 257 and c.vocab_out == 256 and
             (c.context == null or c.context.? >= 1) and (c.layer_window == null or c.layer_window.? >= 1) and c.d_model % 4 == 0;
         if (!ok) return error.InvalidConfig;
+        try c.aux.validate();
+        if (c.aux.enabled() and (c.n_layers < 2 or c.d_model > 512)) return error.InvalidConfig;
     }
 };
 
@@ -82,6 +88,11 @@ pub const Layout = struct {
     layers: []LayerParams,
     gf: Tensor, // [d]
     wout: Tensor, // [d, vocab_out]
+    /// Auxiliary prediction heads [d, d] (first `aux_n`), after all model tensors.
+    aux: [auxmod.max_horizons]Tensor,
+    aux_n: usize,
+    /// Offset of the first auxiliary head (= total without heads).
+    aux_off: usize,
     total: usize,
 
     pub fn init(gpa: std.mem.Allocator, c: Config) !Layout {
@@ -110,6 +121,10 @@ pub const Layout = struct {
         }
         self.gf = T(&off, 1, d, false);
         self.wout = T(&off, d, c.vocab_out, true);
+        self.aux_off = off;
+        self.aux_n = c.aux.count();
+        self.aux = @splat(.{ .off = off, .rows = 0, .cols = 0, .decay = false });
+        for (self.aux[0..self.aux_n]) |*h| h.* = T(&off, d, d, false);
         self.total = off;
         return self;
     }
@@ -126,12 +141,14 @@ pub const Layout = struct {
         }
         try f(ctx, self.gf);
         try f(ctx, self.wout);
+        for (self.aux[0..self.aux_n]) |h| try f(ctx, h);
     }
 
     /// Parameter count (without alignment padding).
     pub fn count(self: *const Layout) usize {
         var n: usize = self.emb.len() + self.gf.len() + self.wout.len();
         for (self.layers) |lp| n += lp.g1.len() + lp.wqkv.len() + lp.wo.len() + lp.g2.len() + lp.w1.len() + lp.w2.len();
+        for (self.aux[0..self.aux_n]) |h| n += h.len();
         return n;
     }
 };
