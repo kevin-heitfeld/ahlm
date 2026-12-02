@@ -157,6 +157,15 @@ pub const Config = struct {
         .doc_lexicon = true,
     };
 
+    /// `doclex` scaled 4x for 16 KiB documents (gen --doc-len 16384): 192 motifs per document
+    /// (header ~2.2 KB, again ~13 %) and 16 regimes, so that each regime's lexicon recurs 4x less
+    /// often and motif recurrence distances grow with the document.
+    pub const doclex16: Config = .{
+        .doc_lexicon = true,
+        .n_motifs = 192,
+        .n_regimes = 16,
+    };
+
     /// Tiny per-document lexicon source (2 motifs) for exhaustive verification.
     pub const tiny_doclex: Config = blk: {
         var c = tiny;
@@ -213,6 +222,7 @@ pub const Config = struct {
         .{ .name = "wide", .cfg = wide, .description = "ambiguous with longer syllables and motifs" },
         .{ .name = "topics", .cfg = topics, .description = "ambiguous + level-4 topics (30) over 8 geometric regimes" },
         .{ .name = "doclex", .cfg = doclex, .description = "ambiguous with a per-document motif pool spelled out in a header" },
+        .{ .name = "doclex16", .cfg = doclex16, .description = "doclex x4 for 16 KiB documents: 192 motifs, 16 regimes" },
         .{ .name = "tiny", .cfg = tiny, .description = "exhaustive-verification source for unit tests" },
         .{ .name = "tiny-topics", .cfg = tiny_topics, .description = "tiny with a topic level (unit tests)" },
         .{ .name = "tiny-geometric", .cfg = tiny_geometric, .description = "tiny-topics, geometric regime durations (unit tests)" },

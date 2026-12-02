@@ -614,6 +614,58 @@ Reading:
   correspondingly further back), flat full context becomes expensive, and windowed models lose
   the header.
 
+### `doclex16`: 16 KiB documents (setup)
+
+At 4 KiB, full attention costs only 2.2× a 256-byte window, and flat full context won. The
+hierarchy's cost advantage grows with the document length. `doclex16` scales `doclex` by 4 so
+that per-byte statistics stay comparable:
+
+- `gen --preset doclex16 --doc-len 16384 --train-docs 2048 --val-docs 64 --test-docs 64`
+  - the same bytes per split as before (32 MB train, 1 MB val);
+  - training uses one 16 KiB sequence per step (`--batch 1`), the same bytes and GPU memory per
+    step as 4 × 4 KiB.
+- 192 motifs per document and 16 regimes with lexicons of 12. Each regime's lexicon recurs 4×
+  less often, so motif recurrence distances grow with the document.
+
+**Known answers** (val, 64 documents):
+
+- **Header:** 2295 B per document (14.0 %), 3917 pool bits.
+- **True BPB, all / header / body:** **1.3159** / 1.7063 / 1.2522. H(z | b) = 0.061 bits/byte.
+- **Oracle boundary F1, body (syllable / motif / regime):** 0.990 / 0.984 / 0.896.
+- **Byte classes:**
+
+  | Class | Share of bytes |
+  |---|---|
+  | header | 14.0 % |
+  | body first occurrence | 3.8 % |
+  | recurrence ≤ 256 B | 52.3 % |
+  | **recurrence > 256 B** | **29.9 %** (4 KiB: 13.9 %) |
+
+**Training FLOPs per byte at 16 KiB** (analytic):
+
+| Model | MFLOP/byte | at 4 KiB |
+|---|---|---|
+| flat W = 256 | 20.1 | 20.1 |
+| flat W = 1024 | 22.4 | 22.3 |
+| flat full | **119.9** | 44.4 |
+| B-det, 5 main layers, 4 B/chunk | about 25 (rises if chunks get shorter) | 18.7 |
+
+Full attention now costs 4.9× B-det per byte (2.4× at 4 KiB).
+
+**Round 3 (Colab):** equal training FLOPs with a budget of 12,000 steps × 16 KiB × 25 MFLOP/byte
+(4.9e15). B-det's actual FLOPs are reported, since they depend on its learned chunk rate.
+
+| Run | model | steps |
+|---|---|---|
+| d16-bdet-12k | B-det | 12,000 |
+| d16-flat-w256 | flat W = 256 | 14,900 |
+| d16-flat-w1024 | flat W = 1024 | 13,400 |
+| d16-flat-full | flat full | 2500 |
+| d16-flat-full-2x | flat full, reference at twice the budget (capability, not part of the gate) | 5000 |
+
+**Gate, as at 4 KiB:** a hierarchical variant at least 0.003 better than the best flat model at
+equal FLOPs. Single seed first; if B-det leads, seeds 2 and 3.
+
 ## M3: byte-model baselines
 
 M3 provides the reference points HPGM has to beat (E1, E2): flat and context-limited byte
