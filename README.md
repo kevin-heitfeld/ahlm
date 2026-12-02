@@ -571,6 +571,49 @@ at 12,000 steps (3.7e15):
 flat W = 256 at 12,000 steps (3.9e15) is already there. The `chunks` tool now scores B-det
 boundaries on the body only, without the header.
 
+### `doclex`, round 2: hierarchy vs flat at equal training FLOPs (Colab, T4)
+
+Single seed, warm-up 150. Gaps are model minus exact per byte class.
+
+| Run | steps | train FLOP | val BPB | body first | body ≤ 256 B | body > 256 B |
+|---|---|---|---|---|---|---|
+| flat W = 256 | 12,000 | 3.9e15 | 1.7069 | +0.469 | +0.520 | +0.474 |
+| flat W = 1024 | 10,050 | 3.7e15 | 1.6588 | +0.483 | +0.452 | +0.463 |
+| **flat full** | 5050 | 3.7e15 | **1.6244** | +0.493 | +0.416 | +0.384 |
+| B-det (5 main layers) | 12,000 | 4.2e15 | 1.6607 | +0.485 | +0.463 | +0.417 |
+| *flat full* | *12,000* | *8.7e15* | *1.6095* | *+0.494* | *+0.398* | *+0.373* |
+
+B-det's chunk boundaries (body only, `chunks`): motif F1 0.280 against chance 0.264; at 3000
+steps 0.233 against 0.184. Its chunk rate drifted to 3.19 bytes per chunk (target 4), which is
+why its FLOPs are 14 % above the budget.
+
+Reading:
+
+- **The hierarchy does not beat the flat front.**
+  - B-det clearly beats the 256-byte window at about equal FLOPs (−0.046). It can use distant
+    context, which the window cannot.
+  - It only ties W = 1024 (+0.002 with 14 % more FLOPs).
+  - It is 0.036 behind flat full context with 12 % fewer FLOPs for flat full. That gap is far
+    larger than any seed variation, so seeds would not change the conclusion. The gate (a
+    hierarchical variant ≥ 0.003 better than the flat front) is not met.
+- **Learning dynamics differ.**
+  - Flat full context makes the in-context lookup jump early in a shorter schedule: 1.774 at step
+    2000, 1.667 at step 3000.
+  - B-det has no jump. It improves steadily and is still improving at 12,000 steps (−0.003 per
+    500 steps), but it is far behind at every equal-FLOP point.
+  - Its chunks still do not follow the motifs (F1 at chance), so its main network looks up
+    spellings through arbitrary 3-byte chunks.
+- **Why flat full context wins here:**
+  - At 4096 bytes, full attention costs only 2.2× the training FLOPs of W = 256 (44 vs 20 MFLOP
+    per byte). The hierarchy's main advantage, cheaper attention over long contexts, is small at
+    this length.
+  - The task (look up a spelling given the context) is what attention does directly at the byte
+    level.
+- **Where the comparison could turn:** attention cost grows with the document length, while
+  B-det's chunk-level attention grows 4× more slowly. With 16–64 KiB documents (with the header
+  correspondingly further back), flat full context becomes expensive, and windowed models lose
+  the header.
+
 ## M3: byte-model baselines
 
 M3 provides the reference points HPGM has to beat (E1, E2): flat and context-limited byte
