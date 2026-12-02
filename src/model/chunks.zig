@@ -66,6 +66,7 @@ pub const Stats = struct {
         const T = bnd.len;
         std.debug.assert(labels.len == T and T >= 3);
         for (0..T - 2) |j| {
+            if (labels[j].flags & sampler.flag_header != 0) continue; // doclex header: no boundaries to find
             const pred = bnd[j + 2] != 0;
             s.positions += 1;
             if (pred) s.predicted += 1;
@@ -74,6 +75,7 @@ pub const Stats = struct {
                 for (0..n_offsets) |oi| {
                     const jj = @as(isize, @intCast(j)) + @as(isize, @intCast(oi)) - max_offset;
                     if (jj < 0 or jj >= T - 2) continue;
+                    if (labels[@intCast(jj)].flags & sampler.flag_header != 0) continue;
                     const truth = labels[@intCast(jj)].flags & level_flags[l] != 0;
                     const c = &s.counts[l][oi];
                     if (pred and truth) c.tp += 1 else if (pred) c.fp += 1 else if (truth) c.fn_ += 1;
@@ -96,6 +98,7 @@ pub const Stats = struct {
         const T = ends.len;
         std.debug.assert(labels.len == T and T >= 2);
         for (0..T - 1) |j| {
+            if (labels[j].flags & sampler.flag_header != 0) continue; // doclex header
             const pred = ends[j] != 0;
             s.positions += 1;
             if (pred) s.predicted += 1;
@@ -104,6 +107,7 @@ pub const Stats = struct {
                 for (0..n_offsets) |oi| {
                     const jj = @as(isize, @intCast(j)) + @as(isize, @intCast(oi)) - max_offset;
                     if (jj < 0 or jj >= T - 1) continue;
+                    if (labels[@intCast(jj)].flags & sampler.flag_header != 0) continue;
                     const truth = labels[@intCast(jj)].flags & level_flags[l] != 0;
                     const c = &s.counts[l][oi];
                     if (pred and truth) c.tp += 1 else if (pred) c.fp += 1 else if (truth) c.fn_ += 1;

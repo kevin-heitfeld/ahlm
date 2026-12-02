@@ -523,6 +523,54 @@ motifs cost more choice bits. The measure is therefore the model-minus-exact gap
 - `train`: `val_bpb_by_class` in the summary and the log, with model and exact bits per class.
   Model code is unchanged: the separators are ordinary bytes.
 
+### `doclex`, round 1: flat models and the source gate (Colab, T4)
+
+Flat models (d = 256, 4 layers) with a context limit W, and B-det (5 main layers). Single seed,
+warm-up 150. Gaps are model minus exact, in bits per byte, per byte class.
+
+| Run | steps | train MFLOP/B | val BPB | gap | header | body first | body ≤ 256 B | body > 256 B |
+|---|---|---|---|---|---|---|---|---|
+| flat W = 64 | 3000 | 19.5 | 1.7452 | 0.479 | +0.023 | +0.452 | +0.580 | +0.452 |
+| flat W = 256 | 3000 | 20.1 | 1.7348 | 0.469 | +0.022 | +0.462 | +0.561 | +0.463 |
+| flat W = 1024 | 3000 | 22.3 | **1.7075** | 0.442 | +0.023 | +0.479 | +0.515 | +0.489 |
+| flat full | 3000 | 44.4 | 1.7539 | 0.488 | +0.021 | +0.457 | +0.595 | +0.440 |
+| B-det | 3000 | 18.7 | 1.7571 | 0.491 | +0.018 | +0.449 | +0.600 | +0.442 |
+| flat W = 256 | 12,000 | 20.1 | 1.7069 | 0.441 | +0.013 | +0.469 | +0.520 | +0.474 |
+| flat full | 12,000 | 44.4 | **1.6095** | 0.344 | +0.004 | +0.494 | +0.398 | +0.373 |
+
+Reading:
+
+- **The source gate is met.** At 12,000 steps flat full context beats W = 256 by 0.097
+  bits/byte, against the required 0.02. That is 30× the `topics` excess. Distant context carries
+  information that models of this size can use.
+- **The gain appears in a jump.**
+  - Full context: val 1.732 at step 3250, then 1.647 at step 4250. The model learns in-context
+    lookup.
+  - W = 1024: the same jump between steps 2000 and 2250.
+  - W = 256: a small one around step 2750.
+
+  At 3000 steps the full-context model has not jumped yet, so it is still behind W = 256 and W =
+  1024. Comparisons on this source need runs past the jump.
+- **Even full context gains on the body bytes within 256 bytes** (gap 0.520 → 0.398). Knowing
+  the whole pool from the header helps to predict nearby motifs too, not only distant ones.
+- **The models are far from the exact source.** Even the best is 0.34 bits/byte away, against
+  0.02 on `ambiguous`. The remaining gap is in the body (about 0.4 per class): reading
+  spellings from the header and earlier occurrences is far from solved at this scale. That
+  leaves plenty of room for an architecture that makes distant context cheaper to use.
+- **B-det at 3000 steps** is where flat full context is before its jump (1.757).
+
+**Next (round 2): the hierarchy comparison at equal training FLOPs.** The budget is that of B-det
+at 12,000 steps (3.7e15):
+
+| Run | model | steps |
+|---|---|---|
+| dl-bdet-12k | B-det | 12,000 |
+| dl-flat-full-5k | flat full | 5050 |
+| dl-flat-w1024-10k | flat W = 1024 | 10,050 |
+
+flat W = 256 at 12,000 steps (3.9e15) is already there. The `chunks` tool now scores B-det
+boundaries on the body only, without the header.
+
 ## M3: byte-model baselines
 
 M3 provides the reference points HPGM has to beat (E1, E2): flat and context-limited byte
