@@ -15,6 +15,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 
 - [ahlm_research_roadmap_and_mathematical_foundation.html](docs/planning/ahlm_research_roadmap_and_mathematical_foundation.html) (v0.1: problem definition, positioning, causality rules, metrics)
 - [ahlm_hpgm_architecture_b_v0.2.html](docs/planning/ahlm_hpgm_architecture_b_v0.2.html) (v0.2: HPGM model, ELBO, compute-aware objective, experiment plan and roadmap; supersedes the architecture and roadmap parts of v0.1)
+- [ahlm_persistent_learning_v0.1.html](docs/planning/ahlm_persistent_learning_v0.1.html) (next research line: one-shot and continual learning without forgetting in the flat byte model, WorldStream benchmark with exact references, fast memory + consolidation, gates G4–G7)
 
 ## Engineering constraints
 

@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Persistent learning in a flat byte-level Transformer: one-shot learning and continual learning without catastrophic forgetting, measured against exact references. Research plan, version 0.1.">
+<title>AHLM — Persistent learning: one-shot and continual learning with exact references (v0.1)</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink:#172033; --muted:#5c667a; --line:#dce2ec; --paper:#ffffff;
+  --bg:#f3f5f9; --accent:#3157a4; --accent-soft:#eaf0fc;
+  --green:#176b50; --green-soft:#e8f5ef; --amber:#875b13; --amber-soft:#fff5df;
+  --violet:#5b3fa0; --violet-soft:#f1edfa;
+  --code:#f1f3f7;
+}
+* { box-sizing:border-box; }
+html { scroll-behavior:smooth; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.65 system-ui,-apple-system,"Segoe UI",sans-serif; }
+.page { max-width:1140px; margin:0 auto; padding:32px 22px 72px; }
+header { background:linear-gradient(135deg,#18294c,#3157a4); color:white; padding:42px 44px; border-radius:18px; }
+.eyebrow { text-transform:uppercase; letter-spacing:.13em; font-size:.76rem; font-weight:700; opacity:.8; }
+h1 { font-size:clamp(2rem,5vw,3.0rem); line-height:1.12; margin:.5rem 0 1rem; }
+header p { max-width:800px; color:#e7edfb; font-size:1.08rem; margin:0; }
+.meta { display:flex; flex-wrap:wrap; gap:9px; margin-top:22px; }
+.meta span { border:1px solid #ffffff55; border-radius:999px; padding:4px 11px; font-size:.82rem; }
+.layout { display:grid; grid-template-columns:250px minmax(0,1fr); gap:28px; margin-top:28px; align-items:start; }
+nav { position:sticky; top:18px; background:var(--paper); border:1px solid var(--line); border-radius:14px; padding:18px; max-height:calc(100vh - 36px); overflow-y:auto; }
+nav strong { display:block; margin-bottom:9px; }
+nav a { display:block; text-decoration:none; color:var(--muted); font-size:.9rem; padding:4px 0; }
+nav a.sub { padding-left:12px; font-size:.84rem; }
+nav a:hover { color:var(--accent); }
+main { min-width:0; }
+section { background:var(--paper); border:1px solid var(--line); border-radius:16px; padding:28px 32px; margin-bottom:22px; }
+h2 { font-size:1.55rem; margin:0 0 15px; line-height:1.25; }
+h3 { font-size:1.12rem; margin:26px 0 8px; }
+h4 { font-size:1rem; margin:18px 0 6px; }
+p { margin:10px 0; }
+.lead { font-size:1.08rem; color:#35415a; }
+.small, .caption { color:var(--muted); font-size:.9rem; }
+.callout { border-left:4px solid var(--accent); background:var(--accent-soft); padding:14px 17px; border-radius:0 10px 10px 0; margin:17px 0; }
+.warning { border-left-color:#c18a28; background:var(--amber-soft); }
+.success { border-left-color:var(--green); background:var(--green-soft); }
+.prop { border:1px solid #cfc3ee; background:var(--violet-soft); border-radius:12px; padding:14px 18px; margin:18px 0; }
+.prop > b:first-child { color:var(--violet); }
+.grid2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+.card { border:1px solid var(--line); border-radius:12px; padding:16px; background:#fff; }
+.card h3 { margin:0 0 7px; }
+table { width:100%; border-collapse:collapse; margin:14px 0; font-size:.93rem; }
+th,td { text-align:left; vertical-align:top; border-bottom:1px solid var(--line); padding:9px 10px; }
+th { background:#f6f8fb; font-weight:700; }
+.math { overflow-x:auto; overflow-y:hidden; background:#f8f9fc; border:1px solid var(--line); padding:14px; border-radius:10px; margin:13px 0; text-align:center; }
+.math .eqno { float:right; color:var(--muted); font-size:.85rem; margin-left:10px; }
+math { font-size:1.06rem; }
+code, pre { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+code { background:var(--code); border-radius:4px; padding:2px 5px; font-size:.92em; }
+pre { background:#172033; color:#eef3ff; border-radius:10px; padding:16px; overflow-x:auto; font-size:.86rem; line-height:1.5; }
+pre .c { color:#9fb3da; }
+ul,ol { padding-left:1.35rem; }
+li { margin:6px 0; }
+.pill { display:inline-block; border-radius:999px; background:var(--accent-soft); color:var(--accent); font-size:.78rem; font-weight:700; padding:3px 9px; margin-right:5px; }
+.pill.green { background:var(--green-soft); color:var(--green); }
+.pill.amber { background:var(--amber-soft); color:var(--amber); }
+.pill.violet { background:var(--violet-soft); color:var(--violet); }
+.phase { border-left:3px solid #9aafd9; padding:0 0 18px 18px; margin-left:8px; }
+.phase:last-child { padding-bottom:0; }
+.phase h3 { margin-top:0; }
+.gate { border-left:3px solid #c18a28; }
+figure { margin:16px 0; }
+figure svg { width:100%; height:auto; display:block; background:#fbfcfe; border:1px solid var(--line); border-radius:12px; }
+figcaption { color:var(--muted); font-size:.88rem; margin-top:6px; }
+footer { text-align:center; color:var(--muted); font-size:.85rem; padding:12px; }
+a { color:var(--accent); }
+.lbl { font:600 13px system-ui,sans-serif; fill:#172033; }
+.sm { font:12px system-ui,sans-serif; fill:#5c667a; }
+@media (max-width:860px) {
+  .layout { grid-template-columns:1fr; }
+  nav { position:static; max-height:none; }
+  nav div { columns:2; }
+  section { padding:22px 19px; }
+  header { padding:30px 24px; }
+}
+@media (max-width:540px) {
+  .grid2 { grid-template-columns:1fr; }
+  nav div { columns:1; }
+  table { display:block; overflow-x:auto; white-space:normal; }
+}
+@media print {
+  body { background:white; }
+  .page { max-width:none; padding:0; }
+  header { border-radius:0; print-color-adjust:exact; -webkit-print-color-adjust:exact; }
+  nav { display:none; }
+  .layout { display:block; }
+  section { break-inside:auto; box-shadow:none; }
+  .math, .prop, table, figure { break-inside:avoid; }
+  a { color:inherit; text-decoration:none; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+<header>
+  <div class="eyebrow">Research plan · version 0.1 · 2 December 2026 · follows the M2–M4 result</div>
+  <h1>Persistent learning in a flat byte model</h1>
+  <p>One-shot learning and continual learning without catastrophic forgetting, measured against exact references: what a Transformer learns from a single exposure, how much of it survives once it has left the context, and what it loses when the world changes.</p>
+  <div class="meta">
+    <span>Project: AHLM</span>
+    <span>Base model: flat byte Transformer</span>
+    <span>Benchmark: WorldStream (exact likelihood)</span>
+    <span>Method: fast memory + slow consolidation</span>
+    <span>Research proposal, not validated results</span>
+  </div>
+</header>
+
+<div class="layout">
+<nav aria-label="Contents">
+  <strong>Contents</strong>
+  <div>
+    <a href="#summary">Executive summary</a>
+    <a href="#background">1. Starting point</a>
+    <a href="#problem">2. Problem definition</a>
+    <a class="sub" href="#setting">2.1 Setting</a>
+    <a class="sub" href="#knowledge">2.2 Kinds of knowledge</a>
+    <a class="sub" href="#metrics">2.3 Metrics</a>
+    <a href="#benchmark">3. WorldStream benchmark</a>
+    <a class="sub" href="#stream">3.1 Generative process</a>
+    <a class="sub" href="#exact">3.2 What is exact</a>
+    <a class="sub" href="#schedules">3.3 Schedules</a>
+    <a href="#hypotheses">4. Hypotheses</a>
+    <a href="#methods">5. Methods</a>
+    <a class="sub" href="#baselines">5.1 Baselines</a>
+    <a class="sub" href="#fsm">5.2 Fast memory</a>
+    <a class="sub" href="#consolidation">5.3 Consolidation</a>
+    <a class="sub" href="#metatrain">5.4 Two-loop protocol</a>
+    <a href="#experiments">6. Experimental plan</a>
+    <a href="#roadmap">7. Roadmap and gates</a>
+    <a href="#implementation">8. Implementation</a>
+    <a href="#risks">9. Risks and open questions</a>
+    <a href="#references">10. References</a>
+  </div>
+</nav>
+
+<main>
+<section id="summary">
+  <h2>Executive summary</h2>
+  <p class="lead">Transformers already learn in one shot, but only in context: a fact read once is used as long as it stays in the attention window, and is gone afterwards. Learning in the weights needs many exposures, and continued training overwrites what was learned before. This plan studies how a flat byte-level Transformer can keep what it learns from a single exposure and keep learning without forgetting, with every effect measured in bits against an exact reference.</p>
+  <div class="callout success">
+    <b>Research hypothesis.</b> A flat byte Transformer with a persistent fast memory, written from its own activations at test time and consolidated into the slow weights by replay from that memory, keeps most of what it learns from a single exposure after it has left the context, and forgets less than sequential training at equal compute and equal stored bytes. <span class="small">(Working hypothesis; each part has a gate in Section 7.)</span>
+  </div>
+  <div class="grid2">
+    <div class="card"><h3>Benchmark</h3><p><b>WorldStream</b>: a stream of documents from many synthetic "worlds", each with its own motif lexicon, spelled out once in an introduction document and later referred to only by a short tag. Built on the exact <code>doclex</code> machinery, so the Bayes-optimal learner's code length is known for every byte.</p></div>
+    <div class="card"><h3>Metrics</h3><p>Excess code length over the exact learner, split into <em>in-context</em> use, <em>retention</em> after the exposure has left the context, <em>forgetting</em> of earlier worlds, and <em>plasticity</em> for new ones. All at equal training and inference FLOPs and equal stored bytes.</p></div>
+    <div class="card"><h3>Method</h3><p>Complementary learning systems: a key–value memory written with a delta rule from the model's activations (fast, one-shot, persistent across documents), and periodic consolidation into the Transformer weights by replay generated from the memory (slow, interference-controlled).</p></div>
+    <div class="card"><h3>Discipline</h3><p>As in M2–M4: known answers first, baselines second, gates fixed before each round. If the baselines already come close to the exact learner, or the problem does not appear at this scale, the method stage is not started.</p></div>
+  </div>
+</section>
+
+<section id="background">
+  <h2>1. Starting point</h2>
+  <p>M2–M4 produced three things this plan builds on:</p>
+  <ul>
+    <li><b>A verified flat byte Transformer</b> (CUDA, checked against an f64 reference, gradients included), trained on Colab T4s and a laptop GPU; 3–6 M parameters.</li>
+    <li><b>Exact synthetic sources with known answers.</b> <code>doclex</code> gives every document its own motif lexicon, spelled out in a header; the exact likelihood stays computable because the header reveals the lexicon. The Bayes-optimal predictor reads each spelling once and uses it perfectly afterwards: it is an exact one-shot learner.</li>
+    <li><b>An observation about in-context learning at this scale.</b> On 4 KiB <code>doclex</code> documents a flat full-attention model learns to look spellings up in the header in a sudden jump (val 1.732 → 1.647 between steps 3250 and 4250); on 16 KiB documents no model learns it within 1e16 FLOPs. In-context one-shot learning is therefore possible here, but only at short distances and after enough training.</li>
+  </ul>
+  <p>The hierarchy research closed with a negative result (<a href="../reports/hierarchy_at_small_scale.md">report</a>); this plan keeps the flat model and asks a different question: not <em>how to represent</em> the input, but <em>how to keep learning from it</em>.</p>
+  <div class="callout">
+    <b>The gap this plan targets.</b> In-context learning is one-shot but transient: its cost grows with the context, and it ends with it. In-weights learning is persistent but slow, and it interferes with earlier knowledge. Neither alone gives persistent one-shot learning without forgetting.
+  </div>
+</section>
+
+<section id="problem">
+  <h2>2. Problem definition</h2>
+
+  <h3 id="setting">2.1 Setting</h3>
+  <p>A learner <em>A</em> observes a stream of documents <i>x</i><sub>1</sub>, <i>x</i><sub>2</sub>, … once each, in order. It may change its state (weights, memory) after or during every document, within a compute budget per document. At checkpoints it is evaluated on held-out documents of every world seen so far, without updating on them. The stream is generated by a known process, so the Bayes-optimal learner <i>p</i><sup>*</sup>, which knows the generative process and conditions on the whole history 𝓗<sub><i>t</i></sub>, is computable (Section 3.2).</p>
+
+  <h3 id="knowledge">2.2 Three kinds of knowledge</h3>
+  <table>
+    <tr><th>Kind</th><th>In WorldStream</th><th>Lifetime</th><th>Where a learner should keep it</th></tr>
+    <tr><td>stable</td><td>syllables, regime structure, shared motifs</td><td>the whole stream</td><td>slow weights</td></tr>
+    <tr><td>world</td><td>a world's motif spellings</td><td>as long as the world recurs</td><td>fast memory, consolidated if it recurs</td></tr>
+    <tr><td>episodic</td><td>a world introduced once and tested after a delay</td><td>one exposure</td><td>fast memory</td></tr>
+  </table>
+
+  <h3 id="metrics">2.3 Metrics</h3>
+  <p>The basic quantity is the excess code length of learner <i>A</i> over the exact learner on a set of bytes <i>D</i>, in bits per byte:</p>
+  <div class="math"><span class="eqno">(1)</span>
+    <math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mrow><msub><mi>Δ</mi><mi>A</mi></msub><mo stretchy="false">(</mo><mi>D</mi><mo stretchy="false">)</mo><mo>=</mo><mfrac><mn>1</mn><mrow><mo stretchy="false">|</mo><mi>D</mi><mo stretchy="false">|</mo></mrow></mfrac><munder><mo>∑</mo><mrow><mi>t</mi><mo>∈</mo><mi>D</mi></mrow></munder><mrow><mo>[</mo><mo>−</mo><msub><mi>log</mi><mn>2</mn></msub><msub><mi>p</mi><mi>A</mi></msub><mo stretchy="false">(</mo><msub><mi>b</mi><mi>t</mi></msub><mo>∣</mo><msub><mi>b</mi><mrow><mo>&lt;</mo><mi>t</mi></mrow></msub><mo>,</mo><msub><mi>𝓗</mi><mi>t</mi></msub><mo stretchy="false">)</mo><mo>+</mo><msub><mi>log</mi><mn>2</mn></msub><msup><mi>p</mi><mo>*</mo></msup><mo stretchy="false">(</mo><msub><mi>b</mi><mi>t</mi></msub><mo>∣</mo><msub><mi>b</mi><mrow><mo>&lt;</mo><mi>t</mi></mrow></msub><mo>,</mo><msub><mi>𝓗</mi><mi>t</mi></msub><mo stretchy="false">)</mo><mo>]</mo></mrow></mrow></math>
+  </div>
+  <p>For a world <i>w</i> introduced once, three versions of the same later test documents are scored:</p>
+  <ul>
+    <li><b>Δ<sub>ctx</sub></b>: the introduction document is prepended in context (in-context learning, the learner's best case);</li>
+    <li><b>Δ<sub>after</sub></b>: the introduction was seen earlier in the stream and is no longer in context (retention);</li>
+    <li><b>Δ<sub>never</sub></b>: a control world with the same statistics that was never introduced (the learner can only use the test document itself).</li>
+  </ul>
+  <p>Retention is the fraction of the in-context benefit that survives the end of the context:</p>
+  <div class="math"><span class="eqno">(2)</span>
+    <math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mrow><mi>η</mi><mo>=</mo><mfrac><mrow><msub><mi>Δ</mi><mtext>never</mtext></msub><mo>−</mo><msub><mi>Δ</mi><mtext>after</mtext></msub></mrow><mrow><msub><mi>Δ</mi><mtext>never</mtext></msub><mo>−</mo><msub><mi>Δ</mi><mtext>ctx</mtext></msub></mrow></mfrac></mrow></math>
+  </div>
+  <p>η = 1 means the single exposure is as useful after it has left the context as inside it; η = 0 means nothing persisted. η is reported as a function of the delay <i>d</i> (documents between introduction and test). Because all three versions use the same exact reference, η needs no counterfactual oracle.</p>
+  <p>Forgetting of world <i>j</i> is the increase of its excess between the end of its block, τ<sub><i>j</i></sub>, and the end of the stream, <i>T</i> (backward transfer in the sense of Lopez-Paz and Ranzato, with the sign chosen so that larger is worse):</p>
+  <div class="math"><span class="eqno">(3)</span>
+    <math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mrow><msub><mi>F</mi><mi>j</mi></msub><mo>=</mo><msub><mi>Δ</mi><mi>j</mi></msub><mo stretchy="false">(</mo><mi>T</mi><mo stretchy="false">)</mo><mo>−</mo><msub><mi>Δ</mi><mi>j</mi></msub><mo stretchy="false">(</mo><msub><mi>τ</mi><mi>j</mi></msub><mo stretchy="false">)</mo></mrow></math>
+  </div>
+  <p>Plasticity compares how well a new world is learned late in the stream with how well a fresh learner learns it: after <i>n</i> documents of a new world introduced at stream time <i>t</i>,</p>
+  <div class="math"><span class="eqno">(4)</span>
+    <math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mrow><mi>Π</mi><mo stretchy="false">(</mo><mi>t</mi><mo>,</mo><mi>n</mi><mo stretchy="false">)</mo><mo>=</mo><msub><mi>Δ</mi><mtext>new</mtext></msub><mo stretchy="false">(</mo><mi>t</mi><mo>,</mo><mi>n</mi><mo stretchy="false">)</mo><mo>−</mo><msub><mi>Δ</mi><mtext>new</mtext></msub><mo stretchy="false">(</mo><msub><mi>t</mi><mn>0</mn></msub><mo>,</mo><mi>n</mi><mo stretchy="false">)</mo></mrow></math>
+  </div>
+  <p>where <i>t</i><sub>0</sub> is the start of the continual phase. Π &gt; 0 is loss of plasticity (Dohare et al.).</p>
+  <p><b>Cost accounting.</b> Every comparison states training FLOPs, inference FLOPs per byte, and stored bytes (replay buffers, memories), because a method can trade any of them for lower Δ. Comparisons are made at equal values of all three, or as Pareto fronts.</p>
+</section>
+
+<section id="benchmark">
+  <h2>3. WorldStream benchmark</h2>
+
+  <h3 id="stream">3.1 Generative process</h3>
+  <p>WorldStream extends <code>doclex</code> from documents to a stream.</p>
+  <ol>
+    <li><b>Global structure</b> (from the model seed, as in <code>ambiguous</code>): syllable inventory, regimes with Zipf lexicons over motif ids, durations, noise.</li>
+    <li><b>Worlds</b> <i>w</i> = 1 … <i>K</i>. Each world draws its own pool of <i>M</i> motifs by the <code>doclex</code> construction. A fraction ρ of the motif ids has a <em>shared</em> spelling, the same in every world (stable knowledge, learnable in weights); the other ids get world-specific spellings. ρ controls how much worlds agree, and therefore forward transfer and interference.</li>
+    <li><b>Introduction document.</b> The first document of a world: its tag, the header spelling out the whole pool (the <code>doclex</code> serialisation), then a body generated with that pool.</li>
+    <li><b>Later documents</b> of the world: the tag, then a body. No header: the spellings must come from memory or weights.</li>
+    <li><b>Tags</b> are short strings over bytes outside the source alphabet (e.g. <code>#</code> followed by a base-10 id and a newline). They identify the world, the way a name identifies a topic.</li>
+  </ol>
+  <figure>
+    <svg viewBox="0 0 900 230" role="img" aria-label="A WorldStream: introduction documents with headers, later documents with tags only, and evaluation points">
+      <text x="20" y="28" class="lbl">stream (one pass)</text>
+      <line x1="20" y1="70" x2="880" y2="70" stroke="#9aafd9" stroke-width="2"/>
+      <g>
+        <rect x="30" y="48" width="70" height="44" rx="6" fill="#eaf0fc" stroke="#3157a4"/><text x="38" y="67" class="lbl">#1 intro</text><text x="38" y="84" class="sm">header+body</text>
+        <rect x="108" y="48" width="50" height="44" rx="6" fill="#fff" stroke="#3157a4"/><text x="117" y="74" class="sm">#1 doc</text>
+        <rect x="166" y="48" width="50" height="44" rx="6" fill="#fff" stroke="#3157a4"/><text x="175" y="74" class="sm">#1 doc</text>
+        <rect x="224" y="48" width="70" height="44" rx="6" fill="#f1edfa" stroke="#5b3fa0"/><text x="232" y="67" class="lbl">#2 intro</text><text x="232" y="84" class="sm">header+body</text>
+        <rect x="302" y="48" width="50" height="44" rx="6" fill="#fff" stroke="#5b3fa0"/><text x="311" y="74" class="sm">#2 doc</text>
+        <rect x="360" y="48" width="50" height="44" rx="6" fill="#fff" stroke="#3157a4"/><text x="369" y="74" class="sm">#1 doc</text>
+        <rect x="418" y="48" width="70" height="44" rx="6" fill="#e8f5ef" stroke="#176b50"/><text x="426" y="67" class="lbl">#3 intro</text><text x="426" y="84" class="sm">seen once</text>
+        <rect x="496" y="48" width="50" height="44" rx="6" fill="#fff" stroke="#5b3fa0"/><text x="505" y="74" class="sm">#2 doc</text>
+        <rect x="554" y="48" width="70" height="44" rx="6" fill="#fff5df" stroke="#875b13"/><text x="562" y="67" class="lbl">#4 intro</text><text x="562" y="84" class="sm">header+body</text>
+        <rect x="632" y="48" width="50" height="44" rx="6" fill="#fff" stroke="#875b13"/><text x="641" y="74" class="sm">#4 doc</text>
+        <text x="700" y="74" class="sm">…</text>
+      </g>
+      <g>
+        <line x1="400" y1="100" x2="400" y2="150" stroke="#c18a28" stroke-dasharray="4 3"/>
+        <line x1="720" y1="100" x2="720" y2="150" stroke="#c18a28" stroke-dasharray="4 3"/>
+        <text x="300" y="168" class="sm">checkpoint: held-out docs of worlds 1, 2</text>
+        <text x="610" y="168" class="sm">checkpoint: worlds 1–4 (3 tested after delay)</text>
+      </g>
+      <text x="20" y="205" class="sm">Each test document is scored three ways: intro in context (Δ_ctx), intro only earlier in the stream (Δ_after), never-introduced control world (Δ_never).</text>
+    </svg>
+    <figcaption>A WorldStream with a mixed schedule. World 3 is episodic (introduced once, tested after a delay); worlds 1, 2 and 4 recur.</figcaption>
+  </figure>
+
+  <h3 id="exact">3.2 What is exact</h3>
+  <table>
+    <tr><th>Quantity</th><th>How</th></tr>
+    <tr><td>code lengths of an introduction document</td><td>as in <code>doclex</code>: header bytes sequentially, body by the forward algorithm with the world's pool. Shared motifs are known to the exact learner before the header, so their header bytes are cheaper: the header coder conditions on the shared spellings.</td></tr>
+    <tr><td>code lengths of a later document</td><td>body by the forward algorithm with the world's pool, which the exact learner knows from the introduction</td></tr>
+    <tr><td>Δ<sub>ctx</sub>, Δ<sub>after</sub>, Δ<sub>never</sub></td><td>all against the same exact learner, who has seen the introduction (for the control world: the control's own introduction, which the model never sees)</td></tr>
+    <tr><td>tags</td><td>not scored (masked); their cost depends on the schedule and is not part of the question</td></tr>
+    <tr><td>a learner without the introduction</td><td><b>not exact</b>: it would have to marginalise the pool. Not needed: Δ<sub>never</sub> is measured on models, and η (2) uses the exact learner only as a common reference</td></tr>
+  </table>
+  <p>Verification follows M2: brute-force enumeration on a tiny stream source (two worlds, two motifs), header probabilities summing to 1 with and without shared spellings, round-trip of pools through headers, and the per-class bit accounting of <code>doclex</code> (header, first occurrence, recurrences).</p>
+
+  <h3 id="schedules">3.3 Schedules</h3>
+  <table>
+    <tr><th>Schedule</th><th>Order</th><th>Question</th></tr>
+    <tr><td><b>blocked</b></td><td>all documents of world 1, then world 2, …</td><td>classic continual learning: forgetting <i>F<sub>j</sub></i>, plasticity Π</td></tr>
+    <tr><td><b>interleaved</b></td><td>worlds mixed uniformly, many passes</td><td>multitask reference (upper bound for weight learning)</td></tr>
+    <tr><td><b>spaced</b></td><td>worlds recur with controlled gaps</td><td>retention as a function of delay and number of exposures</td></tr>
+    <tr><td><b>episodic</b></td><td>a world introduced once, tested after <i>d</i> documents</td><td>one-shot retention η(<i>d</i>)</td></tr>
+  </table>
+  <p>Default sizes (to be fixed at review): 4 KiB documents, <i>M</i> = 48 motifs per world, ρ ∈ {0, 0.25, 0.5}, <i>K</i> = 64–512 worlds per stream, streams of 4–32 MB. Distances between a header and its use stay within the range where in-context lookup is learnable at this scale (Section 1).</p>
+</section>
+
+<section id="hypotheses">
+  <h2>4. Hypotheses</h2>
+  <div class="prop"><b>H1 (in-context is not in-weights).</b> A flat Transformer trained to use introductions in context reaches a small Δ<sub>ctx</sub>, but with ordinary online gradient steps η(<i>d</i>) is close to 0 once the introduction has left the context: one exposure leaves little in the weights.</div>
+  <div class="prop"><b>H2 (forgetting is real at this scale).</b> On blocked schedules, sequential training increases the excess on earlier worlds by a measurable amount (<i>F<sub>j</sub></i> well above seed noise), and replay reduces it at the price of compute and stored bytes.</div>
+  <div class="prop"><b>H3 (fast memory gives persistent one-shot learning).</b> A key–value memory, written from the model's activations while it reads an introduction and kept across documents, raises η(<i>d</i>) well above the best weight-update baseline at a small increase in inference FLOPs.</div>
+  <div class="prop"><b>H4 (consolidation without raw data).</b> Periodic consolidation of the fast memory into the slow weights, by replay generated from the memory, reduces forgetting at least as much as experience replay with the same number of stored bytes, and frees memory for new worlds without losing old ones.</div>
+  <p class="small">H1 and H2 are about the problem, H3 and H4 about the method. If H1 or H2 fails (the problem does not appear at this scale), the method stage is not started (gate G5).</p>
+</section>
+
+<section id="methods">
+  <h2>5. Methods</h2>
+
+  <h3 id="baselines">5.1 Baselines</h3>
+  <table>
+    <tr><th>Id</th><th>Method</th><th>What it represents</th></tr>
+    <tr><td>B0</td><td>online gradient descent, one pass, constant or cosine learning rate</td><td>naive continual training</td></tr>
+    <tr><td>B1</td><td>interleaved multi-pass training on all worlds</td><td>multitask upper bound for weight learning</td></tr>
+    <tr><td>B2</td><td>experience replay with a buffer of <i>S</i> stored bytes (reservoir sampling)</td><td>the standard strong baseline (Rolnick et al.)</td></tr>
+    <tr><td>B3</td><td>EWC (diagonal Fisher)</td><td>regularisation-based protection (Kirkpatrick et al.)</td></tr>
+    <tr><td>B4</td><td>dynamic evaluation: gradient steps on each document while reading it</td><td>in-weights one-shot learning (Krause et al.)</td></tr>
+    <tr><td>B5</td><td>long context: the introduction kept in context</td><td>in-context learning, the reference for Δ<sub>ctx</sub></td></tr>
+    <tr><td>B6</td><td>retrieval: stored activations of past documents, attended by kNN</td><td>non-parametric memory (Memorizing Transformers, kNN-LM)</td></tr>
+  </table>
+
+  <h3 id="fsm">5.2 Fast memory</h3>
+  <p>The flat byte Transformer gets one memory layer between two of its blocks. The memory is a matrix <b>M</b> (or a set of key–value slots) that persists across documents. At position <i>t</i> the layer computes a key <b>k</b><sub><i>t</i></sub>, a value <b>v</b><sub><i>t</i></sub> and a query <b>q</b><sub><i>t</i></sub> from the residual stream, reads, and writes with a gated delta rule:</p>
+  <div class="math"><span class="eqno">(5)</span>
+    <math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mrow><msub><mi>𝐌</mi><mi>t</mi></msub><mo>=</mo><msub><mi>𝐌</mi><mrow><mi>t</mi><mo>−</mo><mn>1</mn></mrow></msub><mo>+</mo><msub><mi>β</mi><mi>t</mi></msub><mspace width="0.2em"/><mo stretchy="false">(</mo><msub><mi>𝐯</mi><mi>t</mi></msub><mo>−</mo><msub><mi>𝐌</mi><mrow><mi>t</mi><mo>−</mo><mn>1</mn></mrow></msub><msub><mi>𝐤</mi><mi>t</mi></msub><mo stretchy="false">)</mo><mspace width="0.2em"/><msubsup><mi>𝐤</mi><mi>t</mi><mo>⊤</mo></msubsup><mo>,</mo><mspace width="1.5em"/><msub><mi>𝐲</mi><mi>t</mi></msub><mo>=</mo><msub><mi>𝐌</mi><mrow><mi>t</mi><mo>−</mo><mn>1</mn></mrow></msub><msub><mi>𝐪</mi><mi>t</mi></msub></mrow></math>
+  </div>
+  <p>with a learned write gate β<sub><i>t</i></sub> ∈ [0, 1]. The delta rule writes only the part of <b>v</b><sub><i>t</i></sub> that the memory does not already predict, the fast-weight view of linear attention (Schlag, Irie and Schmidhuber). Unlike TTT layers and Titans, the memory is <em>not</em> reset between documents: it carries world knowledge from an introduction to later documents. Design choices to compare:</p>
+  <ul>
+    <li><b>write gate</b>: learned from the residual stream, or surprise-driven (the byte loss or its gradient at <i>t</i>, as in Titans);</li>
+    <li><b>capacity</b>: one dense matrix (<i>d<sub>k</sub></i> × <i>d<sub>v</sub></i>) against a sparse slot memory with product keys (Lample et al.), where a write touches few slots and so interferes less;</li>
+    <li><b>decay</b>: none, constant, or per-slot by usage;</li>
+    <li><b>tag conditioning</b>: whether keys can depend on the document's tag, so that worlds are stored apart.</li>
+  </ul>
+  <p>Cost: one read and one write per byte, <i>O</i>(<i>d<sub>k</sub> d<sub>v</sub></i>) for the dense memory; stored bytes are the memory itself.</p>
+
+  <h3 id="consolidation">5.3 Consolidation</h3>
+  <p>The memory is finite, and its content is lost if overwritten. Consolidation moves what recurs into the slow weights, in the spirit of complementary learning systems (McClelland, McNaughton and O'Reilly): fast episodic storage, slow integration by interleaved replay.</p>
+  <ol>
+    <li><b>Replay generation.</b> Every <i>C</i> documents the model, reading from its memory, generates sequences for the worlds it holds (prompted with their tags), or replays stored keys as contexts.</li>
+    <li><b>Distillation.</b> The slow weights are trained to predict, <em>without</em> the memory, what the model predicts <em>with</em> it on these sequences, interleaved with recent real documents.</li>
+    <li><b>Release.</b> Slots whose content the slow weights now predict (small delta-rule error with the memory disabled) are decayed and reused.</li>
+  </ol>
+  <p>The comparison that matters is with experience replay (B2) at equal stored bytes: the memory stores compressed knowledge, the replay buffer raw documents.</p>
+
+  <h3 id="metatrain">5.4 Two-loop protocol</h3>
+  <p>A memory's read and write projections are useful only if the model has learned to use them. Training therefore has two stages:</p>
+  <ul>
+    <li><b>Meta-training</b> (outer loop) on many short streams from worlds of seed set A: the model learns syllables and regimes, in-context lookup, and how to write and read the memory, by back-propagating through the memory over a stream segment (truncated, a few documents).</li>
+    <li><b>Evaluation streams</b> on new worlds from seed set B, never seen in meta-training. Here the learner runs online: the memory is written, consolidation runs as specified, the slow weights change only through consolidation (or through B0–B4 for baselines). All metrics of Section 2.3 are measured here.</li>
+  </ul>
+  <p>Baselines get the same meta-training compute (without a memory), so that differences come from the mechanism, not from more training.</p>
+</section>
+
+<section id="experiments">
+  <h2>6. Experimental plan</h2>
+  <table>
+    <tr><th>Id</th><th>Experiment</th><th>Answers</th></tr>
+    <tr><td>L0</td><td>build and verify WorldStream; known answers per class and schedule</td><td>is the benchmark exact and well posed?</td></tr>
+    <tr><td>L1</td><td>in-context baseline B5: Δ<sub>ctx</sub> against header distance and training steps</td><td>can a flat model use an introduction in context at this scale? (the <code>doclex</code> jump)</td></tr>
+    <tr><td>L2</td><td>retention under weight updates: B0 and B4, η(<i>d</i>) against learning rate and steps per document</td><td>H1</td></tr>
+    <tr><td>L3</td><td>forgetting and plasticity on blocked schedules: B0, B2 (buffer sizes), B3; B1 as reference; ρ ∈ {0, 0.5}</td><td>H2</td></tr>
+    <tr><td>L4</td><td>fast memory without consolidation: η(<i>d</i>), forgetting through overwriting, memory size and write-gate variants</td><td>H3</td></tr>
+    <tr><td>L5</td><td>consolidation: forgetting and plasticity at equal stored bytes against B2</td><td>H4</td></tr>
+    <tr><td>L6</td><td>transfer check on natural text: documents that introduce new names or terms and use them later</td><td>does it carry over beyond the synthetic source?</td></tr>
+  </table>
+</section>
+
+<section id="roadmap">
+  <h2>7. Roadmap and decision gates</h2>
+  <p class="small">Thresholds are proposals for review; each is fixed in the README before the runs it decides, as in M2–M4. "Seeds" means 3 model seeds unless stated.</p>
+  <div class="phase"><h3>N1 — Specification review</h3><span class="pill green">This document</span>
+    <ul><li>Fix the metrics, the WorldStream parameters, the cost accounting and the gate thresholds.</li></ul>
+    <b>Deliverable:</b> reviewed v0.2 of this plan.</div>
+  <div class="phase gate"><h3>N2 — WorldStream benchmark</h3><span class="pill">L0, L1</span><span class="pill amber">Gate G4</span>
+    <ul><li><b>G4</b>: exactness verified (brute force, normalisation, round trip), and in-context use works at this scale: a meta-trained flat model reaches Δ<sub>ctx</sub> ≤ ½ Δ<sub>never</sub> on later documents of introduced worlds. Otherwise shorten the distances or simplify worlds before anything else.</li></ul>
+    <b>Deliverable:</b> benchmark package with known answers and the in-context reference.</div>
+  <div class="phase gate"><h3>N3 — Baselines</h3><span class="pill">L2, L3</span><span class="pill amber">Gate G5</span>
+    <ul><li><b>G5</b> (is there a problem worth solving?): the best weight-update baseline keeps η(<i>d</i> = 16 documents) &lt; 0.5, and blocked training without replay forgets <i>F<sub>j</sub></i> ≥ 0.05 bits/byte on earlier worlds (over seeds). If both fail, the problem does not appear at this scale: revise the benchmark or stop.</li></ul>
+    <b>Deliverable:</b> retention, forgetting and plasticity curves of B0–B6 with their costs.</div>
+  <div class="phase gate"><h3>N4 — Fast memory</h3><span class="pill">L4</span><span class="pill amber">Gate G6</span>
+    <ul><li><b>G6</b>: η(<i>d</i> = 16) at least twice that of the best baseline from N3, at ≤ 1.2× inference FLOPs and no more stored bytes than B2's buffer, over seeds.</li></ul>
+    <b>Deliverable:</b> evidence for or against persistent one-shot learning with a test-time-written memory.</div>
+  <div class="phase gate"><h3>N5 — Consolidation</h3><span class="pill">L5</span><span class="pill amber">Gate G7</span>
+    <ul><li><b>G7</b>: forgetting at most half that of B0, and no worse than B2 at equal stored bytes and equal training FLOPs, with plasticity Π not worse than B2's.</li></ul>
+    <b>Deliverable:</b> evidence for or against consolidation from memory without raw-data replay.</div>
+  <div class="phase"><h3>N6 — Natural-text check and write-up</h3><span class="pill">L6</span>
+    <ul><li>Only after G6 or G7: a small natural-text test, and a report in the style of the hierarchy report, negative results included.</li></ul>
+    <b>Deliverable:</b> report.</div>
+</section>
+
+<section id="implementation">
+  <h2>8. Implementation</h2>
+  <table>
+    <tr><th>Part</th><th>Reuses</th><th>New</th></tr>
+    <tr><td>benchmark</td><td><code>doclex.zig</code> (pool sampler, header coder, per-document source, exact scoring), <code>gen</code>, labels and byte classes</td><td>world pools with shared spellings, tags, stream schedules, the header coder conditioned on shared spellings, per-world held-out sets, the three scoring variants</td></tr>
+    <tr><td>model</td><td>flat model (<code>gpt.zig</code>), its f64 reference and the GPU-against-CPU tests</td><td>memory layer (read and delta-rule write kernels, gate, decay), back-propagation through the memory over a document segment, reference and gradient tests</td></tr>
+    <tr><td>training</td><td>training driver, Colab notebook and job files</td><td>online stream driver (single pass, per-document updates, checkpoints), baselines B0–B6, consolidation loop, cost accounting (FLOPs, stored bytes)</td></tr>
+  </table>
+  <p>Order of work: N2 needs only the benchmark and the existing flat model; the memory layer is built only after G5.</p>
+</section>
+
+<section id="risks">
+  <h2>9. Risks and open questions</h2>
+  <ul>
+    <li><b>In-context lookup is slow to emerge at this scale.</b> On <code>doclex</code> it took about 3500 steps at 4 KiB and did not happen at 16 KiB. Meta-training must reach it reliably, otherwise Δ<sub>ctx</sub> is no reference. Mitigation: short distances, a curriculum, gate G4.</li>
+    <li><b>Training through the memory is expensive and unstable.</b> Back-propagating through writes across documents needs truncation; the write gate may collapse (never write, or always). Mitigation: start with a fixed write rule and a learned read, then learn the gate.</li>
+    <li><b>Small models may not show the effects.</b> Forgetting and in-weights retention depend on capacity and learning rates. G5 decides whether the problem exists here before any method is built.</li>
+    <li><b>Metric confounds.</b> Online learning rates, schedule lengths and the choice of checkpoints change forgetting numbers. All baselines get the same tuning budget; learning rates are tuned on seed set A only.</li>
+    <li><b>The exact learner is idealised.</b> It knows the generative family. That is a strength for measurement (a true optimum) and a limitation for generality; L6 tests transfer.</li>
+    <li><b>Run-to-run nondeterminism</b> (about 0.002 bits/byte at a fixed seed on chunked models, 0.0003 on flat ones) sets the resolution; gates use seed averages.</li>
+    <li><b>Open:</b> whether tags should be required (worlds identified explicitly) or worlds should be inferred from content; whether episodic and world knowledge need separate memories; how to set the consolidation interval.</li>
+  </ul>
+</section>
+
+<section id="references">
+  <h2>10. Selected references</h2>
+  <p class="small">From memory; to be checked against the original publications before any citation outside this plan.</p>
+  <ul>
+    <li>McCloskey, M., Cohen, N. J. Catastrophic interference in connectionist networks: the sequential learning problem. 1989.</li>
+    <li>French, R. M. Catastrophic forgetting in connectionist networks. Trends in Cognitive Sciences, 1999.</li>
+    <li>McClelland, J. L., McNaughton, B. L., O'Reilly, R. C. Why there are complementary learning systems in the hippocampus and neocortex. Psychological Review, 1995.</li>
+    <li>Kumaran, D., Hassabis, D., McClelland, J. L. What learning systems do intelligent agents need? Complementary learning systems theory updated. Trends in Cognitive Sciences, 2016.</li>
+    <li>Kirkpatrick, J. et al. Overcoming catastrophic forgetting in neural networks. PNAS, 2017.</li>
+    <li>Zenke, F., Poole, B., Ganguli, S. Continual learning through synaptic intelligence. ICML, 2017.</li>
+    <li>Lopez-Paz, D., Ranzato, M. Gradient episodic memory for continual learning. NeurIPS, 2017.</li>
+    <li>Shin, H. et al. Continual learning with deep generative replay. NeurIPS, 2017.</li>
+    <li>Rolnick, D. et al. Experience replay for continual learning. NeurIPS, 2019.</li>
+    <li>Dohare, S. et al. Loss of plasticity in deep continual learning. Nature, 2024.</li>
+    <li>Ibrahim, A. et al. Simple and scalable strategies to continually pre-train large language models. 2024.</li>
+    <li>Krause, B. et al. Dynamic evaluation of neural sequence models. ICML, 2018.</li>
+    <li>Finn, C., Abbeel, P., Levine, S. Model-agnostic meta-learning for fast adaptation of deep networks. ICML, 2017.</li>
+    <li>Ba, J. et al. Using fast weights to attend to the recent past. NeurIPS, 2016.</li>
+    <li>Schlag, I., Irie, K., Schmidhuber, J. Linear Transformers are secretly fast weight programmers. ICML, 2021.</li>
+    <li>Sun, Y. et al. Learning to (learn at test time): RNNs with expressive hidden states. 2024.</li>
+    <li>Behrouz, A., Zhong, P., Mirrokni, V. Titans: learning to memorize at test time. 2025.</li>
+    <li>Lample, G. et al. Large memory layers with product keys. NeurIPS, 2019.</li>
+    <li>Khandelwal, U. et al. Generalization through memorization: nearest neighbor language models. ICLR, 2020.</li>
+    <li>Wu, Y. et al. Memorizing Transformers. ICLR, 2022.</li>
+    <li>Olsson, C. et al. In-context learning and induction heads. 2022.</li>
+    <li>Chan, S. C. Y. et al. Data distributional properties drive emergent in-context learning in Transformers. NeurIPS, 2022.</li>
+    <li>Meng, K. et al. Locating and editing factual associations in GPT. NeurIPS, 2022.</li>
+  </ul>
+</section>
+</main>
+</div>
+
+<footer>AHLM · Persistent learning in a flat byte model · Research planning document · Version 0.1 · 2 December 2026 · Draft for review</footer>
+</div>
+</body>
+</html>
