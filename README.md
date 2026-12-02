@@ -15,7 +15,7 @@ The design and the research plan live in [docs/planning/](docs/planning/):
 
 - [ahlm_research_roadmap_and_mathematical_foundation.html](docs/planning/ahlm_research_roadmap_and_mathematical_foundation.html) (v0.1: problem definition, positioning, causality rules, metrics)
 - [ahlm_hpgm_architecture_b_v0.2.html](docs/planning/ahlm_hpgm_architecture_b_v0.2.html) (v0.2: HPGM model, ELBO, compute-aware objective, experiment plan and roadmap; supersedes the architecture and roadmap parts of v0.1)
-- [ahlm_persistent_learning_v0.1.html](docs/planning/ahlm_persistent_learning_v0.1.html) (next research line: one-shot and continual learning without forgetting in the flat byte model, WorldStream benchmark with exact references, fast memory + consolidation, gates G4–G7)
+- [ahlm_persistent_learning_v0.1.html](docs/planning/ahlm_persistent_learning_v0.1.html) (next research line: one-shot and continual learning without forgetting in the flat byte model, WorldStream benchmark with exact references, fast memory + consolidation, gates G4–G7); benchmark built: [WorldStream](#persistent-learning-the-worldstream-benchmark-n2)
 
 ## Engineering constraints
 
@@ -76,7 +76,7 @@ development machine its MSVC host compiler is too new for CUDA 13.2.
 ```
 build.zig
 src/
-  main.zig              CLI (ahlm-bench): gen | sample | score | perf | presets | train
+  main.zig              CLI (ahlm-bench): gen | wsgen | sample | score | perf | presets | train
   core/
     rng.zig             SplitMix64 + xoshiro256**, deterministic stream derivation
     parallel.zig        parallel-for over items with dynamic scheduling
@@ -86,6 +86,8 @@ src/
     source.zig          source definition (single source of truth for all probabilities)
     sampler.zig         ancestral sampler + per-byte ground-truth labels
     doclex.zig          per-document lexicon source: pool, header code, exact scoring
+    worldstream.zig     WorldStream: worlds, tags, windows, streams, probes, exact scoring
+    wsbench.zig         WorldStream package generation (`wsgen`)
     forward.zig         exact likelihood (semi-Markov forward), brute-force verifier
     posterior.zig       exact posterior boundary marginals (forward-backward), brute-force verifier
     stats.zig           per-level statistics, histograms, oracle boundary metrics
@@ -2100,6 +2102,169 @@ Reading:
     states' predictive content is close to that of a constant: the source's structure beyond
     the next motif is mostly the regime, which a 256-byte flat model already tracks.
 - The next decision concerns the benchmark and scale (M8), not another architecture variant.
+
+## Persistent learning: the WorldStream benchmark (N2)
+
+Plan: [ahlm_persistent_learning_v0.1.html](docs/planning/ahlm_persistent_learning_v0.1.html).
+That plan studies one-shot and continual learning in the flat byte model against exact references.
+This section covers its benchmark (milestone N2, experiment L0): the generator, the exact scoring,
+the verification and the known answers. The in-context reference (L1, gate G4) is next.
+
+The N1 specification review has not taken place, so the parameters below are proposals. Where they
+differ from the plan, the reason is given.
+
+### Design (as built)
+
+- **Base source:** a `doc_lexicon` preset (`doclex`: 48 motif ids, 4 regimes, 10 syllables, 5 %
+  noise). Syllables, regimes, Zipf lexicons over motif ids, durations and noise are global, as in
+  `doclex`.
+- **World:** a motif pool drawn by the doclex construction from the world's own random stream.
+  - Motif ids `[0, n_shared)` keep the base source's spelling in every world. This is the stable
+    knowledge, and the weights can learn it.
+  - The other ids get world-specific spellings. `--shared ρ` sets n_shared = round(ρ M).
+- **Introduction document:** tag, then a header spelling out the whole pool (the doclex
+  serialisation, shared motifs included), then a body generated with the pool.
+- **Later document:** tag, then a body. No header.
+- **Tag:** `#`, six decimal digits, `\n` (8 bytes).
+  - Tags are a bijection of the global world number, so they are distinct for every world of a
+    package (train, val, test, stream and control worlds come from disjoint ranges).
+  - Tags are not scored: their exact code length is stored as 0, and they have their own class.
+- **Document length 2048 bytes** (plan: 4 KiB). With this length, a window [introduction, later
+  document] is 4 KiB long. The header-to-use distances then stay at most ~3.5 KiB, the range where
+  the in-context lookup emerged on `doclex` (plan, Section 1).
+
+**Exact reference p\*** (plan, Section 3.2). p\* knows the generative process and the pools of the
+introductions it has read.
+
+- **Header bytes** are coded conditionally on the shared spellings: shared motifs cost 0 bits, and
+  a deviation from a shared spelling has probability 0 (`doclex.parseHeaderShared`).
+- **A body** is scored by the forward algorithm with its world's pool. For a later document, that
+  is the pool p\* parsed from the world's introduction, earlier in the window or stream.
+- **A control (never-introduced) world** is scored with its own pool: the control's own
+  introduction, which the model never sees.
+- All Δ = model − p\* therefore share one reference. In particular, η = (Δnever − Δafter) /
+  (Δnever − Δctx) needs no other oracle.
+
+**Byte classes** (`<split>.cls`, u8 = class | role << 4):
+
+| class | bytes |
+|---|---|
+| `tag` | tag bytes (exact code length 0, not scored) |
+| `header_known` | header bytes of shared motifs, and the header end (0 bits for p\*) |
+| `header_world` | header bytes of world-specific motifs |
+| `body_shared` | body bytes of shared motifs |
+| `body_first` | body bytes of a world-specific motif's first occurrence in the document body |
+| `body_recur` | body bytes of a world-specific motif that occurred earlier in the body |
+
+Roles: `prefix` (first document of a window), `ctx` (test document whose world's introduction is
+the window's prefix), `never` (test document of a world not introduced, neither in the window nor
+in the stream), `after` (stream probe: world introduced earlier in the stream, not in the
+window), `stream_intro`, `stream_later`.
+
+### Window splits (flat model; meta-training and L1)
+
+Each window has two documents: [introduction of world p, later document of world w], 4096 bytes.
+
+- **train** (world set A): independent windows. With probability `--ctx-prob` (0.5), p = w
+  (`ctx`); otherwise p is an unrelated world (`never`). The model has to learn to use a header
+  only when the tags agree.
+- **val, test** (world sets B and C): **paired** windows. Window 2j is ctx and window 2j+1 is
+  never, with the *same* test document. Δctx and Δnever are therefore measured on identical bytes
+  with identical exact bits.
+- The files are train-compatible (`doc_len` in `summary.json` is the window length). `train`
+  reads `val.cls` and reports bits per role.class. At every evaluation it also logs Δctx and Δnever
+  on the test documents' bodies, total and on `body_first`. The run summary has a `worldstream`
+  block (`delta_ctx`, `delta_never`, `delta_ratio`, per class, `g4_in_context_met`).
+
+**Gate G4, in-context part** (plan, Section 7): Δctx ≤ ½ Δnever on the body bytes of the val test
+documents, after meta-training. The threshold comes from the plan; it is to be confirmed before the
+L1 runs.
+
+### Evaluation streams (L2 and later)
+
+`--schedule blocked,interleaved,spaced` writes one stream per schedule. All schedules use the same
+worlds and the same documents, in a different order.
+
+- **Recurring worlds:** K = 64 worlds with n = 8 documents each, the introduction first.
+  - `blocked`: world after world.
+  - `interleaved`: a uniform shuffle of all documents (a world's first document is its
+    introduction).
+  - `spaced`: introductions every s = 4 slots, recurrences after expanding gaps s·2^k. The realised
+    gaps of world 0 are 1, 4, 13, 33, 83 and 198 documents; they compress at the end of the stream.
+- **Episodic worlds:** E = 16 worlds, introduced once each and placed evenly early enough for the
+  largest delay. They are probed after d ∈ {1, 2, 4, 8, 16, 32, 64} documents.
+- **Control worlds:** C = 16, never introduced.
+- **Probes:** held-out test documents (2 per world), as windows [prefix, test]:
+  - `ctx`: the stream's introduction, byte for byte, then the test document;
+  - `after`: the introduction of an unrelated filler world, then the same test document;
+  - for controls, `ctx_control` and `never` the same way.
+- **Events** (`events_<schedule>.csv`): evaluate after stream document `after_doc` has been
+  processed.
+  - Checkpoints (16, evenly spaced; `blocked`: the end of every block, for Fj = Δj(T) − Δj(τj))
+    evaluate every probe of the worlds introduced so far, plus all control probes.
+  - Delay events evaluate the episodic world's probes and all control probes.
+- **Files:** `stream_<s>.{bytes,labels,nll,cls,docs.csv}`, `probe_<s>.{bytes,labels,nll,cls,csv}`,
+  `events_<s>.csv`.
+
+The online learner and the drivers for these events (B0–B6) are not built yet (N3).
+
+### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
+
+| n_shared (ρ) | header B / intro | pool bits / intro | true BPB (excl. tags) | test body BPB | `body_first` share of test bodies |
+|---|---|---|---|---|---|
+| 0 (0) | 572 | 976 | 1.2794 | 1.2111 | 8.1 % |
+| 12 (0.25) | 552 | 730 | 1.2349 | 1.2226 | 6.2 % |
+| 24 (0.5) | 547 | 488 | 1.1544 | 1.1942 | 3.9 % |
+
+Exact bits per byte by class (val, ρ = 0): header (world motifs) 1.709, prefix body first
+occurrence 1.415, prefix body recurrence 1.183, test body first occurrence 1.423, test body
+recurrence 1.192. With ρ = 0.5, shared motifs are 44 % of the test-body bytes (1.227 bits/byte).
+
+The streams (528 documents, 1.08 MB) have the same exact BPB under every schedule: 1.2389 at ρ = 0.
+That is a check, not a coincidence: once each introduction precedes its world's documents, p\*'s
+code length does not depend on the order.
+
+### Verification
+
+- **Shared-spelling header coder** (tiny source): the header probabilities sum to 1 with 0, 1 and
+  2 of the 2 motifs shared. On `doclex`, with 0, 12, 24 and 48 shared:
+  - pools round-trip through headers;
+  - shared header bytes cost 0 bits;
+  - a changed shared byte has probability 0.
+- **Windows:**
+  - the per-byte code lengths sum to the pool bits plus the forward bodies;
+  - tags and known header bytes are 0;
+  - the paired windows share test bytes and exact bits;
+  - the body classes are consistent with the labels.
+- **Brute force** (tiny source, with and without a shared motif): every header is enumerated, and
+  exactly one matches the window's. The window's exact code length (introduction plus a test-body
+  prefix) equals the sampler's pool bits plus brute-force body probabilities. This check is
+  independent of the header parser and the forward pass.
+- **Streams:**
+  - every schedule keeps each world's documents in order, introduction first;
+  - events fit the stream, and delay events point at their world's introduction;
+  - scoring from the stream's introductions equals scoring with the generator's pools;
+  - ctx/after probe pairs share their test bits.
+
+### Usage
+
+```sh
+zig build -Doptimize=ReleaseFast
+# windows (train 16384, val/test 512 paired) and the three evaluation streams, rho = 0.25
+./zig-out/bin/ahlm-bench wsgen --preset doclex --shared 0.25 --train-docs 16384 --val-docs 512 --test-docs 512 \
+    --schedule blocked,interleaved,spaced            # -> data/ws-doclex-s12
+# in-context reference (L1): a flat model on the windows
+./zig-out/bin/ahlm-bench train --data data/ws-doclex-s12 --run ws-l1 --steps 12000
+```
+
+### Open (for the N1 review)
+
+- Fix ρ for L1 (0 is the cleanest in-context test, 0.25 the plan's middle value), the train window
+  mix (`--ctx-prob`), and the G4 threshold.
+- Probe prefixes for `after`/`never` are introductions of unrelated worlds. This keeps the three
+  variants identical in layout, but a memory model also reads a foreign header there.
+- The plan's 4 KiB documents would need 8 KiB windows, beyond the distances at which in-context
+  lookup has been seen to emerge at this scale.
 
 ## Performance
 

@@ -26,6 +26,7 @@ const auxmod = @import("auxpred.zig");
 const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
 const Rng = @import("../core/rng.zig").Rng;
+const ws = @import("../synth/worldstream.zig");
 const Config = cfgmod.Config;
 
 /// Model architecture of a run.
@@ -232,21 +233,102 @@ fn loadNear(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize) !?N
 /// body (their spelling is only in the header), and recurrences whose previous occurrence starts
 /// at most / more than `recur_window` bytes earlier.
 pub const recur_window = 256;
-pub const n_classes = 4;
-pub const class_names = [n_classes][]const u8{ "header", "body_first", "body_recur_near", "body_recur_far" };
+pub const n_doclex_classes = 4;
+pub const doclex_class_names = [n_doclex_classes][]const u8{ "header", "body_first", "body_recur_near", "body_recur_far" };
+pub const max_classes = ws.n_roles * ws.n_classes;
+
+/// WorldStream classes: role.class (key = role * ws.n_classes + class).
+const ws_class_names = blk: {
+    var a: [max_classes][]const u8 = undefined;
+    for (0..ws.n_roles) |r| {
+        for (0..ws.n_classes) |c| a[r * ws.n_classes + c] = ws.role_names[r] ++ "." ++ ws.class_names[c];
+    }
+    break :blk a;
+};
 
 const Classes = struct {
     cls: []u8,
-    count: [n_classes]usize,
+    n: usize,
+    names: []const []const u8,
+    /// WorldStream package (val.cls): keys are role.class.
+    worldstream: bool,
+    count: [max_classes]usize,
     /// Exact bits per class (NaN without val.nll).
-    true_bits: [n_classes]f64,
+    true_bits: [max_classes]f64,
 
     fn deinit(self: *Classes, gpa: std.mem.Allocator) void {
         gpa.free(self.cls);
     }
+
+    fn exactBpb(self: *const Classes, k: usize) f64 {
+        return self.true_bits[k] / @as(f64, @floatFromInt(@max(1, self.count[k])));
+    }
+
+    /// WorldStream: model minus exact bits per byte over the body bytes of the test documents
+    /// with `role` (ctx or never), optionally of one class only.
+    fn wsDelta(self: *const Classes, ev: *const EvalResult, role: ws.Role, class: ?ws.Class) f64 {
+        var n: f64 = 0;
+        var d: f64 = 0;
+        for ([_]ws.Class{ .body_shared, .body_first, .body_recur }) |c| {
+            if (class) |only| if (c != only) continue;
+            const k = @as(usize, @intFromEnum(role)) * ws.n_classes + @intFromEnum(c);
+            if (self.count[k] == 0) continue;
+            const cnt: f64 = @floatFromInt(self.count[k]);
+            n += cnt;
+            d += (ev.cls_bpb[k] - self.exactBpb(k)) * cnt;
+        }
+        return if (n > 0) d / n else std.math.nan(f64);
+    }
 };
 
 fn loadClasses(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize, doc_len: usize) !?Classes {
+    if (try loadWsClasses(gpa, io, dir, n_bytes)) |c| return c;
+    return loadDoclexClasses(gpa, io, dir, n_bytes, doc_len);
+}
+
+/// WorldStream packages: val.cls (class | role << 4) and val.nll.
+fn loadWsClasses(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize) !?Classes {
+    var buf: [512]u8 = undefined;
+    const raw = Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "{s}/val.cls", .{dir}), gpa, .unlimited) catch return null;
+    errdefer gpa.free(raw);
+    if (raw.len != n_bytes) return error.BadDataFile;
+    for (raw) |*c| {
+        const r = c.* >> 4;
+        const k = c.* & 15;
+        if (r >= ws.n_roles or k >= ws.n_classes) return error.BadDataFile;
+        c.* = r * ws.n_classes + k;
+    }
+    var res: Classes = .{ .cls = raw, .n = max_classes, .names = &ws_class_names, .worldstream = true, .count = @splat(0), .true_bits = @splat(std.math.nan(f64)) };
+    for (raw) |c| res.count[c] += 1;
+    try addTrueBits(gpa, io, dir, n_bytes, &res);
+    return res;
+}
+
+fn addTrueBits(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize, res: *Classes) !void {
+    var buf: [512]u8 = undefined;
+    if (Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "{s}/val.nll", .{dir}), gpa, .unlimited)) |nll_bytes| {
+        defer gpa.free(nll_bytes);
+        if (nll_bytes.len == n_bytes * 4) {
+            res.true_bits = @splat(0);
+            for (0..n_bytes) |i| res.true_bits[res.cls[i]] += @as(f32, @bitCast(nll_bytes[i * 4 ..][0..4].*));
+        }
+    } else |_| {}
+}
+
+/// WorldStream: model-minus-exact bits on the test documents' bodies, ctx and never, by class.
+fn logWsDeltas(log: *Io.Writer, cl: *const Classes, ev: *const EvalResult) !void {
+    const d_ctx = cl.wsDelta(ev, .ctx, null);
+    const d_never = cl.wsDelta(ev, .never, null);
+    try log.print("worldstream test bodies: Δctx {d:.4}  Δnever {d:.4}  ratio {d:.3} (G4 in-context: <= 0.5)", .{ d_ctx, d_never, d_ctx / d_never });
+    for ([_]ws.Class{ .body_shared, .body_first, .body_recur }) |c| {
+        const a = cl.wsDelta(ev, .ctx, c);
+        if (!std.math.isFinite(a)) continue;
+        try log.print("  {s} {d:.4} / {d:.4}", .{ ws.class_names[@intFromEnum(c)], a, cl.wsDelta(ev, .never, c) });
+    }
+    try log.writeAll("\n");
+}
+
+fn loadDoclexClasses(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize, doc_len: usize) !?Classes {
     const sampler = @import("../synth/sampler.zig");
     var buf: [512]u8 = undefined;
     const hdr = Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "{s}/val.hdr", .{dir}), gpa, .unlimited) catch return null;
@@ -278,15 +360,9 @@ fn loadClasses(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize, 
             t = e + 1;
         }
     }
-    var res: Classes = .{ .cls = cls, .count = @splat(0), .true_bits = @splat(std.math.nan(f64)) };
+    var res: Classes = .{ .cls = cls, .n = n_doclex_classes, .names = &doclex_class_names, .worldstream = false, .count = @splat(0), .true_bits = @splat(std.math.nan(f64)) };
     for (cls) |c| res.count[c] += 1;
-    if (Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "{s}/val.nll", .{dir}), gpa, .unlimited)) |nll_bytes| {
-        defer gpa.free(nll_bytes);
-        if (nll_bytes.len == n_bytes * 4) {
-            res.true_bits = @splat(0);
-            for (0..n_bytes) |i| res.true_bits[cls[i]] += @as(f32, @bitCast(nll_bytes[i * 4 ..][0..4].*));
-        }
-    } else |_| {}
+    try addTrueBits(gpa, io, dir, n_bytes, &res);
     return res;
 }
 
@@ -352,7 +428,7 @@ const EvalResult = struct {
     /// Auxiliary prediction heads (Architecture A / C probes): val cosine per horizon.
     aux: auxmod.EvalStats = .{},
     /// doclex: bits per byte per byte class (header, body first / near / far recurrence).
-    cls_bpb: [n_classes]f64 = @splat(std.math.nan(f64)),
+    cls_bpb: [max_classes]f64 = @splat(std.math.nan(f64)),
 };
 
 /// The auxiliary prediction module of a model, if it has active heads.
@@ -375,7 +451,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
     var ids: [64]usize = undefined;
     var total: f64 = 0;
     var near_total: f64 = 0;
-    var cls_total: [n_classes]f64 = @splat(0);
+    var cls_total: [max_classes]f64 = @splat(0);
     var by_pos: [64]f64 = @splat(0);
     const bin = (T + 63) / 64;
     const has_rates = @hasDecl(@TypeOf(model.*), "stats");
@@ -420,7 +496,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
     const ln2 = std.math.ln2;
     var res: EvalResult = .{ .bpb = total / (@as(f64, @floatFromInt(data.docs * T)) * ln2), .by_pos = undefined };
     if (near) |nr| res.near_bpb = near_total / (@as(f64, @floatFromInt(nr.count)) * ln2);
-    if (classes) |cl| for (0..n_classes) |c| {
+    if (classes) |cl| for (0..cl.n) |c| {
         if (cl.count[c] > 0) res.cls_bpb[c] = cls_total[c] / (@as(f64, @floatFromInt(cl.count[c])) * ln2);
     };
     if (auxOf(model)) |ax| res.aux = try ax.evalStats(model.dev);
@@ -724,6 +800,10 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             if (is_hpgm) try log.print("  B/seg {d:.2}  D/R_M/R_z {d:.3}/{d:.3}/{d:.3}  beta_z {d:.2} tau {d:.2}", .{ model.bytesPerChunk(), train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau });
             if (do_eval) try log.print("  val {d:.4} (true {d:.4}, gap {d:.4})", .{ last_val, bench.splits.val.true_bpb, last_val - bench.splits.val.true_bpb });
             if (do_eval and near != null) try log.print("  near-start gap {d:.4}", .{last_near - true_near});
+            if (do_eval) if (classes) |*cl| if (cl.worldstream) try log.print("  Δctx {d:.4} Δnever {d:.4} (first {d:.3} / {d:.3})", .{
+                cl.wsDelta(&last_ev, .ctx, null),        cl.wsDelta(&last_ev, .never, null),
+                cl.wsDelta(&last_ev, .ctx, .body_first), cl.wsDelta(&last_ev, .never, .body_first),
+            });
             if (auxOf(&model)) |ax| {
                 try log.print("  aux {d:.4}", .{aux_mean});
                 if (do_eval) {
@@ -749,11 +829,15 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     const ev = try evaluate(gpa, &model, val, T, near, cls_ptr, val_nll);
     if (classes) |cl| {
         try log.writeAll("val bits/byte by class (model / exact, share of bytes):");
-        for (0..n_classes) |ci_| try log.print("  {s} {d:.4} / {d:.4} ({d:.1} %)", .{
-            class_names[ci_], ev.cls_bpb[ci_], cl.true_bits[ci_] / @as(f64, @floatFromInt(@max(1, cl.count[ci_]))),
-            100 * @as(f64, @floatFromInt(cl.count[ci_])) / @as(f64, @floatFromInt(val.bytes.len)),
-        });
+        for (0..cl.n) |ci_| {
+            if (cl.count[ci_] == 0) continue;
+            try log.print("  {s} {d:.4} / {d:.4} ({d:.1} %)", .{
+                cl.names[ci_], ev.cls_bpb[ci_], cl.exactBpb(ci_),
+                100 * @as(f64, @floatFromInt(cl.count[ci_])) / @as(f64, @floatFromInt(val.bytes.len)),
+            });
+        }
         try log.writeAll("\n");
+        if (cl.worldstream) try logWsDeltas(log, &cl, &ev);
     }
     try dir.writeFile(io, .{ .sub_path = "val_nll.f32", .data = std.mem.sliceAsBytes(val_nll) });
     try model.getParams(params);
@@ -914,16 +998,37 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     if (classes) |cl| {
         try j.key("val_bpb_by_class");
         try j.beginObject();
-        for (0..n_classes) |ci_| {
-            try j.key(class_names[ci_]);
+        for (0..cl.n) |ci_| {
+            if (cl.count[ci_] == 0) continue;
+            try j.key(cl.names[ci_]);
             try j.beginObject();
             try j.fieldFloat("share", @as(f64, @floatFromInt(cl.count[ci_])) / @as(f64, @floatFromInt(val.bytes.len)));
             try j.fieldFloat("model", ev.cls_bpb[ci_]);
-            try j.fieldFloat("exact", cl.true_bits[ci_] / @as(f64, @floatFromInt(@max(1, cl.count[ci_]))));
+            try j.fieldFloat("exact", cl.exactBpb(ci_));
             try j.endObject();
         }
-        try j.fieldInt("recur_window", recur_window);
+        if (!cl.worldstream) try j.fieldInt("recur_window", recur_window);
         try j.endObject();
+        if (cl.worldstream) {
+            // persistent-learning plan, gate G4 (in-context part): Δctx <= Δnever / 2 on the
+            // body bytes of later documents (the paired val test documents)
+            const d_ctx = cl.wsDelta(&ev, .ctx, null);
+            const d_never = cl.wsDelta(&ev, .never, null);
+            try j.key("worldstream");
+            try j.beginObject();
+            try j.fieldFloat("delta_ctx", d_ctx);
+            try j.fieldFloat("delta_never", d_never);
+            try j.fieldFloat("delta_ratio", d_ctx / d_never);
+            try j.fieldBool("g4_in_context_met", d_ctx <= 0.5 * d_never);
+            for ([_]ws.Class{ .body_shared, .body_first, .body_recur }) |wc| {
+                var kb: [64]u8 = undefined;
+                for ([_]ws.Role{ .ctx, .never }) |r| {
+                    const v = cl.wsDelta(&ev, r, wc);
+                    if (std.math.isFinite(v)) try j.fieldFloat(try std.fmt.bufPrint(&kb, "delta_{s}_{s}", .{ ws.role_names[@intFromEnum(r)], ws.class_names[@intFromEnum(wc)] }), v);
+                }
+            }
+            try j.endObject();
+        }
     }
     try j.key("val_bits_by_position");
     try j.floatArray(&ev.by_pos);

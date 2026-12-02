@@ -92,7 +92,26 @@ fn emptyDocSource(base: *const Source, gpa: std.mem.Allocator) !DocSource {
 
 /// Draw a document's motif pool from `rng`.
 pub fn samplePool(base: *const Source, gpa: std.mem.Allocator, rng: *Rng) !DocSource {
+    return samplePoolShared(base, gpa, rng, 0);
+}
+
+/// Copy motif `m` of the base source (its global spelling) into a document source.
+fn copyMotif(base: *const Source, m: u32, a: std.mem.Allocator, slots: *std.ArrayList(source.Slot), variants: *std.ArrayList(source.Variant)) !source.Motif {
+    const slot_off: u32 = @intCast(slots.items.len);
+    for (base.motifSlots(m)) |slot| {
+        const var_off: u32 = @intCast(variants.items.len);
+        try variants.appendSlice(a, base.slotVariants(slot));
+        try slots.append(a, .{ .var_off = var_off, .n_var = slot.n_var });
+    }
+    return .{ .slot_off = slot_off, .n_slots = base.motifs[m].n_slots, .max_len = base.motifs[m].max_len };
+}
+
+/// Draw a pool in which motif ids [0, n_shared) keep the base source's (global) spelling and
+/// the others are drawn from `rng` (WorldStream: shared knowledge across worlds). Shared motifs
+/// consume no randomness and add no bits.
+pub fn samplePoolShared(base: *const Source, gpa: std.mem.Allocator, rng: *Rng, n_shared: u32) !DocSource {
     const cfg = base.cfg;
+    std.debug.assert(n_shared <= cfg.n_motifs);
     var d = try emptyDocSource(base, gpa);
     errdefer d.deinit();
     const a = d.src.arena.allocator();
@@ -100,7 +119,12 @@ pub fn samplePool(base: *const Source, gpa: std.mem.Allocator, rng: *Rng) !DocSo
     var variants: std.ArrayList(source.Variant) = .empty;
     const pick = try a.alloc(u32, cfg.n_syllables);
     const n_range = cfg.motif_slots_max - cfg.motif_slots_min + 1;
-    for (d.src.motifs) |*mo| {
+    for (d.src.motifs, 0..) |*mo, m| {
+        if (m < n_shared) {
+            mo.* = try copyMotif(base, @intCast(m), a, &slots, &variants);
+            d.src.max_motif_len = @max(d.src.max_motif_len, mo.max_len);
+            continue;
+        }
         const slot_off: u32 = @intCast(slots.items.len);
         const n_slots: u32 = cfg.motif_slots_min + @as(u32, @intCast(rng.below(n_range)));
         d.bits += @log2(@as(f64, @floatFromInt(n_range)));
@@ -159,6 +183,28 @@ pub fn writeHeader(d: *const Source, out: []u8, labels: ?[]sampler.Label) error{
     return t;
 }
 
+/// Check that `bytes` starts with the serialisation of base motif `m` (as writeHeader writes
+/// it); every byte is certain. Returns its length.
+fn matchShared(base: *const Source, m: u32, bytes: []const u8, nll: ?[]f32) error{InvalidHeader}!usize {
+    var t: usize = 0;
+    const slots = base.motifSlots(m);
+    for (slots, 0..) |slot, si| {
+        const vars = base.slotVariants(slot);
+        for (vars, 0..) |v, j| {
+            for (base.syllableChars(v.syllable)) |c| {
+                if (t >= bytes.len or bytes[t] != base.cfg.alphabet[c]) return error.InvalidHeader;
+                if (nll) |x| x[t] = 0;
+                t += 1;
+            }
+            const sep = if (j + 1 < vars.len) sep_variant else if (si + 1 < slots.len) sep_slot else sep_motif;
+            if (t >= bytes.len or bytes[t] != sep) return error.InvalidHeader;
+            if (nll) |x| x[t] = 0;
+            t += 1;
+        }
+    }
+    return t;
+}
+
 pub const Parsed = struct {
     doc: DocSource,
     /// Header length in bytes.
@@ -168,7 +214,15 @@ pub const Parsed = struct {
 /// Parse a document's header: rebuilds the document source and writes the exact per-byte
 /// code lengths -log2 p(b_t | b_<t) of the header bytes into `nll[0..len]` (if given).
 pub fn parseHeader(base: *const Source, gpa: std.mem.Allocator, bytes: []const u8, nll: ?[]f32) !Parsed {
+    return parseHeaderShared(base, gpa, bytes, nll, 0);
+}
+
+/// parseHeader for pools whose motif ids [0, n_shared) have the base source's spelling
+/// (samplePoolShared). The coder knows these spellings: their header bytes are certain
+/// (0 bits), and any other byte there has probability 0 (error.InvalidHeader).
+pub fn parseHeaderShared(base: *const Source, gpa: std.mem.Allocator, bytes: []const u8, nll: ?[]f32, n_shared: u32) !Parsed {
     const cfg = base.cfg;
+    std.debug.assert(n_shared <= cfg.n_motifs);
     var d = try emptyDocSource(base, gpa);
     errdefer d.deinit();
     const a = d.src.arena.allocator();
@@ -176,7 +230,13 @@ pub fn parseHeader(base: *const Source, gpa: std.mem.Allocator, bytes: []const u
     var variants: std.ArrayList(source.Variant) = .empty;
     const used = try a.alloc(bool, cfg.n_syllables);
     var t: usize = 0;
-    for (d.src.motifs) |*mo| {
+    for (d.src.motifs, 0..) |*mo, m| {
+        if (m < n_shared) {
+            t += try matchShared(base, @intCast(m), bytes[t..], if (nll) |v| v[t..] else null);
+            mo.* = try copyMotif(base, @intCast(m), a, &slots, &variants);
+            d.src.max_motif_len = @max(d.src.max_motif_len, mo.max_len);
+            continue;
+        }
         const slot_off: u32 = @intCast(slots.items.len);
         var n_slots: u32 = 0;
         var max_len: u32 = 0;
@@ -344,16 +404,17 @@ test "doclex header: parse inverts write, code lengths equal the pool bits" {
     }
 }
 
-/// Enumerate every header of the tiny doclex source (all pools) and sum their probabilities.
-fn enumerate(base: *const Source, gpa: std.mem.Allocator, prefix: *std.ArrayList(u8), depth: usize, total: *f64) !void {
+/// Enumerate every header of the tiny doclex source (all pools) and sum their probabilities;
+/// optionally collect the complete headers (caller frees them).
+pub fn enumerate(base: *const Source, gpa: std.mem.Allocator, prefix: *std.ArrayList(u8), depth: usize, total: *f64, n_shared: u32, out: ?*std.ArrayList([]u8)) !void {
     // extend the prefix byte by byte; a complete header is detected by a successful parse
     if (depth > 64) return error.TooDeep;
-    var p = parseHeader(base, gpa, prefix.items, null) catch |e| switch (e) {
+    var p = parseHeaderShared(base, gpa, prefix.items, null, n_shared) catch |e| switch (e) {
         error.InvalidHeader => {
             // incomplete: try every continuation that keeps it a valid prefix
             for ([_][]const u8{ base.cfg.alphabet, &separators }) |set| for (set) |c| {
                 try prefix.append(gpa, c);
-                if (validPrefix(base, gpa, prefix.items)) try enumerate(base, gpa, prefix, depth + 1, total);
+                if (validPrefix(base, gpa, prefix.items, n_shared)) try enumerate(base, gpa, prefix, depth + 1, total, n_shared, out);
                 _ = prefix.pop();
             };
             return;
@@ -361,16 +422,19 @@ fn enumerate(base: *const Source, gpa: std.mem.Allocator, prefix: *std.ArrayList
         else => return e,
     };
     defer p.doc.deinit();
-    if (p.len == prefix.items.len) total.* += std.math.exp2(-p.doc.bits);
+    if (p.len == prefix.items.len) {
+        total.* += std.math.exp2(-p.doc.bits);
+        if (out) |o| try o.append(gpa, try gpa.dupe(u8, prefix.items));
+    }
 }
 
 /// A prefix is valid if its bytes so far have non-zero probability: parse with a sentinel and
 /// check that the failure happens only at the end.
-fn validPrefix(base: *const Source, gpa: std.mem.Allocator, prefix: []const u8) bool {
+fn validPrefix(base: *const Source, gpa: std.mem.Allocator, prefix: []const u8, n_shared: u32) bool {
     const nll = gpa.alloc(f32, prefix.len + 1) catch return false;
     defer gpa.free(nll);
     @memset(nll, std.math.nan(f32));
-    var p = parseHeader(base, gpa, prefix, nll) catch {
+    var p = parseHeaderShared(base, gpa, prefix, nll, n_shared) catch {
         // the parser writes code lengths for every byte it accepted
         for (nll[0..prefix.len]) |x| if (std.math.isNan(x)) return false;
         return true;
@@ -386,8 +450,56 @@ test "doclex header probabilities sum to one over all pools (tiny source)" {
     var prefix: std.ArrayList(u8) = .empty;
     defer prefix.deinit(gpa);
     var total: f64 = 0;
-    try enumerate(&base, gpa, &prefix, 0, &total);
+    try enumerate(&base, gpa, &prefix, 0, &total, 0, null);
     try testing.expectApproxEqAbs(@as(f64, 1), total, 1e-12);
+}
+
+test "doclex header with shared spellings: sums to one, shared bytes cost nothing, round trip" {
+    const gpa = testing.allocator;
+    var base = try Source.build(gpa, .tiny_doclex, 2);
+    defer base.deinit();
+    // tiny: one of the two motifs shared; the sum runs over the other motif's spellings only
+    {
+        var prefix: std.ArrayList(u8) = .empty;
+        defer prefix.deinit(gpa);
+        var total: f64 = 0;
+        try enumerate(&base, gpa, &prefix, 0, &total, 1, null);
+        try testing.expectApproxEqAbs(@as(f64, 1), total, 1e-12);
+        // all shared: a single header with probability one
+        total = 0;
+        try enumerate(&base, gpa, &prefix, 0, &total, 2, null);
+        try testing.expectApproxEqAbs(@as(f64, 1), total, 1e-12);
+    }
+    var full = try Source.build(gpa, .doclex, 1);
+    defer full.deinit();
+    var buf: [4096]u8 = undefined;
+    var nll: [4096]f32 = undefined;
+    for ([_]u32{ 0, 12, 24, 48 }) |n_shared| {
+        for (0..5) |i| {
+            var rng = Rng.derive(9, n_shared, i);
+            var d = try samplePoolShared(&full, gpa, &rng, n_shared);
+            defer d.deinit();
+            const H = try writeHeader(&d.src, &buf, null);
+            var p = try parseHeaderShared(&full, gpa, buf[0..H], &nll, n_shared);
+            defer p.doc.deinit();
+            try testing.expectEqual(H, p.len);
+            try testing.expectApproxEqRel(d.bits, p.doc.bits, 1e-12);
+            // the shared motifs are the base spellings, their header bytes cost 0 bits
+            var t: usize = 0;
+            for (0..n_shared) |m| {
+                try testing.expectEqual(full.motifs[m].n_slots, d.src.motifs[m].n_slots);
+                const len = try matchShared(&full, @intCast(m), buf[t..H], null);
+                for (nll[t..][0..len]) |x| try testing.expectEqual(@as(f32, 0), x);
+                t += len;
+            }
+            if (n_shared == full.cfg.n_motifs) try testing.expectEqual(@as(f64, 0), d.bits);
+            // a header that changes a shared spelling has probability zero
+            if (n_shared > 0) {
+                buf[0] = if (buf[0] == 'a') 'b' else 'a';
+                try testing.expectError(error.InvalidHeader, parseHeaderShared(&full, gpa, buf[0..H], null, n_shared));
+            }
+        }
+    }
 }
 
 test "doclex document: exact bits match brute force on the tiny source, labels mark the header" {

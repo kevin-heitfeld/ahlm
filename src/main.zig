@@ -11,6 +11,8 @@ const doclex = @import("synth/doclex.zig");
 const sampler = @import("synth/sampler.zig");
 const forward = @import("synth/forward.zig");
 const bench = @import("synth/bench.zig");
+const wsbench = @import("synth/wsbench.zig");
+const worldstream = @import("synth/worldstream.zig");
 const train = @import("model/train.zig");
 const window = @import("synth/window.zig");
 const chunks = @import("model/chunks.zig");
@@ -24,6 +26,18 @@ const usage =
     \\
     \\commands:
     \\  gen      generate the benchmark package (train/val/test + exact likelihoods)
+    \\  wsgen    generate a WorldStream package (persistent learning, L0): window splits of two
+    \\           documents [introduction, later document] with exact code lengths and byte classes
+    \\           options: --preset doclex  --doc-len N (per document, default 2048)  --shared F
+    \\           (fraction of motif ids with a shared spelling, default 0)  --ctx-prob X (train
+    \\           windows whose prefix introduces the test world, default 0.5)  --train-docs /
+    \\           --val-docs / --test-docs N (windows; val and test are ctx/never pairs)
+    \\           --score-train  --out DIR (default data/ws-<preset>-s<n_shared>)
+    \\           evaluation streams (Section 3.3), the same worlds in every schedule:
+    \\           --schedule blocked,interleaved,spaced  --worlds K (recurring, 64)
+    \\           --docs-per-world N (8)  --episodic E (introduced once, 16)  --delays LIST
+    \\           (1,2,4,8,16,32,64)  --controls C (never introduced, 16)  --tests-per-world P (2)
+    \\           --checkpoints C (16)  --spacing S (spaced schedule, 4)
     \\  sample   print a few documents with their true segmentation
     \\  score    exact -log2 p of a byte file under the source (e.g. model samples)
     \\  perf     throughput microbenchmark of sampler and forward algorithm
@@ -196,6 +210,11 @@ const Args = struct {
     rate: ?f64 = null,
     ends_from: ?[]const u8 = null,
     release_over: f32 = 0,
+    shared: f32 = 0,
+    ctx_prob: f32 = 0.5,
+    schedules: ?[]const u8 = null,
+    stream: worldstream.StreamConfig = .{},
+    delays: ?[]const u8 = null,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -383,6 +402,28 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.rule = val;
         } else if (std.mem.eql(u8, opt, "--rate")) {
             a.rate = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--schedule")) {
+            a.schedules = val;
+        } else if (std.mem.eql(u8, opt, "--worlds")) {
+            a.stream.worlds = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--docs-per-world")) {
+            a.stream.docs_per_world = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--episodic")) {
+            a.stream.episodic = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--controls")) {
+            a.stream.controls = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--tests-per-world")) {
+            a.stream.tests_per_world = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--checkpoints")) {
+            a.stream.checkpoints = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--spacing")) {
+            a.stream.spacing = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--delays")) {
+            a.delays = val;
+        } else if (std.mem.eql(u8, opt, "--shared")) {
+            a.shared = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--ctx-prob")) {
+            a.ctx_prob = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--release-over")) {
             a.release_over = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--ends-from")) {
@@ -467,6 +508,59 @@ pub fn main(init: std.process.Init) !u8 {
             .threads = threads,
             .out_dir = out_dir,
             .posterior = args.posterior,
+        }, out);
+    } else if (std.mem.eql(u8, args.command, "wsgen")) {
+        if (!(args.shared >= 0 and args.shared <= 1) or !(args.ctx_prob >= 0 and args.ctx_prob <= 1)) {
+            std.log.err("--shared and --ctx-prob must lie in [0, 1]", .{});
+            return 2;
+        }
+        const n_shared: u32 = @intFromFloat(@round(args.shared * @as(f32, @floatFromInt(cfg.n_motifs))));
+        const ws_cfg: worldstream.Config = .{ .n_shared = n_shared, .doc_len = args.doc_len orelse 2048 };
+        ws_cfg.validate(cfg) catch {
+            std.log.err("wsgen needs a doc_lexicon preset (e.g. doclex) and --doc-len > {d}", .{worldstream.tag_len});
+            return 2;
+        };
+        var out_name_buf: [256]u8 = undefined;
+        const out_dir = args.out orelse try std.fmt.bufPrint(&out_name_buf, "data/ws-{s}-s{d}", .{ args.preset, n_shared });
+        const splits = [_]wsbench.SplitSpec{
+            .{ .name = "train", .set = .train, .windows = args.train_docs, .paired = false, .score = args.score_train },
+            .{ .name = "val", .set = .val, .windows = args.val_docs, .paired = true, .score = true },
+            .{ .name = "test", .set = .test_, .windows = args.test_docs, .paired = true, .score = true },
+        };
+        var sched_buf: [8]worldstream.Schedule = undefined;
+        var n_sched: usize = 0;
+        if (args.schedules) |list| {
+            var it = std.mem.splitScalar(u8, list, ',');
+            while (it.next()) |tok| {
+                const sch = std.meta.stringToEnum(worldstream.Schedule, std.mem.trim(u8, tok, " ")) orelse {
+                    std.log.err("--schedule: blocked, interleaved or spaced (comma-separated), got '{s}'", .{tok});
+                    return 2;
+                };
+                if (n_sched == sched_buf.len) return 2;
+                sched_buf[n_sched] = sch;
+                n_sched += 1;
+            }
+        }
+        var stream_cfg = args.stream;
+        var delay_buf: [32]usize = undefined;
+        var delay_u32: [32]u32 = undefined;
+        if (args.delays) |d| {
+            const ds = parseList("--delays", d, &delay_buf) catch return 2;
+            for (ds, 0..) |x, i| delay_u32[i] = @intCast(x);
+            stream_cfg.delays = delay_u32[0..ds.len];
+        }
+        try wsbench.generate(gpa, io, .{
+            .preset_name = args.preset,
+            .cfg = cfg,
+            .ws = ws_cfg,
+            .model_seed = args.model_seed,
+            .data_seed = args.data_seed,
+            .ctx_prob = args.ctx_prob,
+            .splits = &splits,
+            .threads = threads,
+            .out_dir = out_dir,
+            .schedules = sched_buf[0..n_sched],
+            .stream = stream_cfg,
         }, out);
     } else if (std.mem.eql(u8, args.command, "train")) {
         if (args.context) |w| if (w == 0) {
@@ -894,6 +988,8 @@ test {
     _ = @import("core/json.zig");
     _ = @import("synth/source.zig");
     _ = @import("synth/doclex.zig");
+    _ = @import("synth/worldstream.zig");
+    _ = @import("synth/wsbench.zig");
     _ = @import("synth/sampler.zig");
     _ = @import("synth/forward.zig");
     _ = @import("synth/posterior.zig");

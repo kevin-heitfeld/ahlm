@@ -167,7 +167,7 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
     var dir = try cwd.openDir(io, opts.out_dir, .{});
     defer dir.close(io);
 
-    try writeSourceJson(io, dir, &src, opts);
+    try writeSourceJson(io, dir, &src, opts.preset_name, opts.model_seed);
 
     // per-thread state (the posterior workspace contains the forward workspace)
     const posts = try gpa.alloc(posterior.Posterior, n_threads);
@@ -347,7 +347,7 @@ fn writeSplitFiles(
     }
 }
 
-fn writeSourceJson(io: Io, dir: Io.Dir, src: *const Source, opts: Options) !void {
+pub fn writeSourceJson(io: Io, dir: Io.Dir, src: *const Source, preset_name: []const u8, model_seed: u64) !void {
     var f = try dir.createFile(io, "source.json", .{});
     defer f.close(io);
     var buf: [1 << 16]u8 = undefined;
@@ -358,8 +358,8 @@ fn writeSourceJson(io: Io, dir: Io.Dir, src: *const Source, opts: Options) !void
     try j.beginObject();
     try j.fieldStr("benchmark", "ahlm-synth-hsmm");
     try j.fieldInt("format_version", format_version);
-    try j.fieldStr("preset", opts.preset_name);
-    try j.fieldInt("model_seed", opts.model_seed);
+    try j.fieldStr("preset", preset_name);
+    try j.fieldInt("model_seed", model_seed);
     try j.key("config");
     try j.beginObject();
     try j.fieldStr("alphabet", cfg.alphabet);
