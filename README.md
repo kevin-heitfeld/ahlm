@@ -7,6 +7,9 @@ semi-Markov latent-variable model: coarse latent events are generated first and 
 finer ones, every level learns its own durations, and bytes are only the final realisation.
 
 > Status: research prototype. Nothing in this repository is a validated result yet.
+>
+> Consolidated result of M2–M4 and the long-range tests:
+> [Learned hierarchies for byte-level language models at small scale: a negative result](docs/reports/hierarchy_at_small_scale.md).
 
 The design and the research plan live in [docs/planning/](docs/planning/):
 
