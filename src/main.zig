@@ -20,6 +20,7 @@ const lagoracle = @import("synth/lagoracle.zig");
 const segments = @import("model/segments.zig");
 const gradbias = @import("model/gradbias.zig");
 const entropy = @import("model/entropy.zig");
+const online = @import("model/online.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -215,6 +216,12 @@ const Args = struct {
     schedules: ?[]const u8 = null,
     stream: worldstream.StreamConfig = .{},
     delays: ?[]const u8 = null,
+    lr_given: bool = false,
+    wd_given: bool = false,
+    method: []const u8 = "ogd",
+    steps_per_doc: u32 = 1,
+    replay_docs: usize = 64,
+    replay_batch: usize = 1,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -314,8 +321,18 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.warmup = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--lr")) {
             a.lr = try parseFloat(opt, val);
+            a.lr_given = true;
         } else if (std.mem.eql(u8, opt, "--wd")) {
             a.wd = try parseFloat(opt, val);
+            a.wd_given = true;
+        } else if (std.mem.eql(u8, opt, "--method")) {
+            a.method = val;
+        } else if (std.mem.eql(u8, opt, "--steps-per-doc")) {
+            a.steps_per_doc = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--replay-docs")) {
+            a.replay_docs = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--replay-batch")) {
+            a.replay_batch = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--clip")) {
             a.clip = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--eval-every")) {
@@ -706,6 +723,29 @@ pub fn main(init: std.process.Init) !u8 {
     } else if (std.mem.eql(u8, args.command, "segments")) {
         try segments.segments(gpa, io, args.run, args.batch, out);
         return 0;
+    } else if (std.mem.eql(u8, args.command, "online")) {
+        const method = std.meta.stringToEnum(online.Method, args.method) orelse {
+            std.log.err("--method: frozen, ogd or replay, got '{s}'", .{args.method});
+            return 2;
+        };
+        const sch = args.schedules orelse "interleaved";
+        var name_buf: [256]u8 = undefined;
+        const out_run = args.out orelse try std.fmt.bufPrint(&name_buf, "{s}-{s}-{s}", .{ args.run, sch, args.method });
+        try online.run(gpa, io, .{
+            .meta_run = args.run,
+            .out_run = out_run,
+            .schedule = sch,
+            .method = method,
+            .lr = if (args.lr_given) args.lr else 1e-4,
+            .weight_decay = if (args.wd_given) args.wd else 0,
+            .clip = args.clip,
+            .steps_per_doc = args.steps_per_doc,
+            .replay_docs = args.replay_docs,
+            .replay_batch = args.replay_batch,
+            .seed = args.seed,
+            .tf32 = args.tf32,
+        }, out);
+        return 0;
     } else if (std.mem.eql(u8, args.command, "ends")) {
         const out_run = args.out orelse {
             std.log.err("ends needs --out RUN (writes runs/RUN/{{train,val}}.ends)", .{});
@@ -1012,4 +1052,5 @@ test {
     _ = @import("model/segments.zig");
     _ = @import("model/gradbias.zig");
     _ = @import("model/train.zig");
+    _ = @import("model/online.zig");
 }

@@ -21,7 +21,11 @@ GPUs:
    ```sh
    sh colab/pack.sh                    # -> colab-upload/ahlm-src.tar.gz, data-synth-ambiguous.tar.gz
    sh colab/pack.sh colab-upload synth-ambiguous synth-long-range   # several data packages
+   sh colab/pack.sh colab-upload ws-doclex-s0 ws-doclex-s12         # WorldStream (wsgen) packages
    ```
+
+   `online` runs read the evaluation streams from their meta run's package, so that package
+   must be on Drive too.
 
 2. **Upload** the files in `colab-upload/` to `MyDrive/ahlm/` in Google Drive. Also upload
    `colab/jobs.sh` there as `MyDrive/ahlm/jobs.sh`, and edit the job list. Runs that read

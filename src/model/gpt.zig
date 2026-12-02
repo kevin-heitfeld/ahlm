@@ -367,6 +367,72 @@ test "GPU loss and gradients match the CPU reference (auxiliary prediction, A an
     try compareWithReference(c, 2, 5, 1e-4);
 }
 
+test "GPU masked targets (negative) give zero loss and the complementary gradients sum to the full one" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+    const c = ref.test_config;
+    const B = 2;
+    const T = c.seq_len;
+    const N = B * T;
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+    const lay = &model.lay;
+    const p32 = try gpa.alloc(f32, lay.total);
+    defer gpa.free(p32);
+    cfgmod.initParams(lay, c, p32, 3);
+    try model.setParams(p32);
+
+    var rng = Rng.init(5);
+    const inputs = try gpa.alloc(u32, N);
+    defer gpa.free(inputs);
+    const targets = try gpa.alloc(u32, N);
+    defer gpa.free(targets);
+    ref.testBatch(&rng, inputs, targets, B, T);
+    const in32 = try gpa.alloc(i32, N);
+    defer gpa.free(in32);
+    for (in32, inputs) |*a, b| a.* = @intCast(b);
+    // three target sets: all, the even-hash positions, the rest
+    var tg: [3][]i32 = undefined;
+    for (&tg) |*x| x.* = try gpa.alloc(i32, N);
+    defer for (tg) |x| gpa.free(x);
+    for (targets, 0..) |b, i| {
+        const in_a = (i * 7 + 3) % 5 < 2;
+        tg[0][i] = @intCast(b);
+        tg[1][i] = if (in_a) @intCast(b) else -1;
+        tg[2][i] = if (in_a) -1 else @intCast(b);
+    }
+    var loss: [3][]f32 = undefined;
+    var grad: [3][]f32 = undefined;
+    for (&loss, &grad) |*l, *g| {
+        l.* = try gpa.alloc(f32, N);
+        g.* = try gpa.alloc(f32, lay.total);
+    }
+    defer for (loss, grad) |l, g| {
+        gpa.free(l);
+        gpa.free(g);
+    };
+    for (tg, loss, grad) |t_, l, g| {
+        try model.setBatch(in32, t_);
+        try model.forward(true);
+        try model.backward();
+        try model.getLosses(l);
+        try model.getGrads(g);
+    }
+    for (0..N) |i| {
+        const masked_in_1 = tg[1][i] < 0;
+        try testing.expectEqual(@as(f32, 0), if (masked_in_1) loss[1][i] else loss[2][i]);
+        const kept = if (masked_in_1) loss[2][i] else loss[1][i];
+        try testing.expectApproxEqRel(loss[0][i], kept, 1e-6);
+        try testing.expect(loss[0][i] > 0);
+    }
+    var mx: f32 = 0;
+    for (grad[0]) |x| mx = @max(mx, @abs(x));
+    try testing.expect(mx > 0);
+    for (grad[0], grad[1], grad[2]) |a, b, d| try testing.expectApproxEqAbs(a, b + d, 1e-5 * mx);
+}
+
 test "GPU loss and gradients match the CPU reference (head dim 64, long sequence)" {
     // T > 64 exercises multiple attention tiles; the window crosses tile boundaries. At the
     // real initialisation scale the f32 result agrees to ~4e-7 of each tensor's maximum.

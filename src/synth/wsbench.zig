@@ -161,9 +161,13 @@ pub fn generate(gpa: std.mem.Allocator, io: Io, opts: Options, log: *Io.Writer) 
         for (accs) |*a| acc.merge(a);
 
         try writeFile(io, dir, spec.name, "bytes", bytes);
-        try writeFile(io, dir, spec.name, "labels", std.mem.sliceAsBytes(labels));
-        if (nll) |v| try writeFile(io, dir, spec.name, "nll", std.mem.sliceAsBytes(v));
-        try writeFile(io, dir, spec.name, "cls", cls);
+        // labels and classes of unscored splits (train) are not written: `train` reads only the
+        // bytes, and the labels would be 6x the data
+        if (spec.score) {
+            try writeFile(io, dir, spec.name, "labels", std.mem.sliceAsBytes(labels));
+            if (nll) |v| try writeFile(io, dir, spec.name, "nll", std.mem.sliceAsBytes(v));
+            try writeFile(io, dir, spec.name, "cls", cls);
+        }
         try writeWindowsCsv(io, dir, spec.name, specs, results);
 
         const secs = seconds(io, t0);

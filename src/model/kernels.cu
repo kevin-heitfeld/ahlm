@@ -408,6 +408,15 @@ extern "C" __global__ void xent(float* logits, const int* targets, float* loss, 
     s = warp_sum(s);
     float lse = m + logf(s);
     int tgt = targets[warp];
+    if (tgt < 0) {
+        // masked position (online learning: context bytes that are not trained on)
+        if (lane == 0) loss[warp] = 0.f;
+        if (grad_scale != 0.f) {
+            __syncwarp();
+            for (int i = lane; i < V; i += 32) row[i] = 0.f;
+        }
+        return;
+    }
     if (lane == 0) loss[warp] = lse - row[tgt];
     if (grad_scale != 0.f) {
         __syncwarp();

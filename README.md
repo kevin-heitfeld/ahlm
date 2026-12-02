@@ -2171,6 +2171,8 @@ Each window has two documents: [introduction of world p, later document of world
 - **val, test** (world sets B and C): **paired** windows. Window 2j is ctx and window 2j+1 is
   never, with the *same* test document. Δctx and Δnever are therefore measured on identical bytes
   with identical exact bits.
+- Only scored splits get `labels`, `nll` and `cls` files (`--score-train` for train): `train`
+  reads only the train bytes, and the labels would be six times their size.
 - The files are train-compatible (`doc_len` in `summary.json` is the window length). `train`
   reads `val.cls` and reports bits per role.class. At every evaluation it also logs Δctx and Δnever
   on the test documents' bodies, total and on `body_first`. The run summary has a `worldstream`
@@ -2206,7 +2208,51 @@ worlds and the same documents, in a different order.
 - **Files:** `stream_<s>.{bytes,labels,nll,cls,docs.csv}`, `probe_<s>.{bytes,labels,nll,cls,csv}`,
   `events_<s>.csv`.
 
-The online learner and the drivers for these events (B0–B6) are not built yet (N3).
+### Online-learning driver (`online`, N3: L2 and L3)
+
+[src/model/online.zig](src/model/online.zig) takes a meta-trained flat run (`train` on a
+WorldStream package) through one evaluation stream of that package, once, in order:
+
+```sh
+./zig-out/bin/ahlm-bench online --run META --schedule blocked --method replay --lr 1e-4 --replay-docs 64 [--out NAME]
+```
+
+- **Prequential scoring:** document i is scored in the window [document i−1, document i]
+  *before* the learner updates on it. These are the in-stream code lengths. They also give
+  plasticity: Δ on a world's k-th document, for worlds introduced early and late in the stream.
+- **Methods:**
+  - `frozen`: no update, the η = 0 reference.
+  - `ogd` (B0): `--steps-per-doc` AdamW steps on the current window. The loss is on document i
+    only: the cross-entropy kernel masks negative targets. Constant learning rate (default 1e-4),
+    no weight decay, fresh optimiser state.
+  - `replay` (B2): as `ogd`, plus `--replay-batch` windows of two documents from a reservoir buffer
+    of `--replay-docs` stream documents. Stored bytes = 2048 × capacity.
+- **Events:** after each event's document, the probes are scored without an update.
+  - A checkpoint scores every probe of the worlds introduced so far, plus all control probes.
+  - A delay event scores its episodic world's ctx and after probes, plus the controls' never
+    probes.
+  - Results are cached while the weights do not change, so `frozen` scores every probe once.
+- **Outputs** in `runs/NAME/`:
+  - `stream.csv`: prequential model and exact bits per document and body class.
+  - `probes.csv`: per event and probe.
+  - `summary.json`:
+    - η(d) per delay, with Δctx, Δafter and Δnever;
+    - forgetting: the mean of Fj = Δafter_j(end) − Δafter_j(τj), where τj is the first checkpoint
+      after world j's last document;
+    - Δ at the final checkpoint by probe variant and world kind;
+    - prequential Δ by k for early and late worlds;
+    - costs: bytes trained, training, prequential and probe FLOPs, stored bytes.
+
+Smoke test (a 300-step, 2-layer meta run that has not yet learned to use headers; not a result):
+
+- **`ogd` on `blocked`:** mean F = 0.012 over 63 worlds (Δafter 0.607 at τ, 0.619 at the end).
+- **Cost:** probe evaluation dominates. That is why delay events score only the never probes of
+  the controls.
+- **Caveat:** η is not meaningful while Δnever − Δctx is near 0, as it is for a model that does not
+  use the header.
+
+Not built yet: B3 (EWC), B4 (dynamic evaluation within a document), B6 (retrieval), and
+learning-rate tuning on seed set A.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 
@@ -2250,8 +2296,8 @@ code length does not depend on the order.
 
 ```sh
 zig build -Doptimize=ReleaseFast
-# windows (train 16384, val/test 512 paired) and the three evaluation streams, rho = 0.25
-./zig-out/bin/ahlm-bench wsgen --preset doclex --shared 0.25 --train-docs 16384 --val-docs 512 --test-docs 512 \
+# windows (train 49152, val/test 512 paired) and the three evaluation streams, rho = 0.25
+./zig-out/bin/ahlm-bench wsgen --preset doclex --shared 0.25 --train-docs 49152 --val-docs 512 --test-docs 512 \
     --schedule blocked,interleaved,spaced            # -> data/ws-doclex-s12
 # in-context reference (L1): a flat model on the windows
 ./zig-out/bin/ahlm-bench train --data data/ws-doclex-s12 --run ws-l1 --steps 12000
