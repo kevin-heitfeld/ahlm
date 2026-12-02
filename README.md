@@ -666,6 +666,44 @@ Full attention now costs 4.9× B-det per byte (2.4× at 4 KiB).
 **Gate, as at 4 KiB:** a hierarchical variant at least 0.003 better than the best flat model at
 equal FLOPs. Single seed first; if B-det leads, seeds 2 and 3.
 
+### `doclex16`, round 3: equal FLOPs at 16 KiB (Colab, T4); hierarchy gate not met
+
+Single seed, budget 4.9e15 training FLOPs. Gaps are model minus exact per byte class.
+
+| Run | steps | train FLOP | val BPB | header | body first | body ≤ 256 B | body > 256 B |
+|---|---|---|---|---|---|---|---|
+| **flat W = 1024** | 13,400 | 4.9e15 | **1.7155** | +0.006 | +0.368 | +0.497 | +0.417 |
+| flat W = 256 | 14,900 | 4.9e15 | 1.7183 | +0.005 | +0.367 | +0.503 | +0.416 |
+| B-det (5 main layers, 4.15 B/chunk) | 12,000 | 4.7e15 | 1.7264 | +0.004 | +0.362 | +0.524 | +0.409 |
+| flat full | 2500 | 4.9e15 | 1.7900 | +0.028 | +0.339 | +0.653 | +0.387 |
+| *flat full, twice the budget* | *5000* | *9.8e15* | *1.7249* | *+0.011* | *+0.376* | *+0.522* | *+0.403* |
+
+B-det's chunks: motif F1 0.199 against chance 0.200.
+
+Reading:
+
+- **The gate is not met.** B-det is 0.011 behind flat W = 1024. Its 5 % smaller FLOP budget does
+  not explain that: W = 1024 is at 1.7151–1.7155 from step 12,500 on.
+- **At 16 KiB, no model uses the distant information.**
+  - W = 256, W = 1024, B-det and flat full at twice the budget all end within 0.011 of each
+    other, with the same gap of about 0.41 on recurrences more than 256 bytes back.
+  - The in-context lookup jump of the 4 KiB runs does not happen within these budgets: flat full
+    shows no jump up to step 5000.
+  - B-det has the cheap global access the claim is about, but does not learn to use it either.
+- **Flat full context, the winner at 4 KiB, is now too expensive.** At the budget it gets 2500
+  steps, and even with twice the budget it only reaches W = 1024.
+
+**Conclusion of the long-range test** (`doclex`, `doclex16`):
+
+- On a source where distant context carries a lot of information (exact gap to the best model:
+  0.34 bits/byte at 4 KiB, 0.40 at 16 KiB), the learned chunk hierarchy did not beat the best
+  flat model at equal training FLOPs:
+  - at 4 KiB, flat full context learns the lookup and wins by 0.036;
+  - at 16 KiB, nobody learns it within the budget, and the local models win by 0.011.
+- B-det's chunks are at chance against the motifs throughout.
+- Together with M4 (B-res, A), no form of hierarchy tested pays at this scale: 3–6 M parameters,
+  up to 1e16 training FLOPs.
+
 ## M3: byte-model baselines
 
 M3 provides the reference points HPGM has to beat (E1, E2): flat and context-limited byte
@@ -2163,5 +2201,6 @@ Open after M3:
 - Open: the benchmark and scale decision (M8). The source's structure beyond the next motif is
   mostly the regime, which a 256-byte flat model already tracks, so there is little for a
   hierarchy to carry here.
-  Next: a source with a high-entropy, document-long latent; see the
-  [`doclex`](#per-document-lexicon-source-doclex).
+  Tested on a source with a high-entropy, document-long latent ([`doclex`](#per-document-lexicon-source-doclex)):
+  the hierarchy does not beat the flat front at 4 or 16 KiB either; see
+  [round 3](#doclex16-round-3-equal-flops-at-16-kib-colab-t4-hierarchy-gate-not-met).
