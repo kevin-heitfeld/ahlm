@@ -2364,8 +2364,22 @@ recurring worlds; τ is the first checkpoint after a world's last document.
   changes nothing. It does not scale with the learning rate either: 3e-5 gives the same
   equilibrium.
 - It is absent when the training windows pair documents of the same world (blocked).
-- The next run, `--train-context same-world` on the interleaved stream, tests whether the
-  pairing is the cause.
+- `--train-context same-world` on the interleaved stream (local, RTX 3050 Ti; ogd 1e-4) confirms
+  that the pairing is the cause, and shows that the effect runs both ways:
+
+  | training window | Δctx change | controls' Δnever change | prequential Δ, later docs | Δafter at end | paired η | retention at end |
+  |---|---|---|---|---|---|---|
+  | none (frozen) | 0 | 0 | 0.432 | 0.463 | 0 | 0 |
+  | [previous stream doc, i] | +0.039 | −0.057 | 0.402 | 0.403 | 0.004–0.013 | 0.026 |
+  | [same world's previous doc, i] | −0.022 | +0.045 | 0.481 | 0.507 | 0.005–0.027 | 0.009 |
+
+  - Unrelated prefixes teach the model to predict without its context. Same-world prefixes teach
+    it to rely on the context and to predict worse without it.
+  - The meta-training mix was 50 % each (`--ctx-prob 0.5`). An online learner that sees only one
+    kind of window shifts that balance.
+  - Neither mode stores world-specific knowledge: the paired η stays at a few hundredths.
+  - With drift this large (±0.05), the drift correction carries most of the paired numbers. Their
+    uncertainty is larger than in the frozen-referenced terms.
 
 Not built yet: B3 (EWC), B4 (dynamic evaluation within a document), B6 (retrieval), and
 learning-rate tuning on seed set A.
