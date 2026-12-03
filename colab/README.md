@@ -35,11 +35,16 @@ GPUs:
    - mounts Drive;
    - installs Zig 0.17.1 (checksum from ziglang.org's `index.json`);
    - unpacks the source and data to `/content/ahlm`;
-   - links `runs/` and `.kcache/` to Drive;
+   - links `.kcache/` to Drive; `runs/` stays on the local disk, and `jobs.sh` copies each
+     finished run to Drive (`summary.json` last). In round 2 the Drive mount appears to have
+     dropped during a job while `runs/` was a link to Drive: the running job lost its files and
+     every later job failed at once. Now a dropped mount costs at most one job, and `jobs.sh`
+     stops when Drive is not reachable. `online` jobs fetch their meta run from Drive;
    - builds `-Doptimize=ReleaseFast`, runs the tests, and runs `MyDrive/ahlm/jobs.sh`.
 4. **Results** are in `MyDrive/ahlm/runs/NAME/`, with the train log at `runs/NAME.log`. Copy
    the run directories to the local `runs/` to use `ahlm-bench runs`, `segments` or `iwae`
    locally (a run directory holds `params.bin`).
 
-After a disconnect, run all cells again: `jobs.sh` skips runs that have `summary.json`. A run
-that was interrupted starts again from step 0.
+After a disconnect, run all cells again: `jobs.sh` skips runs that have `summary.json` on Drive.
+A run that was interrupted starts again from step 0. A failed job does not stop the list; the
+cell ends with `FAILED: <names>` (and an error) when any job failed.

@@ -1,26 +1,82 @@
 #!/bin/sh
 # Job list for Colab. Copy it to MyDrive/ahlm/jobs.sh and edit it there; the notebook runs that
 # copy. Finished runs (runs/NAME/summary.json on Drive) are skipped, so the list can be
-# restarted after a disconnect. Run logs go to runs/NAME.log next to the run directory.
+# restarted after a disconnect.
+#
+# Runs are written to the local disk (/content/ahlm/runs) and copied to Drive after each job,
+# summary.json last. The Drive mount can drop or stall during a long session; with runs/ on Drive
+# a dropped mount lost the running job's files and every later job failed at once. Now a dropped
+# mount costs at most the current job, and the list stops when Drive is not reachable.
 X=./zig-out/bin/ahlm-bench
+DRIVE_RUNS=${AHLM_DRIVE:-/content/drive/MyDrive/ahlm}/runs
+# older notebooks link runs/ to Drive: replace the link (only the link) by a local directory
+if [ -L runs ]; then rm runs; fi
+mkdir -p runs
+failed=""
+
+drive_ok() {
+    mkdir -p "$DRIVE_RUNS" 2>/dev/null && touch "$DRIVE_RUNS/.alive" 2>/dev/null
+}
+
+# copy a run directory and its log to Drive; summary.json last (it marks the run as done)
+copy_run() {
+    mkdir -p "$DRIVE_RUNS/$1" || return 1
+    for f in runs/$1/*; do
+        case "$f" in */summary.json) ;; *) cp -r "$f" "$DRIVE_RUNS/$1/" || return 1 ;; esac
+    done
+    cp "runs/$1.log" "$DRIVE_RUNS/" && cp "runs/$1/summary.json" "$DRIVE_RUNS/$1/"
+}
+
+save() {
+    for i in 1 2 3; do
+        if copy_run "$1"; then return 0; fi
+        echo "save $1: copy to Drive failed (try $i of 3)"; sleep 60
+    done
+    echo "SAVE FAILED $1: the results are only in /content/ahlm/runs/$1"
+    failed="$failed save:$1"
+    return 1
+}
+
+# start of every job: skip finished runs, stop the list when Drive is gone
+begin() {
+    if ! drive_ok; then
+        echo "Drive not reachable ($DRIVE_RUNS): stopping. Remount (run all cells again) to continue."
+        echo "FAILED:$failed"
+        exit 1
+    fi
+    if [ -f "$DRIVE_RUNS/$1/summary.json" ]; then echo "skip $1"; return 1; fi
+    echo "start $1 $(date +%H:%M:%S)"
+    return 0
+}
+
+fail() {
+    echo "FAIL $1 (runs/$1.log)"; tail -5 "runs/$1.log"
+    cp "runs/$1.log" "$DRIVE_RUNS/" 2>/dev/null
+    failed="$failed $1"
+}
 
 run() {
     name=$1; shift
-    if [ -f runs/$name/summary.json ]; then echo "skip $name"; return; fi
-    echo "start $name $(date +%H:%M:%S)"
-    $X train --run $name "$@" > runs/$name.log 2>&1 || { echo "FAIL $name (runs/$name.log)"; tail -5 runs/$name.log; return; }
-    case " $* " in *" --arch hpgm "*) $X segments --run $name > runs/$name/segments.txt 2>&1 || true ;; esac
-    case " $* " in *" --arch bdet "*) $X chunks --run $name > runs/$name/chunks.txt 2>&1 || true ;; esac
-    echo "done $name $(date +%H:%M:%S): $(grep -o '"val_bpb": [0-9.]*' runs/$name/summary.json | head -1) $(grep -oE '"(delta_ctx|delta_never|g4_share|g4_in_context_met)": [0-9a-z.-]*' runs/$name/summary.json | tr '\n' ' ')"
+    begin "$name" || return 0
+    if ! $X train --run "$name" "$@" > "runs/$name.log" 2>&1; then fail "$name"; return 0; fi
+    case " $* " in *" --arch hpgm "*) $X segments --run "$name" > "runs/$name/segments.txt" 2>&1 || true ;; esac
+    case " $* " in *" --arch bdet "*) $X chunks --run "$name" > "runs/$name/chunks.txt" 2>&1 || true ;; esac
+    save "$name"
+    echo "done $name $(date +%H:%M:%S): $(grep -o '"val_bpb": [0-9.]*' "runs/$name/summary.json" | head -1) $(grep -oE '"(delta_ctx|delta_never|g4_share|g4_in_context_met)": [0-9a-z.-]*' "runs/$name/summary.json" | tr '\n' ' ')"
 }
 
-# online learning on a WorldStream evaluation stream (needs a finished meta run: --run META)
+# online learning on a WorldStream evaluation stream: online NAME META [options]. The meta run
+# (a finished flat run on the package) is fetched from Drive unless it was trained in this session.
 online() {
-    name=$1; shift
-    if [ -f runs/$name/summary.json ]; then echo "skip $name"; return; fi
-    echo "start $name $(date +%H:%M:%S)"
-    $X online --out $name "$@" > runs/$name.log 2>&1 || { echo "FAIL $name (runs/$name.log)"; tail -5 runs/$name.log; return; }
-    echo "done $name $(date +%H:%M:%S): $(grep -E '^(η\(d\), paired|recurring|end of stream)' runs/$name.log | tr '\n' ' ')"
+    name=$1; meta=$2; shift 2
+    begin "$name" || return 0
+    if [ ! -f "runs/$meta/params.bin" ]; then
+        mkdir -p "runs/$meta" && cp "$DRIVE_RUNS/$meta/summary.json" "$DRIVE_RUNS/$meta/params.bin" "runs/$meta/" \
+            || { echo "FAIL $name: meta run $meta not on Drive"; failed="$failed $name"; return 0; }
+    fi
+    if ! $X online --run "$meta" --out "$name" "$@" > "runs/$name.log" 2>&1; then fail "$name"; return 0; fi
+    save "$name"
+    echo "done $name $(date +%H:%M:%S): $(grep -E '^(η\(d\), paired|recurring|end of stream)' "runs/$name.log" | tr '\n' ' ')"
 }
 
 # ---- Persistent learning, round 2 (package v0.2, metrics v0.2) ------------------------------
@@ -36,13 +92,16 @@ run ws0-l1-36k   --data data/ws-doclex-s0  $L1
 # frozen = the reference (paired η exactly 0; its Δs are the meta-trained model's).
 # The Δctx damage of interleaved OGD in round 1: lower lr vs lr warm-up (fresh AdamW state).
 M=ws0-l1-36k
-online ws0-36k-int-frozen       --run $M --schedule interleaved --method frozen
-online ws0-36k-blk-frozen       --run $M --schedule blocked     --method frozen
-online ws0-36k-int-ogd-1e-4     --run $M --schedule interleaved --method ogd --lr 1e-4
-online ws0-36k-int-ogd-3e-5     --run $M --schedule interleaved --method ogd --lr 3e-5
-online ws0-36k-int-ogd-1e-4-wu  --run $M --schedule interleaved --method ogd --lr 1e-4 --warmup-docs 64
-online ws0-36k-blk-ogd-1e-4     --run $M --schedule blocked     --method ogd --lr 1e-4
-online ws0-36k-blk-replay-1e-4  --run $M --schedule blocked     --method replay --lr 1e-4 --replay-docs 64
+online ws0-36k-int-frozen       $M --schedule interleaved --method frozen
+online ws0-36k-blk-frozen       $M --schedule blocked     --method frozen
+online ws0-36k-int-ogd-1e-4     $M --schedule interleaved --method ogd --lr 1e-4
+online ws0-36k-int-ogd-3e-5     $M --schedule interleaved --method ogd --lr 3e-5
+online ws0-36k-int-ogd-1e-4-wu  $M --schedule interleaved --method ogd --lr 1e-4 --warmup-docs 64
+online ws0-36k-blk-ogd-1e-4     $M --schedule blocked     --method ogd --lr 1e-4
+online ws0-36k-blk-replay-1e-4  $M --schedule blocked     --method replay --lr 1e-4 --replay-docs 64
 
 # ---- second package last (rho = 0.25: 12 shared spellings) -----------------------------------
 run ws12-l1-36k  --data data/ws-doclex-s12 $L1
+
+if [ -n "$failed" ]; then echo "FAILED:$failed"; exit 1; fi
+echo "all jobs done"
