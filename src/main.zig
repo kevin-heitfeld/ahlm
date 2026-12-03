@@ -48,6 +48,8 @@ const usage =
     \\           trained on the package)  --schedule S (interleaved)  --method frozen|ogd|replay
     \\           --lr X (1e-4)  --wd X (0)  --steps-per-doc N (1)  --warmup-docs N (linear lr
     \\           warm-up over the first N updates, 0)  --replay-docs N (64)  --replay-batch N (1)
+    \\           --train-context previous|same-world (first half of the training window: the
+    \\           previous stream document, or the same world's previous document)
     \\           --out NAME (default META-S-METHOD)
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
@@ -228,6 +230,7 @@ const Args = struct {
     replay_docs: usize = 64,
     replay_batch: usize = 1,
     warmup_docs: u32 = 0,
+    train_context: []const u8 = "previous",
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -341,6 +344,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.replay_batch = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--warmup-docs")) {
             a.warmup_docs = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--train-context")) {
+            a.train_context = val;
         } else if (std.mem.eql(u8, opt, "--clip")) {
             a.clip = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--eval-every")) {
@@ -736,6 +741,14 @@ pub fn main(init: std.process.Init) !u8 {
             std.log.err("--method: frozen, ogd or replay, got '{s}'", .{args.method});
             return 2;
         };
+        const train_context: online.TrainContext = if (std.mem.eql(u8, args.train_context, "previous"))
+            .previous
+        else if (std.mem.eql(u8, args.train_context, "same-world"))
+            .same_world
+        else {
+            std.log.err("--train-context: previous or same-world, got '{s}'", .{args.train_context});
+            return 2;
+        };
         const sch = args.schedules orelse "interleaved";
         var name_buf: [256]u8 = undefined;
         const out_run = args.out orelse try std.fmt.bufPrint(&name_buf, "{s}-{s}-{s}", .{ args.run, sch, args.method });
@@ -751,6 +764,7 @@ pub fn main(init: std.process.Init) !u8 {
             .replay_docs = args.replay_docs,
             .replay_batch = args.replay_batch,
             .warmup_docs = args.warmup_docs,
+            .train_context = train_context,
             .seed = args.seed,
             .tf32 = args.tf32,
         }, out);

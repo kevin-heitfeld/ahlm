@@ -2265,6 +2265,12 @@ WorldStream package) through one evaluation stream of that package, once, in ord
     optimiser state.
   - `replay` (B2): as `ogd`, plus `--replay-batch` windows of two documents from a reservoir buffer
     of `--replay-docs` stream documents. Stored bytes = 2048 × capacity.
+- **Training context** (`--train-context`):
+  - `previous` (default): the update's window is the prequential window [i−1, i].
+  - `same-world`: the window is [the same world's most recent earlier document, i]. An
+    introduction is trained alone, as the first half of a window without a prefix. Prequential
+    scoring stays on [i−1, i] with a separate forward pass. This mode keeps one document per
+    world, which is counted in the stored bytes.
 - **Events:** every probe is scored once before the stream (the meta-trained weights, "start").
   After each event's document, the probes are scored without an update.
   - A checkpoint scores every probe of the worlds introduced so far, plus all control probes.
@@ -2339,6 +2345,27 @@ The same meta run measured again with package v0.2 and metrics v0.2 (local, RTX 
   general prediction, and trades away part of the use of the context.
 - `frozen` gives exactly 0 for every paired quantity; its unpaired η is 0.146.
 - 500 s for 544 documents and 25,240 probe windows.
+
+Round 2 (Colab T4, package v0.2, meta run `ws0-l1-36k`, metrics v0.2). Retention is for the
+recurring worlds; τ is the first checkpoint after a world's last document.
+
+| run | paired η (d = 1 … 64) | retention at τ / end | F | Δctx change | controls' Δnever change |
+|---|---|---|---|---|---|
+| frozen (interleaved, blocked) | 0 | 0 / 0 | 0 | 0 | 0 |
+| ogd 1e-4, interleaved | 0.004–0.013 | 0.041 / 0.026 | 0.0014 | +0.039 | −0.057 |
+| ogd 3e-5, interleaved | 0.000–0.003 | 0.020 / 0.012 | 0.0009 | +0.040 | −0.057 |
+| ogd 1e-4, warm-up 64, interleaved | 0.002–0.012 | 0.041 / 0.026 | 0.0015 | +0.039 | −0.057 |
+| ogd 1e-4, blocked | −0.004–0.007 | 0.073 / 0.031 | 0.0043 | −0.017 | −0.004 |
+| replay 1e-4 (64 docs), blocked | 0.000–0.004 | 0.050 / 0.049 | 0.0001 | +0.013 | −0.047 |
+
+- No method keeps more than about 1 % of the in-context benefit for episodic worlds, or 5 % for
+  recurring worlds at the end of the stream.
+- The damage to the use of the context does not come from the fresh optimiser state: warm-up
+  changes nothing. It does not scale with the learning rate either: 3e-5 gives the same
+  equilibrium.
+- It is absent when the training windows pair documents of the same world (blocked).
+- The next run, `--train-context same-world` on the interleaved stream, tests whether the
+  pairing is the cause.
 
 Not built yet: B3 (EWC), B4 (dynamic evaluation within a document), B6 (retrieval), and
 learning-rate tuning on seed set A.

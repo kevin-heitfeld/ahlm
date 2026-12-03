@@ -99,6 +99,11 @@ online ws0-36k-int-ogd-3e-5     $M --schedule interleaved --method ogd --lr 3e-5
 online ws0-36k-int-ogd-1e-4-wu  $M --schedule interleaved --method ogd --lr 1e-4 --warmup-docs 64
 online ws0-36k-blk-ogd-1e-4     $M --schedule blocked     --method ogd --lr 1e-4
 online ws0-36k-blk-replay-1e-4  $M --schedule blocked     --method replay --lr 1e-4 --replay-docs 64
+# Round 2 showed that the Δctx damage is the same with lr warm-up (+0.039) and at lr 3e-5 (+0.040),
+# but absent under blocked (−0.017). Test the cause: interleaved stream, each update on
+# [the same world's previous document, current document] instead of [previous stream document,
+# current] (prequential scoring unchanged)
+online ws0-36k-int-ogd-1e-4-sw  $M --schedule interleaved --method ogd --lr 1e-4 --train-context same-world
 
 # ---- second package last (rho = 0.25: 12 shared spellings) -----------------------------------
 run ws12-l1-36k  --data data/ws-doclex-s12 $L1

@@ -42,6 +42,16 @@ const Config = cfgmod.Config;
 
 pub const Method = enum { frozen, ogd, replay };
 
+/// First half of the training window of stream document i (prequential scoring always uses
+/// [i-1, i]).
+pub const TrainContext = enum {
+    /// the previous stream document (the v0.1 driver; under `interleaved` an unrelated world)
+    previous,
+    /// the same world's most recent earlier document; an introduction is trained alone (first
+    /// half of the window, no prefix). Keeps one document per world (counted as stored bytes).
+    same_world,
+};
+
 pub const Options = struct {
     meta_run: []const u8,
     out_run: []const u8,
@@ -57,6 +67,7 @@ pub const Options = struct {
     /// Linear learning-rate warm-up over the first N updates (0: constant). The optimiser state
     /// starts at zero, so without warm-up the first AdamW steps move every weight by about lr.
     warmup_docs: u32 = 0,
+    train_context: TrainContext = .previous,
     seed: u64 = 1,
     tf32: bool = true,
 };
@@ -372,6 +383,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     };
     var hp: ops.AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
     var updates: u64 = 0;
+    const learn = o.method != .frozen;
+    // a separate prequential forward when the training window differs from [i-1, i]
+    const own_preq = learn and o.train_context != .previous;
+    var last_of = std.AutoHashMap(u64, usize).init(arena);
 
     var buf: [512]u8 = undefined;
     const run_dir = try std.fmt.bufPrint(&buf, "runs/{s}", .{o.out_run});
@@ -382,6 +397,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     try log.print("online '{s}' on {s}/stream_{s}: {d} documents, {d} probes, {d} events; method {s}, lr {e:.2} (warm-up {d} updates), wd {d}, {d} step(s)/doc", .{
         o.meta_run, data, sch, S, P, events.len, @tagName(o.method), o.lr, o.warmup_docs, o.weight_decay, o.steps_per_doc,
     });
+    if (o.train_context != .previous) try log.print(", training context {s}", .{@tagName(o.train_context)});
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), model.paramCount(), train.forwardFlopsPerByte(c) * 1e-6 });
     try log.flush();
@@ -421,13 +437,37 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     }
 
     for (0..S) |i| {
-        // prequential forward (with gradients, unless frozen) on [i-1, i]
+        // prequential window [i-1, i] (document 0: [0, 1], first half)
         const first = if (i == 0) drv.streamDoc(0) else drv.streamDoc(i - 1);
         const second = if (i == 0) drv.streamDoc(@min(1, S - 1)) else drv.streamDoc(i);
         const half: usize = if (i == 0) 0 else 1;
-        const steps: u32 = if (o.method == .frozen) 1 else o.steps_per_doc;
-        for (0..steps) |s| {
+        if (own_preq) {
             drv.setSlot(0, first, second, half == 0, half == 1);
+            for (1..B) |b| drv.maskSlot(b);
+            try model.setBatch(inputs, targets);
+            try model.forward(false);
+            try model.getLosses(losses);
+            preq[i] = drv.tally(0, half, stream_nll[i * N ..], stream_cls[i * N ..]);
+        }
+        // training window: [i-1, i], or [the world's previous document, i] / [i alone]
+        var t_first = first;
+        var t_second = second;
+        var t_half = half;
+        if (o.train_context == .same_world) {
+            if (last_of.get(docs[i].world)) |prev| {
+                t_first = drv.streamDoc(prev);
+                t_second = drv.streamDoc(i);
+                t_half = 1;
+            } else {
+                t_first = drv.streamDoc(i);
+                t_second = drv.streamDoc(i);
+                t_half = 0;
+            }
+        }
+        try last_of.put(docs[i].world, i);
+        const steps: u32 = if (learn) o.steps_per_doc else 1;
+        for (0..steps) |s| {
+            drv.setSlot(0, t_first, t_second, t_half == 0, t_half == 1);
             for (1..B) |b| {
                 if (reservoir.items.len >= 2) {
                     const a = reservoir.items[rng.below(reservoir.items.len)];
@@ -436,9 +476,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
                 } else drv.maskSlot(b);
             }
             try model.setBatch(inputs, targets);
-            const learn = o.method != .frozen;
             try model.forward(learn);
-            if (s == 0) {
+            if (s == 0 and !own_preq) {
                 try model.getLosses(losses);
                 preq[i] = drv.tally(0, half, stream_nll[i * N ..], stream_cls[i * N ..]);
             }
@@ -699,6 +738,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.fieldFloat("clip", o.clip);
         try j.fieldInt("steps_per_doc", o.steps_per_doc);
         try j.fieldInt("warmup_docs", o.warmup_docs);
+        try j.fieldStr("train_context", @tagName(o.train_context));
         try j.fieldInt("replay_docs", if (o.method == .replay) o.replay_docs else 0);
         try j.fieldInt("replay_batch", if (o.method == .replay) o.replay_batch else 0);
         try j.fieldInt("seed", o.seed);
@@ -712,7 +752,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.fieldFloat("train_flops", 3 * fwd * @as(f64, @floatFromInt(drv.bytes_trained)));
         try j.fieldFloat("prequential_flops", fwd * @as(f64, @floatFromInt(S * T)));
         try j.fieldFloat("probe_eval_flops", fwd * @as(f64, @floatFromInt(eval_flops_bytes)));
-        try j.fieldInt("stored_bytes", if (o.method == .replay) o.replay_docs * N else 0);
+        // replay buffer, plus one document per world for the same-world training context
+        const stored = (if (o.method == .replay) o.replay_docs * N else 0) + (if (own_preq) last_of.count() * N else 0);
+        try j.fieldInt("stored_bytes", stored);
         try j.fieldFloat("seconds", secs);
         try j.endObject();
 
