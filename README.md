@@ -2108,7 +2108,8 @@ Reading:
 Plan: [ahlm_persistent_learning_v0.1.html](docs/planning/ahlm_persistent_learning_v0.1.html).
 That plan studies one-shot and continual learning in the flat byte model against exact references.
 This section covers its benchmark (milestone N2, experiment L0): the generator, the exact scoring,
-the verification and the known answers. The in-context reference (L1, gate G4) is next.
+the verification and the known answers, the in-context reference (L1, gate G4, restated below)
+and the online-learning driver (L2/L3).
 
 The N1 specification review has not taken place, so the parameters below are proposals. Where they
 differ from the plan, the reason is given.
@@ -2142,8 +2143,8 @@ introductions it has read.
   is the pool p\* parsed from the world's introduction, earlier in the window or stream.
 - **A control (never-introduced) world** is scored with its own pool: the control's own
   introduction, which the model never sees.
-- All Δ = model − p\* therefore share one reference. In particular, η = (Δnever − Δafter) /
-  (Δnever − Δctx) needs no other oracle.
+- All Δ = model − p\* therefore share one reference, so η (see the online driver) needs no other
+  oracle.
 
 **Byte classes** (`<split>.cls`, u8 = class | role << 4):
 
@@ -2173,14 +2174,38 @@ Each window has two documents: [introduction of world p, later document of world
   with identical exact bits.
 - Only scored splits get `labels`, `nll` and `cls` files (`--score-train` for train): `train`
   reads only the train bytes, and the labels would be six times their size.
+- A window uses two worlds, and a world set has 200,000 (six-digit tags, five sets), so a split
+  has at most 100,000 windows.
 - The files are train-compatible (`doc_len` in `summary.json` is the window length). `train`
   reads `val.cls` and reports bits per role.class. At every evaluation it also logs Δctx and Δnever
-  on the test documents' bodies, total and on `body_first`. The run summary has a `worldstream`
-  block (`delta_ctx`, `delta_never`, `delta_ratio`, per class, `g4_in_context_met`).
+  on the test documents' bodies, total and on `body_first`, and the G4 share. The run summary has
+  a `worldstream` block (`delta_ctx`, `delta_never`, `delta_ratio`, per class, `g4_gain_first`,
+  `g4_headroom_first`, `g4_share`, `g4_in_context_met`, `g4_ratio_form_met`).
 
-**Gate G4, in-context part** (plan, Section 7): Δctx ≤ ½ Δnever on the body bytes of the val test
-documents, after meta-training. The threshold comes from the plan; it is to be confirmed before the
-L1 runs.
+**Gate G4, in-context part, restated** (`ws.G4`). The plan's form, Δctx ≤ ½ Δnever on the test
+bodies, does not measure the use of the context alone. The model's general gap to p\* sits in both
+terms: in the first meta runs, Δ with the introduction in context was 0.37 on first and on recurring
+motif bytes alike, and the ratio stayed at 0.88. The restated gate uses the paired val windows
+(same test document in ctx and never, so the exact bits cancel):
+
+- gain = Δnever − Δctx on `body_first` bytes (a world motif's first occurrence in the test body:
+  only the introduction tells its spelling);
+- headroom = Δnever(`body_first`) − Δctx(`body_recur`): the gain of a model that predicts a first
+  occurrence as well as a motif it has already seen in the same document, introduction in context;
+- share = gain / headroom.
+
+G4 holds when share ≥ 0.8 and gain ≥ 0.05 bit/byte (an effect large enough for η's denominator).
+The thresholds are set here, not in the plan, and are to be confirmed at the N1 review. The general
+gap (Δctx on `body_recur`) is reported next to it; closing it is a matter of model size and
+training, not of the in-context mechanism.
+
+First meta runs (Colab T4, d = 256, 4 layers, 12k steps of 4 windows, about 1 epoch of 49,152
+windows; not converged, Δ still falling):
+
+| package | Δctx / Δnever | ratio (plan form) | `body_first` ctx / never | `body_recur` ctx | gain | share | G4 |
+|---|---|---|---|---|---|---|---|
+| ws-doclex-s0 | 0.368 / 0.418 | 0.88 | 0.369 / 0.482 | 0.368 | 0.114 | 0.99 | met |
+| ws-doclex-s12 | 0.327 / 0.372 | 0.88 | 0.361 / 0.506 | 0.352 | 0.145 | 0.94 | met |
 
 ### Evaluation streams (L2 and later)
 
@@ -2193,10 +2218,11 @@ worlds and the same documents, in a different order.
     introduction).
   - `spaced`: introductions every s = 4 slots, recurrences after expanding gaps s·2^k. The realised
     gaps of world 0 are 1, 4, 13, 33, 83 and 198 documents; they compress at the end of the stream.
-- **Episodic worlds:** E = 16 worlds, introduced once each and placed evenly early enough for the
-  largest delay. They are probed after d ∈ {1, 2, 4, 8, 16, 32, 64} documents.
+- **Episodic worlds:** E = 32 worlds, introduced once each and placed evenly early enough for the
+  largest delay. They are probed right before their introduction and after d ∈ {1, 2, 4, 8, 16,
+  32, 64} documents.
 - **Control worlds:** C = 16, never introduced.
-- **Probes:** held-out test documents (2 per world), as windows [prefix, test]:
+- **Probes:** held-out test documents (4 per world), as windows [prefix, test]:
   - `ctx`: the stream's introduction, byte for byte, then the test document;
   - `after`: the introduction of an unrelated filler world, then the same test document;
   - for controls, `ctx_control` and `never` the same way.
@@ -2204,7 +2230,12 @@ worlds and the same documents, in a different order.
   processed.
   - Checkpoints (16, evenly spaced; `blocked`: the end of every block, for Fj = Δj(T) − Δj(τj))
     evaluate every probe of the worlds introduced so far, plus all control probes.
-  - Delay events evaluate the episodic world's probes and all control probes.
+  - Delay events evaluate the episodic world's probes and the controls' never probes.
+  - Pre events (after the document right before an episodic world's introduction) evaluate the
+    same set: the baseline for the paired η.
+- Package v0.2 (2026-12-03): E = 32, 4 test documents per world, pre events. v0.1 had E = 16, 2
+  test documents and no pre events; its probe counts were too small for effects of a few
+  thousandths of a bit.
 - **Files:** `stream_<s>.{bytes,labels,nll,cls,docs.csv}`, `probe_<s>.{bytes,labels,nll,cls,csv}`,
   `events_<s>.csv`.
 
@@ -2224,24 +2255,38 @@ WorldStream package) through one evaluation stream of that package, once, in ord
   - `frozen`: no update, the η = 0 reference.
   - `ogd` (B0): `--steps-per-doc` AdamW steps on the current window. The loss is on document i
     only: the cross-entropy kernel masks negative targets. Constant learning rate (default 1e-4),
-    no weight decay, fresh optimiser state.
+    optionally warmed up linearly over the first `--warmup-docs` updates; no weight decay, fresh
+    optimiser state.
   - `replay` (B2): as `ogd`, plus `--replay-batch` windows of two documents from a reservoir buffer
     of `--replay-docs` stream documents. Stored bytes = 2048 × capacity.
-- **Events:** after each event's document, the probes are scored without an update.
+- **Events:** every probe is scored once before the stream (the meta-trained weights, "start").
+  After each event's document, the probes are scored without an update.
   - A checkpoint scores every probe of the worlds introduced so far, plus all control probes.
-  - A delay event scores its episodic world's ctx and after probes, plus the controls' never
-    probes.
+  - A delay or pre event scores its episodic world's ctx and after probes, plus the controls'
+    never probes.
   - Results are cached while the weights do not change, so `frozen` scores every probe once.
+- **Metrics** (v0.2, 2026-12-03). Notation: A = Δafter on a world's own test documents, C = Δctx
+  on them, N = Δnever of the controls, subscript 0 = the meta-trained weights.
+  - **η(d), paired and drift-corrected:** η = [(A_pre − A_d) − (N_pre − N_d)] / (A_0 − C_0).
+    "pre" is the episodic world's pre event, right before its introduction. The numerator is the
+    world-specific improvement on its own test documents minus the controls' drift over the same
+    span. The denominator, the meta-trained in-context benefit on the same documents, is fixed:
+    an update that damages the use of the context no longer inflates η. `frozen` gives exactly 0.
+  - The v0.1 form, (N − A) / (N − C) at the delay event, is kept as `eta_unpaired`. It compares
+    different worlds (episodic vs control) and uses the current, possibly damaged, Δctx: `frozen`
+    gives 0.09–0.15 instead of 0.
+  - **Recurring worlds:** retention η at τj and at the end (the same form with the meta-trained
+    weights as the earlier time), and forgetting Fj = [A_j(end) − A_j(τj)] − [N(end) − N(τj)],
+    τj being the first checkpoint after world j's last document (raw F kept as `mean_F_raw`).
+  - **Context:** the change of Δctx of all stream worlds from the start to the end (damage to the
+    use of the context) and of the controls' Δnever (drift).
 - **Outputs** in `runs/NAME/`:
   - `stream.csv`: prequential model and exact bits per document and body class.
-  - `probes.csv`: per event and probe.
-  - `summary.json`:
-    - η(d) per delay, with Δctx, Δafter and Δnever;
-    - forgetting: the mean of Fj = Δafter_j(end) − Δafter_j(τj), where τj is the first checkpoint
-      after world j's last document;
-    - Δ at the final checkpoint by probe variant and world kind;
-    - prequential Δ by k for early and late worlds;
-    - costs: bytes trained, training, prequential and probe FLOPs, stored bytes.
+  - `probes.csv`: per event and probe (event −1: the start scores).
+  - `summary.json`: η(d) with its terms (gain, drift, benefit_0, ctx_damage) and the unpaired Δs;
+    forgetting and retention; context; Δ at the final checkpoint by probe variant and world kind;
+    prequential Δ by k for early and late worlds; costs (bytes trained, training, prequential and
+    probe FLOPs, stored bytes).
 
 Smoke test (a 300-step, 2-layer meta run that has not yet learned to use headers; not a result):
 
@@ -2250,6 +2295,44 @@ Smoke test (a 300-step, 2-layer meta run that has not yet learned to use headers
   the controls.
 - **Caveat:** η is not meaningful while Δnever − Δctx is near 0, as it is for a model that does not
   use the header.
+
+First Colab round (2026-12-02, package v0.1, meta run `ws0-l1-12k`, metrics v0.1), averaged over
+the delays:
+
+| run | Δctx | Δafter | Δnever | after − never | η (v0.1) |
+|---|---|---|---|---|---|
+| frozen, interleaved | 0.386 | 0.441 | 0.447 | −0.0056 | 0.09 |
+| ogd 1e-4, interleaved | 0.408 | 0.418 | 0.427 | −0.008 | 0.43–0.51 |
+| ogd 3e-4, interleaved | 0.417 | 0.423 | 0.433 | −0.010 | 0.58–0.63 |
+| ogd 1e-4, blocked | 0.378 | 0.452 | 0.455 | −0.003 | 0.04 |
+| replay 1e-4, blocked | 0.396 | 0.429 | 0.436 | −0.007 | 0.16–0.19 |
+
+These numbers led to metrics v0.2. Three effects dominated the v0.1 η:
+
+- the frozen offset: episodic and control worlds differ;
+- Δctx damage under interleaved OGD (+0.022 and +0.030), which shrinks the denominator;
+- drift of the controls' Δnever.
+
+Beyond the frozen offset, no method kept more than about 0.004 bit/byte of world-specific
+knowledge. Interleaved OGD damages the use of the context, blocked OGD does not. Two candidate
+causes, both untested:
+
+- interleaved training windows pair unrelated documents;
+- the fresh optimiser state makes the first updates large (`--warmup-docs` tests this).
+
+The same meta run measured again with package v0.2 and metrics v0.2 (local, RTX 3050 Ti; ogd
+1e-4, interleaved, 32 paired episodic worlds):
+
+- paired η(d) is 0.014, 0.019, 0.026, 0.035, 0.030, 0.011 and 0.024 for d = 1 … 64. The
+  unpaired form gives 0.53–0.66 on the same run.
+- η's terms at d = 1: gain 0.0009, control drift 0.0001, meta-trained benefit 0.057.
+- Recurring worlds: retention η 0.091 at τ and 0.060 at the end; F 0.0017 drift-corrected (0.0010
+  raw).
+- Δctx rises by +0.010 over the first 34 documents, reaches +0.025 by about document 100 and
+  stays there. The controls' Δnever falls by 0.025 over the stream: OGD on the stream improves
+  general prediction, and trades away part of the use of the context.
+- `frozen` gives exactly 0 for every paired quantity; its unpaired η is 0.146.
+- 500 s for 544 documents and 25,240 probe windows.
 
 Not built yet: B3 (EWC), B4 (dynamic evaluation within a document), B6 (retrieval), and
 learning-rate tuning on seed set A.
@@ -2296,17 +2379,20 @@ code length does not depend on the order.
 
 ```sh
 zig build -Doptimize=ReleaseFast
-# windows (train 49152, val/test 512 paired) and the three evaluation streams, rho = 0.25
-./zig-out/bin/ahlm-bench wsgen --preset doclex --shared 0.25 --train-docs 49152 --val-docs 512 --test-docs 512 \
+# windows (train 98304, the most that fits two worlds per window; val/test 512 paired) and the
+# three evaluation streams, rho = 0.25
+./zig-out/bin/ahlm-bench wsgen --preset doclex --shared 0.25 --train-docs 98304 --val-docs 512 --test-docs 512 \
     --schedule blocked,interleaved,spaced            # -> data/ws-doclex-s12
 # in-context reference (L1): a flat model on the windows
-./zig-out/bin/ahlm-bench train --data data/ws-doclex-s12 --run ws-l1 --steps 12000
+./zig-out/bin/ahlm-bench train --data data/ws-doclex-s12 --run ws-l1 --steps 36000
+# online learning (L2/L3) on one stream of the meta run's package
+./zig-out/bin/ahlm-bench online --run ws-l1 --schedule interleaved --method ogd --lr 1e-4
 ```
 
 ### Open (for the N1 review)
 
 - Fix ρ for L1 (0 is the cleanest in-context test, 0.25 the plan's middle value), the train window
-  mix (`--ctx-prob`), and the G4 threshold.
+  mix (`--ctx-prob`), and confirm the restated G4 and its thresholds (share ≥ 0.8, gain ≥ 0.05).
 - Probe prefixes for `after`/`never` are introductions of unrelated worlds. This keeps the three
   variants identical in layout, but a memory model also reads a foreign header there.
 - The plan's 4 KiB documents would need 8 KiB windows, beyond the distances at which in-context

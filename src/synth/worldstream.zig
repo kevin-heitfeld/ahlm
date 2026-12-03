@@ -238,6 +238,38 @@ pub const Role = enum(u8) {
 pub const n_roles = 6;
 pub const role_names = [n_roles][]const u8{ "prefix", "ctx", "never", "after", "stream_intro", "stream_later" };
 
+/// Gate G4, in-context part (restated 2026-12-03). The plan's form Δctx ≤ ½ Δnever mixes the
+/// use of the context with the model's general gap to p*, which sits in both terms (the first
+/// meta runs: Δctx 0.37 on first and recurring motif bytes alike, ratio 0.88). The restated gate
+/// measures the use of the introduction on the paired val windows (same test document in ctx
+/// and never, so the exact bits cancel):
+///
+/// - gain = Δnever − Δctx on body_first bytes (a world motif's first occurrence in the test
+///   body: only the introduction can tell its spelling);
+/// - headroom = Δnever(body_first) − Δctx(body_recur): the gain of a model that predicts a first
+///   occurrence as well as a motif it has already seen in the same document, with the
+///   introduction in context (its residual Δ is the model's general gap);
+/// - share = gain / headroom.
+///
+/// G4 holds when share ≥ `g4_min_share` and gain ≥ `g4_min_gain` bits per byte (an in-context
+/// effect large enough for η's denominator).
+pub const g4_min_share: f64 = 0.8;
+pub const g4_min_gain: f64 = 0.05;
+
+pub const G4 = struct {
+    gain: f64,
+    headroom: f64,
+    share: f64,
+    met: bool,
+
+    pub fn of(d_ctx_first: f64, d_never_first: f64, d_ctx_recur: f64) G4 {
+        const gain = d_never_first - d_ctx_first;
+        const headroom = d_never_first - d_ctx_recur;
+        const share = if (headroom > 0) gain / headroom else std.math.nan(f64);
+        return .{ .gain = gain, .headroom = headroom, .share = share, .met = share >= g4_min_share and gain >= g4_min_gain };
+    }
+};
+
 pub fn clsByte(role: Role, class: Class) u8 {
     return @intFromEnum(class) | (@as(u8, @intFromEnum(role)) << 4);
 }
@@ -424,13 +456,15 @@ pub const StreamConfig = struct {
     /// Recurring worlds and documents per recurring world (including its introduction).
     worlds: u32 = 64,
     docs_per_world: u32 = 8,
-    /// Episodic worlds: introduced once, probed after each delay (documents after the introduction).
-    episodic: u32 = 16,
+    /// Episodic worlds: introduced once, probed right before the introduction and after each
+    /// delay (documents after the introduction). 32 and 4 test documents per world (v0.1 of
+    /// the package: 16 and 2) for the paired η, whose effects are a few thousandths of a bit.
+    episodic: u32 = 32,
     delays: []const u32 = &default_delays,
-    /// Never-introduced control worlds: the Δnever reference.
+    /// Never-introduced control worlds: the Δnever reference and the drift correction.
     controls: u32 = 16,
     /// Held-out test documents per world (never part of the stream).
-    tests_per_world: u32 = 2,
+    tests_per_world: u32 = 4,
     /// Evenly spaced checkpoints (blocked: one at the end of every block instead).
     checkpoints: u32 = 16,
     spacing: u32 = 4,
@@ -453,11 +487,14 @@ pub const StreamDoc = struct {
     gap: u64,
 };
 
-pub const EventKind = enum(u8) { checkpoint, delay };
+pub const EventKind = enum(u8) { checkpoint, delay, pre };
 
 /// Evaluate after the learner has processed stream documents [0, after_doc]. A checkpoint
 /// evaluates every probe of the worlds introduced so far and all control probes; a delay event
-/// the probes of its episodic world and all control probes.
+/// the probes of its episodic world and the controls' never probes; a pre event (right before
+/// an episodic world's introduction, `after_doc` = introduction − 1) the same set as a delay
+/// event. Pre and delay events give the paired, drift-corrected η: the episodic world's own test
+/// documents before and after its introduction, and the change of the controls over that span.
 pub const Event = struct {
     after_doc: u64,
     kind: EventKind,
@@ -600,6 +637,8 @@ pub fn buildStream(gpa: std.mem.Allocator, cfg: StreamConfig, data_seed: u64) !S
     }
     for (docs, 0..) |d, i| {
         if (d.world_kind != .episodic) continue;
+        // an episodic world introduced by document 0 has no pre event (and no paired η)
+        if (i > 0) try events.append(gpa, .{ .after_doc = i - 1, .kind = .pre, .world = d.world });
         for (cfg.delays) |dl| if (i + dl < S) try events.append(gpa, .{ .after_doc = i + dl, .kind = .delay, .world = d.world, .delay = dl });
     }
     std.sort.pdq(Event, events.items, {}, struct {
@@ -769,6 +808,7 @@ test "worldstream schedules: introductions first, every slot once, events and pr
         };
         // delay 100 never fits; delays 1 and 4 fit for every episodic world
         var delays: u32 = 0;
+        var pres: u32 = 0;
         for (s.events, 0..) |e, i| {
             if (i > 0) try testing.expect(s.events[i - 1].after_doc <= e.after_doc);
             try testing.expect(e.after_doc < s.docs.len);
@@ -777,12 +817,33 @@ test "worldstream schedules: introductions first, every slot once, events and pr
                 try testing.expect(e.delay != 100);
                 try testing.expectEqual(e.after_doc - e.delay, s.docs[e.after_doc - e.delay].intro_doc);
             }
+            if (e.kind == .pre) {
+                // right before the episodic world's introduction
+                pres += 1;
+                const d = s.docs[e.after_doc + 1];
+                try testing.expect(d.world_kind == .episodic and d.k == 0 and d.world.id == e.world.?.id);
+            }
         }
         try testing.expectEqual(@as(u32, 6), delays);
+        try testing.expectEqual(@as(u32, 3), pres);
         try testing.expectEqual(s.docs.len - 1, s.events[s.events.len - 1].after_doc);
         // probes: 2 per test document, stream worlds and controls
         try testing.expectEqual(@as(usize, (9 + 2) * 2 * 2), s.probes.len);
     }
+}
+
+test "worldstream G4: share of the first-occurrence headroom used in context" {
+    // the first meta run on ws-doclex-s0: first 0.3687 / 0.4822, recur (ctx) 0.3681
+    const g = G4.of(0.3687, 0.4822, 0.3681);
+    try testing.expectApproxEqAbs(@as(f64, 0.1135), g.gain, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.1141), g.headroom, 1e-9);
+    try testing.expect(g.met);
+    // a model that ignores the introduction: no gain
+    try testing.expect(!G4.of(0.48, 0.48, 0.37).met);
+    // most of the headroom, but too small an effect
+    try testing.expect(!G4.of(0.40, 0.44, 0.39).met);
+    // no headroom: share undefined, not met
+    try testing.expect(!G4.of(0.40, 0.38, 0.39).met);
 }
 
 test "worldstream stream: exact scoring from the stream's introductions; probes" {

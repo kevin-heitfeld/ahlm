@@ -13,9 +13,12 @@
 //!   buffer of `--replay-docs` stream documents, loss on both halves).
 //! - **Events** (`events_<schedule>.csv`): after stream document `after_doc` the probes are
 //!   scored without updating. A checkpoint scores every probe of the worlds introduced so far and
-//!   all control probes; a delay event the probes of its episodic world and the control probes.
-//!   Delay events score only the controls' never probes. Probe results are cached while the
-//!   weights do not change.
+//!   all control probes; a delay or pre event the probes of its episodic world and the controls'
+//!   never probes. All probes are also scored once before the stream (the meta-trained weights).
+//!   Probe results are cached while the weights do not change.
+//! - **Metrics**: η(d) paired and drift-corrected (etaPaired; the v0.1 unpaired form is kept for
+//!   comparison), retention η and drift-corrected forgetting F of the recurring worlds, the
+//!   change of Δctx (damage to the use of the context) and of the controls' Δnever (drift).
 //!
 //! Every Δ is model minus exact bits per byte over the body bytes of a test document (classes
 //! body_shared, body_first, body_recur), byte-weighted over the probes of a set.
@@ -51,6 +54,9 @@ pub const Options = struct {
     /// Replay buffer capacity in stream documents (stored bytes = capacity * doc_len).
     replay_docs: usize = 64,
     replay_batch: usize = 1,
+    /// Linear learning-rate warm-up over the first N updates (0: constant). The optimiser state
+    /// starts at zero, so without warm-up the first AdamW steps move every weight by about lr.
+    warmup_docs: u32 = 0,
     seed: u64 = 1,
     tf32: bool = true,
 };
@@ -96,6 +102,43 @@ const Tally = struct {
         return if (self.count[i] > 0) (self.model[i] - self.exact[i]) / @as(f64, @floatFromInt(self.count[i])) else std.math.nan(f64);
     }
 };
+
+/// One probe result at one event.
+const Rec = struct { event: usize, probe: usize, t: Tally };
+
+/// Sum of the results in `rs` of probes with `variant`, of `world` only if given.
+fn sumOf(rs: []const Rec, probes: []const ProbeInfo, world: ?u64, variant: ws.ProbeVariant) Tally {
+    var t: Tally = .{};
+    for (rs) |r| {
+        const p = probes[r.probe];
+        if (p.variant != variant) continue;
+        if (world) |w| if (p.world != w) continue;
+        t.add(r.t);
+    }
+    return t;
+}
+
+/// Sum of the start scores (meta-trained weights, before the stream) of probes with `variant`.
+fn baseOf(base: []const Tally, probes: []const ProbeInfo, world: ?u64, variant: ws.ProbeVariant) Tally {
+    var t: Tally = .{};
+    for (probes, base) |p, b| {
+        if (p.variant != variant) continue;
+        if (world) |w| if (p.world != w) continue;
+        t.add(b);
+    }
+    return t;
+}
+
+/// Paired, drift-corrected share of the in-context benefit kept in the weights:
+///   η = [(A_pre − A) − (N_pre − N)] / (A_0 − C_0)
+/// A = Δafter of the world's own test documents, N = Δnever of the controls, C = Δctx; "pre" = an
+/// earlier time (before the introduction, or τ), 0 = the meta-trained weights. The numerator is
+/// the world-specific improvement minus the general drift over the same span; the denominator is
+/// the meta-trained model's in-context benefit on the same test documents, fixed, so that updates
+/// that damage the use of the context do not inflate η.
+fn etaPaired(a_pre: Tally, a: Tally, n_pre: Tally, n: Tally, a0: Tally, c0: Tally) f64 {
+    return ((a_pre.delta() - a.delta()) - (n_pre.delta() - n.delta())) / (a0.delta() - c0.delta());
+}
 
 // ------------------------------------------------------------------ files
 
@@ -327,7 +370,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         .probe_nll = probe_nll,
         .probe_cls = probe_cls,
     };
-    const hp: ops.AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
+    var hp: ops.AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
+    var updates: u64 = 0;
 
     var buf: [512]u8 = undefined;
     const run_dir = try std.fmt.bufPrint(&buf, "runs/{s}", .{o.out_run});
@@ -335,8 +379,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var dir = try Io.Dir.cwd().openDir(io, run_dir, .{});
     defer dir.close(io);
 
-    try log.print("online '{s}' on {s}/stream_{s}: {d} documents, {d} probes, {d} events; method {s}, lr {e:.2}, wd {d}, {d} step(s)/doc", .{
-        o.meta_run, data, sch, S, P, events.len, @tagName(o.method), o.lr, o.weight_decay, o.steps_per_doc,
+    try log.print("online '{s}' on {s}/stream_{s}: {d} documents, {d} probes, {d} events; method {s}, lr {e:.2} (warm-up {d} updates), wd {d}, {d} step(s)/doc", .{
+        o.meta_run, data, sch, S, P, events.len, @tagName(o.method), o.lr, o.warmup_docs, o.weight_decay, o.steps_per_doc,
     });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), model.paramCount(), train.forwardFlopsPerByte(c) * 1e-6 });
@@ -348,8 +392,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var cache = try arena.alloc(Tally, P);
     const cache_version = try arena.alloc(u64, P);
     @memset(cache_version, std.math.maxInt(u64));
-    const Rec = struct { event: usize, probe: usize, t: Tally };
     var recs: std.ArrayList(Rec) = .empty;
+    const Range = struct { a: usize = 0, b: usize = 0 };
+    const ev_range = try arena.alloc(Range, events.len);
+    @memset(ev_range, .{});
     var reservoir: std.ArrayList(usize) = .empty;
     var rng = Rng.derive(o.seed, 0x4F4E_4C49_4E45, 0);
     var seen: usize = 0;
@@ -358,6 +404,21 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var pending: std.ArrayList(usize) = .empty;
     const tmp = try arena.alloc(Tally, P);
     var eval_flops_bytes: u64 = 0;
+
+    // start: every probe with the meta-trained weights (η's fixed denominator, the baseline of
+    // the recurring worlds' retention); version 0, so a frozen learner reuses these scores
+    const base = try arena.alloc(Tally, P);
+    {
+        for (0..P) |j| try ids.append(arena, j);
+        try drv.scoreProbes(ids.items, base);
+        eval_flops_bytes += P * T;
+        @memcpy(cache, base);
+        @memset(cache_version, drv.version);
+        var b: [4]Tally = @splat(.{});
+        for (probes, base) |p, t| b[@intFromEnum(p.variant)].add(t);
+        try log.print("start     {d} probes  Δctx {d:.4}  Δafter {d:.4}  Δnever {d:.4}  Δctx_control {d:.4}\n", .{ P, b[0].delta(), b[1].delta(), b[2].delta(), b[3].delta() });
+        try log.flush();
+    }
 
     for (0..S) |i| {
         // prequential forward (with gradients, unless frozen) on [i-1, i]
@@ -383,6 +444,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
             }
             if (learn) {
                 try model.backward();
+                updates += 1;
+                hp.lr = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;
                 _ = try model.optimizerStep(hp);
                 drv.version += 1;
                 for (0..B) |b| {
@@ -406,8 +469,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
             const e = events[ev_i];
             ids.clearRetainingCapacity();
             for (probes, 0..) |p, j| {
-                // delay events need only Δnever from the controls (η(d)); checkpoints also
-                // score the controls' paired ctx probes
+                // delay and pre events need only Δnever from the controls (η(d)); checkpoints
+                // also score the controls' paired ctx probes
                 const take = switch (p.kind) {
                     .control => e.kind == .checkpoint or p.variant == .never,
                     else => if (e.kind == .checkpoint) p.intro_doc.? <= i else p.world == e.world.?,
@@ -422,7 +485,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
                 cache[j] = tmp[x];
                 cache_version[j] = drv.version;
             }
+            ev_range[ev_i].a = recs.items.len;
             for (ids.items) |j| try recs.append(arena, .{ .event = ev_i, .probe = j, .t = cache[j] });
+            ev_range[ev_i].b = recs.items.len;
             if (e.kind == .checkpoint) {
                 var agg: [4]Tally = @splat(.{});
                 for (ids.items) |j| agg[@intFromEnum(probes[j].variant)].add(cache[j]);
@@ -460,6 +525,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try w.writeAll("event,after_doc,event_kind,delay,probe,world,world_kind,variant");
         for (body_classes) |bc| try w.print(",{s}_bytes,{s}_model,{s}_exact", .{ @tagName(bc), @tagName(bc), @tagName(bc) });
         try w.writeAll("\n");
+        // start scores (meta-trained weights): event -1
+        for (probes, base, 0..) |p, t, j| {
+            try w.print("-1,-1,start,0,{d},{d},{s},{s}", .{ j, p.world, @tagName(p.kind), @tagName(p.variant) });
+            for (0..nb) |x| try w.print(",{d},{d:.4},{d:.4}", .{ t.count[x], t.model[x], t.exact[x] });
+            try w.writeAll("\n");
+        }
         for (recs.items) |r| {
             const e = events[r.event];
             const p = probes[r.probe];
@@ -470,40 +541,86 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try w.flush();
     }
 
-    // η(d) from delay events: the episodic world's after and ctx probes, the controls' never probes
+    // η(d) from delay events. Unpaired (v0.1): the episodic world's after and ctx probes against
+    // the controls' never probes at the same event. Paired: see etaPaired, with the world's pre
+    // event (right before its introduction) as the earlier time.
     var delays: std.ArrayList(u32) = .empty;
     for (events) |e| if (e.kind == .delay and std.mem.indexOfScalar(u32, delays.items, e.delay) == null) try delays.append(arena, e.delay);
     std.sort.pdq(u32, delays.items, {}, std.sort.asc(u32));
-    const EtaRow = struct { delay: u32, after: Tally = .{}, ctx: Tally = .{}, never: Tally = .{}, events: u32 = 0 };
+    var pre_of = std.AutoHashMap(u64, usize).init(arena);
+    for (events, 0..) |e, x| if (e.kind == .pre) try pre_of.put(e.world.?, x);
+    const EtaRow = struct {
+        delay: u32,
+        events: u32 = 0,
+        paired: u32 = 0,
+        // unpaired, all delay events
+        after: Tally = .{},
+        ctx: Tally = .{},
+        never: Tally = .{},
+        // paired (worlds with a pre event)
+        p_after: Tally = .{},
+        p_ctx: Tally = .{},
+        p_never: Tally = .{},
+        p_after_pre: Tally = .{},
+        p_never_pre: Tally = .{},
+        p_after0: Tally = .{},
+        p_ctx0: Tally = .{},
+
+        fn etaUnpaired(r: @This()) f64 {
+            const dn = r.never.delta();
+            return (dn - r.after.delta()) / (dn - r.ctx.delta());
+        }
+        fn eta(r: @This()) f64 {
+            return etaPaired(r.p_after_pre, r.p_after, r.p_never_pre, r.p_never, r.p_after0, r.p_ctx0);
+        }
+    };
     const eta = try arena.alloc(EtaRow, delays.items.len);
     for (eta, delays.items) |*row, d| row.* = .{ .delay = d };
-    for (recs.items) |r| {
-        const e = events[r.event];
+    for (events, ev_range) |e, rg| {
         if (e.kind != .delay) continue;
         const row = &eta[std.mem.indexOfScalar(u32, delays.items, e.delay).?];
-        switch (probes[r.probe].variant) {
-            .after => row.after.add(r.t),
-            .ctx => row.ctx.add(r.t),
-            .never => row.never.add(r.t),
-            .ctx_control => {},
-        }
+        const w = e.world.?;
+        const rs = recs.items[rg.a..rg.b];
+        row.events += 1;
+        row.after.add(sumOf(rs, probes, w, .after));
+        row.ctx.add(sumOf(rs, probes, w, .ctx));
+        row.never.add(sumOf(rs, probes, null, .never));
+        const px = pre_of.get(w) orelse continue;
+        const rp = recs.items[ev_range[px].a..ev_range[px].b];
+        row.paired += 1;
+        row.p_after.add(sumOf(rs, probes, w, .after));
+        row.p_ctx.add(sumOf(rs, probes, w, .ctx));
+        row.p_never.add(sumOf(rs, probes, null, .never));
+        row.p_after_pre.add(sumOf(rp, probes, w, .after));
+        row.p_never_pre.add(sumOf(rp, probes, null, .never));
+        row.p_after0.add(baseOf(base, probes, w, .after));
+        row.p_ctx0.add(baseOf(base, probes, w, .ctx));
     }
-    for (events) |e| if (e.kind == .delay) {
-        eta[std.mem.indexOfScalar(u32, delays.items, e.delay).?].events += 1;
-    };
 
-    // forgetting: Δafter of each recurring world at the first checkpoint after its last document
-    // (τ_j) and at the final checkpoint
+    // forgetting and retention of the recurring worlds: Δafter at the first checkpoint after the
+    // world's last document (τ_j) and at the final checkpoint. F_j raw = A(end) − A(τ); F_j =
+    // raw − the controls' Δnever change over the same span. Retention η at τ and at the end:
+    // etaPaired with the meta-trained weights as the earlier time.
     var last_doc = std.AutoHashMap(u64, usize).init(arena);
     for (docs, 0..) |d, i| if (d.kind == .recurring) try last_doc.put(d.world, i);
     var final_ev: usize = 0;
     for (events, 0..) |e, x| if (e.kind == .checkpoint) {
         final_ev = x;
     };
+    const fin_rs = recs.items[ev_range[final_ev].a..ev_range[final_ev].b];
+    const n_end = sumOf(fin_rs, probes, null, .never);
+    const n_0 = baseOf(base, probes, null, .never);
+    var f_raw_sum: f64 = 0;
     var f_sum: f64 = 0;
     var f_n: usize = 0;
-    var tau_tally: Tally = .{};
-    var end_tally: Tally = .{};
+    // per world: after at τ / end / start, ctx at start, controls' never at τ / end / start
+    var r_tau: Tally = .{};
+    var r_end: Tally = .{};
+    var r_a0: Tally = .{};
+    var r_c0: Tally = .{};
+    var r_ntau: Tally = .{};
+    var r_nend: Tally = .{};
+    var r_n0: Tally = .{};
     {
         var it = last_doc.iterator();
         while (it.next()) |kv| {
@@ -514,19 +631,35 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
             };
             const te = tau_ev orelse continue;
             if (te == final_ev) continue;
-            var a: Tally = .{};
-            var z: Tally = .{};
-            for (recs.items) |r| {
-                if (probes[r.probe].world != kv.key_ptr.* or probes[r.probe].variant != .after) continue;
-                if (r.event == te) a.add(r.t);
-                if (r.event == final_ev) z.add(r.t);
-            }
-            f_sum += z.delta() - a.delta();
+            const w = kv.key_ptr.*;
+            const tau_rs = recs.items[ev_range[te].a..ev_range[te].b];
+            const a = sumOf(tau_rs, probes, w, .after);
+            const z = sumOf(fin_rs, probes, w, .after);
+            const n_tau = sumOf(tau_rs, probes, null, .never);
+            f_raw_sum += z.delta() - a.delta();
+            f_sum += (z.delta() - a.delta()) - (n_end.delta() - n_tau.delta());
             f_n += 1;
-            tau_tally.add(a);
-            end_tally.add(z);
+            r_tau.add(a);
+            r_end.add(z);
+            r_a0.add(baseOf(base, probes, w, .after));
+            r_c0.add(baseOf(base, probes, w, .ctx));
+            r_ntau.add(n_tau);
+            r_nend.add(n_end);
+            r_n0.add(n_0);
         }
     }
+    const fn_ = @as(f64, @floatFromInt(@max(1, f_n)));
+    const nan = std.math.nan(f64);
+    const mean_f = if (f_n > 0) f_sum / fn_ else nan;
+    const mean_f_raw = if (f_n > 0) f_raw_sum / fn_ else nan;
+    const eta_rec_tau = etaPaired(r_a0, r_tau, r_n0, r_ntau, r_a0, r_c0);
+    const eta_rec_end = etaPaired(r_a0, r_end, r_n0, r_nend, r_a0, r_c0);
+    // damage to the use of the context: Δctx of all stream worlds at the end minus at the start
+    const ctx_end = sumOf(fin_rs, probes, null, .ctx);
+    var ctx_0: Tally = .{};
+    for (fin_rs) |r| if (probes[r.probe].variant == .ctx) ctx_0.add(base[r.probe]);
+    const ctx_damage_end = ctx_end.delta() - ctx_0.delta();
+    const drift_end = n_end.delta() - n_0.delta();
 
     // final checkpoint by variant and world kind
     var fin: [4][3]Tally = @splat(@splat(.{}));
@@ -565,6 +698,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.fieldFloat("weight_decay", o.weight_decay);
         try j.fieldFloat("clip", o.clip);
         try j.fieldInt("steps_per_doc", o.steps_per_doc);
+        try j.fieldInt("warmup_docs", o.warmup_docs);
         try j.fieldInt("replay_docs", if (o.method == .replay) o.replay_docs else 0);
         try j.fieldInt("replay_batch", if (o.method == .replay) o.replay_batch else 0);
         try j.fieldInt("seed", o.seed);
@@ -585,14 +719,21 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.key("eta");
         try j.beginArray();
         for (eta) |row| {
-            const dn = row.never.delta();
             try j.beginObject();
             try j.fieldInt("delay", row.delay);
             try j.fieldInt("events", row.events);
+            try j.fieldInt("paired_events", row.paired);
+            try j.fieldFloat("eta", row.eta());
+            try j.fieldFloat("eta_unpaired", row.etaUnpaired());
+            // paired terms: gain on the world's own test documents since before its introduction,
+            // drift of the controls over the same span, the meta-trained in-context benefit
+            try j.fieldFloat("gain", row.p_after_pre.delta() - row.p_after.delta());
+            try j.fieldFloat("drift", row.p_never_pre.delta() - row.p_never.delta());
+            try j.fieldFloat("benefit_0", row.p_after0.delta() - row.p_ctx0.delta());
+            try j.fieldFloat("ctx_damage", row.p_ctx.delta() - row.p_ctx0.delta());
             try j.fieldFloat("delta_ctx", row.ctx.delta());
             try j.fieldFloat("delta_after", row.after.delta());
-            try j.fieldFloat("delta_never", dn);
-            try j.fieldFloat("eta", (dn - row.after.delta()) / (dn - row.ctx.delta()));
+            try j.fieldFloat("delta_never", row.never.delta());
             try j.fieldFloat("delta_after_body_first", row.after.deltaClass(1));
             try j.fieldFloat("delta_never_body_first", row.never.deltaClass(1));
             try j.endObject();
@@ -602,9 +743,19 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.key("forgetting");
         try j.beginObject();
         try j.fieldInt("worlds", f_n);
-        try j.fieldFloat("mean_F", if (f_n > 0) f_sum / @as(f64, @floatFromInt(f_n)) else std.math.nan(f64));
-        try j.fieldFloat("delta_after_at_tau", tau_tally.delta());
-        try j.fieldFloat("delta_after_at_end", end_tally.delta());
+        try j.fieldFloat("mean_F", mean_f);
+        try j.fieldFloat("mean_F_raw", mean_f_raw);
+        try j.fieldFloat("eta_recurring_at_tau", eta_rec_tau);
+        try j.fieldFloat("eta_recurring_at_end", eta_rec_end);
+        try j.fieldFloat("benefit_0", r_a0.delta() - r_c0.delta());
+        try j.fieldFloat("delta_after_at_tau", r_tau.delta());
+        try j.fieldFloat("delta_after_at_end", r_end.delta());
+        try j.endObject();
+
+        try j.key("context");
+        try j.beginObject();
+        try j.fieldFloat("ctx_damage_end", ctx_damage_end);
+        try j.fieldFloat("never_drift_end", drift_end);
         try j.endObject();
 
         try j.key("final_checkpoint");
@@ -638,14 +789,18 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     }
 
     try log.print("done in {d:.1} s: {d} B trained, {d} probe windows scored\n", .{ secs, drv.bytes_trained, drv.bytes_scored / N });
-    try log.writeAll("η(d):");
-    for (eta) |row| {
-        const dn = row.never.delta();
-        try log.print("  d={d} {d:.3}", .{ row.delay, (dn - row.after.delta()) / (dn - row.ctx.delta()) });
-    }
-    try log.print("\nforgetting: mean F {d:.4} over {d} worlds (Δafter at τ {d:.4}, at end {d:.4})\n", .{
-        if (f_n > 0) f_sum / @as(f64, @floatFromInt(f_n)) else std.math.nan(f64), f_n, tau_tally.delta(), end_tally.delta(),
+    try log.writeAll("η(d), paired:");
+    for (eta) |row| try log.print("  d={d} {d:.3}", .{ row.delay, row.eta() });
+    try log.writeAll("\nη(d), unpaired (v0.1):");
+    for (eta) |row| try log.print("  d={d} {d:.3}", .{ row.delay, row.etaUnpaired() });
+    if (eta.len > 0) try log.print("\nη terms at d={d}: gain {d:.4}, control drift {d:.4}, meta-trained benefit {d:.4}, Δctx change {d:.4}", .{
+        eta[0].delay, eta[0].p_after_pre.delta() - eta[0].p_after.delta(), eta[0].p_never_pre.delta() - eta[0].p_never.delta(),
+        eta[0].p_after0.delta() - eta[0].p_ctx0.delta(), eta[0].p_ctx.delta() - eta[0].p_ctx0.delta(),
     });
+    try log.print("\nrecurring worlds ({d}): retention η at τ {d:.3}, at end {d:.3}; forgetting F {d:.4} (drift-corrected), {d:.4} raw\n", .{
+        f_n, eta_rec_tau, eta_rec_end, mean_f, mean_f_raw,
+    });
+    try log.print("end of stream: Δctx change {d:.4} (use of the context), controls' Δnever change {d:.4} (drift)\n", .{ ctx_damage_end, drift_end });
     try log.print("prequential Δ: introductions {d:.4}, later documents {d:.4}; wrote {s}/summary.json\n", .{ preq_all[0].delta(), preq_all[1].delta(), run_dir });
 }
 

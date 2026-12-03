@@ -279,6 +279,10 @@ const Classes = struct {
         }
         return if (n > 0) d / n else std.math.nan(f64);
     }
+
+    fn wsG4(self: *const Classes, ev: *const EvalResult) ws.G4 {
+        return ws.G4.of(self.wsDelta(ev, .ctx, .body_first), self.wsDelta(ev, .never, .body_first), self.wsDelta(ev, .ctx, .body_recur));
+    }
 };
 
 fn loadClasses(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize, doc_len: usize) !?Classes {
@@ -319,13 +323,16 @@ fn addTrueBits(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize, 
 fn logWsDeltas(log: *Io.Writer, cl: *const Classes, ev: *const EvalResult) !void {
     const d_ctx = cl.wsDelta(ev, .ctx, null);
     const d_never = cl.wsDelta(ev, .never, null);
-    try log.print("worldstream test bodies: Δctx {d:.4}  Δnever {d:.4}  ratio {d:.3} (G4 in-context: <= 0.5)", .{ d_ctx, d_never, d_ctx / d_never });
+    try log.print("worldstream test bodies: Δctx {d:.4}  Δnever {d:.4}  ratio {d:.3}", .{ d_ctx, d_never, d_ctx / d_never });
     for ([_]ws.Class{ .body_shared, .body_first, .body_recur }) |c| {
         const a = cl.wsDelta(ev, .ctx, c);
         if (!std.math.isFinite(a)) continue;
         try log.print("  {s} {d:.4} / {d:.4}", .{ ws.class_names[@intFromEnum(c)], a, cl.wsDelta(ev, .never, c) });
     }
-    try log.writeAll("\n");
+    const g = cl.wsG4(ev);
+    try log.print("\nG4 (in-context): gain {d:.4} of headroom {d:.4} bit/B, share {d:.3} (needs >= {d:.2} and gain >= {d:.2}): {s}\n", .{
+        g.gain, g.headroom, g.share, ws.g4_min_share, ws.g4_min_gain, if (g.met) "met" else "not met",
+    });
 }
 
 fn loadDoclexClasses(gpa: std.mem.Allocator, io: Io, dir: []const u8, n_bytes: usize, doc_len: usize) !?Classes {
@@ -800,9 +807,10 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             if (is_hpgm) try log.print("  B/seg {d:.2}  D/R_M/R_z {d:.3}/{d:.3}/{d:.3}  beta_z {d:.2} tau {d:.2}", .{ model.bytesPerChunk(), train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau });
             if (do_eval) try log.print("  val {d:.4} (true {d:.4}, gap {d:.4})", .{ last_val, bench.splits.val.true_bpb, last_val - bench.splits.val.true_bpb });
             if (do_eval and near != null) try log.print("  near-start gap {d:.4}", .{last_near - true_near});
-            if (do_eval) if (classes) |*cl| if (cl.worldstream) try log.print("  Δctx {d:.4} Δnever {d:.4} (first {d:.3} / {d:.3})", .{
+            if (do_eval) if (classes) |*cl| if (cl.worldstream) try log.print("  Δctx {d:.4} Δnever {d:.4} (first {d:.3} / {d:.3})  G4 share {d:.3}", .{
                 cl.wsDelta(&last_ev, .ctx, null),        cl.wsDelta(&last_ev, .never, null),
                 cl.wsDelta(&last_ev, .ctx, .body_first), cl.wsDelta(&last_ev, .never, .body_first),
+                cl.wsG4(&last_ev).share,
             });
             if (auxOf(&model)) |ax| {
                 try log.print("  aux {d:.4}", .{aux_mean});
@@ -1010,16 +1018,20 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         if (!cl.worldstream) try j.fieldInt("recur_window", recur_window);
         try j.endObject();
         if (cl.worldstream) {
-            // persistent-learning plan, gate G4 (in-context part): Δctx <= Δnever / 2 on the
-            // body bytes of later documents (the paired val test documents)
+            // persistent-learning plan, gate G4 (in-context part), restated: see ws.G4
             const d_ctx = cl.wsDelta(&ev, .ctx, null);
             const d_never = cl.wsDelta(&ev, .never, null);
+            const g = cl.wsG4(&ev);
             try j.key("worldstream");
             try j.beginObject();
             try j.fieldFloat("delta_ctx", d_ctx);
             try j.fieldFloat("delta_never", d_never);
             try j.fieldFloat("delta_ratio", d_ctx / d_never);
-            try j.fieldBool("g4_in_context_met", d_ctx <= 0.5 * d_never);
+            try j.fieldFloat("g4_gain_first", g.gain);
+            try j.fieldFloat("g4_headroom_first", g.headroom);
+            try j.fieldFloat("g4_share", g.share);
+            try j.fieldBool("g4_in_context_met", g.met);
+            try j.fieldBool("g4_ratio_form_met", d_ctx <= 0.5 * d_never);
             for ([_]ws.Class{ .body_shared, .body_first, .body_recur }) |wc| {
                 var kb: [64]u8 = undefined;
                 for ([_]ws.Role{ .ctx, .never }) |r| {

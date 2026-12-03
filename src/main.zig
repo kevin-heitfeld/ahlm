@@ -36,14 +36,19 @@ const usage =
     \\           --score-train  --out DIR (default data/ws-<preset>-s<n_shared>)
     \\           evaluation streams (Section 3.3), the same worlds in every schedule:
     \\           --schedule blocked,interleaved,spaced  --worlds K (recurring, 64)
-    \\           --docs-per-world N (8)  --episodic E (introduced once, 16)  --delays LIST
-    \\           (1,2,4,8,16,32,64)  --controls C (never introduced, 16)  --tests-per-world P (2)
+    \\           --docs-per-world N (8)  --episodic E (introduced once, 32)  --delays LIST
+    \\           (1,2,4,8,16,32,64)  --controls C (never introduced, 16)  --tests-per-world P (4)
     \\           --checkpoints C (16)  --spacing S (spaced schedule, 4)
     \\  sample   print a few documents with their true segmentation
     \\  score    exact -log2 p of a byte file under the source (e.g. model samples)
     \\  perf     throughput microbenchmark of sampler and forward algorithm
     \\  presets  list the source presets with their main parameters
     \\  train    train a byte Transformer baseline on a benchmark package (GPU)
+    \\  online   online learning on a WorldStream evaluation stream (GPU): --run META (a flat run
+    \\           trained on the package)  --schedule S (interleaved)  --method frozen|ogd|replay
+    \\           --lr X (1e-4)  --wd X (0)  --steps-per-doc N (1)  --warmup-docs N (linear lr
+    \\           warm-up over the first N updates, 0)  --replay-docs N (64)  --replay-batch N (1)
+    \\           --out NAME (default META-S-METHOD)
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
     \\           options: --contexts 1,4,16,64,256,1024  --docs N (default 64)  --stride S (score every S-th byte, default 1)  --out DIR
@@ -222,6 +227,7 @@ const Args = struct {
     steps_per_doc: u32 = 1,
     replay_docs: usize = 64,
     replay_batch: usize = 1,
+    warmup_docs: u32 = 0,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -333,6 +339,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.replay_docs = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--replay-batch")) {
             a.replay_batch = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--warmup-docs")) {
+            a.warmup_docs = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--clip")) {
             a.clip = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--eval-every")) {
@@ -742,6 +750,7 @@ pub fn main(init: std.process.Init) !u8 {
             .steps_per_doc = args.steps_per_doc,
             .replay_docs = args.replay_docs,
             .replay_batch = args.replay_batch,
+            .warmup_docs = args.warmup_docs,
             .seed = args.seed,
             .tf32 = args.tf32,
         }, out);
