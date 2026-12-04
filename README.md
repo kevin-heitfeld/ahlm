@@ -2380,6 +2380,8 @@ recurring worlds; τ is the first checkpoint after a world's last document.
   - Neither mode stores world-specific knowledge: the paired η stays at a few hundredths.
   - With drift this large (±0.05), the drift correction carries most of the paired numbers. Their
     uncertainty is larger than in the frozen-referenced terms.
+  - The Colab T4 rerun (`ws0-36k-int-ogd-1e-4-sw`) agrees: Δctx −0.023, Δnever +0.046, paired
+    η 0.005–0.017, retention 0.029 at τ and 0.011 at the end.
 
 Not built yet: B3 (EWC), B4 (dynamic evaluation within a document), B6 (retrieval), and
 learning-rate tuning on seed set A.
