@@ -2481,6 +2481,52 @@ the stream). That is where a compressing memory could win, so the gate scores ca
 - A raw header store would hold 3.6 times as many worlds as introductions, but the meta-trained
   model reads only whole introductions; a header store would be a trained method, not a baseline.
 
+Round 3, first Colab session (T4, 2026-12-04/05; 23 of 46 jobs, the session ended at the first
+run of the package-stream grid). B0 on the tuning stream (data seed 2, interleaved, `mixed`):
+
+| lr × steps per doc | η(1) | η(16) | η(64) | retention at τ / end | η̄ | Δctx change | drift | prequential Δ, later docs |
+|---|---|---|---|---|---|---|---|---|
+| frozen | 0 | 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0.443 |
+| 1e-4 × 1 | 0.007 | 0.013 | 0.002 | 0.032 / 0.022 | 0.012 | +0.001 | −0.037 | 0.432 |
+| 3e-4 × 1 | 0.020 | 0.013 | −0.001 | 0.058 / 0.035 | 0.017 | +0.011 | −0.041 | 0.434 |
+| 1e-3 × 1 | 0.043 | 0.014 | 0.001 | 0.072 / 0.035 | 0.018 | +0.022 | −0.021 | 0.446 |
+| 3e-3 × 1 | 0.092 | 0.019 | −0.006 | 0.061 / 0.040 | 0.017 | +0.060 | +0.010 | 0.486 |
+| 1e-4 × 4 | 0.051 | 0.022 | 0.013 | 0.083 / 0.051 | 0.032 | +0.022 | −0.041 | 0.438 |
+| 3e-4 × 4 | 0.096 | 0.030 | −0.014 | 0.106 / 0.049 | 0.017 | +0.039 | −0.022 | 0.454 |
+| 1e-3 × 4 | 0.130 | −0.012 | −0.038 | 0.039 / 0.042 | 0.002 | +0.077 | +0.009 | 0.497 |
+| 3e-3 × 4 | 0.262 | 0.063 | −0.003 | −0.097 / −0.001 | −0.002 | +0.299 | +0.194 | 0.628 |
+| 1e-4 × 16 | 0.154 | 0.016 | −0.029 | 0.147 / 0.094 | 0.033 | +0.086 | +0.030 | 0.504 |
+| 3e-4 × 16 | 0.269 | **0.100** | 0.047 | 0.158 / 0.227 | 0.137 | +0.509 | +0.424 | 0.880 |
+| 1e-3 × 16 | 0.420 | −0.040 | 0.103 | 0.140 / 0.044 | 0.073 | +0.514 | +0.413 | 1.192 |
+| 3e-3 × 16 | 0.204 | 0.029 | 0.039 | −0.030 / −0.057 | −0.009 | +0.277 | +0.167 | 0.685 |
+
+- **G5a holds on every setting:** no setting stores more than η(16) = 0.10, a factor 5 below 0.5.
+  More steps and larger rates raise η(1) to 0.42, but it decays within a few documents.
+- **The selection rule needs a damage bound.** The preregistered rule picks 3e-4 × 16. That
+  setting wrecks the model: prequential Δ 0.880 against 0.443 frozen, Δctx +0.51, drift +0.42.
+  At drift that large the drift correction carries η, and its η(16) and retention are not
+  trustworthy. Among settings that do not make prequential coding worse than frozen, the best is
+  1e-4 × 4 (η(16) 0.022, η̄ 0.032). Both run first in the next session, on both schedules.
+- The `mixed` context reduces the damage to the use of the context: on the package stream at
+  1e-4 × 1, Δctx +0.011 against +0.039 with `previous`, at the same η.
+
+Retrieval on the package's own interleaved stream (no update):
+
+| policy, documents | stored | η(1, 2, 4, 8, 16, 32, 64) | recurring retention at τ / end | η̄ |
+|---|---|---|---|---|
+| `fifo` 4 | 8 KiB | 1.00 1.00 0.00 0.00 0.00 0.00 0.00 | 0.064 / 0.000 | 0.00 |
+| `fifo` 16 | 32 KiB | 1.00 1.00 1.00 1.00 0.00 0.00 0.00 | 0.251 / 0.000 | 0.00 |
+| `fifo` 64 | 128 KiB | 1.00 1.00 1.00 1.00 1.00 1.00 0.00 | 0.467 / 0.232 | 0.12 |
+| `intros` 2 | 4 KiB | 1.00 0.96 0.86 0.80 0.51 0.06 0.06 | 0 / 0 | 0.03 |
+| `intros` 4 | 8 KiB | 1.00 1.00 0.96 0.91 0.80 0.49 0.13 | 0 / 0 | 0.07 |
+| **`intros` 8** | **16 KiB** | 1.00 1.00 1.00 0.96 0.83 0.77 0.57 | 0.015 / 0.015 | **0.29** |
+| `intros` 16 | 32 KiB | 1.00 1.00 1.00 1.00 1.00 0.88 0.77 | 0.110 / 0.110 | 0.44 |
+| `intros` 64 | 128 KiB | 1.00 1.00 1.00 1.00 1.00 1.00 1.00 | 0.758 / 0.758 | 0.88 |
+
+- **R(16 KiB) = 0.291** (tuning stream 0.284). G6 therefore asks the fast memory for η̄ ≥ 0.44
+  (1.5 × 0.291 = 0.437; 0.291 + 0.15 = 0.441) on this stream.
+- `fifo` 64 on the blocked stream: retention 1.000 at τ, 0.123 at the end (share lost 0.88).
+
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 
 | n_shared (ρ) | header B / intro | pool bits / intro | true BPB (excl. tags) | test body BPB | `body_first` share of test bodies |

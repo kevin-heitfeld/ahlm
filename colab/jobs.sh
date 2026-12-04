@@ -170,7 +170,14 @@ for k in 1 4 16; do for lr in 1e-4 3e-4 1e-3 3e-3; do
     online tune-mx-$lr-k$k $M $TUNE --method ogd --train-context mixed --lr $lr --steps-per-doc $k
 done; done
 # The same grid on the package's own streams (reported for the tuned setting; the rest is a
-# sensitivity table, not a second selection)
+# sensitivity table, not a second selection). First the two candidates for "best B0" from the
+# tuning stream (round 3, first session): 3e-4 x 16 steps (highest eta(16), but it wrecks the
+# model) and 1e-4 x 4 steps (highest eta(16) without damage).
+for s in 3e-4-k16 1e-4-k4; do
+    lr=${s%-k*}; k=${s#*-k}
+    online ws0-36k-int-mx-$s $M --schedule interleaved --method ogd --train-context mixed --lr $lr --steps-per-doc $k
+    online ws0-36k-blk-mx-$s $M --schedule blocked     --method ogd --train-context mixed --lr $lr --steps-per-doc $k
+done
 for k in 1 4 16; do for lr in 1e-4 3e-4 1e-3 3e-3; do
     online ws0-36k-int-mx-$lr-k$k $M --schedule interleaved --method ogd --train-context mixed --lr $lr --steps-per-doc $k
     online ws0-36k-blk-mx-$lr-k$k $M --schedule blocked     --method ogd --train-context mixed --lr $lr --steps-per-doc $k
