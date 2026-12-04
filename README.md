@@ -2267,8 +2267,11 @@ WorldStream package) through one evaluation stream of that package, once, in ord
     optimiser state.
   - `replay` (B2): as `ogd`, plus `--replay-batch` windows of two documents from a reservoir buffer
     of `--replay-docs` stream documents. Stored bytes = 2048 × capacity.
-  - `retrieve` (document retrieval, a cheap form of B6): no update. A FIFO buffer keeps the last
-    `--replay-docs` raw stream documents. A document is read with the oldest stored document that
+  - `retrieve` (document retrieval, a cheap form of B6): no update. A buffer keeps
+    `--replay-docs` raw stream documents: the last ones (`--retrieve-policy fifo`), or the
+    introductions of the most recently used worlds (`intros`: a later document of a stored world
+    refreshes it, a new introduction replaces the least recently used one; an introduction is
+    recognised by the header after its tag). A document is read with the oldest stored document that
     has the same tag as its prefix: the world's introduction while it is still stored. This
     applies to prequential scoring and to the `after` probes; ctx, never and control probes keep
     their own prefixes. Stored bytes = 2048 × capacity, as for replay. The plan's B6 stores
@@ -2445,9 +2448,38 @@ Document retrieval on the tuning stream (local, `retrieve`, 64-document FIFO buf
   baseline at no more stored bytes than B2's buffer. At that budget raw-document retrieval already
   gives η(16) = 1, so G6 as written cannot be met, and it also does not measure what a memory
   adds. What a memory can add is compression: a world's pool is about 975 bits (122 bytes), its
-  header 572 bytes, its introduction 2,048 bytes. G6 should compare at equal stored bytes on a
-  budget where raw documents (and raw headers) no longer fit, e.g. η(d) against retrieval for
-  budgets of a few hundred bytes per world. To be decided before N4.
+  header 572 bytes, its introduction 2,048 bytes. G6 is therefore restated (below).
+
+**Gate G6, restated (2026-12-04, before any N4 run).** The fast memory is compared with raw-storage
+retrieval at the same number of persistent bytes, on a budget where raw introductions do not fit
+for every world. Retrieval at several budgets on the tuning stream (local, `retrieve`, no update):
+
+| policy, documents | stored | η(1, 2, 4, 8, 16, 32, 64) | recurring retention at end | η̄ |
+|---|---|---|---|---|
+| `intros`, 2 | 4 KiB | 1.00 0.95 0.83 0.77 0.64 0.07 0.07 | 0.000 | 0.04 |
+| `intros`, 4 | 8 KiB | 1.00 1.00 1.00 0.87 0.68 0.60 0.13 | 0.000 | 0.07 |
+| `intros`, 8 | 16 KiB | 1.00 1.00 1.00 0.98 0.83 0.70 0.55 | 0.019 | 0.28 |
+| `intros`, 16 | 32 KiB | 1.00 1.00 1.00 1.00 1.00 0.86 0.75 | 0.112 | 0.43 |
+| `fifo`, 16 | 32 KiB | 1.00 1.00 1.00 1.00 0.00 0.00 0.00 | 0.000 | 0.00 |
+| `fifo`, 64 | 128 KiB | 1.00 1.00 1.00 1.00 1.00 1.00 0.00 | 0.195 | 0.10 |
+
+Short delays measure recency: keeping introductions gives η(16) ≥ 0.64 from 4 KiB on. What raw
+storage cannot do is hold many worlds at once (η(64), and the 64 recurring worlds at the end of
+the stream). That is where a compressing memory could win, so the gate scores capacity:
+
+- **Budget S = 16 KiB** of persistent state: memory matrix or slots at the precision the model
+  reads them, plus any raw buffer. That is 8 raw introductions, or about 170 bytes per world for
+  the 96 worlds of a stream: enough for every world's pool (about 122 bytes of information), not
+  for its header (572 bytes) or introduction (2,048).
+- **Score:** η̄ = mean of η(64) (episodic worlds) and the recurring worlds' retention η at the end
+  of the interleaved stream. η(1 … 32) are reported, not scored.
+- **Reference R(S):** the best `retrieve` policy at the same budget, measured on the package's own
+  stream (tuning stream: `intros` 8, η̄ = 0.28).
+- **G6 holds** when the fast memory's η̄ ≥ 1.5 × R(S) and ≥ R(S) + 0.15, and ≥ twice the best
+  B0's η̄, at ≤ 1.2× inference FLOPs of the flat model, over 3 seeds.
+- Reported besides: η̄ against S = 4, 8, 16, 32 and 128 KiB for the memory and for retrieval.
+- A raw header store would hold 3.6 times as many worlds as introductions, but the meta-trained
+  model reads only whole introductions; a header store would be a trained method, not a baseline.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 

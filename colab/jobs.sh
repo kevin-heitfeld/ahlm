@@ -159,6 +159,13 @@ online tune-frozen $M $TUNE --method frozen
 # document retrieval (no update; FIFO buffer of raw documents, B2's 64-document budget)
 online ws0-36k-int-retrieve-64 $M --schedule interleaved --method retrieve --replay-docs 64
 online ws0-36k-blk-retrieve-64 $M --schedule blocked     --method retrieve --replay-docs 64
+# R(S) of the restated G6 (S = 16 KiB = 8 documents), and the curve over S = 4 ... 128 KiB
+for n in 2 4 8 16 64; do
+    online ws0-36k-int-retr-intros-$n $M --schedule interleaved --method retrieve --retrieve-policy intros --replay-docs $n
+done
+for n in 4 16; do
+    online ws0-36k-int-retrieve-$n $M --schedule interleaved --method retrieve --replay-docs $n
+done
 for k in 1 4 16; do for lr in 1e-4 3e-4 1e-3 3e-3; do
     online tune-mx-$lr-k$k $M $TUNE --method ogd --train-context mixed --lr $lr --steps-per-doc $k
 done; done

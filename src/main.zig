@@ -48,7 +48,9 @@ const usage =
     \\           trained on the package)  --schedule S (interleaved)  --method frozen|ogd|replay|retrieve
     \\           --lr X (1e-4)  --wd X (0)  --steps-per-doc N (1)  --warmup-docs N (linear lr
     \\           warm-up over the first N updates, 0)  --replay-docs N (64; replay: reservoir,
-    \\           retrieve: FIFO buffer of raw documents)  --replay-batch N (1)
+    \\           retrieve: buffer of raw documents)  --replay-batch N (1)
+    \\           --retrieve-policy fifo|intros (the last documents, or the introductions of the
+    \\           most recently used worlds)
     \\           --train-context previous|same-world|mixed (first half of the training window: the
     \\           previous stream document, the same world's previous document, or per document
     \\           the same world with probability --ctx-prob, 0.5)  --data DIR (stream package,
@@ -240,6 +242,7 @@ const Args = struct {
     replay_batch: usize = 1,
     warmup_docs: u32 = 0,
     train_context: []const u8 = "previous",
+    retrieve_policy: []const u8 = "fifo",
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -360,6 +363,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.warmup_docs = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--train-context")) {
             a.train_context = val;
+        } else if (std.mem.eql(u8, opt, "--retrieve-policy")) {
+            a.retrieve_policy = val;
         } else if (std.mem.eql(u8, opt, "--clip")) {
             a.clip = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--eval-every")) {
@@ -769,6 +774,10 @@ pub fn main(init: std.process.Init) !u8 {
             std.log.err("--train-context: previous, same-world or mixed, got '{s}'", .{args.train_context});
             return 2;
         };
+        const retrieve_policy = std.meta.stringToEnum(online.RetrievePolicy, args.retrieve_policy) orelse {
+            std.log.err("--retrieve-policy: fifo or intros, got '{s}'", .{args.retrieve_policy});
+            return 2;
+        };
         if (!(args.ctx_prob >= 0 and args.ctx_prob <= 1)) {
             std.log.err("--ctx-prob must lie in [0, 1]", .{});
             return 2;
@@ -790,6 +799,7 @@ pub fn main(init: std.process.Init) !u8 {
             .warmup_docs = args.warmup_docs,
             .train_context = train_context,
             .ctx_prob = args.ctx_prob,
+            .retrieve_policy = retrieve_policy,
             .data_dir = if (args.data_given) args.data else null,
             .seed = args.seed,
             .tf32 = args.tf32,

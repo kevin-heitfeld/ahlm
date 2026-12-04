@@ -11,7 +11,8 @@
 //!   AdamW steps on the current window, loss on document i only, constant learning rate), or
 //!   `replay` (B2: as ogd, plus `--replay-batch` windows of two documents drawn from a reservoir
 //!   buffer of `--replay-docs` stream documents, loss on both halves), or `retrieve` (document
-//!   retrieval, no update: a FIFO buffer of the last `--replay-docs` stream documents; a document
+//!   retrieval, no update: a buffer of `--replay-docs` stream documents, the last ones or the
+//!   introductions of the most recently used worlds (`--retrieve-policy fifo|intros`); a document
 //!   is read with the oldest stored document of the same tag as its prefix, in prequential
 //!   scoring and in the `after` probes; the introduction while it is still stored).
 //! - **Events** (`events_<schedule>.csv`): after stream document `after_doc` the probes are
@@ -49,19 +50,58 @@ const Config = cfgmod.Config;
 
 pub const Method = enum { frozen, ogd, replay, retrieve };
 
-/// FIFO buffer of raw stream documents for `retrieve`: the last `cap` documents with their tags.
+/// What `retrieve` keeps (`--retrieve-policy`).
+pub const RetrievePolicy = enum {
+    /// the last `cap` stream documents
+    fifo,
+    /// introductions only (documents with a header), the `cap` most recently used worlds: a later
+    /// document of a stored world refreshes it, a new introduction replaces the least recently
+    /// used one. The strongest use of raw storage on these streams.
+    intros,
+};
+
+/// Buffer of raw stream documents for `retrieve`.
 const DocBuffer = struct {
     idx: []usize,
     tags: []u32,
+    used: []u64,
+    policy: RetrievePolicy = .fifo,
     n: usize = 0,
     next: usize = 0,
+    clock: u64 = 0,
 
-    fn add(self: *DocBuffer, doc: usize, tag: u32) void {
-        if (self.idx.len == 0) return;
-        self.idx[self.next] = doc;
-        self.tags[self.next] = tag;
-        self.next = (self.next + 1) % self.idx.len;
-        self.n = @min(self.n + 1, self.idx.len);
+    fn add(self: *DocBuffer, doc: usize, tag: u32, is_intro: bool) void {
+        const cap = self.idx.len;
+        if (cap == 0) return;
+        self.clock += 1;
+        const slot = switch (self.policy) {
+            .fifo => blk: {
+                const s_ = self.next;
+                self.next = (self.next + 1) % cap;
+                self.n = @min(self.n + 1, cap);
+                break :blk s_;
+            },
+            .intros => blk: {
+                for (self.tags[0..self.n], 0..) |t, s_| if (t == tag) {
+                    self.used[s_] = self.clock;
+                    if (!is_intro) return;
+                    break :blk s_;
+                };
+                if (!is_intro) return;
+                if (self.n < cap) {
+                    self.n += 1;
+                    break :blk self.n - 1;
+                }
+                var lru: usize = 0;
+                for (self.used[0..self.n], 0..) |u, s_| if (u < self.used[lru]) {
+                    lru = s_;
+                };
+                break :blk lru;
+            },
+        };
+        self.idx[slot] = doc;
+        self.tags[slot] = tag;
+        self.used[slot] = self.clock;
     }
 
     /// The oldest stored document with `tag`: the world's introduction while it is still stored.
@@ -77,18 +117,44 @@ const DocBuffer = struct {
 test "online DocBuffer: FIFO eviction, oldest document of a tag" {
     var idx: [3]usize = undefined;
     var tags: [3]u32 = undefined;
-    var b: DocBuffer = .{ .idx = &idx, .tags = &tags };
+    var used: [3]u64 = undefined;
+    var b: DocBuffer = .{ .idx = &idx, .tags = &tags, .used = &used };
     try std.testing.expectEqual(@as(?usize, null), b.oldest(7));
-    b.add(0, 7);
-    b.add(1, 8);
-    b.add(2, 7);
+    b.add(0, 7, true);
+    b.add(1, 8, true);
+    b.add(2, 7, false);
     try std.testing.expectEqual(@as(?usize, 0), b.oldest(7));
-    b.add(3, 9); // evicts document 0
+    b.add(3, 9, true); // evicts document 0
     try std.testing.expectEqual(@as(?usize, 2), b.oldest(7));
-    b.add(4, 9);
-    b.add(5, 9); // evicts 1 and 2
+    b.add(4, 9, false);
+    b.add(5, 9, false); // evicts 1 and 2
     try std.testing.expectEqual(@as(?usize, null), b.oldest(7));
     try std.testing.expectEqual(@as(?usize, 3), b.oldest(9));
+}
+
+test "online DocBuffer: introductions of the most recently used worlds" {
+    var idx: [2]usize = undefined;
+    var tags: [2]u32 = undefined;
+    var used: [2]u64 = undefined;
+    var b: DocBuffer = .{ .idx = &idx, .tags = &tags, .used = &used, .policy = .intros };
+    b.add(0, 7, true);
+    b.add(1, 7, false); // not stored, refreshes world 7
+    b.add(2, 8, true);
+    b.add(3, 5, false); // world 5 was never introduced here: ignored
+    try std.testing.expectEqual(@as(?usize, 0), b.oldest(7));
+    try std.testing.expectEqual(@as(?usize, 2), b.oldest(8));
+    b.add(4, 7, false); // world 8 is now the least recently used
+    b.add(5, 9, true); // replaces world 8
+    try std.testing.expectEqual(@as(?usize, null), b.oldest(8));
+    try std.testing.expectEqual(@as(?usize, 0), b.oldest(7));
+    try std.testing.expectEqual(@as(?usize, 5), b.oldest(9));
+}
+
+/// Whether a stream document starts with a header after its tag (an introduction), from its
+/// byte classes.
+fn hasHeader(cls: []const u8) bool {
+    const c = cls[ws.tag_len] & 15;
+    return c == @intFromEnum(ws.Class.header_known) or c == @intFromEnum(ws.Class.header_world);
 }
 
 /// First half of the training window of stream document i (prequential scoring always uses
@@ -120,6 +186,7 @@ pub const Options = struct {
     /// starts at zero, so without warm-up the first AdamW steps move every weight by about lr.
     warmup_docs: u32 = 0,
     train_context: TrainContext = .previous,
+    retrieve_policy: RetrievePolicy = .fifo,
     /// Share of same-world training windows under `mixed`.
     ctx_prob: f64 = 0.5,
     /// Package with the evaluation stream (default: the meta run's package). A package with another
@@ -462,7 +529,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     if (o.train_context == .same_world) try log.print(", training context same_world", .{});
     if (o.train_context == .mixed) try log.print(", training context mixed (same world with p = {d:.2})", .{o.ctx_prob});
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
-    if (o.method == .retrieve) try log.print(", FIFO document buffer {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ o.replay_docs, o.replay_docs * N });
+    if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), model.paramCount(), train.forwardFlopsPerByte(c) * 1e-6 });
     try log.flush();
@@ -478,7 +545,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     const ev_range = try arena.alloc(Range, events.len);
     @memset(ev_range, .{});
     var reservoir: std.ArrayList(usize) = .empty;
-    var fifo: DocBuffer = .{ .idx = try arena.alloc(usize, if (o.method == .retrieve) o.replay_docs else 0), .tags = try arena.alloc(u32, if (o.method == .retrieve) o.replay_docs else 0) };
+    const cap = if (o.method == .retrieve) o.replay_docs else 0;
+    var fifo: DocBuffer = .{ .idx = try arena.alloc(usize, cap), .tags = try arena.alloc(u32, cap), .used = try arena.alloc(u64, cap), .policy = o.retrieve_policy };
     // retrieve: the stream document used as a probe's prefix (null: the probe's own), and the
     // prefix a cached result was scored with
     const cache_pre = try arena.alloc(?usize, P);
@@ -570,7 +638,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
                 }
             }
         }
-        if (o.method == .retrieve) fifo.add(i, try ws.parseTag(drv.streamDoc(i)));
+        if (o.method == .retrieve) {
+            const is_intro = hasHeader(stream_cls[i * N ..][0..N]);
+            if (is_intro != (docs[i].k == 0)) return error.BadDataFile;
+            fifo.add(i, try ws.parseTag(drv.streamDoc(i)), is_intro);
+        }
         // reservoir sampling over the stream documents (replay)
         if (o.method == .replay and o.replay_docs > 0) {
             seen += 1;
@@ -835,6 +907,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.fieldFloat("ctx_prob", if (o.train_context == .mixed) o.ctx_prob else @as(f64, if (o.train_context == .same_world) 1 else 0));
         try j.fieldInt("same_world_windows", same_world_windows);
         try j.fieldInt("replay_docs", if (o.method == .replay or o.method == .retrieve) o.replay_docs else 0);
+        if (o.method == .retrieve) try j.fieldStr("retrieve_policy", @tagName(o.retrieve_policy));
         try j.fieldInt("replay_batch", if (o.method == .replay) o.replay_batch else 0);
         try j.fieldInt("seed", o.seed);
         try j.fieldInt("stream_docs", S);
