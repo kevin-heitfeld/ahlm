@@ -2207,11 +2207,13 @@ windows; not converged, Δ still falling):
 | ws-doclex-s0 | 0.368 / 0.418 | 0.88 | 0.369 / 0.482 | 0.368 | 0.114 | 0.99 | met |
 | ws-doclex-s12 | 0.327 / 0.372 | 0.88 | 0.361 / 0.506 | 0.352 | 0.145 | 0.94 | met |
 | ws-doclex-s0, 36k steps (v0.2 package, 1.5 epochs of 98,304) | 0.323 / 0.405 | 0.80 | 0.302 / 0.478 | 0.325 | 0.176 | 1.15 | met |
+| ws-doclex-s12, 36k steps (v0.2 package) | 0.305 / 0.361 | 0.84 | 0.339 / 0.503 | 0.333 | 0.164 | 0.96 | met |
 
-At 36k steps the val gap to p\* is 0.319 (12k: 0.364). The share exceeds 1: with the introduction
-in context, first occurrences are now predicted better than recurrences in the same document. The
-headroom reference is therefore a proxy, not a ceiling. The gain criterion (0.176 ≥ 0.05) carries
-the gate; how to normalise the share is a question for the N1 review.
+At 36k steps the val gap to p\* is 0.319 on s0 (12k: 0.364) and 0.299 on s12 (12k: 0.317). On s0
+the share exceeds 1: with the introduction in context, first occurrences are now predicted better
+than recurrences in the same document. On s12 it stays below 1 (0.96). The headroom reference is
+therefore a proxy, not a ceiling. The gain criterion (0.176 and 0.164 ≥ 0.05) carries the gate;
+how to normalise the share is a question for the N1 review.
 
 ### Evaluation streams (L2 and later)
 
