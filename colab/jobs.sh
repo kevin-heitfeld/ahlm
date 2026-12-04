@@ -148,5 +148,26 @@ online ws0-36k-int-ogd-1e-4-sw  $M --schedule interleaved --method ogd --lr 1e-4
 # ---- second package last (rho = 0.25: 12 shared spellings) -----------------------------------
 run ws12-l1-36k  --data data/ws-doclex-s12 $L1
 
+# ---- N3 round 3: the best weight-update baseline (G5, restated 2026-12-04) --------------------
+# Tuning on other worlds: data-ws-doclex-s0-tune.tar.gz (wsgen --data-seed 2, same stream shape).
+# B0 = ogd with the mixed training context (same world with p = 0.5, as in meta-training), lr x
+# AdamW steps per document. The setting with the highest eta(16) on the tuning stream is the
+# "best B0"; G5a reads its eta(16) on the package's own interleaved stream, G5b its forgetting
+# share on the blocked stream. About 12-25 min per run on a T4.
+TUNE="--schedule interleaved --data data/ws-doclex-s0-tune"
+online tune-frozen $M $TUNE --method frozen
+# document retrieval (no update; FIFO buffer of raw documents, B2's 64-document budget)
+online ws0-36k-int-retrieve-64 $M --schedule interleaved --method retrieve --replay-docs 64
+online ws0-36k-blk-retrieve-64 $M --schedule blocked     --method retrieve --replay-docs 64
+for k in 1 4 16; do for lr in 1e-4 3e-4 1e-3 3e-3; do
+    online tune-mx-$lr-k$k $M $TUNE --method ogd --train-context mixed --lr $lr --steps-per-doc $k
+done; done
+# The same grid on the package's own streams (reported for the tuned setting; the rest is a
+# sensitivity table, not a second selection)
+for k in 1 4 16; do for lr in 1e-4 3e-4 1e-3 3e-3; do
+    online ws0-36k-int-mx-$lr-k$k $M --schedule interleaved --method ogd --train-context mixed --lr $lr --steps-per-doc $k
+    online ws0-36k-blk-mx-$lr-k$k $M --schedule blocked     --method ogd --train-context mixed --lr $lr --steps-per-doc $k
+done; done
+
 if [ -n "$failed" ]; then echo "FAILED:$failed"; exit 1; fi
 echo "all jobs done"

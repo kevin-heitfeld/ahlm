@@ -10,7 +10,10 @@
 //! - **Update** (method): `frozen` (no update; the η = 0 reference), `ogd` (B0: `--steps-per-doc`
 //!   AdamW steps on the current window, loss on document i only, constant learning rate), or
 //!   `replay` (B2: as ogd, plus `--replay-batch` windows of two documents drawn from a reservoir
-//!   buffer of `--replay-docs` stream documents, loss on both halves).
+//!   buffer of `--replay-docs` stream documents, loss on both halves), or `retrieve` (document
+//!   retrieval, no update: a FIFO buffer of the last `--replay-docs` stream documents; a document
+//!   is read with the oldest stored document of the same tag as its prefix, in prequential
+//!   scoring and in the `after` probes; the introduction while it is still stored).
 //! - **Events** (`events_<schedule>.csv`): after stream document `after_doc` the probes are
 //!   scored without updating. A checkpoint scores every probe of the worlds introduced so far and
 //!   all control probes; a delay or pre event the probes of its episodic world and the controls'
@@ -22,6 +25,10 @@
 //!
 //! Every Δ is model minus exact bits per byte over the body bytes of a test document (classes
 //! body_shared, body_first, body_recur), byte-weighted over the probes of a set.
+//!
+//! Training context (`--train-context`): the first half of the training window is the previous
+//! stream document, the same world's previous document, or per document either one (`mixed`,
+//! same world with probability `--ctx-prob`, as in meta-training).
 //!
 //! Outputs in runs/<out>/: stream.csv (prequential bits per document and class), probes.csv
 //! (per event and probe), summary.json (η(d), forgetting, plasticity, costs), log.txt.
@@ -40,7 +47,49 @@ const Rng = @import("../core/rng.zig").Rng;
 const ws = @import("../synth/worldstream.zig");
 const Config = cfgmod.Config;
 
-pub const Method = enum { frozen, ogd, replay };
+pub const Method = enum { frozen, ogd, replay, retrieve };
+
+/// FIFO buffer of raw stream documents for `retrieve`: the last `cap` documents with their tags.
+const DocBuffer = struct {
+    idx: []usize,
+    tags: []u32,
+    n: usize = 0,
+    next: usize = 0,
+
+    fn add(self: *DocBuffer, doc: usize, tag: u32) void {
+        if (self.idx.len == 0) return;
+        self.idx[self.next] = doc;
+        self.tags[self.next] = tag;
+        self.next = (self.next + 1) % self.idx.len;
+        self.n = @min(self.n + 1, self.idx.len);
+    }
+
+    /// The oldest stored document with `tag`: the world's introduction while it is still stored.
+    fn oldest(self: *const DocBuffer, tag: u32) ?usize {
+        var best: ?usize = null;
+        for (self.idx[0..self.n], self.tags[0..self.n]) |d, t| {
+            if (t == tag and (best == null or d < best.?)) best = d;
+        }
+        return best;
+    }
+};
+
+test "online DocBuffer: FIFO eviction, oldest document of a tag" {
+    var idx: [3]usize = undefined;
+    var tags: [3]u32 = undefined;
+    var b: DocBuffer = .{ .idx = &idx, .tags = &tags };
+    try std.testing.expectEqual(@as(?usize, null), b.oldest(7));
+    b.add(0, 7);
+    b.add(1, 8);
+    b.add(2, 7);
+    try std.testing.expectEqual(@as(?usize, 0), b.oldest(7));
+    b.add(3, 9); // evicts document 0
+    try std.testing.expectEqual(@as(?usize, 2), b.oldest(7));
+    b.add(4, 9);
+    b.add(5, 9); // evicts 1 and 2
+    try std.testing.expectEqual(@as(?usize, null), b.oldest(7));
+    try std.testing.expectEqual(@as(?usize, 3), b.oldest(9));
+}
 
 /// First half of the training window of stream document i (prequential scoring always uses
 /// [i-1, i]).
@@ -50,6 +99,9 @@ pub const TrainContext = enum {
     /// the same world's most recent earlier document; an introduction is trained alone (first
     /// half of the window, no prefix). Keeps one document per world (counted as stored bytes).
     same_world,
+    /// per document, `same_world` with probability `ctx_prob`, else `previous` (the meta-training
+    /// mix of windows with and without the test world's introduction as prefix)
+    mixed,
 };
 
 pub const Options = struct {
@@ -68,6 +120,11 @@ pub const Options = struct {
     /// starts at zero, so without warm-up the first AdamW steps move every weight by about lr.
     warmup_docs: u32 = 0,
     train_context: TrainContext = .previous,
+    /// Share of same-world training windows under `mixed`.
+    ctx_prob: f64 = 0.5,
+    /// Package with the evaluation stream (default: the meta run's package). A package with another
+    /// data seed has other stream worlds: learning rates are tuned there, not on the reported stream.
+    data_dir: ?[]const u8 = null,
     seed: u64 = 1,
     tf32: bool = true,
 };
@@ -246,8 +303,9 @@ const Driver = struct {
         return r;
     }
 
-    /// Score probes (forward only) in batches of B; results into `out`.
-    fn scoreProbes(self: *Driver, ids: []const usize, results: []Tally) !void {
+    /// Score probes (forward only) in batches of B; results into `out`. `prefix[x]`, if given and
+    /// not null, replaces the first half of probe ids[x] by that stream document (`retrieve`).
+    fn scoreProbes(self: *Driver, ids: []const usize, results: []Tally, prefix: ?[]const ?usize) !void {
         const W = 2 * self.N;
         var out = results;
         var i: usize = 0;
@@ -256,7 +314,9 @@ const Driver = struct {
             for (0..self.B) |b| {
                 if (b < n) {
                     const p = ids[i + b];
-                    self.setSlot(b, self.probe[p * W ..][0..self.N], self.probe[p * W + self.N ..][0..self.N], false, true);
+                    const pre = if (prefix) |px| px[i + b] else null;
+                    const first = if (pre) |d| self.streamDoc(d) else self.probe[p * W ..][0..self.N];
+                    self.setSlot(b, first, self.probe[p * W + self.N ..][0..self.N], false, true);
                 } else self.maskSlot(b);
             }
             try self.model.setBatch(self.inputs, self.targets);
@@ -294,7 +354,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     const T: usize = c.seq_len;
     if (T % 2 != 0) return error.BadDataFile;
     const N = T / 2;
-    const data = parsed.value.data_dir;
+    const data = o.data_dir orelse parsed.value.data_dir;
     const sch = o.schedule;
 
     // ---- stream, probes, events ----
@@ -383,10 +443,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     };
     var hp: ops.AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
     var updates: u64 = 0;
-    const learn = o.method != .frozen;
+    const learn = o.method != .frozen and o.method != .retrieve;
     // a separate prequential forward when the training window differs from [i-1, i]
     const own_preq = learn and o.train_context != .previous;
     var last_of = std.AutoHashMap(u64, usize).init(arena);
+    var ctx_rng = Rng.derive(o.seed, 0x4354_5850, 0);
+    var same_world_windows: u64 = 0;
 
     var buf: [512]u8 = undefined;
     const run_dir = try std.fmt.bufPrint(&buf, "runs/{s}", .{o.out_run});
@@ -397,7 +459,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     try log.print("online '{s}' on {s}/stream_{s}: {d} documents, {d} probes, {d} events; method {s}, lr {e:.2} (warm-up {d} updates), wd {d}, {d} step(s)/doc", .{
         o.meta_run, data, sch, S, P, events.len, @tagName(o.method), o.lr, o.warmup_docs, o.weight_decay, o.steps_per_doc,
     });
-    if (o.train_context != .previous) try log.print(", training context {s}", .{@tagName(o.train_context)});
+    if (o.train_context == .same_world) try log.print(", training context same_world", .{});
+    if (o.train_context == .mixed) try log.print(", training context mixed (same world with p = {d:.2})", .{o.ctx_prob});
+    if (o.data_dir != null) try log.print(", stream from {s}", .{data});
+    if (o.method == .retrieve) try log.print(", FIFO document buffer {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ o.replay_docs, o.replay_docs * N });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), model.paramCount(), train.forwardFlopsPerByte(c) * 1e-6 });
     try log.flush();
@@ -413,6 +478,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     const ev_range = try arena.alloc(Range, events.len);
     @memset(ev_range, .{});
     var reservoir: std.ArrayList(usize) = .empty;
+    var fifo: DocBuffer = .{ .idx = try arena.alloc(usize, if (o.method == .retrieve) o.replay_docs else 0), .tags = try arena.alloc(u32, if (o.method == .retrieve) o.replay_docs else 0) };
+    // retrieve: the stream document used as a probe's prefix (null: the probe's own), and the
+    // prefix a cached result was scored with
+    const cache_pre = try arena.alloc(?usize, P);
+    @memset(cache_pre, null);
+    var pre_ids: std.ArrayList(?usize) = .empty;
     var rng = Rng.derive(o.seed, 0x4F4E_4C49_4E45, 0);
     var seen: usize = 0;
     var ev_i: usize = 0;
@@ -426,7 +497,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     const base = try arena.alloc(Tally, P);
     {
         for (0..P) |j| try ids.append(arena, j);
-        try drv.scoreProbes(ids.items, base);
+        try drv.scoreProbes(ids.items, base, null);
         eval_flops_bytes += P * T;
         @memcpy(cache, base);
         @memset(cache_version, drv.version);
@@ -438,7 +509,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
 
     for (0..S) |i| {
         // prequential window [i-1, i] (document 0: [0, 1], first half)
-        const first = if (i == 0) drv.streamDoc(0) else drv.streamDoc(i - 1);
+        const retrieved: ?usize = if (o.method == .retrieve) fifo.oldest(try ws.parseTag(drv.streamDoc(i))) else null;
+        const first = if (i == 0) drv.streamDoc(0) else if (retrieved) |r| drv.streamDoc(r) else drv.streamDoc(i - 1);
         const second = if (i == 0) drv.streamDoc(@min(1, S - 1)) else drv.streamDoc(i);
         const half: usize = if (i == 0) 0 else 1;
         if (own_preq) {
@@ -453,7 +525,13 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         var t_first = first;
         var t_second = second;
         var t_half = half;
-        if (o.train_context == .same_world) {
+        const same = switch (o.train_context) {
+            .previous => false,
+            .same_world => true,
+            .mixed => ctx_rng.bernoulli(o.ctx_prob),
+        };
+        if (learn and same) same_world_windows += 1;
+        if (same) {
             if (last_of.get(docs[i].world)) |prev| {
                 t_first = drv.streamDoc(prev);
                 t_second = drv.streamDoc(i);
@@ -492,6 +570,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
                 }
             }
         }
+        if (o.method == .retrieve) fifo.add(i, try ws.parseTag(drv.streamDoc(i)));
         // reservoir sampling over the stream documents (replay)
         if (o.method == .replay and o.replay_docs > 0) {
             seen += 1;
@@ -517,8 +596,20 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
                 if (take) try ids.append(arena, j);
             }
             pending.clearRetainingCapacity();
-            for (ids.items) |j| if (cache_version[j] != drv.version) try pending.append(arena, j);
-            try drv.scoreProbes(pending.items, tmp[0..pending.items.len]);
+            pre_ids.clearRetainingCapacity();
+            for (ids.items) |j| {
+                // retrieve: an `after` probe reads the oldest stored document of its world
+                const pre: ?usize = if (o.method == .retrieve and probes[j].variant == .after)
+                    fifo.oldest(try ws.parseTag(probe[j * T + N ..][0..N]))
+                else
+                    null;
+                if (cache_version[j] != drv.version or !std.meta.eql(cache_pre[j], pre)) {
+                    try pending.append(arena, j);
+                    try pre_ids.append(arena, pre);
+                    cache_pre[j] = pre;
+                }
+            }
+            try drv.scoreProbes(pending.items, tmp[0..pending.items.len], if (o.method == .retrieve) pre_ids.items else null);
             eval_flops_bytes += pending.items.len * T;
             for (pending.items, 0..) |j, x| {
                 cache[j] = tmp[x];
@@ -693,6 +784,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     const mean_f_raw = if (f_n > 0) f_raw_sum / fn_ else nan;
     const eta_rec_tau = etaPaired(r_a0, r_tau, r_n0, r_ntau, r_a0, r_c0);
     const eta_rec_end = etaPaired(r_a0, r_end, r_n0, r_nend, r_a0, r_c0);
+    // share of the retention at τ lost by the end (G5 forgetting, restated 2026-12-04)
+    const forget_share = 1 - eta_rec_end / eta_rec_tau;
     // damage to the use of the context: Δctx of all stream worlds at the end minus at the start
     const ctx_end = sumOf(fin_rs, probes, null, .ctx);
     var ctx_0: Tally = .{};
@@ -739,7 +832,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.fieldInt("steps_per_doc", o.steps_per_doc);
         try j.fieldInt("warmup_docs", o.warmup_docs);
         try j.fieldStr("train_context", @tagName(o.train_context));
-        try j.fieldInt("replay_docs", if (o.method == .replay) o.replay_docs else 0);
+        try j.fieldFloat("ctx_prob", if (o.train_context == .mixed) o.ctx_prob else @as(f64, if (o.train_context == .same_world) 1 else 0));
+        try j.fieldInt("same_world_windows", same_world_windows);
+        try j.fieldInt("replay_docs", if (o.method == .replay or o.method == .retrieve) o.replay_docs else 0);
         try j.fieldInt("replay_batch", if (o.method == .replay) o.replay_batch else 0);
         try j.fieldInt("seed", o.seed);
         try j.fieldInt("stream_docs", S);
@@ -753,7 +848,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.fieldFloat("prequential_flops", fwd * @as(f64, @floatFromInt(S * T)));
         try j.fieldFloat("probe_eval_flops", fwd * @as(f64, @floatFromInt(eval_flops_bytes)));
         // replay buffer, plus one document per world for the same-world training context
-        const stored = (if (o.method == .replay) o.replay_docs * N else 0) + (if (own_preq) last_of.count() * N else 0);
+        const stored = (if (o.method == .replay or o.method == .retrieve) o.replay_docs * N else 0) + (if (own_preq) last_of.count() * N else 0);
         try j.fieldInt("stored_bytes", stored);
         try j.fieldFloat("seconds", secs);
         try j.endObject();
@@ -789,6 +884,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.fieldFloat("mean_F_raw", mean_f_raw);
         try j.fieldFloat("eta_recurring_at_tau", eta_rec_tau);
         try j.fieldFloat("eta_recurring_at_end", eta_rec_end);
+        try j.fieldFloat("forgetting_share", forget_share);
         try j.fieldFloat("benefit_0", r_a0.delta() - r_c0.delta());
         try j.fieldFloat("delta_after_at_tau", r_tau.delta());
         try j.fieldFloat("delta_after_at_end", r_end.delta());
@@ -839,8 +935,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         eta[0].delay, eta[0].p_after_pre.delta() - eta[0].p_after.delta(), eta[0].p_never_pre.delta() - eta[0].p_never.delta(),
         eta[0].p_after0.delta() - eta[0].p_ctx0.delta(), eta[0].p_ctx.delta() - eta[0].p_ctx0.delta(),
     });
-    try log.print("\nrecurring worlds ({d}): retention η at τ {d:.3}, at end {d:.3}; forgetting F {d:.4} (drift-corrected), {d:.4} raw\n", .{
-        f_n, eta_rec_tau, eta_rec_end, mean_f, mean_f_raw,
+    try log.print("\nrecurring worlds ({d}): retention η at τ {d:.3}, at end {d:.3} (share lost {d:.2}); forgetting F {d:.4} (drift-corrected), {d:.4} raw\n", .{
+        f_n, eta_rec_tau, eta_rec_end, forget_share, mean_f, mean_f_raw,
     });
     try log.print("end of stream: Δctx change {d:.4} (use of the context), controls' Δnever change {d:.4} (drift)\n", .{ ctx_damage_end, drift_end });
     try log.print("prequential Δ: introductions {d:.4}, later documents {d:.4}; wrote {s}/summary.json\n", .{ preq_all[0].delta(), preq_all[1].delta(), run_dir });

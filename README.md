@@ -2267,12 +2267,26 @@ WorldStream package) through one evaluation stream of that package, once, in ord
     optimiser state.
   - `replay` (B2): as `ogd`, plus `--replay-batch` windows of two documents from a reservoir buffer
     of `--replay-docs` stream documents. Stored bytes = 2048 × capacity.
+  - `retrieve` (document retrieval, a cheap form of B6): no update. A FIFO buffer keeps the last
+    `--replay-docs` raw stream documents. A document is read with the oldest stored document that
+    has the same tag as its prefix: the world's introduction while it is still stored. This
+    applies to prequential scoring and to the `after` probes; ctx, never and control probes keep
+    their own prefixes. Stored bytes = 2048 × capacity, as for replay. The plan's B6 stores
+    activations instead (about 1 KiB per byte at d = 256) and is not built.
 - **Training context** (`--train-context`):
   - `previous` (default): the update's window is the prequential window [i−1, i].
   - `same-world`: the window is [the same world's most recent earlier document, i]. An
     introduction is trained alone, as the first half of a window without a prefix. Prequential
     scoring stays on [i−1, i] with a separate forward pass. This mode keeps one document per
     world, which is counted in the stored bytes.
+  - `mixed`: per document, `same-world` with probability `--ctx-prob` (0.5), else `previous`. This
+    is the meta-training mix of windows with and without the test world's introduction as the
+    prefix, so the update should not shift the model's ctx/never balance (see the round-2 result
+    below). Stored bytes as `same-world`.
+- **Tuning stream** (`--data DIR`): the stream, probes and events come from another package. A
+  package generated with another `--data-seed` has other stream, episodic and control worlds.
+  Learning rates and steps are tuned there, and the reported runs use the meta run's own package
+  (plan, Section 9: tuning on seed set A only).
 - **Events:** every probe is scored once before the stream (the meta-trained weights, "start").
   After each event's document, the probes are scored without an update.
   - A checkpoint scores every probe of the worlds introduced so far, plus all control probes.
@@ -2292,6 +2306,8 @@ WorldStream package) through one evaluation stream of that package, once, in ord
   - **Recurring worlds:** retention η at τj and at the end (the same form with the meta-trained
     weights as the earlier time), and forgetting Fj = [A_j(end) − A_j(τj)] − [N(end) − N(τj)],
     τj being the first checkpoint after world j's last document (raw F kept as `mean_F_raw`).
+    The forgetting share, 1 − η(end) / η(τ), is the part of the retention at τ lost by the end
+    (`forgetting_share`; G5 restated, below).
   - **Context:** the change of Δctx of all stream worlds from the start to the end (damage to the
     use of the context) and of the controls' Δnever (drift).
 - **Outputs** in `runs/NAME/`:
@@ -2387,6 +2403,51 @@ recurring worlds; τ is the first checkpoint after a world's last document.
 
 Not built yet: B3 (EWC), B4 (dynamic evaluation within a document), B6 (retrieval), and
 learning-rate tuning on seed set A.
+
+**Gate G5, restated (2026-12-04, before the N3 runs that decide it).** The plan's forgetting
+criterion, blocked training without replay forgets Fj ≥ 0.05 bit/byte, cannot be met by a learner
+that stores less than that in the first place. In round 2, blocked OGD kept retention η 0.073 at τ
+of a meta-trained benefit of 0.103 bit/byte, so about 0.0075 bit/byte to lose, and it lost more
+than half of it (η 0.031 at the end, F = 0.0043). Forgetting is therefore measured relative to what was
+stored:
+
+- **G5a (one-shot learning in the weights is hard; gates N4):** the best weight-update baseline
+  keeps η(d = 16) < 0.5 on the interleaved stream. "Best" is the B0 setting with the highest
+  η(16) on the tuning stream (data seed 2): learning rate 1e-4 … 3e-3 × 1, 4 or 16 AdamW steps per
+  document, `mixed` training context. It is then measured on the package's own stream.
+- **G5b (forgetting is real; gates N5):** on the blocked stream, B0 in that setting loses at least
+  half of its retention, 1 − η(end) / η(τ) ≥ 0.5, provided η(τ) ≥ 0.05 (below that the ratio
+  measures noise). If no weight-update setting stores η(τ) ≥ 0.05, G5b is undecided and is tested
+  again with the first method that does. The absolute F stays in the tables.
+- As in the plan, the method stage stops only if both fail.
+- Seeds: a result more than a factor 2 away from its threshold is decided on one meta run;
+  otherwise on 3 seeds.
+
+Round 3 (2026-12-04, in progress). The B0 grid (lr 1e-4, 3e-4, 1e-3, 3e-3 × 1, 4, 16 steps per
+document, `mixed`) runs on Colab: on the tuning stream `data/ws-doclex-s0-tune` (`wsgen
+--data-seed 2`), then on the package's own interleaved and blocked streams. A local run takes
+about 37 min (the laptop GPU at its 20 W limit; package v0.2 has four times the probe windows of
+v0.1), a T4 run about 12 min.
+
+Document retrieval on the tuning stream (local, `retrieve`, 64-document FIFO buffer = B2's
+131,072 stored bytes, no update):
+
+| run | η(1 … 32) | η(64) | recurring retention at τ / end | forgetting share | prequential Δ, later docs |
+|---|---|---|---|---|---|
+| frozen | 0 | 0 | 0 / 0 | – | 0.443 |
+| retrieve 64 | 1.000 | 0.000 | 0.454 / 0.195 | 0.57 | 0.423 |
+
+- While the introduction is in the buffer, the probe window is the ctx window, byte for byte, and
+  η is exactly 1. At d = 64 it has been evicted.
+- Recurring worlds keep a later document of the world when the introduction is gone, which carries
+  the spellings it happens to use but no header: part of the benefit.
+- **Consequence for G6.** The plan asks the fast memory for twice the η(16) of the best N3
+  baseline at no more stored bytes than B2's buffer. At that budget raw-document retrieval already
+  gives η(16) = 1, so G6 as written cannot be met, and it also does not measure what a memory
+  adds. What a memory can add is compression: a world's pool is about 975 bits (122 bytes), its
+  header 572 bytes, its introduction 2,048 bytes. G6 should compare at equal stored bytes on a
+  budget where raw documents (and raw headers) no longer fit, e.g. η(d) against retrieval for
+  budgets of a few hundred bytes per world. To be decided before N4.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 

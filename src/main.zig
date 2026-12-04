@@ -45,11 +45,14 @@ const usage =
     \\  presets  list the source presets with their main parameters
     \\  train    train a byte Transformer baseline on a benchmark package (GPU)
     \\  online   online learning on a WorldStream evaluation stream (GPU): --run META (a flat run
-    \\           trained on the package)  --schedule S (interleaved)  --method frozen|ogd|replay
+    \\           trained on the package)  --schedule S (interleaved)  --method frozen|ogd|replay|retrieve
     \\           --lr X (1e-4)  --wd X (0)  --steps-per-doc N (1)  --warmup-docs N (linear lr
-    \\           warm-up over the first N updates, 0)  --replay-docs N (64)  --replay-batch N (1)
-    \\           --train-context previous|same-world (first half of the training window: the
-    \\           previous stream document, or the same world's previous document)
+    \\           warm-up over the first N updates, 0)  --replay-docs N (64; replay: reservoir,
+    \\           retrieve: FIFO buffer of raw documents)  --replay-batch N (1)
+    \\           --train-context previous|same-world|mixed (first half of the training window: the
+    \\           previous stream document, the same world's previous document, or per document
+    \\           the same world with probability --ctx-prob, 0.5)  --data DIR (stream package,
+    \\           default the meta run's; another data seed gives tuning worlds)
     \\           --out NAME (default META-S-METHOD)
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
@@ -157,6 +160,7 @@ const Args = struct {
     bytes_path: ?[]const u8 = null,
     // train
     data: []const u8 = "data/synth-ambiguous",
+    data_given: bool = false,
     run: []const u8 = "e1",
     d_model: u32 = 256,
     layers: u32 = 4,
@@ -317,6 +321,7 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.bytes_path = val;
         } else if (std.mem.eql(u8, opt, "--data")) {
             a.data = val;
+            a.data_given = true;
         } else if (std.mem.eql(u8, opt, "--run")) {
             a.run = val;
         } else if (std.mem.eql(u8, opt, "--d-model")) {
@@ -751,17 +756,23 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     } else if (std.mem.eql(u8, args.command, "online")) {
         const method = std.meta.stringToEnum(online.Method, args.method) orelse {
-            std.log.err("--method: frozen, ogd or replay, got '{s}'", .{args.method});
+            std.log.err("--method: frozen, ogd, replay or retrieve, got '{s}'", .{args.method});
             return 2;
         };
         const train_context: online.TrainContext = if (std.mem.eql(u8, args.train_context, "previous"))
             .previous
         else if (std.mem.eql(u8, args.train_context, "same-world"))
             .same_world
+        else if (std.mem.eql(u8, args.train_context, "mixed"))
+            .mixed
         else {
-            std.log.err("--train-context: previous or same-world, got '{s}'", .{args.train_context});
+            std.log.err("--train-context: previous, same-world or mixed, got '{s}'", .{args.train_context});
             return 2;
         };
+        if (!(args.ctx_prob >= 0 and args.ctx_prob <= 1)) {
+            std.log.err("--ctx-prob must lie in [0, 1]", .{});
+            return 2;
+        }
         const sch = args.schedules orelse "interleaved";
         var name_buf: [256]u8 = undefined;
         const out_run = args.out orelse try std.fmt.bufPrint(&name_buf, "{s}-{s}-{s}", .{ args.run, sch, args.method });
@@ -778,6 +789,8 @@ pub fn main(init: std.process.Init) !u8 {
             .replay_batch = args.replay_batch,
             .warmup_docs = args.warmup_docs,
             .train_context = train_context,
+            .ctx_prob = args.ctx_prob,
+            .data_dir = if (args.data_given) args.data else null,
             .seed = args.seed,
             .tf32 = args.tf32,
         }, out);
