@@ -46,5 +46,21 @@ GPUs:
    locally (a run directory holds `params.bin`).
 
 After a disconnect, run all cells again: `jobs.sh` skips runs that have `summary.json` on Drive.
-A run that was interrupted starts again from step 0. A failed job does not stop the list; the
-cell ends with `FAILED: <names>` (and an error) when any job failed.
+
+Training runs are resumable:
+- `train` writes `runs/NAME/ckpt.bin` every 1000 steps (`--ckpt-every`): weights, AdamW
+  moments and step, rate multiplier, best val BPB, training time. It is written to a temporary
+  file and renamed.
+- While the run trains, `jobs.sh` copies the checkpoint, `log.csv` and the log to Drive within
+  a minute of each new checkpoint.
+- The next session fetches the checkpoint, and `train --resume` continues from it: the batch
+  order is replayed from the seed, and `log.csv` is cut back to the checkpoint's step. The log
+  is appended to.
+- A dropped runtime therefore costs at most about 1000 steps. The checkpoint is deleted when
+  the run is complete.
+- A resumed run matches an uninterrupted one within the run-to-run spread of GPU training
+  (60-step test: val 1.93283 resumed, 1.93307 and 1.93353 for two uninterrupted runs).
+- `--resume` refuses a checkpoint written with other options (batch, steps, seed, model size).
+
+Online runs are short and start again from the beginning. A failed job does not stop the list;
+the cell ends with `FAILED: <names>` (and an error) when any job failed.

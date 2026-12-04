@@ -6,7 +6,9 @@
 //! `true_bpb` from summary.json (same documents, same bytes scored).
 //!
 //! Outputs in runs/<name>/: log.csv (per log interval), summary.json, params.bin (f32),
-//! val_nll.f32 (final per-byte code lengths in bits, same layout as <data>/val.nll).
+//! val_nll.f32 (final per-byte code lengths in bits, same layout as <data>/val.nll). While
+//! training, ckpt.bin (every `ckpt_every` steps; `resume_run` continues from it; deleted at the
+//! end).
 //!
 //! Besides the plain average, validation reports the average over the first `near_bytes`
 //! bytes after each true regime start (from val.labels), next to the source's exact value on
@@ -128,8 +130,84 @@ pub const Options = struct {
     profile_steps: usize = 0,
     /// Write runs/<name>/params_step<N>.bin every this many steps (0 = off).
     save_every: usize = 0,
+    /// Continue from runs/<name>/ckpt.bin if it exists (the options must match).
+    resume_run: bool = false,
+    /// Write the resumable checkpoint runs/<name>/ckpt.bin every this many steps (0 = off). It
+    /// is written to ckpt.tmp and renamed, and deleted once summary.json is written.
+    ckpt_every: usize = 1000,
     hpgm: HpgmTraining = .{},
 };
+
+/// Header of runs/<name>/ckpt.bin, followed by the parameters and the AdamW moments m and v
+/// (f32 each, `n_params` values). Everything else a step depends on is a function of the step:
+/// the learning rate, the HPGM schedule and noise seeds, and the batch order (replayed from the
+/// seed on resume).
+const Ckpt = extern struct {
+    magic: [8]u8 = ckpt_magic,
+    version: u32 = 1,
+    _pad: u32 = 0,
+    /// completed steps
+    step: u64,
+    /// the optimiser's step counter (AdamW bias correction)
+    opt_step: u64,
+    n_params: u64,
+    batch: u64,
+    seq_len: u64,
+    steps: u64,
+    seed: u64,
+    best_val: f64,
+    train_secs: f64,
+    rate_mu: f32,
+    _pad2: u32 = 0,
+};
+const ckpt_magic = "AHLMCKPT".*;
+
+fn writeCkpt(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, dev: *gpu.Device, model: anytype, hdr: Ckpt) !void {
+    const n = model.paramTotal();
+    const state = try gpa.alloc(f32, 3 * n);
+    defer gpa.free(state);
+    try model.getParams(state[0..n]);
+    try dev.download(f32, state[n .. 2 * n], model.adam_m);
+    try dev.download(f32, state[2 * n ..], model.adam_v);
+    {
+        var f = try dir.createFile(io, "ckpt.tmp", .{});
+        defer f.close(io);
+        var buf: [1 << 16]u8 = undefined;
+        var w = f.writer(io, &buf);
+        try w.interface.writeAll(std.mem.asBytes(&hdr));
+        try w.interface.writeAll(std.mem.sliceAsBytes(state));
+        try w.interface.flush();
+    }
+    try dir.rename("ckpt.tmp", dir, "ckpt.bin", io);
+}
+
+/// Load runs/<name>/ckpt.bin into the model; null if there is none.
+fn readCkpt(gpa: std.mem.Allocator, io: Io, dir: Io.Dir, dev: *gpu.Device, model: anytype, o: Options, T: usize) !?Ckpt {
+    const raw = dir.readFileAlloc(io, "ckpt.bin", gpa, .unlimited) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+    defer gpa.free(raw);
+    const n = model.paramTotal();
+    if (raw.len != @sizeOf(Ckpt) + 3 * n * @sizeOf(f32)) return error.CheckpointMismatch;
+    var hdr: Ckpt = undefined;
+    @memcpy(std.mem.asBytes(&hdr), raw[0..@sizeOf(Ckpt)]);
+    if (!std.mem.eql(u8, &hdr.magic, &ckpt_magic) or hdr.version != 1) return error.CheckpointMismatch;
+    if (hdr.n_params != n or hdr.batch != o.batch or hdr.seq_len != T or hdr.steps != o.steps or hdr.seed != o.seed or hdr.step >= o.steps) {
+        std.log.err("runs/{s}/ckpt.bin was written with other options (params {d}, batch {d}, seq_len {d}, steps {d}, seed {d}, at step {d})", .{
+            o.run_name, hdr.n_params, hdr.batch, hdr.seq_len, hdr.steps, hdr.seed, hdr.step,
+        });
+        return error.CheckpointMismatch;
+    }
+    const state = try gpa.alloc(f32, 3 * n);
+    defer gpa.free(state);
+    @memcpy(std.mem.sliceAsBytes(state), raw[@sizeOf(Ckpt)..]);
+    try model.setParams(state[0..n]);
+    try dev.upload(f32, model.adam_m, state[n .. 2 * n]);
+    try dev.upload(f32, model.adam_v, state[2 * n ..]);
+    model.step = hdr.opt_step;
+    return hdr;
+}
 
 const BenchSummary = struct {
     preset: []const u8,
@@ -653,12 +731,39 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     try cwd.createDirPath(io, run_dir);
     var dir = try cwd.openDir(io, run_dir, .{});
     defer dir.close(io);
+
+    // ---- resume ----
+    var start: usize = 0;
+    var secs_before: f64 = 0;
+    var resumed: ?Ckpt = null;
+    if (o.resume_run) {
+        if (try readCkpt(gpa, io, dir, &dev, &model, o, T)) |h| {
+            resumed = h;
+            start = h.step;
+            secs_before = h.train_secs;
+            try log.print("resumed from {s}/ckpt.bin at step {d} of {d} ({d:.0} s of training before)\n", .{ run_dir, start, o.steps, secs_before });
+        } else try log.print("--resume: no {s}/ckpt.bin, starting at step 0\n", .{run_dir});
+        try log.flush();
+    }
+    // log.csv: on resume keep the rows up to the checkpoint's step
+    const old_csv: ?[]u8 = if (start > 0) dir.readFileAlloc(io, "log.csv", gpa, .unlimited) catch null else null;
+    defer if (old_csv) |x| gpa.free(x);
     var csv_file = try dir.createFile(io, "log.csv", .{});
     defer csv_file.close(io);
     var csv_buf: [4096]u8 = undefined;
     var csv_w = csv_file.writer(io, &csv_buf);
     const csv = &csv_w.interface;
     try csv.writeAll("step,bytes_seen,lr,train_bpb,grad_norm,step_ms,bytes_per_s,bytes_per_chunk,ratio_loss,val_bpb,rate_d,rate_m,rate_z,beta_z,tau,aux_loss\n");
+    if (old_csv) |txt| {
+        var lines = std.mem.splitScalar(u8, txt, '\n');
+        _ = lines.next();
+        while (lines.next()) |line| {
+            const comma = std.mem.indexOfScalar(u8, line, ',') orelse continue;
+            const st = std.fmt.parseInt(usize, line[0..comma], 10) catch continue;
+            if (st <= start) try csv.print("{s}\n", .{line});
+        }
+        try csv.flush();
+    }
 
     // ---- training loop ----
     const B = o.batch;
@@ -676,8 +781,16 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     var cursor: usize = 0;
     var ids: [64]usize = undefined;
     if (B > ids.len) return error.BatchTooLarge;
+    // resume: replay the batch order of the completed steps
+    for (0..start) |_| for (0..B) |_| {
+        if (cursor == train.docs) {
+            rng.shuffle(usize, perm);
+            cursor = 0;
+        }
+        cursor += 1;
+    };
 
-    var rate_mu: f32 = 0;
+    var rate_mu: f32 = if (resumed) |h| h.rate_mu else 0;
     var last_rate: f64 = std.math.nan(f64);
     const hp_base: @import("ops.zig").AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
     const t_start = Io.Clock.awake.now(io);
@@ -687,13 +800,13 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     var acc_gn: f64 = 0;
     var acc_aux: f64 = 0;
     var last_val: f64 = std.math.nan(f64);
-    var best_val: f64 = std.math.inf(f64);
+    var best_val: f64 = if (resumed) |h| h.best_val else std.math.inf(f64);
 
     var profiler: gpu.GpuProfiler = .{ .gpa = gpa };
     defer profiler.deinit();
     const prof_first: usize = 5;
 
-    for (0..o.steps) |step| {
+    for (start..o.steps) |step| {
         if (o.profile_steps > 0 and step == prof_first) dev.prof = &profiler;
         for (0..B) |b| {
             if (cursor == train.docs) {
@@ -828,8 +941,22 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             acc_gn = 0;
             acc_aux = 0;
         }
+        if (o.ckpt_every > 0 and (step + 1) % o.ckpt_every == 0 and step + 1 < o.steps) {
+            try writeCkpt(gpa, io, dir, &dev, &model, .{
+                .step = step + 1,
+                .opt_step = model.step,
+                .n_params = model.paramTotal(),
+                .batch = B,
+                .seq_len = T,
+                .steps = o.steps,
+                .seed = o.seed,
+                .best_val = best_val,
+                .train_secs = secs_before + seconds(io, t_start),
+                .rate_mu = rate_mu,
+            });
+        }
     }
-    const train_secs = seconds(io, t_start);
+    const train_secs = secs_before + seconds(io, t_start);
 
     // ---- final evaluation and outputs ----
     const val_nll = try gpa.alloc(f32, val.bytes.len);
@@ -1047,6 +1174,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     try j.endObject();
     try j.endObject();
     try sw.interface.flush();
+    // the run is complete: the checkpoint is no longer needed
+    dir.deleteFile(io, "ckpt.bin") catch {};
     try log.print("final val BPB {d:.5} (true {d:.5}, gap {d:.5}); {d:.1} s, wrote {s}/summary.json\n", .{ ev.bpb, bench.splits.val.true_bpb, ev.bpb - bench.splits.val.true_bpb, train_secs, run_dir });
 }
 

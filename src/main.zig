@@ -103,6 +103,9 @@ const usage =
     \\  --eval-every N --log-every N --seed N                    (default: 250 25 1)
     \\  --no-tf32           strict f32 GEMMs instead of TF32 tensor cores
     \\  --save-every N      also write runs/NAME/params_step<N>.bin every N steps
+    \\  --ckpt-every N      write the resumable checkpoint runs/NAME/ckpt.bin every N steps
+    \\                      (weights, AdamW state, step; default 1000, 0 = off; deleted at the end)
+    \\  --resume            continue from runs/NAME/ckpt.bin if it exists (same options required)
     \\  --arch flat|bdet|hpgm  E1 flat Transformer (default), E2 B-det (learned chunking) or
     \\                      M4 HPGM with one latent level (B-res)
     \\  B-det: --enc-layers N --main-layers N --dec-layers N     (default: 1 2 1)
@@ -173,6 +176,8 @@ const Args = struct {
     tf32: bool = true,
     profile: usize = 0,
     save_every: usize = 0,
+    resume_run: bool = false,
+    ckpt_every: usize = 1000,
     params_file: ?[]const u8 = null,
     tau: f32 = 0.7,
     arch: []const u8 = "flat",
@@ -262,6 +267,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--no-tf32")) {
             a.tf32 = false;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--resume")) {
+            a.resume_run = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--strict")) {
@@ -464,6 +473,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.tau = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--save-every")) {
             a.save_every = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--ckpt-every")) {
+            a.ckpt_every = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--profile")) {
             a.profile = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--seed")) {
@@ -664,6 +675,8 @@ pub fn main(init: std.process.Init) !u8 {
             .tf32 = args.tf32,
             .profile_steps = args.profile,
             .save_every = args.save_every,
+            .resume_run = args.resume_run,
+            .ckpt_every = args.ckpt_every,
             .hpgm = .{
                 .kl_warmup = args.kl_warmup,
                 .free_bits = args.free_bits,

@@ -7,6 +7,8 @@
 # summary.json last. The Drive mount can drop or stall during a long session; with runs/ on Drive
 # a dropped mount lost the running job's files and every later job failed at once. Now a dropped
 # mount costs at most the current job, and the list stops when Drive is not reachable.
+# Training jobs are resumable: their checkpoint (every 1000 steps) is copied to Drive while they
+# run, and a later session continues from it, so a dropped runtime costs at most ~1000 steps.
 X=./zig-out/bin/ahlm-bench
 DRIVE_RUNS=${AHLM_DRIVE:-/content/drive/MyDrive/ahlm}/runs
 # older notebooks link runs/ to Drive: replace the link (only the link) by a local directory
@@ -55,13 +57,51 @@ fail() {
     failed="$failed $1"
 }
 
+# copy a running training job's checkpoint (runs/NAME/ckpt.bin, written every 1000 steps by
+# default) and its logs to Drive, when the checkpoint has changed since the last copy
+sync_ckpt() {
+    n=$1
+    [ -f "runs/$n/ckpt.bin" ] || return 0
+    if [ -f "runs/$n/.synced" ] && [ ! "runs/$n/ckpt.bin" -nt "runs/$n/.synced" ]; then return 0; fi
+    # mark before copying: a checkpoint written during the copy is newer, and copied next time
+    touch "runs/$n/.synced.new"
+    if mkdir -p "$DRIVE_RUNS/$n" && cp "runs/$n/ckpt.bin" "$DRIVE_RUNS/$n/ckpt.tmp" && mv "$DRIVE_RUNS/$n/ckpt.tmp" "$DRIVE_RUNS/$n/ckpt.bin" \
+        && cp "runs/$n/log.csv" "$DRIVE_RUNS/$n/" && cp "runs/$n.log" "$DRIVE_RUNS/"; then
+        mv "runs/$n/.synced.new" "runs/$n/.synced"
+    else
+        echo "  checkpoint of $n: copy to Drive failed (retried after the next check)"
+    fi
+}
+
+# training job. Resumable: a checkpoint on Drive from an interrupted session is fetched, and
+# `train --resume` continues from it (the log is appended to).
 run() {
     name=$1; shift
     begin "$name" || return 0
-    if ! $X train --run "$name" "$@" > "runs/$name.log" 2>&1; then fail "$name"; return 0; fi
+    resume=""
+    if [ -f "$DRIVE_RUNS/$name/ckpt.bin" ]; then
+        if mkdir -p "runs/$name" && cp "$DRIVE_RUNS/$name/ckpt.bin" "runs/$name/" && touch "runs/$name/.synced"; then
+            cp "$DRIVE_RUNS/$name/log.csv" "runs/$name/" 2>/dev/null
+            cp "$DRIVE_RUNS/$name.log" runs/ 2>/dev/null
+            resume=1
+            echo "  resuming from the checkpoint on Drive"
+        fi
+    fi
+    if [ -n "$resume" ]; then
+        $X train --run "$name" --resume "$@" >> "runs/$name.log" 2>&1 &
+    else
+        $X train --run "$name" --resume "$@" > "runs/$name.log" 2>&1 &
+    fi
+    pid=$!
+    while kill -0 $pid 2>/dev/null; do
+        sleep 60
+        sync_ckpt "$name"
+    done
+    wait $pid
+    if [ $? -ne 0 ]; then fail "$name"; return 0; fi
     case " $* " in *" --arch hpgm "*) $X segments --run "$name" > "runs/$name/segments.txt" 2>&1 || true ;; esac
     case " $* " in *" --arch bdet "*) $X chunks --run "$name" > "runs/$name/chunks.txt" 2>&1 || true ;; esac
-    save "$name"
+    save "$name" && rm -f "$DRIVE_RUNS/$name/ckpt.bin"
     echo "done $name $(date +%H:%M:%S): $(grep -o '"val_bpb": [0-9.]*' "runs/$name/summary.json" | head -1) $(grep -oE '"(delta_ctx|delta_never|g4_share|g4_in_context_met)": [0-9a-z.-]*' "runs/$name/summary.json" | tr '\n' ' ')"
 }
 
