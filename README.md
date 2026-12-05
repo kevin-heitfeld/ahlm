@@ -2418,6 +2418,10 @@ stored:
   keeps η(d = 16) < 0.5 on the interleaved stream. "Best" is the B0 setting with the highest
   η(16) on the tuning stream (data seed 2): learning rate 1e-4 … 3e-3 × 1, 4 or 16 AdamW steps per
   document, `mixed` training context. It is then measured on the package's own stream.
+  *Added 2026-12-05, after the tuning grid and before the package-stream results were read:*
+  only settings whose prequential Δ on later documents of the tuning stream is not worse than
+  frozen's are eligible. The highest-η(16) setting overall (3e-4 × 16) doubles the prequential
+  code length, and at its drift the paired η is mostly the drift correction.
 - **G5b (forgetting is real; gates N5):** on the blocked stream, B0 in that setting loses at least
   half of its retention, 1 − η(end) / η(τ) ≥ 0.5, provided η(τ) ≥ 0.05 (below that the ratio
   measures noise). If no weight-update setting stores η(τ) ≥ 0.05, G5b is undecided and is tested
@@ -2526,6 +2530,37 @@ Retrieval on the package's own interleaved stream (no update):
 - **R(16 KiB) = 0.291** (tuning stream 0.284). G6 therefore asks the fast memory for η̄ ≥ 0.44
   (1.5 × 0.291 = 0.437; 0.291 + 0.15 = 0.441) on this stream.
 - `fifo` 64 on the blocked stream: retention 1.000 at τ, 0.123 at the end (share lost 0.88).
+
+**G5 on meta seed 1 (second Colab session, 2026-12-05).** Best B0 by the amended rule: 1e-4 × 4
+(tuning stream: η(16) 0.022, prequential Δ 0.438 against 0.443 frozen). On the package's streams:
+
+| B0 setting | schedule | η(1, 2, 4, 8, 16, 32, 64) | retention at τ / end | share lost | F | Δctx change | drift | prequential Δ (frozen) |
+|---|---|---|---|---|---|---|---|---|
+| 1e-4 × 1 | interleaved | 0.004 0.006 0.008 0.010 0.011 0.003 0.011 | 0.030 / 0.020 | 0.32 | 0.0009 | +0.011 | −0.049 | 0.419 (0.432) |
+| 3e-4 × 1 | interleaved | 0.019 0.025 0.033 0.037 0.022 0.013 0.022 | 0.056 / 0.048 | 0.15 | 0.0008 | +0.008 | −0.040 | 0.423 |
+| 1e-3 × 1 | interleaved | 0.039 0.044 0.038 0.033 0.017 0.013 0.010 | 0.068 / 0.045 | 0.34 | 0.0023 | +0.025 | −0.026 | 0.435 |
+| 3e-3 × 1 | interleaved | 0.080 0.064 0.032 0.029 0.028 0.031 0.011 | 0.084 / 0.011 | 0.87 | 0.0073 | +0.062 | −0.002 | 0.472 |
+| **1e-4 × 4** | interleaved | 0.047 0.044 0.032 0.025 **0.017** 0.017 0.031 | 0.075 / 0.033 | 0.56 | 0.0041 | +0.015 | −0.039 | 0.426 |
+| 3e-4 × 16 | interleaved | 0.277 0.180 0.132 0.076 0.005 0.022 0.087 | 0.236 / 0.062 | 0.74 | 0.0173 | +0.361 | +0.275 | 0.774 |
+| 1e-4 × 1 | blocked | 0.007 0.009 0.012 0.009 0.001 0.008 −0.003 | 0.073 / 0.029 | 0.60 | 0.0045 | −0.025 | +0.017 | 0.353 (0.410) |
+| 3e-4 × 1 | blocked | 0.016 0.020 0.020 0.005 0.018 0.005 0.007 | 0.190 / 0.029 | 0.85 | 0.0166 | −0.010 | +0.016 | 0.357 |
+| 1e-3 × 1 | blocked | 0.039 0.047 0.048 0.031 0.044 0.025 0.060 | 0.389 / 0.009 | 0.98 | 0.0391 | +0.026 | +0.031 | 0.383 |
+| 3e-3 × 1 | blocked | 0.115 0.120 0.112 0.102 0.054 0.002 0.098 | 0.652 / −0.007 | 1.01 | 0.0679 | +0.077 | +0.059 | 0.472 |
+| **1e-4 × 4** | blocked | 0.052 0.056 0.046 0.029 0.043 0.027 0.037 | **0.372 / 0.029** | **0.92** | 0.0354 | −0.004 | +0.030 | 0.354 |
+| 3e-4 × 16 | blocked | 0.458 0.246 0.227 0.142 0.083 0.079 0.181 | 2.043 / −0.120 | 1.06 | 0.2228 | +0.688 | +0.568 | 0.833 |
+
+- **G5a holds:** η(16) = 0.017 for the best B0, a factor 30 below 0.5. No setting, damaged or
+  not, exceeds 0.10 on either stream.
+- **G5b holds on seed 1:** on the blocked stream the best B0 stores a world while it reads the
+  world's 8 consecutive documents (retention η 0.372 at τ, well above the 0.05 floor) and keeps
+  0.029 of it at the end: 92 % lost. Every undamaged setting loses 60–98 %. This is the forgetting
+  the plan expected (H2), visible once forgetting is measured against what was stored.
+- G5b is within a factor 2 of its threshold (0.92 against 0.5), so by the seed rule it is
+  confirmed on two more meta seeds (queued: `ws0-l1-36k-s2`, `-s3`, each with B0 on both
+  schedules). G5a needs no further seeds.
+- The best B0's η̄ (mean of η(64) and the retention at the end, interleaved) is 0.032, so G6's
+  "twice the best B0" asks for 0.064; the retrieval condition (η̄ ≥ 0.44) is the binding one.
+- With G5a and G5b met, N4 (fast memory) and N5 (consolidation) are both open.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 

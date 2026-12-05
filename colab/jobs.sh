@@ -178,6 +178,17 @@ for s in 3e-4-k16 1e-4-k4; do
     online ws0-36k-int-mx-$s $M --schedule interleaved --method ogd --train-context mixed --lr $lr --steps-per-doc $k
     online ws0-36k-blk-mx-$s $M --schedule blocked     --method ogd --train-context mixed --lr $lr --steps-per-doc $k
 done
+# G5 decided on meta seed 1 with best B0 = 1e-4 x 4 (the best setting that does not make
+# prequential coding worse than frozen). G5b (forgetting share 0.92 vs 0.5) is within a factor 2
+# of its threshold, so by the seed rule it needs 3 meta seeds: two more meta runs (about 3.9 h
+# each on a T4, resumable), each with B0 on both schedules.
+for sd in 2 3; do
+    run ws0-l1-36k-s$sd --data data/ws-doclex-s0 $L1 --seed $sd
+    online ws0-36k-s$sd-blk-mx-1e-4-k4 ws0-l1-36k-s$sd --schedule blocked     --method ogd --train-context mixed --lr 1e-4 --steps-per-doc 4
+    online ws0-36k-s$sd-int-mx-1e-4-k4 ws0-l1-36k-s$sd --schedule interleaved --method ogd --train-context mixed --lr 1e-4 --steps-per-doc 4
+    online ws0-36k-s$sd-blk-frozen     ws0-l1-36k-s$sd --schedule blocked     --method frozen
+done
+# the rest of the sensitivity grid (no gate depends on it)
 for k in 1 4 16; do for lr in 1e-4 3e-4 1e-3 3e-3; do
     online ws0-36k-int-mx-$lr-k$k $M --schedule interleaved --method ogd --train-context mixed --lr $lr --steps-per-doc $k
     online ws0-36k-blk-mx-$lr-k$k $M --schedule blocked     --method ogd --train-context mixed --lr $lr --steps-per-doc $k
