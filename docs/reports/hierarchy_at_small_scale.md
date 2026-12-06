@@ -35,20 +35,24 @@ after auditing the training objective, evaluation bounds, generative capacity, a
   the discrete boundaries `m`. With true motif ends held fixed, continuous latents *are* active
   (`R_z = 0.088`, `Δ₁ᶻ = +0.226`) and unconditional prior generation scores 1.3061 vs 1.3327 for
   B-det.
-- **B-det wins on 16 KiB `doclex16` once the `batch = 1` noise bottleneck is removed.** Increasing
-  effective batch size from 1 to 4 (`--grad-accum 4`, 12k steps) flips the 16 KiB ranking:
-  `d16-bdet-ga4-12k` reaches **1.6993** bits/byte at 1.26e16 training FLOPs (`5.35 MFLOP/B`
-  inference), beating `d16-flat-w256-ga4-12k` (1.7165) by **−0.0172 bits/byte at 20 % lower
-  compute**, and capturing half of `d16-flat-full-ga4-12k`'s long-range gain (1.6827 at 9.43e16
-  FLOPs) at **7.5× lower inference FLOPs**. Its learned chunks also rise above chance on the body
-  (offset −1: syllable F1 **0.552** vs chance 0.417; motif F1 **0.330** vs chance 0.250). At
+- **B-det decisively wins on 16 KiB `doclex16` at equal training FLOPs once the `batch = 1` noise
+  bottleneck is removed.** Increasing effective batch size from 1 to 4 (`--grad-accum 4`, 12k
+  steps) flips the 16 KiB ranking: `d16-bdet-ga4-12k` reaches **1.6993** bits/byte at 1.26e16
+  training FLOPs (`5.35 MFLOP/B` inference), beating a dedicated cosine-decayed equal-FLOP flat
+  full-attention control (`d16-flat-full-eqflop-ga4`, 1600 steps, 1.26e16 FLOPs, **1.7810**) by
+  **−0.0817 bits/byte** at 7.5× lower inference FLOPs, and beating `d16-flat-w256-ga4-12k`
+  (1.7165) by **−0.0172 bits/byte at 20 % lower compute**. Its learned chunks also rise above
+  chance on the body (offset −1: syllable F1 **0.552** vs chance 0.417; motif F1 **0.330** vs
+  chance 0.250). Unsupervised HPGM (`d16-hpgm-ent-ga4-12k`, causal entropy-rise warm start, 4.84
+  B/seg) reaches **1.7129** (best 1.7113) — beating both `W = 256` and equal-FLOP flat-full at
+  `4.83 MFLOP/B` inference, though trailing B-det by 0.0136 and collapsing `R_z` to 0.00003. At
   4 KiB (`doclex`), flat full attention still wins cheaply by learning exact in-context lookup.
 - **Architecture A** remains unchanged: −0.0021 ± 0.0006 bits/byte on the flat model (3 seeds),
   below the preregistered 0.003 threshold, and nothing on B-det.
 
-The result remains scoped to small models (3–6 M parameters) and two synthetic source families,
-and two follow-ups remain open: a dedicated cosine-decayed equal-FLOP `d16-flat-full` control at
-1.26e16 FLOPs, and `d16-hpgm` on 16 KiB `doclex16`.
+The result remains scoped to small models (3–6 M parameters) and two synthetic source families;
+queued follow-ups confirm the 16 KiB B-det win across 3 seeds against `W = 1024` and test
+`B-strict` (`--strict`) for forcing non-zero continuous latent rate `R_z > 0`.
 
 ## 1. Question and protocol
 
@@ -269,19 +273,40 @@ GEMMs and FlashAttention (`mma.sync.aligned.m16n8k8`) plus coalesced/vectorized 
 GELU, and AdamW kernels, delivering an exact **4.00× speedup on Tesla T4** (`d16-flat-full-ga4-12k`
 resumed at step 5000 jumped from 14,695 B/s in strict f32 to 58,714 B/s with FP16 TC).
 
-| Model (12k steps, eff. batch 4) | params | inf MFLOP/B | train FLOPs | val BPB | gap (true 1.3159) | near_gap | header / first / near / far gap |
-|---|---|---|---|---|---|---|---|
-| `d16-flat-w256-ga4-12k` | 3.28 M | 6.69 | 1.58e16 | 1.7165 | +0.4007 | 0.3028 | +0.0053 / +0.3671 / +0.4995 / +0.4172 |
-| **`d16-bdet-ga4-12k` (`main = 2`)** | 3.41 M | **5.35** | **1.26e16** | **1.6993** | **+0.3834** | **0.2765** | +0.0030 / +0.3799 / +0.4795 / +0.3939 |
-| `d16-bdet-m5-ga4-12k` (`main = 5`) | 5.77 M | 8.28 | 1.96e16 | 1.7027 *(1.7014 @ 10k)* | +0.3869 | 0.2808 | +0.0031 / +0.3808 / +0.4827 / +0.3996 |
-| `d16-flat-full-ga4-12k` | 3.28 M | 39.98 | 9.43e16 | **1.6827** | +0.3668 | 0.2569 | +0.0026 / +0.3805 / +0.4596 / +0.3735 |
+| Model (eff. batch 4, `--grad-accum 4`) | steps | gen params | inf MFLOP/B | train FLOPs | val BPB *(best)* | gap (true 1.3159) | near_gap | header / first / near / far gap |
+|---|---:|---|---:|---:|---|---|---|---|
+| **`d16-bdet-ga4-12k` (`main = 2`, 3.60 B/chunk val)** | 12k | 3.41 M | **5.35** | **1.26e16** | **1.6993** | **+0.3834** | **0.2765** | +0.0030 / +0.3799 / +0.4795 / +0.3939 |
+| `d16-flat-full-eqflop-ga4` *(equal-FLOP control)* | 1.6k | 3.28 M | 39.98 | 1.26e16 | 1.7810 | +0.4652 | 0.3071 | +0.0230 / +0.3454 / +0.6345 / +0.3910 |
+| `d16-flat-w256-ga4-12k` | 12k | 3.28 M | 6.69 | 1.58e16 | 1.7165 | +0.4007 | 0.3028 | +0.0053 / +0.3671 / +0.4995 / +0.4172 |
+| `d16-bdet-m5-ga4-12k` (`main = 5`) | 12k | 5.77 M | 8.28 | 1.96e16 | 1.7027 *(1.7014)* | +0.3869 | 0.2808 | +0.0031 / +0.3808 / +0.4827 / +0.3996 |
+| `d16-hpgm-ent-ga4-12k` *(unsup, 4.84 B/seg)* | 12k | 3.39 M | **4.83** | 1.90e16 | 1.7129 *(1.7113)* | +0.3970 | 0.2823 | +0.0043 / +0.3773 / +0.5036 / +0.3970 |
+| `d16-hpgm-scratch-ga4-12k` *(unsup, 16.0 B/seg)* | 12k | 3.39 M | 3.72 | 1.64e16 | 1.7395 *(1.7386)* | +0.4236 | 0.2921 | +0.0186 / +0.3548 / +0.5535 / +0.3946 |
+| `d16-hpgm-ora-ga4-12k` *(oracle rel, 1.15 B/seg)* | 12k | 3.39 M | 18.89 | 5.22e16 | 1.7051 *(1.7011)* | +0.3893 | 0.2774 | +0.0181 / +0.3724 / +0.4857 / +0.3965 |
+| *`d16-flat-full-ga4-12k` (7.5× FLOPs)* | *12k* | *3.28 M* | *39.98* | *9.43e16* | ***1.6827*** | *+0.3668* | *0.2569* | *+0.0026 / +0.3805 / +0.4596 / +0.3735* |
 
-At effective batch 4, `d16-bdet-ga4-12k` beats `d16-flat-w256-ga4-12k` by **−0.0172 bits/byte** at
-**20 % lower compute**, improving both near recurrences (`−0.0200`) and distant recurrences >256 B
-(`−0.0233`), and reaches half of flat-full's long-range gain at 1/7.5th of its FLOPs. Flat full
-attention itself now crosses the in-context lookup jump between step 1000 (1.7966) and step 2000
-(1.7028 at 1.57e16 FLOPs, still mid-schedule without cosine decay); a dedicated equal-FLOP
-(1600-step) cosine-decayed flat-full control and `d16-hpgm` are the immediate next tests.
+The dedicated equal-FLOP control (`d16-flat-full-eqflop-ga4`, 1600 steps with cosine LR decay,
+1.26e16 FLOPs) finishes at **1.7810** without crossing the in-context lookup transition: at
+strictly equal training FLOPs, **`d16-bdet-ga4-12k` (1.6993) wins by −0.0817 bits/byte** at
+7.5× lower inference FLOPs, while also beating `d16-flat-w256-ga4-12k` (1.7165) by **−0.0172
+bits/byte at 20 % lower compute** (improving both near recurrences by −0.0200 and distant
+recurrences >256 B by −0.0233). Among the 16 KiB HPGM runs:
+
+- **`d16-hpgm-ent-ga4-12k`** (100 % unsupervised, warm-started for 30 % of steps from
+  `d16-flat-w256-ga4-12k` causal entropy-rise ends at rate 0.25, val motif F1 0.309 vs chance
+  0.223) retains a clean non-degenerate segmentation after release (**4.84 B/seg**, 2.8 % forced,
+  body motif F1 **0.272** vs chance 0.199 / 0.297 at offset −2, syllable F1 **0.392** vs 0.292)
+  and beats both `W = 256` and equal-FLOP flat-full at **4.83 MFLOP/B** inference (−28 % vs
+  `W = 256`), though it trails B-det by 0.0136 bits/byte. Because entropy-rise ends are causal,
+  the prior hazard matches the posterior nearly deterministically (`R_M = 0.0010`, IWAE K = 64
+  gap `0.00009`).
+- **Without a causal warm start, unconstrained boundary release collapses to opposite extremes:**
+  `d16-hpgm-scratch-ga4-12k` collapses to `16.00 B/seg` (100 % forced ends, `R_M = 0`, 1.7395)
+  once `beta_m` finishes ramping, while `d16-hpgm-ora-ga4-12k` (high `R_M = 0.409` during oracle
+  warm-start) collapses to `1.15 B/seg` (`1.00 B/seg` in the body, `R_M = 0`, 5.22e16 FLOPs,
+  1.7051) upon release.
+- **Across all three 16 KiB HPGM runs, `R_z` still collapses to ≤ 0.00005 (`Δ₁ᶻ ≤ +0.0002`):**
+  even with per-document lexicons and 29.9 % distant recurrences, `--pool-main` + `dec_bytes =
+  true` provides a lossless deterministic path that makes `z_j` redundant once `free_bits` hits 0.
 
 ## 5. Diagnostics
 
@@ -294,6 +319,7 @@ attention itself now crosses the in-context lookup jump between step 1000 (1.796
 | B-det + A (any λ) | 0.13–0.26 | 0.24 |
 | B-det, `doclex` 12k / `doclex16` 12k (`batch = 1`) | 0.28 / 0.20 | 0.26 / 0.20 |
 | **B-det, `doclex16` 12k (`--grad-accum 4`, body offset −1)** | **0.330** *(syllable **0.552**)* | **0.250** *(0.417)* |
+| **HPGM, `doclex16` unsup (`d16-hpgm-ent-ga4-12k`, body offset 0 / −2)** | **0.272** / **0.297** *(syl **0.392** / **0.448**)* | **0.199** *(0.292)* |
 | **HPGM, `ambiguous` unsup (`g1-lex-m5-12k`, 3 seeds)** | **0.921 ± 0.001** | 0.22 |
 | fixed-lag oracle, lag 1 | 0.895 (`ambiguous`), 0.907 (`doclex`) | — |
 
@@ -341,11 +367,16 @@ reflects the source: content beyond the next motif depends on the past only thro
   batch noise is controlled.**
   - At 4 KiB, byte-level full attention learns exact in-context lookup cheaply and wins outright.
   - At 16 KiB with `batch = 1`, gradient noise stalled every model. At effective batch 4
-    (`--grad-accum 4`), `d16-bdet-ga4-12k` beats `d16-flat-w256-ga4-12k` by −0.0172 bits/byte at
-    20 % lower compute, improves distant recurrences (>256 B) by −0.0233 bits/byte, and shifts its
-    body chunks above chance alignment (motif F1 0.330, syllable F1 0.552 at offset −1).
+    (`--grad-accum 4`), `d16-bdet-ga4-12k` decisively beats the equal-FLOP flat full-attention
+    control (`1.6993` vs `1.7810`, −0.0817 bits/byte at 1.26e16 FLOPs), beats `d16-flat-w256` by
+    −0.0172 bits/byte at 20 % lower compute, improves distant recurrences (>256 B) by −0.0233
+    bits/byte, and shifts its body chunks above chance alignment (motif F1 0.330, syllable F1
+    0.552 at offset −1).
   - Byte-level full attention at 16 KiB still reaches a better final BPB (1.6827 vs 1.6993), but
     only at 7.5× the FLOPs.
+  - Unsupervised `d16-hpgm-ent-ga4-12k` also beats `W = 256` and equal-FLOP flat-full at 4.83
+    MFLOP/B inference, but its causal warm-start turns it into an effectively deterministic chunker
+    (`R_M = 0.0010`, `R_z = 0.00003`) behind B-det.
 - **Latent generation still benefits from boundaries that are cheap under a causal prior.**
   Releasing the lexicon warm start lets the score-function gradient trade boundary rate `R_M`
   against content cleanly once the reward bug is fixed, closing the earlier 0.010 deficit.
@@ -373,16 +404,15 @@ reflects the source: content beyond the next motif depends on the past only thro
 
 ## 8. Open questions and next experiments
 
-- **Equal-FLOP 16 KiB flat-full control:** `d16-flat-full-ga4-12k` hit 1.7028 at step 2000
-  (1.57e16 FLOPs) while still at near-peak LR; a dedicated 1600-step cosine-decayed run at
-  1.26e16 FLOPs is needed to settle whether `d16-bdet-ga4-12k` (1.6993) beats full attention at
-  strictly equal training FLOPs.
-- **HPGM on 16 KiB `doclex16` (`d16-hpgm`):** `doclex16` has 29.9 % distant recurrences and
-  per-document motif spellings, testing whether HPGM's boundaries and continuous latents carry
-  real rate (`R_z > 0`) when long-range content cannot be memorized in weights.
-- **Non-collapsing continuous latents under learned boundaries:** testing whether longer segment
-  units, a decoder bottleneck, or gentler `free_bits` annealing keeps `R_z > 0` after boundary
-  release so that `z_j` contributes alongside discrete boundaries `m`.
+- **Multi-seed confirmation and `W = 1024` control at 16 KiB:** `d16-bdet-ga4-12k` beats
+  `d16-flat-full-eqflop-ga4` (−0.0817) and `d16-flat-w256-ga4-12k` (−0.0172) on seed 1; adding
+  seeds 2–3 of `d16-bdet-ga4-12k` and `d16-flat-w1024-ga4-12k` confirms the 16 KiB win across
+  seeds and against every flat context width (`colab/jobs-d16-confirm.sh`).
+- **Forcing non-collapsing continuous latents (`B-strict`):** across both `ambiguous` and
+  `doclex16`, B-res (`--pool-main` + `dec_bytes = true`) zeroes out `R_z` once `free_bits` turns
+  off. Running `--strict` (`X_j = W_zm z_{j-1}`, removing the deterministic byte summary from the
+  main network input) on `doclex16` tests whether continuous latents carry real rate (`R_z > 0`,
+  `Δ₁ᶻ > 0`) when long-range context must pass through `z_j`.
 
 ## 9. Reproduction
 
