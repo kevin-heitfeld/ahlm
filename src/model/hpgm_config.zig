@@ -91,6 +91,13 @@ pub const HpgmConfig = struct {
     dec_bytes: bool = true,
     /// B-strict (v0.2 Section 2.5): no deterministic byte summary in the main network input.
     strict: bool = false,
+    /// Segment-pooled main input (v0.2 Section 2.5): X_j uses the mean of encoder states over
+    /// segment j-1 (h_{a_{j-1}+1 .. a_j}, strictly causal) instead of the single state h_{a_j}.
+    pool_main: bool = false,
+    /// Segment-pooled latent posterior (v0.2 Eq. 7 & Section 3.2): q(z_j) reads the mean of
+    /// posterior states over segment j (xi_{a_j+1 .. e_j+1}, clamped to T-1) instead of a fixed
+    /// z_lookahead offset, and uses the exact unbiased sampled boundary log-ratio (-lwb).
+    pool_z: bool = false,
     /// Initial boundary probability of the count biases (prior and posterior).
     init_boundary_prob: f32 = 0.25,
     seq_len: u32 = 4096,

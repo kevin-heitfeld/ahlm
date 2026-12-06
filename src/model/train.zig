@@ -116,6 +116,8 @@ pub const Options = struct {
     run_name: []const u8,
     arch: Arch,
     batch: usize = 4,
+    /// Gradient accumulation micro-steps per optimizer update (effective batch = batch * grad_accum).
+    grad_accum: usize = 1,
     steps: usize = 2000,
     lr: f32 = 1e-3,
     min_lr_frac: f32 = 0.1,
@@ -126,6 +128,7 @@ pub const Options = struct {
     log_every: usize = 25,
     seed: u64 = 1,
     tf32: bool = true,
+    fp16: bool = false,
     /// Profile GPU time per operation for this many steps (starting at step 5); 0 = off.
     profile_steps: usize = 0,
     /// Write runs/<name>/params_step<N>.bin every this many steps (0 = off).
@@ -705,7 +708,11 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     // ---- device and model ----
     var dev = try gpu.Device.init(gpa, io);
     defer dev.deinit();
-    if (!o.tf32) try dev.setTf32(false);
+    if (!o.tf32) {
+        try dev.setTf32(false);
+    } else if (o.fp16) {
+        try dev.setFp16Tc(true);
+    }
     var model = try M.init(gpa, &dev, c, o.batch);
     defer model.deinit();
     const params = try gpa.alloc(f32, model.paramTotal());
@@ -718,7 +725,10 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     try log.print("device: {s} (sm_{d}{d}, {d} SMs), model memory {d:.0} MiB, free {d:.0} MiB\n", .{
         dev.deviceName(), dev.cc_major, dev.cc_minor, dev.sm_count, @as(f64, @floatFromInt(model.deviceBytes())) / (1 << 20), @as(f64, @floatFromInt(mem.free)) / (1 << 20),
     });
-    if (o.tf32 and !dev.tf32) try log.print("TF32 tensor cores need sm_80+: strict f32 GEMMs and attention\n", .{});
+    if (dev.fp16_tc)
+        try log.print("FP16 tensor cores (FP32 accum) active for GEMMs and attention\n", .{})
+    else if (o.tf32 and !dev.tf32)
+        try log.print("tensor cores unavailable: strict f32 GEMMs and attention\n", .{});
     try log.print("data: {s} (preset {s}), {d} train / {d} val docs of {d} B, true val BPB {d:.4}\n", .{ o.data_dir, bench.preset, train.docs, val.docs, T, bench.splits.val.true_bpb });
     try describeModel(c, n_params, gpa, log);
     if (comptime M != hpgm.Model) try describeAux(c.aux, M == gpt.Model, log);
@@ -767,6 +777,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
 
     // ---- training loop ----
     const B = o.batch;
+    const ga = @max(1, o.grad_accum);
+    const grad_acc: ?@import("ops.zig").Buf = if (ga > 1) try dev.alloc(f32, model.paramTotal()) else null;
+    defer if (grad_acc) |g| dev.free(g);
     const inputs = try gpa.alloc(i32, B * T);
     defer gpa.free(inputs);
     const targets = try gpa.alloc(i32, B * T);
@@ -782,7 +795,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     var ids: [64]usize = undefined;
     if (B > ids.len) return error.BatchTooLarge;
     // resume: replay the batch order of the completed steps
-    for (0..start) |_| for (0..B) |_| {
+    for (0..start * ga) |_| for (0..B) |_| {
         if (cursor == train.docs) {
             rng.shuffle(usize, perm);
             cursor = 0;
@@ -808,16 +821,6 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
 
     for (start..o.steps) |step| {
         if (o.profile_steps > 0 and step == prof_first) dev.prof = &profiler;
-        for (0..B) |b| {
-            if (cursor == train.docs) {
-                rng.shuffle(usize, perm);
-                cursor = 0;
-            }
-            ids[b] = perm[cursor];
-            cursor += 1;
-        }
-        makeBatch(train, ids[0..B], T, inputs, targets);
-        try model.setBatch(inputs, targets);
         const sched = o.hpgm.at(step, o.steps);
         if (comptime is_hpgm) {
             // oracle phase ends: release the boundaries (evaluation follows suit)
@@ -833,7 +836,6 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                 model.use_fixed = false;
                 try log.print("step {d}: oracle phase over, posterior boundaries released\n", .{step});
             }
-            try setOracle(&model, train, ids[0..B], T, oracle_buf);
             var sch = sched;
             sch.rate_mu = rate_mu;
             sch.sf_horizon = o.hpgm.sf_horizon;
@@ -848,17 +850,45 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                 }
             }
             model.setSchedule(sch);
-            model.setNoiseSeed(trainNoiseSeed(o.seed, step));
         }
-        try model.forward(true);
-        if (auxOf(&model)) |ax| acc_aux += ax.weightedLoss() / ax.c.lossWeight();
+        if (grad_acc) |gbuf| try dev.zero(f32, gbuf);
+        const inv_ga: f32 = 1.0 / @as(f32, @floatFromInt(ga));
+        var rate_sum: f64 = 0;
+        for (0..ga) |micro| {
+            for (0..B) |b| {
+                if (cursor == train.docs) {
+                    rng.shuffle(usize, perm);
+                    cursor = 0;
+                }
+                ids[b] = perm[cursor];
+                cursor += 1;
+            }
+            makeBatch(train, ids[0..B], T, inputs, targets);
+            try model.setBatch(inputs, targets);
+            if (comptime is_hpgm) {
+                try setOracle(&model, train, ids[0..B], T, oracle_buf);
+                model.setNoiseSeed(trainNoiseSeed(o.seed, step * ga + micro));
+            }
+            try model.forward(true);
+            if (auxOf(&model)) |ax| acc_aux += (ax.weightedLoss() / ax.c.lossWeight()) * inv_ga;
+            if (comptime is_hpgm) {
+                if (o.hpgm.target_rate > 0 and !sched.freeze_boundaries) {
+                    rate_sum += try model.expectedRate();
+                }
+            }
+            try model.backward();
+            if (grad_acc) |gbuf| {
+                const ntot = model.paramTotal();
+                try dev.launch(model.k.axpy, @import("ops.zig").grid1(ntot, 256), .{ 256, 1, 1 }, 0, .{ gbuf.ptr, model.grads.ptr, inv_ga, @as(i64, @intCast(ntot)) });
+            }
+        }
         if (comptime is_hpgm) {
             if (o.hpgm.target_rate > 0 and !sched.freeze_boundaries) {
-                last_rate = try model.expectedRate();
+                last_rate = rate_sum * inv_ga;
                 rate_mu += o.hpgm.rate_lr * @as(f32, @floatCast(last_rate - o.hpgm.target_rate));
             }
         }
-        try model.backward();
+        if (grad_acc) |gbuf| try dev.copy(f32, model.grads, gbuf);
         var hp = hp_base;
         hp.lr = lrAt(o, step);
         const gn = try model.optimizerStep(hp);
@@ -905,8 +935,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             t_log = Io.Clock.awake.now(io);
             const steps_in = if (do_log) o.log_every else 1;
             const train_bpb = acc_loss / (@as(f64, @floatFromInt(acc_n)) * std.math.ln2);
-            const bytes_seen = (step + 1) * B * T;
-            const bps = @as(f64, @floatFromInt(steps_in * B * T)) / dt;
+            const bytes_seen = (step + 1) * B * ga * T;
+            const bps = @as(f64, @floatFromInt(steps_in * B * ga * T)) / dt;
             try csv.print("{d},{d},{e:.4},{d:.5},{d:.4},{d:.2},{d:.0},", .{ step + 1, bytes_seen, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), dt * 1e3 / @as(f64, @floatFromInt(steps_in)), bps });
             if (is_bdet) try csv.print("{d:.3},{d:.4},", .{ model.bytesPerChunk(), model.ratio_loss }) else if (is_hpgm) try csv.print("{d:.3},,", .{model.bytesPerChunk()}) else try csv.writeAll(",,");
             if (do_eval) try csv.print("{d:.5},", .{last_val}) else try csv.writeAll(",");
@@ -1010,6 +1040,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldInt("z_lookahead", c.z_lookahead);
         try j.fieldFloat("init_boundary_prob", c.init_boundary_prob);
         try j.fieldBool("strict", c.strict);
+        try j.fieldBool("pool_main", c.pool_main);
+        try j.fieldBool("pool_z", c.pool_z);
         try j.fieldBool("dec_bytes", c.dec_bytes);
         if (c.dec_segment) |w| try j.fieldInt("dec_segment", w);
         try j.fieldInt("posterior_params", model.lay.countPosterior());
@@ -1072,16 +1104,18 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     try j.endObject();
     try j.key("training");
     try j.beginObject();
-    try j.fieldInt("batch_docs", B);
+    try j.fieldInt("batch_docs", B * ga);
+    if (ga > 1) try j.fieldInt("grad_accum", ga);
     try j.fieldInt("steps", o.steps);
-    try j.fieldInt("bytes_seen", o.steps * B * T);
-    try j.fieldFloat("epochs", @as(f64, @floatFromInt(o.steps * B)) / @as(f64, @floatFromInt(train.docs)));
+    try j.fieldInt("bytes_seen", o.steps * B * ga * T);
+    try j.fieldFloat("epochs", @as(f64, @floatFromInt(o.steps * B * ga)) / @as(f64, @floatFromInt(train.docs)));
     try j.fieldFloat("lr", o.lr);
     try j.fieldInt("warmup", o.warmup);
     try j.fieldFloat("weight_decay", o.weight_decay);
     try j.fieldFloat("clip", o.clip);
     try j.fieldInt("seed", o.seed);
     try j.fieldBool("tf32", dev.tf32); // as used: off below sm_80 even if requested
+    try j.fieldBool("fp16_tc", dev.fp16_tc);
     try j.fieldStr("device", dev.deviceName());
     if (comptime M == hpgm.Model) {
         try j.fieldFloat("kl_warmup", o.hpgm.kl_warmup);
@@ -1101,7 +1135,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldInt("sf_horizon", o.hpgm.sf_horizon);
     }
     try j.fieldFloat("seconds", train_secs);
-    try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * T)) / train_secs);
+    try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * ga * T)) / train_secs);
     try j.endObject();
     try j.key("result");
     try j.beginObject();

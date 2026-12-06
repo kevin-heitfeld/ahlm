@@ -50,7 +50,7 @@ const MeanSe = struct {
     }
 };
 
-pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, params_file: ?[]const u8, K: usize, tau: f32, sf_horizon: u32, batch: usize, log: *Io.Writer) !void {
+pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, params_file: ?[]const u8, K: usize, tau: f32, sf_horizon: u32, beta_m: f32, beta_z: f32, free_bits: f32, batch: usize, log: *Io.Writer) !void {
     var L: segments.Loaded = undefined;
     try segments.load(&L, gpa, io, run_name, batch, params_file);
     defer L.deinit(gpa);
@@ -77,7 +77,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, params_file: ?[
     defer gpa.free(targets);
     const losses = try gpa.alloc(f32, N);
     defer gpa.free(losses);
-    model.setSchedule(.{ .beta_m = 1, .beta_z = 1, .free_bits = 0, .tau = tau, .sf_horizon = sf_horizon });
+    model.setSchedule(.{ .beta_m = beta_m, .beta_z = beta_z, .free_bits = free_bits, .tau = tau, .sf_horizon = sf_horizon });
     model.noise_mode = .sample;
 
     // ---- pass 1: straight-through gradients (kept for the boundary readout and the head)
@@ -183,7 +183,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, params_file: ?[
                     try model.setParams(work);
                     model.setNoiseSeed(segments.seedOf(0x9b1a, k, 0));
                     try model.forward(false);
-                    try model.getLosses(losses);
+                    try model.getTrainLosses(losses);
                     var s: f64 = 0;
                     for (losses) |x| s += x;
                     lv[si] = s / @as(f64, @floatFromInt(N));
@@ -198,8 +198,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, params_file: ?[
     }
     try model.setParams(base);
 
-    try log.print("run {s} ({s}): {d} samples of {d} val docs, tau {d:.3}, {d:.2} bytes/segment\n", .{
-        run_name, params_file orelse "params.bin", K, B, tau, @as(f64, @floatFromInt(K * N)) / segs,
+    try log.print("run {s} ({s}): {d} samples of {d} val docs, tau {d:.3}, beta_m {d:.2}, beta_z {d:.2}, free_bits {d:.2}, {d:.2} bytes/segment\n", .{
+        run_name, params_file orelse "params.bin", K, B, tau, beta_m, beta_z, free_bits, @as(f64, @floatFromInt(K * N)) / segs,
     });
     try log.writeAll("directional derivative of the per-byte -ELBO (nats), mean +- se over samples\n");
     var est_buf: [32]u8 = undefined;

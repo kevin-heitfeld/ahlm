@@ -18,6 +18,7 @@ const window = @import("synth/window.zig");
 const chunks = @import("model/chunks.zig");
 const lagoracle = @import("synth/lagoracle.zig");
 const segments = @import("model/segments.zig");
+const generate = @import("model/generate.zig");
 const gradbias = @import("model/gradbias.zig");
 const entropy = @import("model/entropy.zig");
 const online = @import("model/online.zig");
@@ -68,7 +69,11 @@ const usage =
     \\  ends     HPGM run: thresholded posterior ends on train and val -> runs/OUT/{train,val}.ends
     \\           (self-training: `train --ends-from OUT`); options: --run NAME --out OUT --batch N
     \\  iwae     HPGM run: importance-weighted bounds BPB_IWAE(K) on val (GPU)
-    \\           options: --run NAME  --samples 1,16,128 (each must divide the largest)  --docs N
+    \\           options: --run NAME  --samples 1,16,128 (each must divide the largest)  --docs N  --doc-len L
+    \\  probe    HPGM run: latent ablation Delta_1^z (posterior vs prior-sample / prior-mean / zero z)
+    \\           options: --run NAME  --docs N  --batch N
+    \\  generate unconditional autoregressive samples from a trained run (flat, B-det, or HPGM prior)
+    \\           options: --run NAME  --docs N (default 16)  --doc-len L (default 512)  --batch N  --seed S  --out FILE
     \\  gradbias HPGM run: straight-through boundary gradient vs. finite differences of the bound
     \\           options: --run NAME  --params FILE (in runs/NAME, default params.bin)
     \\                    --samples K (default 64)  --tau X (default 0.7)
@@ -104,9 +109,11 @@ const usage =
     \\  --d-model N --layers N --heads N --d-ff N                (default: 256 4 8 1024)
     \\  --context W         prediction may only use the last W bytes (default: unlimited)
     \\  --batch N           documents per step                   (default: 4)
+    \\  --grad-accum N      gradient accumulation micro-steps    (default: 1)
     \\  --steps N --warmup N --lr X --wd X --clip X               (default: 2000 100 1e-3 0.1 1.0)
     \\  --eval-every N --log-every N --seed N                    (default: 250 25 1)
-    \\  --no-tf32           strict f32 GEMMs instead of TF32 tensor cores
+    \\  --no-tf32           strict f32 GEMMs and attention (disables TF32 and FP16 tensor cores)
+    \\  --fp16              force FP16-input / FP32-accum tensor cores on sm_75+ (default on T4)
     \\  --save-every N      also write runs/NAME/params_step<N>.bin every N steps
     \\  --ckpt-every N      write the resumable checkpoint runs/NAME/ckpt.bin every N steps
     \\                      (weights, AdamW state, step; default 1000, 0 = off; deleted at the end)
@@ -129,6 +136,8 @@ const usage =
     \\         --boundary-warmup F (fraction of steps over which beta_m rises from 0, default 0)
     \\         --boundary-freeze F (warm start: posterior boundaries frozen for this fraction, 0)
     \\         --strict (B-strict: the main network sees the past only through the latents)
+    \\         --pool-main (v0.2 Section 2.5: segment-pooled encoder summary into the main network)
+    \\         --pool-z (v0.2 Eq. 7 & Section 3.2: segment-pooled q(z) with sampled boundary log-ratio)
     \\         --dec-window W (decoder window, default: --window)
     \\         --no-dec-bytes (decoder input without byte content: bytes of a segment are
     \\           predicted from its latent, context and position only)
@@ -171,6 +180,7 @@ const Args = struct {
     context: ?u32 = null,
     layer_window: ?u32 = null,
     batch: usize = 4,
+    grad_accum: usize = 1,
     steps: usize = 2000,
     warmup: usize = 100,
     lr: f32 = 1e-3,
@@ -180,6 +190,7 @@ const Args = struct {
     log_every: usize = 25,
     seed: u64 = 1,
     tf32: bool = true,
+    fp16: bool = false,
     profile: usize = 0,
     save_every: usize = 0,
     resume_run: bool = false,
@@ -213,6 +224,8 @@ const Args = struct {
     boundary_warmup: f32 = 0,
     boundary_freeze: f32 = 0,
     strict: bool = false,
+    pool_main: bool = false,
+    pool_z: bool = false,
     target_rate: f32 = 0,
     rate_lr: f32 = 0.02,
     dec_segment: ?u32 = null,
@@ -276,12 +289,24 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.tf32 = false;
             continue;
         }
+        if (std.mem.eql(u8, opt, "--fp16")) {
+            a.fp16 = true;
+            continue;
+        }
         if (std.mem.eql(u8, opt, "--resume")) {
             a.resume_run = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--strict")) {
             a.strict = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--pool-main")) {
+            a.pool_main = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--pool-z")) {
+            a.pool_z = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--aux-probe")) {
@@ -341,6 +366,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.layer_window = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--batch")) {
             a.batch = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--grad-accum")) {
+            a.grad_accum = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--steps")) {
             a.steps = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--warmup")) {
@@ -660,6 +687,8 @@ pub fn main(init: std.process.Init) !u8 {
                 .lookahead = args.lookahead,
                 .z_lookahead = args.z_lookahead,
                 .strict = args.strict,
+                .pool_main = args.pool_main,
+                .pool_z = args.pool_z,
                 .dec_segment = args.dec_segment,
                 .dec_bytes = args.dec_bytes,
             } } else if (std.mem.eql(u8, args.arch, "flat")) .{ .flat = .{
@@ -674,6 +703,7 @@ pub fn main(init: std.process.Init) !u8 {
                 return 2;
             },
             .batch = args.batch,
+            .grad_accum = args.grad_accum,
             .steps = args.steps,
             .warmup = args.warmup,
             .lr = args.lr,
@@ -683,6 +713,7 @@ pub fn main(init: std.process.Init) !u8 {
             .log_every = args.log_every,
             .seed = args.seed,
             .tf32 = args.tf32,
+            .fp16 = args.fp16,
             .profile_steps = args.profile,
             .save_every = args.save_every,
             .resume_run = args.resume_run,
@@ -814,12 +845,21 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     } else if (std.mem.eql(u8, args.command, "gradbias")) {
         const k = if (std.mem.eql(u8, args.samples, "1,16,128")) 64 else parseInt(usize, "--samples", args.samples) catch return 2;
-        try gradbias.run(gpa, io, args.run, args.params_file, k, args.tau, args.sf_horizon, args.batch, out);
+        try gradbias.run(gpa, io, args.run, args.params_file, k, args.tau, args.sf_horizon, args.beta_m, args.beta_z, args.free_bits, args.batch, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "iwae")) {
         var list: [16]usize = undefined;
         const ks = parseList("--samples", args.samples, &list) catch return 2;
-        try segments.iwae(gpa, io, args.run, ks, args.docs, args.batch, out);
+        try segments.iwae(gpa, io, args.run, ks, args.docs, args.doc_len, args.batch, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "probe")) {
+        try segments.probe(gpa, io, args.run, args.docs, args.batch, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "generate")) {
+        var out_buf2: [256]u8 = undefined;
+        const doc_len = args.doc_len orelse 512;
+        const out_path = args.out orelse try std.fmt.bufPrint(&out_buf2, "runs/{s}/gen_{d}.bytes", .{ args.run, doc_len });
+        try generate.run(gpa, io, args.run, args.docs orelse 16, doc_len, args.batch, args.seed, out_path, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "entropy")) {
         const rule = std.meta.stringToEnum(entropy.Rule, args.rule) orelse {

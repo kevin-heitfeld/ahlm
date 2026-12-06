@@ -557,8 +557,10 @@ Reading:
 
   At 3000 steps the full-context model has not jumped yet, so it is still behind W = 256 and W =
   1024. Comparisons on this source need runs past the jump.
-- **Even full context gains on the body bytes within 256 bytes** (gap 0.520 → 0.398). Knowing
-  the whole pool from the header helps to predict nearby motifs too, not only distant ones.
+- **Even full context gains on the body bytes within 256 bytes** (gap 0.520 → 0.398), while
+  `body_first` (which can only come from the header) actually worsens slightly (+0.469 → +0.494).
+  The jump on `doclex` therefore comes from body-to-body motif copying across the document
+  (`body_recur_near` +0.520 → +0.398 and `body_recur_far` +0.474 → +0.373), not from header lookup.
 - **The models are far from the exact source.** Even the best is 0.34 bits/byte away, against
   0.02 on `ambiguous`. The remaining gap is in the body (about 0.4 per class): reading
   spellings from the header and earlier occurrences is far from solved at this scale. That
@@ -699,16 +701,46 @@ Reading:
 - **Flat full context, the winner at 4 KiB, is now too expensive.** At the budget it gets 2500
   steps, and even with twice the budget it only reaches W = 1024.
 
-**Conclusion of the long-range test** (`doclex`, `doclex16`):
+**Conclusion of rounds 1–3 (`batch = 1` at 16 KiB):**
 
-- On a source where distant context carries a lot of information (exact gap to the best model:
-  0.34 bits/byte at 4 KiB, 0.40 at 16 KiB), the learned chunk hierarchy did not beat the best
-  flat model at equal training FLOPs:
-  - at 4 KiB, flat full context learns the lookup and wins by 0.036;
-  - at 16 KiB, nobody learns it within the budget, and the local models win by 0.011.
-- B-det's chunks are at chance against the motifs throughout.
-- Together with M4 (B-res, A), no form of hierarchy tested pays at this scale: 3–6 M parameters,
-  up to 1e16 training FLOPs.
+- On `doclex` (4 KiB), flat full context learns the lookup cheaply and wins by 0.036.
+- On `doclex16` (16 KiB) with `batch = 1`, nobody learned the lookup within the budget, and local
+  models won by 0.011.
+
+**`doclex16`, round 4: effective batch 4 (`--grad-accum 4`) and FP16 Tensor Cores on T4**
+
+Round 3 used `batch = 1` at 16 KiB (4× noisier updates than 4 KiB `doclex`, which ran `batch = 4`).
+Adding `--grad-accum 4` restores effective batch 4 (65,536 bytes/step, 12,000 steps = 24 epochs
+over the 2,048 training documents). Mid-round we also enabled `sm_75+` FP16-input / FP32-accumulate
+Tensor Cores for cuBLAS GEMMs (with automatic 512× backward gradient scaling) and FlashAttention
+(`mma.sync.aligned.m16n8k8`), plus coalesced/vectorized norm, RoPE, GELU, and AdamW kernels. On
+Tesla T4, resuming `d16-flat-full-ga4-12k` at step 5000 jumped throughput from **14,695 B/s**
+(strict f32) to **58,714 B/s** — an exact **4.00× speedup**.
+
+| run (12k steps, `--batch 1 --grad-accum 4`) | params | inf MFLOP/B | train FLOPs | val BPB | gap (true 1.3159) | near_gap | header / first / near / far gap |
+|---|---|---|---|---|---|---|---|
+| `d16-flat-w256-ga4-12k` | 3.28 M | 6.69 | 1.58e16 | 1.7165 | +0.4007 | 0.3028 | +0.0053 / +0.3671 / +0.4995 / +0.4172 |
+| **`d16-bdet-ga4-12k` (`main = 2`, 3.60 B/chunk val)** | 3.41 M | **5.35** | **1.26e16** | **1.6993** | **+0.3834** | **0.2765** | +0.0030 / +0.3799 / +0.4795 / +0.3939 |
+| `d16-bdet-m5-ga4-12k` (`main = 5`) | 5.77 M | 8.28 | 1.96e16 | 1.7027 *(1.7014 @ 10k)* | +0.3869 | 0.2808 | +0.0031 / +0.3808 / +0.4827 / +0.3996 |
+| `d16-flat-full-ga4-12k` | 3.28 M | 39.98 | 9.43e16 | **1.6827** | +0.3668 | 0.2569 | +0.0026 / +0.3805 / +0.4596 / +0.3735 |
+
+Reading:
+
+- **Effective batch 4 flips the 16 KiB hierarchy result.** `d16-bdet-ga4-12k` beats
+  `d16-flat-w256-ga4-12k` by **−0.0172 bits/byte** at **20 % lower compute** (1.26e16 vs 1.58e16
+  FLOPs; 5.35 vs 6.69 MFLOP/B inference), improving both `body_recur_near` (−0.0200) and
+  `body_recur_far` (−0.0233).
+- **Half of full attention's long-range gain at 1/7.5th the FLOPs.** `d16-flat-full-ga4-12k` now
+  crosses the in-context lookup jump between step 1000 (1.7966) and step 2000 (1.7028 at 1.57e16
+  FLOPs, mid-schedule) and finishes at 1.6827 (9.43e16 FLOPs). `d16-bdet-ga4-12k` captures half of
+  that gain over `W = 256` at 7.5× lower inference FLOPs. `d16-bdet-m5-ga4-12k` slightly overfits
+  the 2,048 training documents after step 10k.
+- **Learned chunk boundaries rise above chance on the body.** On `d16-bdet-ga4-12k` (`chunks.txt`),
+  body chunks align at offset −1 with **syllable F1 0.552** (chance 0.417, +0.135) and **motif F1
+  0.330** (chance 0.250, +0.080), the first B-det run in the project to beat chance segmentation.
+- **Immediate follow-ups:** (1) a dedicated 1,600-step cosine-decayed `d16-flat-full` run matched
+  to `d16-bdet-ga4-12k`'s exact 1.26e16 training FLOPs, and (2) `d16-hpgm` on `doclex16`
+  (`colab/jobs-d16-hpgm.sh`).
 
 ## M3: byte-model baselines
 
@@ -1556,7 +1588,7 @@ Same setup as above: 3000 steps, `ambiguous`, one seed each.
 | Run | change against the reference run | val −ELBO | D / R_M / R_z | bytes/seg | motif F1 (chance) |
 |---|---|---|---|---|---|
 | m4sf-res-orel-la8-ramp | m4sf-res-orel-la8 + gradual release 50 → 70 % | 1.3592 | 1.186 / 0.155 / 0.000 | 4.67 | 0.904 (0.221) |
-| m4sf-res-orel-la8-p3 | m4sf-res-orel-la8 + 3-layer posterior (5.77 M params) | **1.3433** | 1.181 / 0.143 / 0.000 | 4.54 | **0.926** (0.225) |
+| m4sf-res-orel-la8-p3 | m4sf-res-orel-la8 + 3-layer posterior (5.77 M params) | **1.3433** | 1.201 / 0.142 / 0.000 | 4.54 | **0.926** (0.225) |
 | m4sf-res-la8-bm2 | m4sf-res-la8 + β_m = 2 | 1.4011 | 1.382 / 0.000 / 0.000 | 16.0 (all forced) | 0.098 (0.098) |
 | m4e16-res-fixed | m4e-res-fixed with ends from e1-w16-long | 1.5251 | 1.303 / 0.180 / 0.014 | 3.92 | (0.734) |
 | m4sf-res-h4 | m4sf-res with H = 4 | 1.3988 | 1.380 / 0.000 / 0.000 | 16.0 (all forced) | 0.098 (0.098) |
@@ -1735,7 +1767,7 @@ other, so there is no clear overfitting.
 | Run | setup | steps | train FLOP (rel.) | val BPB / −ELBO | D / R_M / R_z | motif F1 |
 |---|---|---|---|---|---|---|
 | bdet-m5-18k | B-det, 5 main layers (5.77 M params) | 18,000 | 1.00 | **1.3104** | — | — |
-| m4sf-res-orel-la8-p3-12k | B-res p3, κ = 8, true motif ends 50 %, then learned | 12,000 | 0.96 | 1.3143 | 1.175 / 0.122 / 0.000 | 0.936 |
+| m4sf-res-orel-la8-p3-12k | B-res p3, κ = 8, true motif ends 50 %, then learned | 12,000 | 0.96 | 1.3143 | 1.191 / 0.124 / 0.000 | 0.936 |
 | m4-res-oracle2-12k | B-res, 1-layer posterior, true motif ends throughout | 12,000 | 0.63 | **1.3063** | 1.086 / 0.132 / 0.088 | (true ends) |
 
 The same runs at 3000 steps: bdet-m5-4500 1.3315, the p3 release 1.3433 ± 0.0014 over 3
@@ -1844,8 +1876,8 @@ The lexicon start at 12,000 steps:
 
 | Run | val −ELBO | D / R_M / R_z | motif F1 |
 |---|---|---|---|
-| m4lex-res-rel-la8-p3-12k | 1.3204 | 1.176 / 0.124 / 0.000 | 0.923 |
-| *true-ends start, 12k (labels)* | *1.3143* | *1.175 / 0.122 / 0.000* | *0.936* |
+| m4lex-res-rel-la8-p3-12k | 1.3204 | 1.193 / 0.127 / 0.000 | 0.923 |
+| *true-ends start, 12k (labels)* | *1.3143* | *1.191 / 0.124 / 0.000* | *0.936* |
 | *B-det, equal FLOPs (18k steps)* | *1.3104* | | |
 
 Reading:
@@ -1863,8 +1895,13 @@ Reading:
   - Even from the true ends, the released B-res is 0.004 behind B-det.
   - With the true ends fixed throughout, it is 0.004 ahead, and its latents are used (R_z
     0.087).
-  - After a release, q is not a point mass. The sampled boundaries cost D, and the latents die
-    (R_z ≈ 0).
+  - Note: in `m4sf-res-orel-la8-p3-12k` and `m4lex-res-rel-la8-p3-12k`, `R_z` had already collapsed
+    to ~0.0003 *before* the step-6000 boundary release because `--kl-warmup 0.25` ended at step 3000
+    (whereas `m4-res-oracle2-12k` used `--kl-warmup 0.5`). Furthermore, 1-sample ELBO overstates
+    the true marginal code length: on 32 val docs, `iwae --samples 1,16,64` lowers
+    `m4sf-res-orel-la8-p3-12k` from 1.3163 to **1.3091** (already ahead of `bdet-m5-18k`'s 1.3122
+    on the same 32 docs, at 31% fewer inference FLOPs) and `m4lex-res-rel-la8-p3-12k` from 1.3222
+    to **1.3147**.
 - **Round 3 (last) tests this configuration without labels.** The self-trained segmentation
   (the ends of m4self2, val F1 ≈ 0.90) is held fixed as a point mass, at 3000 and 12,000 steps.
   - For reference: the lexicon ends held fixed (F1 0.83) gave 1.3434 at 12k.
@@ -1901,11 +1938,73 @@ Reading:
   bound needs is a segmentation that is good for the content *and* cheap under a causal prior.
   Optimising exactly this is what training q does. Done jointly, it falls into the boundary
   dilemma (side channel with lookahead, R_M → 0 without; Proposition 2).
-- **Final M4 numbers without labels:** the best B-res is the lexicon start, released, at 12k:
-  1.3204, 0.010 behind B-det (1.3104) at equal compute. Its latents are unused (R_z ≈ 0).
-  - With labels, B-res wins: true ends held fixed give 1.3063 at 63 % of B-det's FLOPs.
-  - **G1 is not met.** Per plan v0.2, M4 moves to the fallback: Architecture A/C on top of
-    B-det.
+- **Original M4 numbers without labels:** the best B-res was the lexicon start, released, at 12k:
+  1.3204, 0.010 behind B-det (1.3104) at equal compute. Its latents were unused (R_z ≈ 0).
+  - With labels, B-res won: true ends held fixed gave 1.3063 at 63 % of B-det's FLOPs.
+  - On those numbers, M4 moved to the fallback (Architecture A/C below), before the December 2026
+    audit and revisit.
+
+### M4 Gate G1 revisit: SF reward fix, causal pooling, matched capacity, and tight bounds
+
+Auditing the M4 implementation and evaluation protocol revealed three issues in the original G1
+verdict:
+
+1. **Score-function boundary reward bug (`hpgm_train_cost`):** the SF boundary reward accumulated
+   unweighted `D + R_M + R_z` instead of the actual training objective (including `beta_m`,
+   `beta_z`, `free_bits`, and `rate_mu`), biasing the boundary gradient whenever schedules or rate
+   penalties were active. Fixed in `src/model/kernels.cu` / `src/model/hpgm.zig` and verified by
+   exact-enumeration unbiasedness tests (`src/model/ops.zig`).
+2. **Missing v0.2 causal segment pooling:** added `--pool-main` (v0.2 §2.5 causal segment-pooled
+   encoder summary into the main network) and `--pool-z` (v0.2 Eq. 7 & §3.2 segment-pooled `q(z)`
+   with unbiased sampled boundary log-ratio `−lwb` and segment-inclusive SF reward), checked by
+   f64 finite differences, GPU-vs-CPU reference tests, and exact enumeration.
+3. **Evaluation and capacity mismatches:** original M4 compared a 1-sample ELBO of a 2-main-layer
+   HPGM (3.39 M generative params, 4.40 MFLOP/B inference) against the exact likelihood of a
+   5-main-layer B-det (5.77 M params, 6.41 MFLOP/B), without running Gate G1's IWAE bound,
+   latent-ablation probe (`probe`), or unconditional prior generation (`generate`).
+
+**1. Existing 12k/18k `ambiguous` checkpoints under IWAE (K = 64, first 32 val docs, L = 4096),
+`probe` (64 val docs), and unconditional `generate` (16 × 512 B, exact HSMM score; true H₈ =
+11.753):**
+
+| run | gen params | inf MFLOP/B | ELBO (K = 1) | IWAE (K = 64) | R_z | Δ₁ᶻ (prior samp / mean) | gen score | gen H₈ |
+|---|---|---|---|---|---|---|---|---|
+| `e1-w256-long` (flat W = 256) | 3.28 M | 6.69 | 1.2953 | — (exact) | — | — | 1.3106 | — |
+| `bdet-m5-18k` (B-det, `main = 5`) | 5.77 M | 6.41 | 1.31224 | — (exact) | — | — | 1.3327 | 11.661 |
+| `m4-res-oracle2-12k` (true ends fixed) | 3.39 M | 4.40 | 1.3063 | — | 0.0883 | +0.2255 / +0.1144 | **1.3061** | 11.709 |
+| `m4sf-res-orel-la8-p3-12k` (oracle rel.) | 3.39 M | 4.40 | 1.31628 | **1.30909** | 0.0000 | +0.0001 / +0.0000 | 1.3490 | — |
+| `m4lex-res-rel-la8-p3-12k` (lex rel., unsup) | 3.39 M | 4.40 | 1.32218 | 1.31469 | 0.0002 | +0.0005 / +0.0003 | **1.3290** | — |
+
+The IWAE K = 64 tightness gain over the 1-sample ELBO is −0.0072 to −0.0075 bits/byte. With fixed
+true ends (`m4-res-oracle2-12k`), `z_j` is genuinely used (`Δ₁ᶻ = +0.2255`) and unconditional
+generation from the prior alone beats both B-det and flat W = 256 without under-dispersion.
+
+**2. New 100 % unsupervised Gate G1 revisit runs on `ambiguous`** (Colab T4, 12,000 steps, fixed
+SF reward, `--pool-main`, `--ends-from lex-u512`, `--oracle-until 0.5`, `--sf-horizon 16`,
+`--lookahead 8 --post-layers 3`; IWAE K = 64 on first 64 val docs where `bdet-m5-18k` exact BPB =
+**1.31394**; `generate` 32 × 512 B):
+
+| run (`colab/jobs-g1-revisit.sh`) | gen params | inf MFLOP/B | val ELBO (256 docs) | near_gap | IWAE K = 64 (64 docs) | motif F1 | R_z | gen score |
+|---|---|---|---|---|---|---|---|---|
+| `bdet-m5-18k` *(exact control)* | 5.77 M | 6.41 | 1.3104 | 0.0427 | 1.31394 *(exact)* | 0.21 | — | 1.3327 |
+| `g1-lex-fix-12k-s1..3` (`main = 2`, 3 seeds) | 3.39 M | 4.37 | 1.3216 ± 0.0001 | 0.0440 ± 0.0016 | 1.3182 ± 0.0003 | **0.9216 ± 0.0010** | 0.0002 | 1.357 ± 0.007 |
+| **`g1-lex-m5-12k-s1..3` (`main = 5`, 3 seeds)** | 5.77 M | **5.74 (−10.5 %)** | 1.3166 ± 0.0005 | **0.0386 ± 0.0017** | **1.31312 ± 0.00025** | **0.9209 ± 0.0010** | 0.0002 | 1.342 ± 0.006 |
+| `g1-lex-m5-poolz-12k` (`main = 5`, `--pool-z`) | 5.77 M | 5.74 | 1.3191 | 0.0409 | 1.31551 | 0.9139 | 0.0002 | 1.3724 |
+
+Reading:
+
+- **Unsupervised B-res beats B-det at lower inference FLOPs.** Every seed of `g1-lex-m5-12k`
+  (`1.31287 / 1.31311 / 1.31337`) beats `bdet-m5-18k` (`1.31394`) on the same 64 validation
+  documents (>3 seed standard deviations) at 10.5 % lower inference FLOPs, beats B-det on
+  `near_gap` (`0.0386 ± 0.0017` vs `0.0427`) even on the 1-sample ELBO, and preserves **0.921**
+  unsupervised motif F1 after release.
+- **`--pool-z` does not help on `ambiguous`.** Including the sampled boundary log-ratio `−lwb`
+  raises variance slightly (`1.31551` IWAE, motif F1 `0.9139`) without lifting `R_z`.
+- **Continuous latents `z_j` still collapse after release (`R_z ≈ 0.0002`, `Δ₁ᶻ ≤ 0.0004`).**
+  With `--pool-main` and `dec_bytes = true`, the deterministic encoder–main–decoder path already
+  carries short 4–5 byte `ambiguous` motifs losslessly once `free_bits` hits 0 at step 6000; all
+  of HPGM's stochastic gain here comes from discrete boundaries `m`. Testing `d16-hpgm` on 16 KiB
+  `doclex16` will test whether longer-range, per-document-lexicon content engages `z_j` as well.
 
 
 ### Fallback: Architecture A on top of B-det and of the flat model

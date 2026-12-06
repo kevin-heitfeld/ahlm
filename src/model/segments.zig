@@ -49,9 +49,15 @@ const RunSummary = struct {
         z_lookahead: u32,
         init_boundary_prob: f32 = 0.25,
         strict: bool = false,
+        pool_main: bool = false,
+        pool_z: bool = false,
         dec_segment: ?u32 = null,
         dec_bytes: bool = true,
     },
+    training: struct {
+        oracle_level: u8 = 0,
+        oracle_until: f32 = 0,
+    } = .{},
     result: struct { val_bpb: f64 },
 };
 
@@ -76,21 +82,25 @@ pub const Loaded = struct {
     dev: gpu.Device,
     model: hpgm.Model,
     bytes: []u8,
+    doc_stride: usize,
     docs: usize,
+    oracle_ends: ?[]i32 = null,
 
     pub fn deinit(self: *Loaded, gpa: std.mem.Allocator) void {
         self.model.deinit();
         self.dev.deinit();
+        if (self.oracle_ends) |e| gpa.free(e);
         gpa.free(self.bytes);
         self.parsed.deinit();
     }
 
     pub fn setDocs(self: *Loaded, doc: usize, n: usize, inputs: []i32, targets: []i32) !void {
         const T: usize = self.c.seq_len;
+        const S: usize = self.doc_stride;
         const B = self.model.B;
         for (0..B) |b| {
             const d = doc + @min(b, n - 1); // pad a short last batch by repetition
-            const src = self.bytes[d * T ..][0..T];
+            const src = self.bytes[d * S ..][0..T];
             inputs[b * T] = @intCast(cfgmod.bos);
             for (0..T) |t| {
                 targets[b * T + t] = src[t];
@@ -98,12 +108,24 @@ pub const Loaded = struct {
             }
         }
         try self.model.setBatch(inputs, targets);
+        if (self.oracle_ends) |oe| {
+            // reuse inputs slice after upload to stage oracle ends
+            for (0..B) |b| {
+                const d = doc + @min(b, n - 1);
+                @memcpy(inputs[b * T ..][0..T], oe[d * S ..][0..T]);
+            }
+            try self.model.setFixedEnds(inputs);
+        }
     }
 };
 
 /// `self` must not move after this call (the model keeps a pointer to the device).
 /// `params_file` overrides runs/NAME/params.bin (e.g. a checkpoint params_step<N>.bin).
 pub fn load(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, params_file: ?[]const u8) !void {
+    return loadWithLen(self, gpa, io, run_name, batch, params_file, null);
+}
+
+pub fn loadWithLen(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, params_file: ?[]const u8, len_override: ?usize) !void {
     const sum_text = try readFile(gpa, io, "runs/{s}/summary.json", .{run_name});
     defer gpa.free(sum_text);
     self.parsed = try std.json.parseFromSlice(RunSummary, gpa, sum_text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
@@ -113,6 +135,8 @@ pub fn load(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8,
         std.log.err("run {s} is not an HPGM run (arch {s})", .{ run_name, m.arch });
         return error.NotHpgm;
     }
+    const orig_T: usize = m.seq_len;
+    const T: usize = if (len_override) |l| @min(l, orig_T) else orig_T;
     self.c = .{
         .d_model = m.d_model,
         .n_heads = m.n_heads,
@@ -131,16 +155,35 @@ pub fn load(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8,
         .z_lookahead = m.z_lookahead,
         .init_boundary_prob = m.init_boundary_prob,
         .strict = m.strict,
+        .pool_main = m.pool_main,
+        .pool_z = m.pool_z,
         .dec_segment = m.dec_segment,
         .dec_bytes = m.dec_bytes,
-        .seq_len = m.seq_len,
+        .seq_len = @intCast(T),
     };
     try self.c.validate();
-    const T: usize = self.c.seq_len;
     self.bytes = try readFile(gpa, io, "{s}/val.bytes", .{self.parsed.value.data_dir});
     errdefer gpa.free(self.bytes);
-    if (self.bytes.len % T != 0) return error.BadDataFile;
-    self.docs = self.bytes.len / T;
+    if (self.bytes.len % orig_T != 0) return error.BadDataFile;
+    self.doc_stride = orig_T;
+    self.docs = self.bytes.len / orig_T;
+    self.oracle_ends = null;
+    const tr = self.parsed.value.training;
+    if (tr.oracle_level > 0 and tr.oracle_until == 0) {
+        const lraw = try readFile(gpa, io, "{s}/val.labels", .{self.parsed.value.data_dir});
+        defer gpa.free(lraw);
+        if (lraw.len != self.bytes.len * @sizeOf(sampler.Label)) return error.BadDataFile;
+        const flag: u8 = switch (tr.oracle_level) {
+            1 => sampler.flag_end_l1,
+            2 => sampler.flag_end_l2,
+            3 => sampler.flag_end_l3,
+            else => return error.InvalidArgs,
+        };
+        const oe = try gpa.alloc(i32, self.bytes.len);
+        for (oe, 0..) |*e, i| e.* = @intFromBool(lraw[i * @sizeOf(sampler.Label) + 5] & flag != 0);
+        self.oracle_ends = oe;
+    }
+    errdefer if (self.oracle_ends) |e| gpa.free(e);
     self.dev = try gpu.Device.init(gpa, io);
     errdefer self.dev.deinit();
     self.model = try hpgm.Model.init(gpa, &self.dev, self.c, batch);
@@ -394,9 +437,9 @@ fn logSumExp(xs: []const f64) f64 {
     return m + @log(s);
 }
 
-pub fn iwae(gpa: std.mem.Allocator, io: Io, run_name: []const u8, ks: []const usize, docs_limit: ?usize, batch: usize, log: *Io.Writer) !void {
+pub fn iwae(gpa: std.mem.Allocator, io: Io, run_name: []const u8, ks: []const usize, docs_limit: ?usize, len_override: ?usize, batch: usize, log: *Io.Writer) !void {
     var L: Loaded = undefined;
-    try load(&L, gpa, io, run_name, batch, null);
+    try loadWithLen(&L, gpa, io, run_name, batch, null, len_override);
     defer L.deinit(gpa);
     const T: usize = L.c.seq_len;
     const B = batch;
@@ -483,7 +526,7 @@ pub fn iwae(gpa: std.mem.Allocator, io: Io, run_name: []const u8, ks: []const us
         se[ki] = @sqrt(@max(0, sum2 / nd - res[ki] * res[ki]) / @max(1, nd - 1));
     }
     const elbo_bpb = elbo_analytic / (nb * ln2);
-    try log.print("run {s}: {d} val docs, {d} samples per document\n", .{ run_name, docs, kmax });
+    try log.print("run {s}: {d} val docs (len {d}), {d} samples per document\n", .{ run_name, docs, T, kmax });
     try log.print("  ELBO (analytic KL, sample 0): {d:.5} bits/byte (summary.json val_bpb {d:.5})\n", .{ elbo_bpb, L.parsed.value.result.val_bpb });
     for (ks, 0..) |k, ki| try log.print("  IWAE K={d:<4} {d:.5} bits/byte (+- {d:.5} across docs)\n", .{ k, res[ki], se[ki] });
     try log.print("  gap L_{d} - L_1: {d:.5} bits/byte\n", .{ kmax, res[0] - res[ks.len - 1] });
@@ -491,7 +534,9 @@ pub fn iwae(gpa: std.mem.Allocator, io: Io, run_name: []const u8, ks: []const us
     var dbuf: [512]u8 = undefined;
     var dir = try Io.Dir.cwd().openDir(io, try std.fmt.bufPrint(&dbuf, "runs/{s}", .{run_name}), .{});
     defer dir.close(io);
-    var f = try dir.createFile(io, "iwae.json", .{});
+    var fname_buf: [64]u8 = undefined;
+    const fname = if (len_override) |l| try std.fmt.bufPrint(&fname_buf, "iwae_{d}.json", .{l}) else "iwae.json";
+    var f = try dir.createFile(io, fname, .{});
     defer f.close(io);
     var fbuf: [4096]u8 = undefined;
     var fw = f.writer(io, &fbuf);
@@ -499,6 +544,7 @@ pub fn iwae(gpa: std.mem.Allocator, io: Io, run_name: []const u8, ks: []const us
     try j.beginObject();
     try j.fieldStr("run", run_name);
     try j.fieldInt("val_docs", docs);
+    try j.fieldInt("seq_len", T);
     try j.fieldFloat("elbo_bpb_analytic", elbo_bpb);
     try j.key("rows");
     try j.beginArray();
@@ -513,4 +559,113 @@ pub fn iwae(gpa: std.mem.Allocator, io: Io, run_name: []const u8, ks: []const us
     try j.endObject();
     try fw.interface.writeAll("\n");
     try fw.interface.flush();
+}
+
+/// Latent ablation probe (Delta_1^z, v0.2 Section 7): on validation documents, compares the
+/// posterior ELBO against replacing segment latents z_j with (a) prior samples z_j ~ p(.|u_j),
+/// (b) prior mean z_j = mu_p(u_j), and (c) zero latents z_j = 0, along the same segmentation.
+pub fn probe(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs_limit: ?usize, batch: usize, log: *Io.Writer) !void {
+    var L: Loaded = undefined;
+    try load(&L, gpa, io, run_name, batch, null);
+    defer L.deinit(gpa);
+    const T: usize = L.c.seq_len;
+    const B = batch;
+    const N = B * T;
+    const dz: usize = L.c.d_z;
+    const docs = @min(L.docs, docs_limit orelse L.docs);
+
+    const inputs = try gpa.alloc(i32, N);
+    defer gpa.free(inputs);
+    const targets = try gpa.alloc(i32, N);
+    defer gpa.free(targets);
+    const mend = try gpa.alloc(i32, N);
+    defer gpa.free(mend);
+    const pz = try gpa.alloc(f32, N * 2 * dz);
+    defer gpa.free(pz);
+    const bpz = try gpa.alloc(f32, 2 * dz);
+    defer gpa.free(bpz);
+    const z_buf = try gpa.alloc(f32, N * dz);
+    defer gpa.free(z_buf);
+    const params = try gpa.alloc(f32, L.model.paramTotal());
+    defer gpa.free(params);
+    try L.model.getParams(params);
+    @memcpy(bpz, params[L.model.lay.b_pz.off..][0 .. 2 * dz]);
+
+    var d_post: f64 = 0;
+    var rm_post: f64 = 0;
+    var rz_post: f64 = 0;
+    var d_prior_samp: f64 = 0;
+    var d_prior_mean: f64 = 0;
+    var d_zero: f64 = 0;
+    var weight_tot: f64 = 0;
+
+    var doc: usize = 0;
+    var batch_i: usize = 0;
+    while (doc < docs) {
+        const n = @min(B, docs - doc);
+        const w = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(B));
+        weight_tot += w;
+        // 1. Posterior pass
+        L.model.use_override_z = false;
+        L.model.use_fixed = L.oracle_ends != null;
+        try L.setDocs(doc, n, inputs, targets);
+        L.model.noise_mode = .sample;
+        L.model.setNoiseSeed(seedOf(0xe7a1, 0x6e6f697365, batch_i));
+        try L.model.forward(false);
+        const st0 = try L.model.stats();
+        d_post += st0.ce * w;
+        rm_post += st0.klb * w;
+        rz_post += st0.klz * w;
+
+        // Capture segmentation mend and prior params pz
+        try L.dev.download(i32, mend, L.model.mend);
+        try L.dev.download(f32, pz, L.model.pz);
+        try L.model.setFixedEnds(mend);
+
+        // 2. Prior sample z ~ N(mu_p, sigma_p)
+        var rng = Rng.derive(0xab1a, doc, 1);
+        for (0..N) |i| {
+            for (0..dz) |f| {
+                const mu = pz[i * 2 * dz + f] + bpz[f];
+                const raw = pz[i * 2 * dz + dz + f] + bpz[dz + f];
+                const lsig: f32 = 4.0 * std.math.tanh(raw / 4.0);
+                const u_1 = @max(rng.uniform(), 1e-300);
+                const u_2 = rng.uniform();
+                const eps: f32 = @floatCast(@sqrt(-2.0 * @log(u_1)) * @cos(2.0 * std.math.pi * u_2));
+                z_buf[i * dz + f] = mu + @exp(lsig) * eps;
+            }
+        }
+        try L.model.setOverrideZ(z_buf);
+        try L.model.forward(false);
+        d_prior_samp += (try L.model.stats()).ce * w;
+
+        // 3. Prior mean z = mu_p
+        for (0..N) |i| for (0..dz) |f| {
+            z_buf[i * dz + f] = pz[i * 2 * dz + f] + bpz[f];
+        };
+        try L.model.setOverrideZ(z_buf);
+        try L.model.forward(false);
+        d_prior_mean += (try L.model.stats()).ce * w;
+
+        // 4. Zero z = 0
+        @memset(z_buf, 0);
+        try L.model.setOverrideZ(z_buf);
+        try L.model.forward(false);
+        d_zero += (try L.model.stats()).ce * w;
+
+        doc += n;
+        batch_i += 1;
+    }
+    const ln2 = std.math.ln2;
+    const dp = d_post / (weight_tot * ln2);
+    const rmp = rm_post / (weight_tot * ln2);
+    const rzp = rz_post / (weight_tot * ln2);
+    const dps = d_prior_samp / (weight_tot * ln2);
+    const dpm = d_prior_mean / (weight_tot * ln2);
+    const dz0 = d_zero / (weight_tot * ln2);
+    try log.print("probe {s} ({d} val docs):\n", .{ run_name, docs });
+    try log.print("  posterior q(z):  ELBO {d:.4}  D {d:.4}  R_M {d:.4}  R_z {d:.4}\n", .{ dp + rmp + rzp, dp, rmp, rzp });
+    try log.print("  prior sample z:  D {d:.4}  Delta_1^z (prior-samp - q) = +{d:.4} bits/B\n", .{ dps, dps - dp });
+    try log.print("  prior mean z:    D {d:.4}  Delta_1^z (prior-mean - q) = +{d:.4} bits/B\n", .{ dpm, dpm - dp });
+    try log.print("  zero z = 0:      D {d:.4}  Delta_1^z (zero - q)       = +{d:.4} bits/B\n", .{ dz0, dz0 - dp });
 }

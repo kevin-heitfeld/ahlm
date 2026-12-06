@@ -174,6 +174,10 @@ pub const CUBLAS_OP_N: c_int = 0;
 pub const CUBLAS_OP_T: c_int = 1;
 pub const CUBLAS_DEFAULT_MATH: c_int = 0;
 pub const CUBLAS_TF32_TENSOR_OP_MATH: c_int = 3;
+pub const CUDA_R_32F: c_int = 0;
+pub const CUDA_R_16F: c_int = 2;
+pub const CUBLAS_COMPUTE_32F: c_int = 68;
+pub const CUBLAS_GEMM_DEFAULT_TENSOR_OP: c_int = 99;
 
 pub const Cublas = struct {
     cublasCreate_v2: *const fn (h: *cublasHandle) callconv(.c) cublasStatus,
@@ -215,5 +219,30 @@ pub const Cublas = struct {
         ldc: c_int,
         stride_c: i64,
         batch: c_int,
+    ) callconv(.c) cublasStatus,
+    cublasGemmStridedBatchedEx: *const fn (
+        h: cublasHandle,
+        ta: c_int,
+        tb: c_int,
+        m: c_int,
+        n: c_int,
+        k: c_int,
+        alpha: *const f32,
+        a: CUdeviceptr,
+        a_type: c_int,
+        lda: c_int,
+        stride_a: i64,
+        b: CUdeviceptr,
+        b_type: c_int,
+        ldb: c_int,
+        stride_b: i64,
+        beta: *const f32,
+        c: CUdeviceptr,
+        c_type: c_int,
+        ldc: c_int,
+        stride_c: i64,
+        batch: c_int,
+        compute_type: c_int,
+        algo: c_int,
     ) callconv(.c) cublasStatus,
 };

@@ -69,9 +69,15 @@ pub const Device = struct {
     cache_dir: []const u8 = ".kcache",
     /// When set, every launch and GEMM is bracketed by CUDA events (see GpuProfiler).
     prof: ?*GpuProfiler = null,
-    /// TF32 tensor-core math (cuBLAS GEMMs and the tensor-core attention kernels). Off = strict
-    /// f32 everywhere; change it with setTf32.
+    /// TF32 tensor-core math (cuBLAS GEMMs and the tensor-core attention kernels, sm_80+).
     tf32: bool = true,
+    /// FP16-input / FP32-accumulate tensor-core math (sm_75+, default on Turing/T4 when Tensor
+    /// Cores are enabled; keeps all weights, norms, softmax, and AdamW in full FP32).
+    fp16_tc: bool = false,
+    fp16_a: Buffer(u16) = .{},
+    fp16_b: Buffer(u16) = .{},
+    f32_to_f16_k: ?Kernel = null,
+    f32_to_f16_mod: api.CUmodule = null,
 
     /// Load the CUDA libraries, create the context on device 0 and a cuBLAS handle with TF32
     /// tensor-core math enabled. Returns error.NoDevice if no CUDA GPU is usable.
@@ -82,6 +88,11 @@ pub const Device = struct {
         self.cache_dir = ".kcache";
         self.prof = null;
         self.tf32 = true;
+        self.fp16_tc = false;
+        self.fp16_a = .{};
+        self.fp16_b = .{};
+        self.f32_to_f16_k = null;
+        self.f32_to_f16_mod = null;
 
         self.lib_cuda = api.Library.open(gpa, if (is_windows) "nvcuda.dll" else "libcuda.so.1") catch return error.NoDevice;
         errdefer self.lib_cuda.close();
@@ -129,15 +140,38 @@ pub const Device = struct {
         return self.cc_major >= 8;
     }
 
-    /// Switch between TF32 tensor-core math and strict f32 (GEMMs and attention). Below
-    /// sm_80 TF32 stays off.
+    /// FP16-input / FP32-accumulate tensor cores (HMMA m16n8k8 + cublasGemmEx) need sm_75+.
+    pub fn hasFp16Tc(self: *const Device) bool {
+        return (self.cc_major == 7 and self.cc_minor >= 5) or self.cc_major >= 8;
+    }
+
+    /// Switch between tensor-core math (TF32 on sm_80+, FP16-input/FP32-accum on sm_75/T4)
+    /// and strict f32 everywhere.
     pub fn setTf32(self: *Device, on: bool) Error!void {
-        const use = on and self.hasTf32();
-        try self.checkBlas(self.blas.cublasSetMathMode(self.blas_handle, if (use) api.CUBLAS_TF32_TENSOR_OP_MATH else api.CUBLAS_DEFAULT_MATH));
-        self.tf32 = use;
+        const use_tf32 = on and self.hasTf32();
+        const use_fp16 = on and !use_tf32 and self.hasFp16Tc();
+        try self.checkBlas(self.blas.cublasSetMathMode(self.blas_handle, if (use_tf32) api.CUBLAS_TF32_TENSOR_OP_MATH else api.CUBLAS_DEFAULT_MATH));
+        self.tf32 = use_tf32;
+        self.fp16_tc = use_fp16;
+    }
+
+    /// Explicitly enable or disable FP16-input / FP32-accumulate tensor cores (works on sm_75+
+    /// including sm_80+ for testing/benchmarking).
+    pub fn setFp16Tc(self: *Device, on: bool) Error!void {
+        const use = on and self.hasFp16Tc();
+        if (use) {
+            try self.checkBlas(self.blas.cublasSetMathMode(self.blas_handle, api.CUBLAS_DEFAULT_MATH));
+            self.tf32 = false;
+            self.fp16_tc = true;
+        } else {
+            self.fp16_tc = false;
+        }
     }
 
     pub fn deinit(self: *Device) void {
+        self.free(self.fp16_a);
+        self.free(self.fp16_b);
+        if (self.f32_to_f16_mod != null) _ = self.cu.cuModuleUnload(self.f32_to_f16_mod);
         _ = self.blas.cublasDestroy_v2(self.blas_handle);
         _ = self.cu.cuDevicePrimaryCtxRelease_v2(self.dev);
         self.lib_cublas.close();
@@ -294,6 +328,34 @@ pub const Device = struct {
         return cubin;
     }
 
+    /// Verify that `source` compiles with NVRTC for a specific compute capability (e.g. sm_75 / T4).
+    pub fn compileCheckArch(self: *Device, name: []const u8, source: []const u8, major: u32, minor: u32) !void {
+        var arch_buf: [64]u8 = undefined;
+        const arch = try std.fmt.bufPrintSentinel(&arch_buf, "--gpu-architecture=sm_{d}{d}", .{ major, minor }, 0);
+        const inc = try std.fmt.allocPrintSentinel(self.gpa, "-I{s}{c}include", .{ self.cuda_path, std.fs.path.sep }, 0);
+        defer self.gpa.free(inc);
+        const opts = [_][*:0]const u8{ arch.ptr, "-std=c++17", "-default-device", inc.ptr };
+        const src_z = try self.gpa.dupeSentinel(u8, source, 0);
+        defer self.gpa.free(src_z);
+        const name_z = try self.gpa.dupeSentinel(u8, name, 0);
+        defer self.gpa.free(name_z);
+        var prog: api.nvrtcProgram = null;
+        try self.checkRtc(self.rtc.nvrtcCreateProgram(&prog, src_z.ptr, name_z.ptr, 0, null, null));
+        defer _ = self.rtc.nvrtcDestroyProgram(&prog);
+        const res = self.rtc.nvrtcCompileProgram(prog, @intCast(opts.len), &opts);
+        if (res != 0) {
+            var log_len: usize = 0;
+            _ = self.rtc.nvrtcGetProgramLogSize(prog, &log_len);
+            if (log_len > 1) {
+                const log = try self.gpa.alloc(u8, log_len);
+                defer self.gpa.free(log);
+                _ = self.rtc.nvrtcGetProgramLog(prog, log.ptr);
+                std.log.err("NVRTC sm_{d}{d} log for {s}:\n{s}", .{ major, minor, name, log });
+            }
+            return error.CompileFailed;
+        }
+    }
+
     /// Launch `k` with the given argument tuple (each argument passed by value, like a C call).
     pub fn launch(self: *Device, k: Kernel, grid: [3]u32, block: [3]u32, shared: u32, args: anytype) Error!void {
         const info = @typeInfo(@TypeOf(args)).@"struct";
@@ -370,6 +432,65 @@ pub const Device = struct {
         try self.gemmBatched(ta, tb, M, N, K, alpha, A, 0, B, 0, beta, C, 0, 1);
     }
 
+    pub const f32_to_f16_src =
+        \\__device__ __forceinline__ unsigned pack_f16x2_clamp(float a, float b) {
+        \\    a = fminf(fmaxf(a, -65504.f), 65504.f);
+        \\    b = fminf(fmaxf(b, -65504.f), 65504.f);
+        \\    unsigned r;
+        \\#if __CUDA_ARCH__ >= 800
+        \\    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+        \\#else
+        \\    unsigned short ha, hb;
+        \\    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(ha) : "f"(a));
+        \\    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hb) : "f"(b));
+        \\    r = (unsigned)ha | ((unsigned)hb << 16);
+        \\#endif
+        \\    return r;
+        \\}
+        \\extern "C" __global__ void f32_to_f16_scale(const float* src, unsigned short* dst, long long n, float scale) {
+        \\    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        \\    long long n4 = n >> 2;
+        \\    if (idx < n4) {
+        \\        float4 v = reinterpret_cast<const float4*>(src)[idx];
+        \\        uint2 out;
+        \\        out.x = pack_f16x2_clamp(v.x * scale, v.y * scale);
+        \\        out.y = pack_f16x2_clamp(v.z * scale, v.w * scale);
+        \\        reinterpret_cast<uint2*>(dst)[idx] = out;
+        \\        return;
+        \\    }
+        \\    long long tail = (n4 << 2) + (idx - n4);
+        \\    if (tail < n) {
+        \\        unsigned r = pack_f16x2_clamp(src[tail] * scale, 0.f);
+        \\        dst[tail] = (unsigned short)(r & 0xffffu);
+        \\    }
+        \\}
+    ;
+
+    fn ensureFp16Cast(self: *Device) Error!Kernel {
+        if (self.f32_to_f16_k) |k| return k;
+        const m = self.compile("f32_to_f16", f32_to_f16_src) catch return error.CompileFailed;
+        const k = try m.get(self, "f32_to_f16_scale");
+        self.f32_to_f16_mod = m.m;
+        self.f32_to_f16_k = k;
+        return k;
+    }
+
+    fn castToFp16(self: *Device, dst_slot: *Buffer(u16), src: Buffer(f32), n: usize, scale: f32) Error!api.CUdeviceptr {
+        if (dst_slot.len < n) {
+            self.free(dst_slot.*);
+            dst_slot.* = try self.alloc(u16, n);
+        }
+        const k = try self.ensureFp16Cast();
+        const threads = (n >> 2) + (n & 3);
+        const grid: [3]u32 = .{ @intCast(@max(1, (threads + 255) / 256)), 1, 1 };
+        // Launch without polluting GEMM profile table (cast time is rolled into GEMM event below).
+        const saved_prof = self.prof;
+        self.prof = null;
+        defer self.prof = saved_prof;
+        try self.launch(k, grid, .{ 256, 1, 1 }, 0, .{ src.ptr, dst_slot.ptr, @as(i64, @intCast(n)), scale });
+        return dst_slot.ptr;
+    }
+
     /// Strided batched version of `gemm` (strides in elements).
     pub fn gemmBatched(
         self: *Device,
@@ -394,6 +515,43 @@ pub const Device = struct {
         const op_b = if (tb) api.CUBLAS_OP_T else api.CUBLAS_OP_N;
         const ev = try self.profBegin();
         defer self.profEnd(ev, if (ta) "gemm_tn (weight grad)" else if (tb) "gemm_nt (input grad)" else "gemm_nn (forward)") catch {};
+        if (self.fp16_tc and M >= 16 and N >= 16 and K >= 16 and M * N * K >= (1 << 18)) {
+            const na = if (batch > 1) stride_a * batch else M * K;
+            const nb = if (batch > 1) stride_b * batch else K * N;
+            // Scale upstream gradients (1/N ~ 6e-5) into FP16 normal range before casting, then
+            // undo via alpha_eff in FP32 accumulation (prevents subnormal/underflow loss).
+            const scale_a: f32 = if (tb and !ta) 512.0 else 1.0;
+            const scale_b: f32 = if (ta and !tb) 512.0 else 1.0;
+            const alpha_eff: f32 = alpha / (scale_a * scale_b);
+            const pa = try self.castToFp16(&self.fp16_a, A, na, scale_a);
+            const pb = try self.castToFp16(&self.fp16_b, B, nb, scale_b);
+            try self.checkBlas(self.blas.cublasGemmStridedBatchedEx(
+                self.blas_handle,
+                op_b,
+                op_a,
+                @intCast(N),
+                @intCast(M),
+                @intCast(K),
+                &alpha_eff,
+                pb,
+                api.CUDA_R_16F,
+                ldb,
+                @intCast(stride_b),
+                pa,
+                api.CUDA_R_16F,
+                lda,
+                @intCast(stride_a),
+                &beta,
+                C.ptr,
+                api.CUDA_R_32F,
+                @intCast(N),
+                @intCast(stride_c),
+                @intCast(batch),
+                api.CUBLAS_COMPUTE_32F,
+                api.CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            ));
+            return;
+        }
         try self.checkBlas(self.blas.cublasSgemmStridedBatched(
             self.blas_handle,
             op_b,

@@ -126,29 +126,14 @@ pub const RefHpgm = struct {
         const rxi = try self.zeros(N);
         ref.rmsnorm(post.out, p(params, lay.g_xi), xin, rxi, N, d, c.eps);
 
-        // ---- posterior heads ----
+        // ---- posterior boundary head ----
         const lq_raw = try self.zeros(N);
-        const QZ = try self.zeros(N * 2 * dz);
         for (0..B) |b| for (0..T) |t| {
             const i = b * T + t;
             const rb = (b * T + clampT(t, 1 + kap, T)) * d;
             var s: f64 = 0;
             for (0..d) |f| s += xin[rb + f] * p(params, lay.w_qb)[f];
             lq_raw[i] = s;
-            const rz = (b * T + clampT(t, kz, T)) * d;
-            for (0..2 * dz) |o| {
-                var acc: f64 = p(params, lay.b_qz)[o];
-                for (0..d) |f| acc += xin[rz + f] * p(params, lay.w_qz)[f * 2 * dz + o];
-                QZ[i * 2 * dz + o] = acc;
-            }
-        };
-        const mu_q = try self.zeros(N * dz);
-        const lam_q = try self.zeros(N * dz);
-        const zhat = try self.zeros(N * dz);
-        for (0..N) |i| for (0..dz) |f| {
-            mu_q[i * dz + f] = QZ[i * 2 * dz + f];
-            lam_q[i * dz + f] = bound(QZ[i * 2 * dz + dz + f]);
-            zhat[i * dz + f] = if (override) |o| o.zhat[i * dz + f] else mu_q[i * dz + f] + @exp(lam_q[i * dz + f]) * noise.eps[i * dz + f];
         };
 
         // ---- boundary scan (sequential per document) ----
@@ -194,6 +179,45 @@ pub const RefHpgm = struct {
             segments += j + 1;
         }
 
+        // ---- posterior latent head ----
+        const xz = try self.zeros(N * d);
+        if (c.pool_z) {
+            for (0..B) |b| {
+                const K = kcount[b];
+                for (0..K) |j| {
+                    const a0 = starts[b * T + j];
+                    const e0 = (if (j + 1 < K) starts[b * T + j + 1] else T) - 1;
+                    const inv: f64 = 1.0 / @as(f64, @floatFromInt(e0 - a0 + 1));
+                    for (a0..e0 + 1) |u| {
+                        const src = (b * T + clampT(u, 1, T)) * d;
+                        for (0..d) |f| xz[(b * T + a0) * d + f] += xin[src + f] * inv;
+                    }
+                }
+            }
+        } else {
+            for (0..B) |b| for (0..T) |t| {
+                const i = b * T + t;
+                const rz = (b * T + clampT(t, kz, T)) * d;
+                @memcpy(xz[i * d ..][0..d], xin[rz..][0..d]);
+            };
+        }
+        const QZ = try self.zeros(N * 2 * dz);
+        for (0..N) |i| {
+            for (0..2 * dz) |o| {
+                var acc: f64 = p(params, lay.b_qz)[o];
+                for (0..d) |f| acc += xz[i * d + f] * p(params, lay.w_qz)[f * 2 * dz + o];
+                QZ[i * 2 * dz + o] = acc;
+            }
+        }
+        const mu_q = try self.zeros(N * dz);
+        const lam_q = try self.zeros(N * dz);
+        const zhat = try self.zeros(N * dz);
+        for (0..N) |i| for (0..dz) |f| {
+            mu_q[i * dz + f] = QZ[i * 2 * dz + f];
+            lam_q[i * dz + f] = bound(QZ[i * 2 * dz + dz + f]);
+            zhat[i * dz + f] = if (override) |o| o.zhat[i * dz + f] else mu_q[i * dz + f] + @exp(lam_q[i * dz + f]) * noise.eps[i * dz + f];
+        };
+
         // ---- zbar (copy / update) ----
         const zbar = try self.zeros(N * dz);
         const zprev = try self.zeros(N * dz);
@@ -215,7 +239,18 @@ pub const RefHpgm = struct {
             for (0..K) |j| {
                 const ai = b * T + starts[b * T + j];
                 for (0..d) |f| {
-                    var s: f64 = if (c.strict) 0 else h[ai * d + f];
+                    var s: f64 = 0;
+                    if (!c.strict) {
+                        if (c.pool_main and j > 0) {
+                            const a0 = starts[b * T + j - 1];
+                            const a1 = starts[b * T + j];
+                            var acc_h: f64 = 0;
+                            for (a0 + 1 .. a1 + 1) |tt| acc_h += h[(b * T + tt) * d + f];
+                            s = acc_h / @as(f64, @floatFromInt(a1 - a0));
+                        } else {
+                            s = h[ai * d + f];
+                        }
+                    }
                     for (0..dz) |e| s += zprev[ai * dz + e] * p(params, lay.w_zm)[e * d + f];
                     X[j * d + f] = s;
                 }
@@ -312,8 +347,13 @@ pub const RefHpgm = struct {
         var klb: f64 = 0;
         for (0..N) |i| {
             if (!valid[i]) continue;
-            const q = sigmoid(lq[i]);
-            klb += q * (lq[i] - lp[i]) + logSigmoid(-lq[i]) - logSigmoid(-lp[i]);
+            if (c.pool_z) {
+                const lw = if (mend[i] == 1) logSigmoid(lp[i]) - logSigmoid(lq[i]) else logSigmoid(-lp[i]) - logSigmoid(-lq[i]);
+                klb += -lw;
+            } else {
+                const q = sigmoid(lq[i]);
+                klb += q * (lq[i] - lp[i]) + logSigmoid(-lq[i]) - logSigmoid(-lp[i]);
+            }
         }
         var qsum: f64 = 0;
         for (0..N) |i| {
@@ -362,8 +402,13 @@ pub const RefHpgm = struct {
             if (!valid[i]) continue;
             const q = sigmoid(lq[i]);
             const pp = sigmoid(lp[i]);
-            dlp[i] = sched.beta_m * (pp - q) / nf;
-            dlq[i] = (sched.beta_m * (lq[i] - lp[i]) + sched.rate_mu) * q * (1 - q) / nf;
+            if (c.pool_z) {
+                dlp[i] = sched.beta_m * (pp - @as(f64, @floatFromInt(mend[i]))) / nf;
+                dlq[i] = (sched.beta_m * lq[i] + sched.rate_mu) * q * (1 - q) / nf;
+            } else {
+                dlp[i] = sched.beta_m * (pp - q) / nf;
+                dlq[i] = (sched.beta_m * (lq[i] - lp[i]) + sched.rate_mu) * q * (1 - q) / nf;
+            }
             g(gr, lay.b_p)[cnt[i] - 1] += dlp[i];
         }
         ref.matmulTA(Gl, dlp, g(gr, lay.w_h2), N, dh, 1);
@@ -438,9 +483,20 @@ pub const RefHpgm = struct {
             const dX = try ref.stackBackward(a, params, gr, lay.main, dm, mains[b], du);
             for (0..K) |j| {
                 const ai = b * T + starts[b * T + j];
-                if (!c.strict) for (0..d) |f| {
-                    dh_[ai * d + f] += dX[j * d + f];
-                };
+                if (!c.strict) {
+                    if (c.pool_main and j > 0) {
+                        const a0 = starts[b * T + j - 1];
+                        const a1 = starts[b * T + j];
+                        const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
+                        for (a0 + 1 .. a1 + 1) |tt| for (0..d) |f| {
+                            dh_[(b * T + tt) * d + f] += dX[j * d + f] * inv;
+                        };
+                    } else {
+                        for (0..d) |f| {
+                            dh_[ai * d + f] += dX[j * d + f];
+                        }
+                    }
+                }
                 for (0..dz) |e| {
                     var s: f64 = 0;
                     for (0..d) |f| {
@@ -487,10 +543,10 @@ pub const RefHpgm = struct {
                 dlam_q[k] += dzhat[k] * @exp(lam_q[k]) * noise.eps[k];
             }
         }
+        const dxz = try self.zeros(N * d);
         const dxin = try self.zeros(N * d);
         for (0..B) |b| for (0..T) |t| {
             const i = b * T + t;
-            const rz = (b * T + clampT(t, kz, T)) * d;
             for (0..2 * dz) |o| {
                 const go = if (o < dz) dmu_q[i * dz + o] else blk: {
                     const lv = lam_q[i * dz + o - dz];
@@ -498,8 +554,8 @@ pub const RefHpgm = struct {
                 };
                 g(gr, lay.b_qz)[o] += go;
                 for (0..d) |f| {
-                    g(gr, lay.w_qz)[f * 2 * dz + o] += xin[rz + f] * go;
-                    dxin[rz + f] += go * p(params, lay.w_qz)[f * 2 * dz + o];
+                    g(gr, lay.w_qz)[f * 2 * dz + o] += xz[i * d + f] * go;
+                    dxz[i * d + f] += go * p(params, lay.w_qz)[f * 2 * dz + o];
                 }
             }
             const rb = (b * T + clampT(t, 1 + kap, T)) * d;
@@ -509,6 +565,26 @@ pub const RefHpgm = struct {
                 dxin[rb + f] += dlq[i] * p(params, lay.w_qb)[f];
             }
         };
+        if (c.pool_z) {
+            for (0..B) |b| {
+                const K = kcount[b];
+                for (0..K) |j| {
+                    const a0 = starts[b * T + j];
+                    const e0 = (if (j + 1 < K) starts[b * T + j + 1] else T) - 1;
+                    const inv: f64 = 1.0 / @as(f64, @floatFromInt(e0 - a0 + 1));
+                    for (a0..e0 + 1) |u| {
+                        const dst = (b * T + clampT(u, 1, T)) * d;
+                        for (0..d) |f| dxin[dst + f] += dxz[(b * T + a0) * d + f] * inv;
+                    }
+                }
+            }
+        } else {
+            for (0..B) |b| for (0..T) |t| {
+                const i = b * T + t;
+                const rz = (b * T + clampT(t, kz, T)) * d;
+                for (0..d) |f| dxin[rz + f] += dxz[i * d + f];
+            };
+        }
         const dxi = try self.zeros(N * d);
         ref.rmsnormBwd(post.out, p(params, lay.g_xi), rxi, dxin, dxi, g(gr, lay.g_xi), N, d);
         const dh_post = try ref.stackBackward(a, params, gr, lay.post, dm, post, dxi);
@@ -609,9 +685,15 @@ test "HPGM reference gradients match finite differences (decoder without bytes)"
     try fdCheck(.{ .dec_bytes = false });
 }
 
+test "HPGM reference gradients match finite differences (pool_main)" {
+    try fdCheck(.{ .pool_main = true });
+}
+
 /// Variant switches of the gradient tests.
 pub const Variant = struct {
     strict: bool = false,
+    pool_main: bool = false,
+    pool_z: bool = false,
     dec_segment: ?u32 = null,
     dec_bytes: bool = true,
     freeze: bool = false,
@@ -624,6 +706,8 @@ fn fdCheck(vr: Variant) !void {
     var c = test_config;
     c.relaxed = true;
     c.strict = vr.strict;
+    c.pool_main = vr.pool_main;
+    c.pool_z = vr.pool_z;
     c.dec_segment = vr.dec_segment;
     c.dec_bytes = vr.dec_bytes;
     c.lookahead = vr.lookahead;

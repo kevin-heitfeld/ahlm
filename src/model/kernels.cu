@@ -38,28 +38,179 @@ extern "C" __global__ void embed_bwd(const int* idx, const float* dx, float* dE,
 
 // ---------------------------------------------------------------- RMSNorm
 
-// One warp per row.
+// One warp per row. Register-cached float4 path for d % 4 == 0 && d <= 512 (zero second read of x).
 extern "C" __global__ void rmsnorm_fwd(const float* x, const float* g, float* y, float* rstd, int N, int d, float eps) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp >= N) return;
     const float* xr = x + (long)warp * d;
+    float* yr = y + (long)warp * d;
+    if ((d & 3) == 0 && d <= 512) {
+        int d4 = d >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        float4 xv[4];
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = x4[idx];
+                xv[c] = v;
+                s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s = warp_sum(s);
+        float r = rsqrtf(s / (float)d + eps);
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = xv[c];
+                float4 gv = g4[idx];
+                y4[idx] = make_float4(v.x * r * gv.x, v.y * r * gv.y, v.z * r * gv.z, v.w * r * gv.w);
+            }
+        }
+        if (lane == 0) rstd[warp] = r;
+        return;
+    }
     float s = 0.f;
     for (int i = lane; i < d; i += 32) s += xr[i] * xr[i];
     s = warp_sum(s);
     float r = rsqrtf(s / d + eps);
-    float* yr = y + (long)warp * d;
     for (int i = lane; i < d; i += 32) yr[i] = xr[i] * r * g[i];
+    if (lane == 0) rstd[warp] = r;
+}
+
+// Fused residual add + RMSNorm: x_out = x_res + delta; y = rmsnorm(x_out, g).
+// Eliminates separate residual copy + second global read of x_out. x_out may alias delta.
+extern "C" __global__ void rmsnorm_res_fwd(const float* x_res, const float* delta, const float* g, float* x_out,
+                                           float* y, float* rstd, int N, int d, float eps) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    long off = (long)warp * d;
+    if ((d & 3) == 0 && d <= 512) {
+        int d4 = d >> 2;
+        const float4* xr4 = reinterpret_cast<const float4*>(x_res + off);
+        const float4* d4p = reinterpret_cast<const float4*>(delta + off);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        float4* xo4 = reinterpret_cast<float4*>(x_out + off);
+        float4* y4 = reinterpret_cast<float4*>(y + off);
+        float4 xv[4];
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 a = xr4[idx], b = d4p[idx];
+                float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+                xo4[idx] = v;
+                xv[c] = v;
+                s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s = warp_sum(s);
+        float r = rsqrtf(s / (float)d + eps);
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = xv[c];
+                float4 gv = g4[idx];
+                y4[idx] = make_float4(v.x * r * gv.x, v.y * r * gv.y, v.z * r * gv.z, v.w * r * gv.w);
+            }
+        }
+        if (lane == 0) rstd[warp] = r;
+        return;
+    }
+    const float* xr = x_res + off;
+    const float* dr = delta + off;
+    float* xo = x_out + off;
+    float* yr = y + off;
+    float s = 0.f;
+    for (int i = lane; i < d; i += 32) {
+        float v = xr[i] + dr[i];
+        xo[i] = v;
+        s += v * v;
+    }
+    s = warp_sum(s);
+    float r = rsqrtf(s / d + eps);
+    for (int i = lane; i < d; i += 32) yr[i] = xo[i] * r * g[i];
     if (lane == 0) rstd[warp] = r;
 }
 
 // Warps stride over rows; per-lane partial dg in registers (d <= 32 * 16), block-reduced in
 // shared memory, one atomicAdd per block and feature. dx is accumulated (dx += ...).
+// Register-cached float4 path for d % 4 == 0 && d <= 512 loads g once and avoids re-reading x, dy.
 #define RMS_MAXC 16
 extern "C" __global__ void rmsnorm_bwd(const float* x, const float* g, const float* rstd, const float* dy,
                                        float* dx, float* dg, int N, int d) {
     extern __shared__ float sh[];  // [warps][d]
     int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    if ((d & 3) == 0 && d <= 512) {
+        int d4 = d >> 2;
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        float4 gv[4];
+        float4 pg4[4];
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            gv[c] = idx < d4 ? g4[idx] : make_float4(0.f, 0.f, 0.f, 0.f);
+            pg4[c] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        for (int row = blockIdx.x * nw + w; row < N; row += gridDim.x * nw) {
+            long off = (long)row * d;
+            const float4* x4 = reinterpret_cast<const float4*>(x + off);
+            const float4* dy4 = reinterpret_cast<const float4*>(dy + off);
+            float4* dx4 = reinterpret_cast<float4*>(dx + off);
+            float r = rstd[row];
+            float4 xv[4], dyv[4];
+            float dot = 0.f;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int idx = lane + c * 32;
+                if (idx < d4) {
+                    float4 vx = x4[idx], vdy = dy4[idx], vg = gv[c];
+                    xv[c] = vx;
+                    dyv[c] = vdy;
+                    dot += vdy.x * vg.x * vx.x + vdy.y * vg.y * vx.y + vdy.z * vg.z * vx.z + vdy.w * vg.w * vx.w;
+                    pg4[c].x += vdy.x * vx.x * r;
+                    pg4[c].y += vdy.y * vx.y * r;
+                    pg4[c].z += vdy.z * vx.z * r;
+                    pg4[c].w += vdy.w * vx.w * r;
+                }
+            }
+            dot = warp_sum(dot);
+            float coef = r * r * r * dot / (float)d;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int idx = lane + c * 32;
+                if (idx < d4) {
+                    float4 vx = xv[c], vdy = dyv[c], vg = gv[c], cur = dx4[idx];
+                    cur.x += r * vdy.x * vg.x - vx.x * coef;
+                    cur.y += r * vdy.y * vg.y - vx.y * coef;
+                    cur.z += r * vdy.z * vg.z - vx.z * coef;
+                    cur.w += r * vdy.w * vg.w - vx.w * coef;
+                    dx4[idx] = cur;
+                }
+            }
+        }
+        float4* sh4 = reinterpret_cast<float4*>(sh + w * d);
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) sh4[idx] = pg4[c];
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < d; i += blockDim.x) {
+            float s = 0.f;
+            for (int k = 0; k < nw; k++) s += sh[k * d + i];
+            atomicAdd(&dg[i], s);
+        }
+        return;
+    }
     float pg[RMS_MAXC];
     for (int c = 0; c < RMS_MAXC; c++) pg[c] = 0.f;
     for (int row = blockIdx.x * nw + w; row < N; row += gridDim.x * nw) {
@@ -89,25 +240,29 @@ extern "C" __global__ void rmsnorm_bwd(const float* x, const float* g, const flo
 // ---------------------------------------------------------------- RoPE
 
 // Rotates q and k of every head in place; sign = -1 applies the inverse (backward).
+// One thread per (n, p) computes frequency & sincosf once and applies it across all H heads.
 extern "C" __global__ void rope(float* qkv, int N, int T, int H, int D, float base, float sign) {
-    int half = D / 2;
-    long total = (long)N * H * half;
+    int half = D >> 1;
+    long total = (long)N * half;
     long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     int p = (int)(i % half);
-    int h = (int)((i / half) % H);
-    long n = i / ((long)half * H);
+    long n = i / half;
     int t = (int)(n % T);
-    float freq = powf(base, -2.0f * p / D);
+    float freq = __expf((-2.0f * (float)p / (float)D) * __logf(base));
     float s, c;
     sincosf(sign * (float)t * freq, &s, &c);
     int d = H * D;
-    float* row = qkv + n * 3 * d + h * D;
-    for (int part = 0; part < 2; part++) {  // q then k
-        float* v = row + part * d;
-        float a = v[p], b = v[p + half];
-        v[p] = a * c - b * s;
-        v[p + half] = a * s + b * c;
+    float* base_row = qkv + n * 3 * d;
+    for (int h = 0; h < H; h++) {
+        float* row = base_row + h * D;
+        float aq = row[p], bq = row[p + half];
+        row[p] = aq * c - bq * s;
+        row[p + half] = aq * s + bq * c;
+        float* krow = row + d;
+        float ak = krow[p], bk = krow[p + half];
+        krow[p] = ak * c - bk * s;
+        krow[p + half] = ak * s + bk * c;
     }
 }
 
@@ -210,18 +365,20 @@ __device__ void attn_fwd_impl(const float* qkv, float* o, float* lse, int T, int
     }
 }
 
-// Dv[b,h,t] = sum_i dO[t, h*D+i] * O[t, h*D+i]
+// Dv[b,h,t] = sum_i dO[t, h*D+i] * O[t, h*D+i]. One warp per (n, h) for 100% coalesced reads.
 extern "C" __global__ void attn_bwd_pre(const float* o, const float* dO, float* Dv, int N, int T, int H, int D) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)N * H) return;
-    int h = (int)(i % H);
-    long n = i / H;
+    long warp = ((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= (long)N * H) return;
+    int h = (int)(warp % H);
+    long n = warp / H;
     int b = (int)(n / T), t = (int)(n % T);
     const float* orow = o + n * H * D + h * D;
     const float* drow = dO + n * H * D + h * D;
     float s = 0.f;
-    for (int k = 0; k < D; k++) s += orow[k] * drow[k];
-    Dv[((long)b * H + h) * T + t] = s;
+    for (int k = lane; k < D; k += 32) s += orow[k] * drow[k];
+    s = warp_sum(s);
+    if (lane == 0) Dv[((long)b * H + h) * T + t] = s;
 }
 
 // One thread per query row: dq = sum_j p (dp - Dv) k * scale.
@@ -373,22 +530,49 @@ ATT_INSTANCES(64)
 
 #define GELU_C 0.7978845608028654f
 
+__device__ __forceinline__ float fast_tanhf(float z) {
+    float e = __expf(-2.f * fabsf(z));
+    return copysignf((1.f - e) / (1.f + e), z);
+}
+
+__device__ __forceinline__ float gelu_val(float x) {
+    float t = fast_tanhf(GELU_C * (x + 0.044715f * x * x * x));
+    return 0.5f * x * (1.f + t);
+}
+
+__device__ __forceinline__ float gelu_grad_val(float x) {
+    float t = fast_tanhf(GELU_C * (x + 0.044715f * x * x * x));
+    return 0.5f * (1.f + t) + 0.5f * x * (1.f - t * t) * GELU_C * (1.f + 3.f * 0.044715f * x * x);
+}
+
 extern "C" __global__ void gelu_fwd(const float* a, float* u, long n) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float x = a[i];
-    float t = tanhf(GELU_C * (x + 0.044715f * x * x * x));
-    u[i] = 0.5f * x * (1.f + t);
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long n4 = n >> 2;
+    if (idx < n4) {
+        float4 v = reinterpret_cast<const float4*>(a)[idx];
+        reinterpret_cast<float4*>(u)[idx] = make_float4(gelu_val(v.x), gelu_val(v.y), gelu_val(v.z), gelu_val(v.w));
+        return;
+    }
+    long tail = n4 * 4 + (idx - n4);
+    if (tail < n) u[tail] = gelu_val(a[tail]);
 }
 
 // du *= gelu'(a)
 extern "C" __global__ void gelu_bwd(const float* a, float* du, long n) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float x = a[i];
-    float t = tanhf(GELU_C * (x + 0.044715f * x * x * x));
-    float g = 0.5f * (1.f + t) + 0.5f * x * (1.f - t * t) * GELU_C * (1.f + 3.f * 0.044715f * x * x);
-    du[i] *= g;
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long n4 = n >> 2;
+    if (idx < n4) {
+        float4 av = reinterpret_cast<const float4*>(a)[idx];
+        float4 dv = reinterpret_cast<float4*>(du)[idx];
+        dv.x *= gelu_grad_val(av.x);
+        dv.y *= gelu_grad_val(av.y);
+        dv.z *= gelu_grad_val(av.z);
+        dv.w *= gelu_grad_val(av.w);
+        reinterpret_cast<float4*>(du)[idx] = dv;
+        return;
+    }
+    long tail = n4 * 4 + (idx - n4);
+    if (tail < n) du[tail] *= gelu_grad_val(a[tail]);
 }
 
 // ---------------------------------------------------------------- loss
@@ -432,7 +616,16 @@ extern "C" __global__ void xent(float* logits, const int* targets, float* loss, 
 extern "C" __global__ void sumsq(const float* g, long n, float* out) {
     __shared__ float sh[32];
     float s = 0.f;
-    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) s += g[i] * g[i];
+    long n4 = n >> 2;
+    const float4* g4 = reinterpret_cast<const float4*>(g);
+    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long)gridDim.x * blockDim.x) {
+        float4 v = g4[i];
+        s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    if (blockIdx.x == 0 && threadIdx.x < (n & 3)) {
+        float v = g[n4 * 4 + threadIdx.x];
+        s += v * v;
+    }
     s = warp_sum(s);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
     __syncthreads();
@@ -443,18 +636,43 @@ extern "C" __global__ void sumsq(const float* g, long n, float* out) {
     }
 }
 
+__device__ __forceinline__ void adamw_elem(float& p, float g, float& m, float& v, float lr, float b1, float b2,
+                                           float eps, float wd, float ibc1, float ibc2, float gscale) {
+    float gi = g * gscale;
+    float mi = b1 * m + (1.f - b1) * gi;
+    float vi = b2 * v + (1.f - b2) * gi * gi;
+    m = mi;
+    v = vi;
+    p -= lr * ((mi * ibc1) / (sqrtf(vi * ibc2) + eps) + wd * p);
+}
+
 // AdamW with bias correction; the gradient is multiplied by gscale (global-norm clipping).
+// Vectorized float4 path (all tensors in Layout are 4-aligned).
 extern "C" __global__ void adamw(float* p, const float* g, float* m, float* v, long n, float lr, float b1, float b2,
                                  float eps, float wd, float bc1, float bc2, float gscale) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float gi = g[i] * gscale;
-    float mi = b1 * m[i] + (1.f - b1) * gi;
-    float vi = b2 * v[i] + (1.f - b2) * gi * gi;
-    m[i] = mi;
-    v[i] = vi;
-    float upd = (mi / bc1) / (sqrtf(vi / bc2) + eps) + wd * p[i];
-    p[i] -= lr * upd;
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    float ibc1 = 1.f / bc1, ibc2 = 1.f / bc2;
+    long n4 = n >> 2;
+    if (idx < n4) {
+        float4 pv = reinterpret_cast<float4*>(p)[idx];
+        float4 gv = reinterpret_cast<const float4*>(g)[idx];
+        float4 mv = reinterpret_cast<float4*>(m)[idx];
+        float4 vv = reinterpret_cast<float4*>(v)[idx];
+        adamw_elem(pv.x, gv.x, mv.x, vv.x, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+        adamw_elem(pv.y, gv.y, mv.y, vv.y, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+        adamw_elem(pv.z, gv.z, mv.z, vv.z, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+        adamw_elem(pv.w, gv.w, mv.w, vv.w, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+        reinterpret_cast<float4*>(p)[idx] = pv;
+        reinterpret_cast<float4*>(m)[idx] = mv;
+        reinterpret_cast<float4*>(v)[idx] = vv;
+        return;
+    }
+    long tail = n4 * 4 + (idx - n4);
+    if (tail < n) {
+        float pi = p[tail], mi = m[tail], vi = v[tail];
+        adamw_elem(pi, g[tail], mi, vi, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+        p[tail] = pi; m[tail] = mi; v[tail] = vi;
+    }
 }
 
 // ================================================================ B-det (learned chunking)
@@ -1029,6 +1247,367 @@ __device__ void attn_bwd_dkv_tc_impl(const float* qkv, const float* dO, const fl
 TC_BWD_INSTANCES(32)
 TC_BWD_INSTANCES(64)
 
+// ================================================================ FP16 Tensor Core attention (sm_75+)
+// Uses mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 (Turing/T4 sm_75 and sm_80+) with FP32
+// softmax & accumulation. Same contract as attn_*_impl. Backward scales dO/Dv by 512 before FP16
+// conversion and unscales outputs in FP32 to prevent subnormal underflow of 1/N-scaled gradients.
+
+__device__ __forceinline__ unsigned pack_f16x2(float a, float b) {
+    a = fminf(fmaxf(a, -65504.f), 65504.f);
+    b = fminf(fmaxf(b, -65504.f), 65504.f);
+    unsigned r;
+#if __CUDA_ARCH__ >= 800
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+#else
+    unsigned short ha, hb;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(ha) : "f"(a));
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hb) : "f"(b));
+    r = (unsigned)ha | ((unsigned)hb << 16);
+#endif
+    return r;
+}
+
+__device__ __forceinline__ void mma_f16(float c[4], const unsigned a[2], unsigned b0) {
+#if __CUDA_ARCH__ >= 750
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(b0));
+#else
+    __trap();
+#endif
+}
+
+template <int D, int LD>
+__device__ __forceinline__ void f16_load_tile(unsigned short* dst, const float* src, long row_stride, int r0, int rlast, float mul) {
+    for (int e = threadIdx.x; e < TC_BLOCK * (D / 4); e += TC_THREADS) {
+        int r = e / (D / 4), c4 = e % (D / 4), j = r0 + r;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (j <= rlast) v = *reinterpret_cast<const float4*>(src + (long)j * row_stride + c4 * 4);
+        uint2 p;
+        p.x = pack_f16x2(v.x * mul, v.y * mul);
+        p.y = pack_f16x2(v.z * mul, v.w * mul);
+        *reinterpret_cast<uint2*>(dst + r * LD + c4 * 4) = p;
+    }
+}
+
+template <int D>
+__device__ __forceinline__ void f16_load_a(unsigned fr[D / 8][2], const float* src, long row_stride, int r0, int r1,
+                                           int T, int q, float mul) {
+#pragma unroll
+    for (int ks = 0; ks < D / 8; ks++) {
+        int c = ks * 8 + 2 * q;
+        float a0 = r0 < T ? src[r0 * row_stride + c] * mul : 0.f;
+        float a1 = r0 < T ? src[r0 * row_stride + c + 1] * mul : 0.f;
+        float b0 = r1 < T ? src[r1 * row_stride + c] * mul : 0.f;
+        float b1 = r1 < T ? src[r1 * row_stride + c + 1] * mul : 0.f;
+        fr[ks][0] = pack_f16x2(a0, a1);
+        fr[ks][1] = pack_f16x2(b0, b1);
+    }
+}
+
+template <int D, int LD>
+__device__ __forceinline__ void f16_mm_nt(float acc[8][4], const unsigned a[D / 8][2], const unsigned short* Bt, int g, int q) {
+#pragma unroll
+    for (int nt = 0; nt < 8; nt++) {
+        acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
+        const unsigned short* br = Bt + (nt * 8 + g) * LD + 2 * q;
+#pragma unroll
+        for (int ks = 0; ks < D / 8; ks++) {
+            unsigned b0 = *reinterpret_cast<const unsigned*>(br + ks * 8);
+            mma_f16(acc[nt], a[ks], b0);
+        }
+    }
+}
+
+template <int D, int LD>
+__device__ __forceinline__ void f16_mm_pn(float out[D / 8][4], const float p[8][4], const unsigned short* B, int g, int q) {
+#pragma unroll
+    for (int kt = 0; kt < 8; kt++) {
+        unsigned pa[2];
+        pa[0] = pack_f16x2(p[kt][0], p[kt][1]);
+        pa[1] = pack_f16x2(p[kt][2], p[kt][3]);
+        const unsigned short* r0 = B + (kt * 8 + 2 * q) * LD + g;
+        const unsigned short* r1 = r0 + LD;
+#pragma unroll
+        for (int nf = 0; nf < D / 8; nf++) {
+            unsigned b0 = (unsigned)r0[nf * 8] | ((unsigned)r1[nf * 8] << 16);
+            mma_f16(out[nf], pa, b0);
+        }
+    }
+}
+
+template <int D>
+__device__ void attn_fwd_f16_impl(const float* qkv, float* o, float* lse, int T, int H, int window, const int* lo) {
+    constexpr int LD = D + 8;  // multiple of 8 halfs (16 B aligned, conflict-free)
+    __shared__ __align__(16) unsigned short Ks[TC_BLOCK * LD];
+    __shared__ __align__(16) unsigned short Vs[TC_BLOCK * LD];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int g = lane >> 2, q = lane & 3;
+    int b = blockIdx.z, h = blockIdx.y;
+    int q0 = blockIdx.x * TC_BLOCK;
+    int wq0 = q0 + warp * 16;
+    int r0 = wq0 + g, r1 = r0 + 8;
+    int d = H * D;
+    long rs = 3L * d;
+    const float* base = qkv + (long)b * T * rs;
+    float scale = rsqrtf((float)D);
+
+    unsigned qa[D / 8][2];
+    f16_load_a<D>(qa, base + h * D, rs, r0, r1, T, q, scale);
+    float acc[D / 8][4];
+#pragma unroll
+    for (int nf = 0; nf < D / 8; nf++) acc[nf][0] = acc[nf][1] = acc[nf][2] = acc[nf][3] = 0.f;
+    float m0 = NEG_INF, m1 = NEG_INF, l0 = 0.f, l1 = 0.f;
+    int lo0 = (lo != nullptr && r0 < T) ? lo[(long)b * T + r0] : 0;
+    int lo1 = (lo != nullptr && r1 < T) ? lo[(long)b * T + r1] : 0;
+
+    int kmin = max(0, q0 - window);
+    int kmax = min(T - 1, q0 + TC_BLOCK - 1);
+    for (int k0 = kmin; k0 <= kmax; k0 += TC_BLOCK) {
+        __syncthreads();
+        f16_load_tile<D, LD>(Ks, base + d + h * D, rs, k0, kmax, 1.f);
+        f16_load_tile<D, LD>(Vs, base + 2 * d + h * D, rs, k0, kmax, 1.f);
+        __syncthreads();
+        if (k0 > wq0 + 15 || (long)k0 + TC_BLOCK - 1 < (long)wq0 - window) continue;
+
+        float s[8][4];
+        f16_mm_nt<D, LD>(s, qa, Ks, g, q);
+        float mx0 = m0, mx1 = m1;
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int row = e < 2 ? r0 : r1;
+                int key = k0 + nt * 8 + 2 * q + (e & 1);
+                bool ok = key <= row && row - key <= window && key <= kmax && key >= (e < 2 ? lo0 : lo1);
+                if (!ok) s[nt][e] = NEG_INF;
+            }
+            mx0 = fmaxf(mx0, fmaxf(s[nt][0], s[nt][1]));
+            mx1 = fmaxf(mx1, fmaxf(s[nt][2], s[nt][3]));
+        }
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+        float b0 = mx0 == NEG_INF ? 0.f : mx0, b1 = mx1 == NEG_INF ? 0.f : mx1;
+        float c0 = __expf(m0 - b0), c1 = __expf(m1 - b1);
+        m0 = mx0;
+        m1 = mx1;
+        l0 *= c0;
+        l1 *= c1;
+#pragma unroll
+        for (int nf = 0; nf < D / 8; nf++) {
+            acc[nf][0] *= c0; acc[nf][1] *= c0;
+            acc[nf][2] *= c1; acc[nf][3] *= c1;
+        }
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+            s[nt][0] = __expf(s[nt][0] - b0);
+            s[nt][1] = __expf(s[nt][1] - b0);
+            s[nt][2] = __expf(s[nt][2] - b1);
+            s[nt][3] = __expf(s[nt][3] - b1);
+            l0 += s[nt][0] + s[nt][1];
+            l1 += s[nt][2] + s[nt][3];
+        }
+        f16_mm_pn<D, LD>(acc, s, Vs, g, q);
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    if (r0 < T) {
+        float inv = 1.f / l0;
+        float* orow = o + ((long)b * T + r0) * d + h * D + 2 * q;
+#pragma unroll
+        for (int nf = 0; nf < D / 8; nf++)
+            *reinterpret_cast<float2*>(orow + nf * 8) = make_float2(acc[nf][0] * inv, acc[nf][1] * inv);
+        if (q == 0) lse[((long)b * H + h) * T + r0] = m0 + logf(l0);
+    }
+    if (r1 < T) {
+        float inv = 1.f / l1;
+        float* orow = o + ((long)b * T + r1) * d + h * D + 2 * q;
+#pragma unroll
+        for (int nf = 0; nf < D / 8; nf++)
+            *reinterpret_cast<float2*>(orow + nf * 8) = make_float2(acc[nf][2] * inv, acc[nf][3] * inv);
+        if (q == 0) lse[((long)b * H + h) * T + r1] = m1 + logf(l1);
+    }
+}
+
+#define F16_GSCALE 512.f
+#define F16_INV_GSCALE (1.f / 512.f)
+
+template <int D>
+__device__ void attn_bwd_dq_f16_impl(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,
+                                     int T, int H, int window, const int* lo) {
+    constexpr int LD = D + 8;
+    __shared__ __align__(16) unsigned short Ks[TC_BLOCK * LD];
+    __shared__ __align__(16) unsigned short Vs[TC_BLOCK * LD];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int g = lane >> 2, q = lane & 3;
+    int b = blockIdx.z, h = blockIdx.y;
+    int q0 = blockIdx.x * TC_BLOCK;
+    int wq0 = q0 + warp * 16;
+    int r0 = wq0 + g, r1 = r0 + 8;
+    int d = H * D;
+    long rs = 3L * d;
+    const float* base = qkv + (long)b * T * rs;
+    float scale = rsqrtf((float)D);
+
+    unsigned qa[D / 8][2], ga[D / 8][2];
+    f16_load_a<D>(qa, base + h * D, rs, r0, r1, T, q, scale);
+    f16_load_a<D>(ga, dO + (long)b * T * d + h * D, d, r0, r1, T, q, F16_GSCALE);
+    long hb = ((long)b * H + h) * T;
+    float L0 = r0 < T ? lse[hb + r0] : 0.f, L1 = r1 < T ? lse[hb + r1] : 0.f;
+    float D0 = r0 < T ? Dv[hb + r0] * F16_GSCALE : 0.f, D1 = r1 < T ? Dv[hb + r1] * F16_GSCALE : 0.f;
+    int lo0 = (lo != nullptr && r0 < T) ? lo[(long)b * T + r0] : 0;
+    int lo1 = (lo != nullptr && r1 < T) ? lo[(long)b * T + r1] : 0;
+    float dq[D / 8][4];
+#pragma unroll
+    for (int nf = 0; nf < D / 8; nf++) dq[nf][0] = dq[nf][1] = dq[nf][2] = dq[nf][3] = 0.f;
+
+    int kmin = max(0, q0 - window);
+    int kmax = min(T - 1, q0 + TC_BLOCK - 1);
+    for (int k0 = kmin; k0 <= kmax; k0 += TC_BLOCK) {
+        __syncthreads();
+        f16_load_tile<D, LD>(Ks, base + d + h * D, rs, k0, kmax, 1.f);
+        f16_load_tile<D, LD>(Vs, base + 2 * d + h * D, rs, k0, kmax, 1.f);
+        __syncthreads();
+        if (k0 > wq0 + 15 || (long)k0 + TC_BLOCK - 1 < (long)wq0 - window) continue;
+        float s[8][4], dp[8][4];
+        f16_mm_nt<D, LD>(s, qa, Ks, g, q);
+        f16_mm_nt<D, LD>(dp, ga, Vs, g, q);
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int row = e < 2 ? r0 : r1;
+                int key = k0 + nt * 8 + 2 * q + (e & 1);
+                bool ok = row < T && key <= row && row - key <= window && key <= kmax && key >= (e < 2 ? lo0 : lo1);
+                float p = ok ? __expf(s[nt][e] - (e < 2 ? L0 : L1)) : 0.f;
+                s[nt][e] = p * (dp[nt][e] - (e < 2 ? D0 : D1));
+            }
+        }
+        f16_mm_pn<D, LD>(dq, s, Ks, g, q);
+    }
+    float out_scale = scale * F16_INV_GSCALE;
+    if (r0 < T) {
+        float* row = dqkv + ((long)b * T + r0) * rs + h * D + 2 * q;
+#pragma unroll
+        for (int nf = 0; nf < D / 8; nf++)
+            *reinterpret_cast<float2*>(row + nf * 8) = make_float2(dq[nf][0] * out_scale, dq[nf][1] * out_scale);
+    }
+    if (r1 < T) {
+        float* row = dqkv + ((long)b * T + r1) * rs + h * D + 2 * q;
+#pragma unroll
+        for (int nf = 0; nf < D / 8; nf++)
+            *reinterpret_cast<float2*>(row + nf * 8) = make_float2(dq[nf][2] * out_scale, dq[nf][3] * out_scale);
+    }
+}
+
+template <int D>
+__device__ void attn_bwd_dkv_f16_impl(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,
+                                      int T, int H, int window, const int* lo) {
+    constexpr int LD = D + 8;
+    __shared__ __align__(16) unsigned short Qs[TC_BLOCK * LD];
+    __shared__ __align__(16) unsigned short Gs[TC_BLOCK * LD];
+    __shared__ float Ls[TC_BLOCK];
+    __shared__ float Ds[TC_BLOCK];
+    __shared__ int Los[TC_BLOCK];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int g = lane >> 2, q = lane & 3;
+    int b = blockIdx.z, h = blockIdx.y;
+    int j0 = blockIdx.x * TC_BLOCK;
+    int wj0 = j0 + warp * 16;
+    int r0 = wj0 + g, r1 = r0 + 8;
+    int d = H * D;
+    long rs = 3L * d;
+    const float* base = qkv + (long)b * T * rs;
+    const float* gbase = dO + (long)b * T * d + h * D;
+    float scale = rsqrtf((float)D);
+    long hb = ((long)b * H + h) * T;
+
+    unsigned ka[D / 8][2], va[D / 8][2];
+    f16_load_a<D>(ka, base + d + h * D, rs, r0, r1, T, q, scale);
+    f16_load_a<D>(va, base + 2 * d + h * D, rs, r0, r1, T, q, 1.f);
+    float dk[D / 8][4], dv[D / 8][4];
+#pragma unroll
+    for (int nf = 0; nf < D / 8; nf++) {
+        dk[nf][0] = dk[nf][1] = dk[nf][2] = dk[nf][3] = 0.f;
+        dv[nf][0] = dv[nf][1] = dv[nf][2] = dv[nf][3] = 0.f;
+    }
+
+    int tmax = (int)min((long)T - 1, (long)j0 + TC_BLOCK - 1 + window);
+    for (int t0 = j0; t0 <= tmax; t0 += TC_BLOCK) {
+        __syncthreads();
+        f16_load_tile<D, LD>(Qs, base + h * D, rs, t0, tmax, 1.f);
+        f16_load_tile<D, LD>(Gs, gbase, d, t0, tmax, F16_GSCALE);
+        if (threadIdx.x < TC_BLOCK) {
+            int t = t0 + threadIdx.x;
+            Ls[threadIdx.x] = t <= tmax ? lse[hb + t] : 0.f;
+            Ds[threadIdx.x] = t <= tmax ? Dv[hb + t] * F16_GSCALE : 0.f;
+            Los[threadIdx.x] = (lo != nullptr && t <= tmax) ? lo[(long)b * T + t] : 0;
+        }
+        __syncthreads();
+        if (t0 + TC_BLOCK - 1 < wj0 || (long)t0 > (long)wj0 + 15 + window) continue;
+        float s[8][4], dp[8][4];
+        f16_mm_nt<D, LD>(s, ka, Qs, g, q);
+        f16_mm_nt<D, LD>(dp, va, Gs, g, q);
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int key = e < 2 ? r0 : r1;
+                int c = nt * 8 + 2 * q + (e & 1);
+                int t = t0 + c;
+                bool ok = key < T && t >= key && t - key <= window && t <= tmax && key >= Los[c];
+                float p = ok ? __expf(s[nt][e] - Ls[c]) : 0.f;
+                s[nt][e] = p;
+                dp[nt][e] = p * (dp[nt][e] - Ds[c]);
+            }
+        }
+        f16_mm_pn<D, LD>(dv, s, Gs, g, q);
+        f16_mm_pn<D, LD>(dk, dp, Qs, g, q);
+    }
+    float kscale = scale * F16_INV_GSCALE;
+    if (r0 < T) {
+        float* row = dqkv + ((long)b * T + r0) * rs + h * D + 2 * q;
+#pragma unroll
+        for (int nf = 0; nf < D / 8; nf++) {
+            *reinterpret_cast<float2*>(row + d + nf * 8) = make_float2(dk[nf][0] * kscale, dk[nf][1] * kscale);
+            *reinterpret_cast<float2*>(row + 2 * d + nf * 8) = make_float2(dv[nf][0] * F16_INV_GSCALE, dv[nf][1] * F16_INV_GSCALE);
+        }
+    }
+    if (r1 < T) {
+        float* row = dqkv + ((long)b * T + r1) * rs + h * D + 2 * q;
+#pragma unroll
+        for (int nf = 0; nf < D / 8; nf++) {
+            *reinterpret_cast<float2*>(row + d + nf * 8) = make_float2(dk[nf][2] * kscale, dk[nf][3] * kscale);
+            *reinterpret_cast<float2*>(row + 2 * d + nf * 8) = make_float2(dv[nf][2] * F16_INV_GSCALE, dv[nf][3] * F16_INV_GSCALE);
+        }
+    }
+}
+
+#define F16_ATT_INSTANCES(D)                                                                                     \
+    extern "C" __global__ void __launch_bounds__(TC_THREADS)                                                     \
+        attn_fwd_f16_##D(const float* qkv, float* o, float* lse, int T, int H, int window, const int* lo) {      \
+        attn_fwd_f16_impl<D>(qkv, o, lse, T, H, window, lo);                                                     \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(TC_THREADS)                                                     \
+        attn_bwd_dq_f16_##D(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,   \
+                            int T, int H, int window, const int* lo) {                                           \
+        attn_bwd_dq_f16_impl<D>(qkv, dO, lse, Dv, dqkv, T, H, window, lo);                                       \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(TC_THREADS)                                                     \
+        attn_bwd_dkv_f16_##D(const float* qkv, const float* dO, const float* lse, const float* Dv, float* dqkv,  \
+                             int T, int H, int window, const int* lo) {                                          \
+        attn_bwd_dkv_f16_impl<D>(qkv, dO, lse, Dv, dqkv, T, H, window, lo);                                      \
+    }
+
+F16_ATT_INSTANCES(32)
+F16_ATT_INSTANCES(64)
+
 // ================================================================ HPGM, one latent level (hpgm.zig)
 // Per sequence b of length T, position n = b*T + t. Ends: mend[n] = 1 if a segment ends with
 // byte t; start[n] = 1 if one starts at t (start[b*T] = 1). kid[n] segment index, cstart[b*T+j]
@@ -1272,13 +1851,15 @@ extern "C" __global__ void hpgm_zhat_bwd(const float* QZ, const float* bqz, cons
     dQZ[(long)n * 2 * dz + dz + f] += g * __expf(lq) * eps[i] * (1.f - 0.0625f * lq * lq);
 }
 
-// Boundary terms per position: lp = lp_raw + bp[cnt - 1]; on free (valid) positions the
-// Bernoulli KL(q || p), the sampled log-ratio lwb = log p(m) - log q(m), and the gradients
-// dlp = scale (p - q), dlq = (scale (lq - lp) + rate) q (1 - q) (written; scale = beta_m / N,
-// rate = mu / N, the gradient of the segment-rate term mu / N sum q).
+// Boundary terms per position: lp = lp_raw + bp[cnt - 1]; on free (valid) positions:
+// - sampled_kl == 0 (default): analytic Bernoulli KL(q || p), dlp = scale (p - q),
+//   dlq = (scale (lq - lp) + rate) q (1 - q).
+// - sampled_kl != 0 (pool_z, v0.2 Section 3.2): exact unbiased sampled log-ratio -lwb =
+//   log q(m) - log p(m | z), dlp = scale (p - m), dlq = (scale * lq + rate) q (1 - q)
+//   (the -log p(m | z) part enters dlq through the score-function reward).
 extern "C" __global__ void hpgm_boundary(const float* lq, const float* lp_raw, const float* bp, const int* cnt, const int* valid,
-                                         const int* mend, float scale, float rate, float* lp, float* klb, float* lwb, float* dlp,
-                                         float* dlq, int N) {
+                                         const int* mend, float scale, float rate, int sampled_kl, float* lp, float* klb, float* lwb,
+                                         float* dlp, float* dlq, int N) {
     int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= N) return;
     float l = lp_raw[n] + bp[cnt[n] - 1];
@@ -1292,10 +1873,17 @@ extern "C" __global__ void hpgm_boundary(const float* lq, const float* lp_raw, c
     }
     float a = lq[n];
     float q = 1.f / (1.f + __expf(-a)), p = 1.f / (1.f + __expf(-l));
-    klb[n] = q * (a - l) + hpgm_logsig(-a) - hpgm_logsig(-l);
-    lwb[n] = mend[n] ? hpgm_logsig(l) - hpgm_logsig(a) : hpgm_logsig(-l) - hpgm_logsig(-a);
-    dlp[n] = scale * (p - q);
-    dlq[n] = (scale * (a - l) + rate) * q * (1.f - q);
+    float lw = mend[n] ? hpgm_logsig(l) - hpgm_logsig(a) : hpgm_logsig(-l) - hpgm_logsig(-a);
+    lwb[n] = lw;
+    if (sampled_kl) {
+        klb[n] = -lw;
+        dlp[n] = scale * (p - (float)mend[n]);
+        dlq[n] = (scale * a + rate) * q * (1.f - q);
+    } else {
+        klb[n] = q * (a - l) + hpgm_logsig(-a) - hpgm_logsig(-l);
+        dlp[n] = scale * (p - q);
+        dlq[n] = (scale * (a - l) + rate) * q * (1.f - q);
+    }
 }
 
 // Straight-through: start[t+1] = mend[t], so dlq[t] += dys[t+1] y_t (1 - y_t) / tau on free t.
@@ -1353,6 +1941,27 @@ extern "C" __global__ void hpgm_code_len(const float* ce, const float* klb, cons
     if (n < N) out[n] = ce[n] + klb[n] + (start[n] ? kl[n] : 0.f);
 }
 
+// dst[i] += alpha * src[i] (gradient accumulation).
+extern "C" __global__ void axpy(float* dst, const float* src, float alpha, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += alpha * src[i];
+}
+
+// Per-position weighted training objective (nats), matching hpgm_boundary / hpgm_kl_bwd:
+// ce + beta_m * klb + valid * rate_mu * sigmoid(lq) + start * beta_z * max(free_bits, kl).
+// Used as the reward-to-go of the score-function boundary gradient so SF optimizes the exact
+// active training objective during warm-ups, free-bits, beta_m != 1, and rate constraints.
+extern "C" __global__ void hpgm_train_cost(const float* ce, const float* klb, const float* kl, const float* lq, const int* start,
+                                           const int* valid, float beta_m, float beta_z, float free_bits, float rate_mu,
+                                           float* out, int N) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= N) return;
+    float c = ce[n] + beta_m * klb[n];
+    if (valid[n] && rate_mu != 0.f) c += rate_mu / (1.f + __expf(-lq[n]));
+    if (start[n]) c += beta_z * fmaxf(free_bits, kl[n]);
+    out[n] = c;
+}
+
 // dst[n] += table[cnt[n] - 1] (position-in-segment embedding).
 extern "C" __global__ void hpgm_pos_add(float* dst, const float* table, const int* cnt, int N, int d) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1380,19 +1989,108 @@ extern "C" __global__ void hpgm_imitate(const float* lq_own, const int* fixed, c
     dlq[n] = valid[n] ? scale * (1.f / (1.f + __expf(-lq_own[n])) - (float)fixed[n]) : 0.f;
 }
 
+// Segment-pooled main input (v0.2 Section 2.5):
+// dst[b, 0] += h[b, 0]; for j >= 1, dst[b, j] += mean_{t = a_{j-1}+1 .. a_j} h[b, t].
+// Strictly causal: all t <= a_j, so h[b, t] sees only bytes < a_j.
+extern "C" __global__ void hpgm_pool_main_fwd(const float* h, const int* cstart, const int* ccount, float* dst, int B, int T, int Tc, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * Tc * d) return;
+    int f = i % d, row = i / d, j = row % Tc, b = row / Tc;
+    int K = ccount[b];
+    if (j >= K) return;
+    if (j == 0) {
+        dst[i] += h[(long)(b * T) * d + f];
+    } else {
+        int a0 = cstart[b * T + j - 1];
+        int a1 = cstart[b * T + j];
+        float s = 0.f;
+        for (int t = a0 + 1; t <= a1; t++) s += h[((long)b * T + t) * d + f];
+        dst[i] += s / (float)(a1 - a0);
+    }
+}
+
+extern "C" __global__ void hpgm_pool_main_bwd(const float* dmain, const int* cstart, const int* ccount, float* dh, int B, int T, int Tc, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * Tc * d) return;
+    int f = i % d, row = i / d, j = row % Tc, b = row / Tc;
+    int K = ccount[b];
+    if (j >= K) return;
+    float g = dmain[i];
+    if (j == 0) {
+        dh[(long)(b * T) * d + f] += g;
+    } else {
+        int a0 = cstart[b * T + j - 1];
+        int a1 = cstart[b * T + j];
+        float gs = g / (float)(a1 - a0);
+        // Segments are disjoint on (a_{j-1}+1 .. a_j), so each t in 1..T-1 is written by at most one j.
+        for (int t = a0 + 1; t <= a1; t++) dh[((long)b * T + t) * d + f] += gs;
+    }
+}
+
+// Segment-pooled latent posterior (v0.2 Eq. 7):
+// At segment start a_j, xz[b, a_j] = mean_{u = a_j .. e_j} xin[b, min(u + 1, T - 1)].
+// Caller zeroes xz beforehand; non-start positions are unused.
+extern "C" __global__ void hpgm_pool_z_fwd(const float* xin, const int* cstart, const int* ccount, float* xz, int B, int T, int Tc, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * Tc * d) return;
+    int f = i % d, row = i / d, j = row % Tc, b = row / Tc;
+    int K = ccount[b];
+    if (j >= K) return;
+    int a0 = cstart[b * T + j];
+    int e0 = (j + 1 < K ? cstart[b * T + j + 1] : T) - 1;
+    float s = 0.f;
+    for (int u = a0; u <= e0; u++) {
+        int src_t = u + 1 < T ? u + 1 : T - 1;
+        s += xin[((long)b * T + src_t) * d + f];
+    }
+    xz[((long)b * T + a0) * d + f] = s / (float)(e0 - a0 + 1);
+}
+
+extern "C" __global__ void hpgm_pool_z_bwd(const float* dxz, const int* cstart, const int* ccount, float* dxin, int B, int T, int Tc, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * Tc * d) return;
+    int f = i % d, row = i / d, j = row % Tc, b = row / Tc;
+    int K = ccount[b];
+    if (j >= K) return;
+    int a0 = cstart[b * T + j];
+    int e0 = (j + 1 < K ? cstart[b * T + j + 1] : T) - 1;
+    float gs = dxz[((long)b * T + a0) * d + f] / (float)(e0 - a0 + 1);
+    for (int u = a0; u <= e0; u++) {
+        int src_t = u + 1 < T ? u + 1 : T - 1;
+        atomicAdd(&dxin[((long)b * T + src_t) * d + f], gs);
+    }
+}
+
 // ---------------------------------------------------------------- score-function boundary gradient
-// Decision m_t (free t) changes the code length of the bytes after t. Reward-to-go over a horizon
-// of H bytes: R_t = sum_{u = t+1}^{min(t+H, T-1)} code_len[u]. With a baseline b[c] per segment
-// length c, the gradient of E[cost] with respect to the boundary logit is
-// (m_t - q_t) (R_t - b[c_t]) / N (added to dlq). Kernel 1: R_t (0 on forced positions).
-extern "C" __global__ void hpgm_sf_reward(const float* code_len, const int* valid, float* R, int B, int T, int H) {
+// Decision m_t (free t) changes the cost of downstream bytes. Reward-to-go over horizon H:
+// - pool_z == 0: R_t = sum_{u = t+1}^{min(t+H, T-1)} cost[u].
+// - pool_z != 0: z_j depends on the segment end e_j >= t, so m_t also affects bytes u in [a_j, t]
+//   of the current segment j; R_t sums from u = a_j to min(t+H, T-1), omitting rate_mu * q_u for
+//   u <= t (independent of m_t or analytic) and omitting beta_m * log q(m_t) at u = t (analytic).
+extern "C" __global__ void hpgm_sf_reward(const float* cost, const float* lq, const int* mend, const int* valid,
+                                          const int* cstart, const int* kid, float beta_m, float rate_mu, int pool_z,
+                                          float* R, int B, int T, int H) {
     int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= B * T) return;
-    int t = n % T;
+    int b = n / T, t = n % T;
     float s = 0.f;
     if (valid[n]) {
         int hi = min(t + H, T - 1);
-        for (int u = t + 1; u <= hi; u++) s += code_len[n - t + u];
+        if (pool_z) {
+            int a0 = cstart[b * T + kid[n]];
+            for (int u = a0; u <= t; u++) {
+                int un = b * T + u;
+                float cu = cost[un];
+                if (valid[un] && rate_mu != 0.f) cu -= rate_mu / (1.f + __expf(-lq[un]));
+                if (u == t && beta_m != 0.f) {
+                    float a = lq[un];
+                    float logq = mend[un] ? hpgm_logsig(a) : hpgm_logsig(-a);
+                    cu -= beta_m * logq;
+                }
+                s += cu;
+            }
+        }
+        for (int u = t + 1; u <= hi; u++) s += cost[b * T + u];
     }
     R[n] = s;
 }

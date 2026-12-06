@@ -83,6 +83,7 @@ pub const Model = struct {
     dec_lo: IBuf,
     fixed_ends: IBuf,
     lq_own: Buf,
+    sf_cost: Buf,
     sf_r: Buf,
     sf_base: Buf,
     cstart: IBuf,
@@ -137,6 +138,8 @@ pub const Model = struct {
     noise_mode: NoiseMode = .sample,
     /// Oracle segmentation (diagnostic): the posterior boundaries are the uploaded ends.
     use_fixed: bool = false,
+    /// Diagnostic / generation: bypass q(z) and use uploaded zhat directly.
+    use_override_z: bool = false,
     noise_seed: u64 = 1,
     Tc: usize = 1,
     segments: usize = 0,
@@ -158,6 +161,7 @@ pub const Model = struct {
         self.sched = .{};
         self.noise_mode = .sample;
         self.use_fixed = false;
+        self.use_override_z = false;
         self.noise_seed = 1;
         self.Tc = 1;
         self.segments = 0;
@@ -212,6 +216,7 @@ pub const Model = struct {
         self.dec_lo = try a.i32s(N);
         self.fixed_ends = try a.i32s(N);
         self.lq_own = try a.f32s(N);
+        self.sf_cost = try a.f32s(N);
         self.sf_r = try a.f32s(N);
         self.sf_base = try a.f32s(c.n_max);
         if (c.dec_segment != null) self.dec.dims.lo = self.dec_lo;
@@ -325,6 +330,12 @@ pub const Model = struct {
         self.use_fixed = true;
     }
 
+    /// Diagnostic / prior generation: upload candidate latents zhat [N, d_z] and bypass q(z).
+    pub fn setOverrideZ(self: *Model, zhat: []const f32) !void {
+        try self.dev.upload(f32, self.zhat, zhat);
+        self.use_override_z = true;
+    }
+
     pub fn setSchedule(self: *Model, s: hc.Schedule) void {
         self.sched = s;
     }
@@ -344,6 +355,16 @@ pub const Model = struct {
     /// latent KL of a segment on its first byte. Their sum is -ELBO.
     pub fn getLosses(self: *Model, host: []f32) !void {
         try self.dev.download(f32, host, self.code_len);
+    }
+
+    /// Per-position weighted training objective (nats) under the current schedule.
+    pub fn getTrainLosses(self: *Model, host: []f32) !void {
+        const s = self.sched;
+        try self.dev.launch(self.k.hpgm_train_cost, grid1(self.N, 256), .{ 256, 1, 1 }, 0, .{
+            self.loss_tok.ptr, self.klb.ptr, self.kl.ptr,    self.lq.ptr,      self.start.ptr, self.valid.ptr,
+            s.beta_m,          s.beta_z,     s.free_bits,    s.rate_mu,        self.sf_cost.ptr, ci(self.N),
+        });
+        try self.dev.download(f32, host, self.sf_cost);
     }
 
     /// Posterior expected boundary rate of the last forward pass: (forced ends + sum of q over
@@ -420,11 +441,9 @@ pub const Model = struct {
         try dev.copy(f32, self.post.input(), h);
         try self.post.forward(dev, k, P);
         try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.post.output().ptr, t(P, lay.g_xi).ptr, self.xin.ptr, self.rxi.ptr, ci(N), ci(d), c.eps });
-        // posterior heads
+        // posterior boundary head
         try dev.launch(k.hpgm_shift_rows, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.xin.ptr, self.xb.ptr, ci(B), ci(T), ci(d), ci(1 + c.lookahead) });
         try dev.gemm(false, false, N, 1, d, 1, self.xb, t(P, lay.w_qb), 0, self.lq_raw);
-        try dev.launch(k.hpgm_shift_rows, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.xin.ptr, self.xz.ptr, ci(B), ci(T), ci(d), ci(c.z_lookahead) });
-        try dev.gemm(false, false, N, 2 * dz, d, 1, self.xz, t(P, lay.w_qz), 0, self.qz);
         // segmentation under q
         try dev.launch(k.hpgm_scan, grid1(B, 64), .{ 64, 1, 1 }, 0, .{
             self.lq_raw.ptr,                                          self.logi.ptr,   t(P, lay.b_q).ptr,     self.lq.ptr,    self.cnt.ptr,    self.valid.ptr,
@@ -441,14 +460,25 @@ pub const Model = struct {
         }
         self.Tc = Tc;
         self.segments = segs;
+        // posterior latent head
+        if (c.pool_z) {
+            try dev.zero(f32, self.xz);
+            try dev.launch(k.hpgm_pool_z_fwd, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.xin.ptr, self.cstart.ptr, self.ccount.ptr, self.xz.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+        } else {
+            try dev.launch(k.hpgm_shift_rows, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.xin.ptr, self.xz.ptr, ci(B), ci(T), ci(d), ci(c.z_lookahead) });
+        }
+        try dev.gemm(false, false, N, 2 * dz, d, 1, self.xz, t(P, lay.w_qz), 0, self.qz);
         // latents
-        try dev.launch(k.hpgm_zhat_fwd, grid1(N * dz, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.eps.ptr, self.zhat.ptr, ci(N), ci(dz) });
+        if (!self.use_override_z)
+            try dev.launch(k.hpgm_zhat_fwd, grid1(N * dz, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.eps.ptr, self.zhat.ptr, ci(N), ci(dz) });
         try dev.launch(k.hpgm_zbar_fwd, grid1(B * dz, 64), .{ 64, 1, 1 }, 0, .{ self.zhat.ptr, self.start.ptr, self.zbar.ptr, self.zprev.ptr, ci(B), ci(T), ci(dz) });
         // main network over segments
-        if (c.strict) try dev.zero(f32, self.hm) else try dev.copy(f32, self.hm, h);
+        if (c.strict or c.pool_main) try dev.zero(f32, self.hm) else try dev.copy(f32, self.hm, h);
         try dev.gemm(false, false, N, d, dz, 1, self.zprev, t(P, lay.w_zm), 1, self.hm);
         self.main.dims.T = Tc;
         try dev.launch(k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.hm.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+        if (!c.strict and c.pool_main)
+            try dev.launch(k.hpgm_pool_main_fwd, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try self.main.forward(dev, k, P);
         try dev.launch(k.hpgm_seg_bcast, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.main.output().ptr, self.kid.ptr, self.u_bc.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         // prior over latents, KL
@@ -473,14 +503,15 @@ pub const Model = struct {
         try dev.launch(k.hpgm_pos_add, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.v.ptr, t(P, lay.e_hpos).ptr, self.cnt.ptr, ci(N), ci(d) });
         try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.v.ptr, t(P, lay.g_h).ptr, self.vn.ptr, self.rv.ptr, ci(N), ci(d), c.eps });
         try dev.gemm(false, false, N, dh, d, 1, self.vn, t(P, lay.w_h1), 0, self.ha);
-        try dev.launch(k.gelu_fwd, grid1(N * dh, 256), .{ 256, 1, 1 }, 0, .{ self.ha.ptr, self.hg.ptr, @as(i64, @intCast(N * dh)) });
+        try dev.launch(k.gelu_fwd, grid1(((N * dh) >> 2) + ((N * dh) & 3), 256), .{ 256, 1, 1 }, 0, .{ self.ha.ptr, self.hg.ptr, @as(i64, @intCast(N * dh)) });
         try dev.gemm(false, false, N, 1, dh, 1, self.hg, t(P, lay.w_h2), 0, self.lp_raw);
         const bscale: f32 = if (want_grad) self.sched.beta_m / nf else 0;
         const rscale: f32 = if (want_grad) self.sched.rate_mu / nf else 0;
+        const sampled_kl: c_int = if (c.pool_z) 1 else 0;
         try dev.launch(k.hpgm_boundary, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
             self.lq.ptr,  self.lp_raw.ptr, t(P, lay.b_p).ptr, self.cnt.ptr, self.valid.ptr, self.mend.ptr,
-            bscale,       rscale,          self.lp.ptr,       self.klb.ptr, self.lwb.ptr,   self.dlp.ptr,
-            self.dlq.ptr, ci(N),
+            bscale,       rscale,          sampled_kl,        self.lp.ptr,  self.klb.ptr,   self.lwb.ptr,
+            self.dlp.ptr, self.dlq.ptr,    ci(N),
         });
         try dev.launch(k.hpgm_code_len, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.loss_tok.ptr, self.klb.ptr, self.kl.ptr, self.start.ptr, self.code_len.ptr, ci(N) });
     }
@@ -524,7 +555,7 @@ pub const Model = struct {
         const dhg = self.dtmp.slice(0, N * dh);
         try dev.gemm(true, false, dh, 1, N, 1, self.hg, self.dlp, 0, t(G, lay.w_h2));
         try dev.gemm(false, true, N, dh, 1, 1, self.dlp, t(P, lay.w_h2), 0, dhg);
-        try dev.launch(k.gelu_bwd, grid1(N * dh, 256), .{ 256, 1, 1 }, 0, .{ self.ha.ptr, dhg.ptr, @as(i64, @intCast(N * dh)) });
+        try dev.launch(k.gelu_bwd, grid1(((N * dh) >> 2) + ((N * dh) & 3), 256), .{ 256, 1, 1 }, 0, .{ self.ha.ptr, dhg.ptr, @as(i64, @intCast(N * dh)) });
         try dev.gemm(true, false, d, dh, N, 1, self.vn, dhg, 0, t(G, lay.w_h1));
         try dev.gemm(false, true, N, d, dh, 1, dhg, t(P, lay.w_h1), 0, self.dxin); // dxin as scratch: d vn
         try dev.zero(f32, self.dv);
@@ -548,7 +579,12 @@ pub const Model = struct {
         const dmain = self.dseg.slice(0, B * Tc * d);
         try dev.launch(k.hpgm_seg_sum, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.du.ptr, self.cstart.ptr, self.ccount.ptr, dmain.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try self.main.backward(dev, k, P, G, self.ws, dmain);
-        if (!c.strict) try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+        if (!c.strict) {
+            if (c.pool_main)
+                try dev.launch(k.hpgm_pool_main_bwd, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) })
+            else
+                try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+        }
         try dev.zero(f32, tmp);
         try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, tmp.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try dev.gemm(false, true, N, dz, d, 1, tmp, t(P, lay.w_zm), 0, self.dzprev);
@@ -561,8 +597,18 @@ pub const Model = struct {
         else if (self.sched.freeze_boundaries)
             try dev.zero(f32, self.dlq)
         else if (self.sched.sf_horizon > 0) {
-            // score function: dlq keeps the direct (analytic KL) part and gets the reward term
-            try dev.launch(k.hpgm_sf_reward, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.code_len.ptr, self.valid.ptr, self.sf_r.ptr, ci(B), ci(T), ci(self.sched.sf_horizon) });
+            // score function: dlq keeps the direct (analytic KL + rate) part and gets the reward term
+            // computed from the exact weighted training objective under the current schedule.
+            const s = self.sched;
+            try dev.launch(k.hpgm_train_cost, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
+                self.loss_tok.ptr, self.klb.ptr, self.kl.ptr, self.lq.ptr, self.start.ptr, self.valid.ptr,
+                s.beta_m,          s.beta_z,     s.free_bits, s.rate_mu,   self.sf_cost.ptr, ci(N),
+            });
+            try dev.launch(k.hpgm_sf_reward, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
+                self.sf_cost.ptr, self.lq.ptr,  self.mend.ptr, self.valid.ptr, self.cstart.ptr, self.kid.ptr,
+                s.beta_m,         s.rate_mu,    @as(c_int, if (c.pool_z) 1 else 0),
+                self.sf_r.ptr,    ci(B),        ci(T),         ci(s.sf_horizon),
+            });
             try dev.launch(k.hpgm_sf_baseline, .{ c.n_max, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.sf_r.ptr, self.cnt.ptr, self.valid.ptr, self.sf_base.ptr, ci(N) });
             try dev.launch(k.hpgm_sf_apply, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.sf_r.ptr, self.sf_base.ptr, self.lq.ptr, self.mend.ptr, self.cnt.ptr, self.valid.ptr, 1.0 / nf, self.dlq.ptr, ci(N) });
         } else try dev.launch(k.hpgm_st_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.dys.ptr, self.y.ptr, self.valid.ptr, 1.0 / self.sched.tau, self.dlq.ptr, ci(B), ci(T) });
@@ -573,7 +619,10 @@ pub const Model = struct {
         try dev.gemm(true, false, d, 2 * dz, N, 1, self.xz, self.dqz, 0, t(G, lay.w_qz));
         try dev.gemm(false, true, N, d, 2 * dz, 1, self.dqz, t(P, lay.w_qz), 0, tmp);
         try dev.zero(f32, self.dxin);
-        try dev.launch(k.hpgm_shift_rows_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ tmp.ptr, self.dxin.ptr, ci(B), ci(T), ci(d), ci(c.z_lookahead) });
+        if (c.pool_z)
+            try dev.launch(k.hpgm_pool_z_bwd, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ tmp.ptr, self.cstart.ptr, self.ccount.ptr, self.dxin.ptr, ci(B), ci(T), ci(Tc), ci(d) })
+        else
+            try dev.launch(k.hpgm_shift_rows_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ tmp.ptr, self.dxin.ptr, ci(B), ci(T), ci(d), ci(c.z_lookahead) });
         try dev.launch(k.hpgm_count_bias_grad, .{ c.n_max, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.dlq.ptr, self.cnt.ptr, self.valid.ptr, t(G, lay.b_q).ptr, ci(N) });
         try dev.launch(k.hpgm_count_bias_grad, .{ c.n_max, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.dlp.ptr, self.cnt.ptr, self.valid.ptr, t(G, lay.b_p).ptr, ci(N) });
         try dev.gemm(true, false, d, 1, N, 1, self.xb, self.dlq, 0, t(G, lay.w_qb));
@@ -630,6 +679,14 @@ test "HPGM GPU loss and gradients match the CPU reference (decoder without bytes
     try gpuCheck(.{ .dec_bytes = false });
 }
 
+test "HPGM GPU loss and gradients match the CPU reference (pool_main)" {
+    try gpuCheck(.{ .pool_main = true });
+}
+
+test "HPGM GPU loss and gradients match the CPU reference (pool_z, frozen boundaries)" {
+    try gpuCheck(.{ .pool_z = true, .freeze = true });
+}
+
 fn gpuCheck(vr: ref_hpgm.Variant) !void {
     const gpa = testing.allocator;
     var dev = try gpu.testDevice();
@@ -637,6 +694,8 @@ fn gpuCheck(vr: ref_hpgm.Variant) !void {
     try dev.setTf32(false);
     var c = ref_hpgm.test_config;
     c.strict = vr.strict;
+    c.pool_main = vr.pool_main;
+    c.pool_z = vr.pool_z;
     c.dec_segment = vr.dec_segment;
     c.dec_bytes = vr.dec_bytes;
     c.lookahead = vr.lookahead;
@@ -866,7 +925,11 @@ test "HPGM GPU score-function boundary gradient matches a CPU computation" {
     try dev.upload(i32, model.cnt, &cnt);
     try dev.upload(i32, model.mend, &mend);
     const nf: f32 = @floatFromInt(N);
-    try dev.launch(k.hpgm_sf_reward, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ model.code_len.ptr, model.valid.ptr, model.sf_r.ptr, ci(B), ci(T), ci(H) });
+    try dev.launch(k.hpgm_sf_reward, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
+        model.code_len.ptr, model.lq.ptr, model.mend.ptr, model.valid.ptr, model.cstart.ptr, model.kid.ptr,
+        @as(f32, 1.0),      @as(f32, 0.0), @as(c_int, 0),
+        model.sf_r.ptr,     ci(B),        ci(T),          ci(H),
+    });
     try dev.launch(k.hpgm_sf_baseline, .{ c.n_max, 1, 1 }, .{ 256, 1, 1 }, 0, .{ model.sf_r.ptr, model.cnt.ptr, model.valid.ptr, model.sf_base.ptr, ci(N) });
     try dev.launch(k.hpgm_sf_apply, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ model.sf_r.ptr, model.sf_base.ptr, model.lq.ptr, model.mend.ptr, model.cnt.ptr, model.valid.ptr, 1.0 / nf, model.dlq.ptr, ci(N) });
     var got: [N]f32 = undefined;
@@ -893,5 +956,170 @@ test "HPGM GPU score-function boundary gradient matches a CPU computation" {
             want += (@as(f64, @floatFromInt(mend[i])) - q) * (R[i] - sum[ci_] / num[ci_]) / @as(f64, @floatFromInt(N));
         }
         try testing.expectApproxEqAbs(want, @as(f64, got[i]), 1e-5);
+    }
+}
+
+test "HPGM GPU score-function boundary gradient is unbiased for weighted training objective" {
+    try sfUnbiasedCheck(false);
+}
+
+test "HPGM GPU score-function boundary gradient is unbiased with pool_z" {
+    try sfUnbiasedCheck(true);
+}
+
+fn sfUnbiasedCheck(pool_z: bool) !void {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+    var c = ref_hpgm.test_config;
+    c.d_model = 32;
+    c.n_heads = 1;
+    c.d_ff = 32;
+    c.pool_z = pool_z;
+    c.pool_main = pool_z;
+    const T: usize = 5;
+    c.seq_len = T;
+    c.n_max = 4;
+    const dz: usize = 4;
+    const sched: hc.Schedule = .{
+        .beta_m = 0.4,
+        .beta_z = 0.3,
+        .free_bits = 0.6,
+        .rate_mu = -0.5,
+        .sf_horizon = @intCast(T),
+    };
+
+    // Exact expected training objective E_{q(m)}[L_train] over all 2^(T-1) = 16 boundary masks
+    // (with deterministic z = mu_q, eps = 0) via CPU reference.
+    var lay = try hc.Layout.init(gpa, c);
+    defer lay.deinit(gpa);
+    const p64 = try gpa.alloc(f64, lay.total);
+    defer gpa.free(p64);
+    ref_hpgm.testParams(&lay, c, p64, 19);
+    const p32 = try gpa.alloc(f32, lay.total);
+    defer gpa.free(p32);
+    for (p32, p64) |*a, b| a.* = @floatCast(b);
+    for (p64, p32) |*a, b| a.* = b;
+
+    var inputs: [T]u32 = undefined;
+    var targets: [T]u32 = undefined;
+    var rng = Rng.init(31);
+    ref.testBatch(&rng, &inputs, &targets, 1, T);
+    var r = ref_hpgm.RefHpgm.init(gpa, c, &lay, 1, T);
+    defer r.deinit();
+    const zero_logi: [T]f64 = @splat(0);
+    const zero_eps: [T * 4]f64 = @splat(0);
+    const exactExpectedLoss = struct {
+        fn f(rr: *ref_hpgm.RefHpgm, params: []const f64, ins: []const u32, tgs: []const u32, zl: []const f64, ze: []const f64, sch: hc.Schedule) !f64 {
+            const n_masks: usize = @as(usize, 1) << (T - 1);
+            var total_p: f64 = 0;
+            var total_l: f64 = 0;
+            for (0..n_masks) |mask| {
+                var mend: [T]u8 = undefined;
+                var cc: usize = 0;
+                var ok = true;
+                for (0..T) |t| {
+                    cc += 1;
+                    const forced = t == T - 1 or cc >= rr.c.n_max;
+                    const bit: u8 = if (t == T - 1) 1 else @intCast((mask >> @intCast(t)) & 1);
+                    if (forced and bit == 0) {
+                        ok = false;
+                        break;
+                    }
+                    mend[t] = bit;
+                    if (bit == 1) cc = 0;
+                }
+                if (!ok) continue;
+                // Pass mend via Override with dummy zhat? No: we need z = mu_q(mend) when pool_z=true!
+                // With eps = 0 and logi = ±1e6 matching mend, lossAndGrad sets mend = bit and zhat = mu_q!
+                var big_logi: [T]f64 = undefined;
+                for (0..T) |t| big_logi[t] = if (mend[t] == 1) 1e6 else -1e6;
+                const res = try rr.lossAndGrad(params, ins, tgs, .{ .logi = &big_logi, .eps = ze }, sch, null, null);
+                _ = zl;
+                var prob: f64 = 1;
+                var cc2: usize = 0;
+                for (0..T) |t| {
+                    cc2 += 1;
+                    const forced = t == T - 1 or cc2 >= rr.c.n_max;
+                    if (!forced) {
+                        const q = 1.0 / (1.0 + @exp(-rr.last.lq[t]));
+                        prob *= if (mend[t] == 1) q else (1.0 - q);
+                    }
+                    if (mend[t] == 1) cc2 = 0;
+                }
+                total_p += prob;
+                total_l += prob * res.loss;
+            }
+            try testing.expectApproxEqAbs(@as(f64, 1.0), total_p, 1e-9);
+            return total_l;
+        }
+    }.f;
+
+    // Exact central finite difference of E[L_train] w.r.t. b_q[0..n_max-1]
+    var exact_g: [3]f64 = undefined;
+    const h: f64 = 1e-4;
+    for (0..3) |ci_| {
+        const orig = p64[lay.b_q.off + ci_];
+        p64[lay.b_q.off + ci_] = orig + h;
+        const lp_ = try exactExpectedLoss(&r, p64, &inputs, &targets, &zero_logi, &zero_eps, sched);
+        p64[lay.b_q.off + ci_] = orig - h;
+        const lm_ = try exactExpectedLoss(&r, p64, &inputs, &targets, &zero_logi, &zero_eps, sched);
+        p64[lay.b_q.off + ci_] = orig;
+        exact_g[ci_] = (lp_ - lm_) / (2 * h);
+    }
+
+    // GPU score-function gradient averaged over 128 batches x B=64 = 8192 samples (eps = 0).
+    const B: usize = 64;
+    const N = B * T;
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+    try model.setParams(p32);
+    model.setSchedule(sched);
+    const in32 = try gpa.alloc(i32, N);
+    defer gpa.free(in32);
+    const tg32 = try gpa.alloc(i32, N);
+    defer gpa.free(tg32);
+    for (0..B) |b| for (0..T) |t| {
+        in32[b * T + t] = @intCast(inputs[t]);
+        tg32[b * T + t] = @intCast(targets[t]);
+    };
+    try model.setBatch(in32, tg32);
+
+    const logi_buf = try gpa.alloc(f32, N);
+    defer gpa.free(logi_buf);
+    const eps_buf = try gpa.alloc(f32, N * dz);
+    defer gpa.free(eps_buf);
+    @memset(eps_buf, 0);
+    const g32 = try gpa.alloc(f32, lay.total);
+    defer gpa.free(g32);
+
+    const batches: usize = 128;
+    var sum_g: [3]f64 = @splat(0);
+    var sum2_g: [3]f64 = @splat(0);
+    var nrng = Rng.init(777);
+    for (0..batches) |_| {
+        for (logi_buf) |*x| {
+            const u = @min(@max(nrng.uniform(), 1e-7), 1.0 - 1e-7);
+            x.* = @floatCast(@log(u / (1.0 - u)));
+        }
+        try model.setNoise(logi_buf, eps_buf);
+        try model.forward(true);
+        try model.backward();
+        try model.getGrads(g32);
+        for (0..3) |ci_| {
+            const v: f64 = g32[lay.b_q.off + ci_];
+            sum_g[ci_] += v;
+            sum2_g[ci_] += v * v;
+        }
+    }
+    const nb: f64 = @floatFromInt(batches);
+    for (0..3) |ci_| {
+        const mean = sum_g[ci_] / nb;
+        const se = @sqrt(@max(0, sum2_g[ci_] / nb - mean * mean) / (nb - 1));
+        if (@abs(mean - exact_g[ci_]) > 4.0 * se + 2e-4) {
+            std.debug.print("SF b_q[{d}]: gpu mean {e} +- {e}, exact {e}\n", .{ ci_, mean, se, exact_g[ci_] });
+            return error.TestUnexpectedResult;
+        }
     }
 }

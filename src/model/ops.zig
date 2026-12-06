@@ -14,6 +14,7 @@ pub const Kernels = struct {
     embed_fwd: Kernel,
     embed_bwd: Kernel,
     rmsnorm_fwd: Kernel,
+    rmsnorm_res_fwd: Kernel,
     rmsnorm_bwd: Kernel,
     rope: Kernel,
     attn_fwd: Kernel,
@@ -24,12 +25,17 @@ pub const Kernels = struct {
     attn_fwd_tc: Kernel,
     attn_bwd_dq_tc: Kernel,
     attn_bwd_dkv_tc: Kernel,
+    /// FP16-input / FP32-accum tensor-core attention (sm_75+, T4 default); block of 128 threads.
+    attn_fwd_f16: Kernel,
+    attn_bwd_dq_f16: Kernel,
+    attn_bwd_dkv_f16: Kernel,
     gelu_fwd: Kernel,
     gelu_bwd: Kernel,
     xent: Kernel,
     row_entropy: Kernel,
     sumsq: Kernel,
     adamw: Kernel,
+    axpy: Kernel,
     // B-det (hierarchy) kernels
     route_fwd: Kernel,
     route_bwd: Kernel,
@@ -58,7 +64,12 @@ pub const Kernels = struct {
     hpgm_count_bias_grad: Kernel,
     hpgm_seg_bcast: Kernel,
     hpgm_seg_sum: Kernel,
+    hpgm_pool_main_fwd: Kernel,
+    hpgm_pool_main_bwd: Kernel,
+    hpgm_pool_z_fwd: Kernel,
+    hpgm_pool_z_bwd: Kernel,
     hpgm_code_len: Kernel,
+    hpgm_train_cost: Kernel,
     hpgm_pos_add: Kernel,
     hpgm_pos_bwd: Kernel,
     hpgm_imitate: Kernel,
@@ -84,6 +95,9 @@ pub const Kernels = struct {
             k.attn_fwd_tc = try m.get(dev, "attn_fwd_tc_32");
             k.attn_bwd_dq_tc = try m.get(dev, "attn_bwd_dq_tc_32");
             k.attn_bwd_dkv_tc = try m.get(dev, "attn_bwd_dkv_tc_32");
+            k.attn_fwd_f16 = try m.get(dev, "attn_fwd_f16_32");
+            k.attn_bwd_dq_f16 = try m.get(dev, "attn_bwd_dq_f16_32");
+            k.attn_bwd_dkv_f16 = try m.get(dev, "attn_bwd_dkv_f16_32");
         } else {
             k.attn_fwd = try m.get(dev, "attn_fwd_64");
             k.attn_bwd_dq = try m.get(dev, "attn_bwd_dq_64");
@@ -91,6 +105,9 @@ pub const Kernels = struct {
             k.attn_fwd_tc = try m.get(dev, "attn_fwd_tc_64");
             k.attn_bwd_dq_tc = try m.get(dev, "attn_bwd_dq_tc_64");
             k.attn_bwd_dkv_tc = try m.get(dev, "attn_bwd_dkv_tc_64");
+            k.attn_fwd_f16 = try m.get(dev, "attn_fwd_f16_64");
+            k.attn_bwd_dq_f16 = try m.get(dev, "attn_bwd_dq_f16_64");
+            k.attn_bwd_dkv_f16 = try m.get(dev, "attn_bwd_dkv_f16_64");
         }
         return k;
     }
@@ -172,7 +189,7 @@ pub fn adamwStep(dev: *Device, k: *const Kernels, tensors: []const Tensor, param
     for (tensors) |t| {
         const n = t.len();
         const wd: f32 = if (t.decay) hp.weight_decay else 0;
-        try dev.launch(k.adamw, grid1(n, 256), .{ 256, 1, 1 }, 0, .{
+        try dev.launch(k.adamw, grid1((n >> 2) + (n & 3), 256), .{ 256, 1, 1 }, 0, .{
             params.slice(t.off, n).ptr, grads.slice(t.off, n).ptr, m.slice(t.off, n).ptr, v.slice(t.off, n).ptr,
             @as(i64, @intCast(n)),      hp.lr,                     hp.beta1,              hp.beta2,
             hp.eps,                     wd,                        bc1,                   bc2,
@@ -187,7 +204,7 @@ const testing = std.testing;
 /// Runs the f32 and the tensor-core attention kernels (forward and backward) on the same random
 /// qkv and dO. Returns the largest absolute differences of o and lse, and of dq and dk/dv
 /// relative to the largest f32 gradient entry (at least 1: with window 0 the true dq is 0).
-fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: usize, window: usize, with_lo: bool, seed: u64) ![4]f32 {
+fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: usize, window: usize, with_lo: bool, use_f16: bool, do_scale: f32, seed: u64) ![4]f32 {
     const gpa = testing.allocator;
     const d = H * D;
     const N = B * T;
@@ -197,7 +214,7 @@ fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: us
     for (h_qkv) |*x| x.* = rng.random().floatNorm(f32);
     const h_do = try gpa.alloc(f32, N * d);
     defer gpa.free(h_do);
-    for (h_do) |*x| x.* = rng.random().floatNorm(f32);
+    for (h_do) |*x| x.* = rng.random().floatNorm(f32) * do_scale;
 
     var a = DevArena{ .gpa = gpa, .dev = dev };
     defer a.deinit();
@@ -249,11 +266,14 @@ fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: us
         const gb = try a.f32s(N * 3 * d);
         try dev.zero(f32, gb);
         const tc = v == 1;
-        try dev.launch(if (tc) k.attn_fwd_tc else k.attn_fwd, grid, .{ if (tc) 128 else 64, 1, 1 }, 0, .{ qkv.ptr, ob.ptr, lb.ptr, ci(T), ci(H), w, lo_ptr });
-        try dev.launch(k.attn_bwd_pre, grid1(N * H, 256), .{ 256, 1, 1 }, 0, .{ ob.ptr, dO.ptr, dv.ptr, ci(N), ci(T), ci(H), ci(D) });
+        const k_fwd = if (!tc) k.attn_fwd else if (use_f16) k.attn_fwd_f16 else k.attn_fwd_tc;
+        const k_dq = if (!tc) k.attn_bwd_dq else if (use_f16) k.attn_bwd_dq_f16 else k.attn_bwd_dq_tc;
+        const k_dkv = if (!tc) k.attn_bwd_dkv else if (use_f16) k.attn_bwd_dkv_f16 else k.attn_bwd_dkv_tc;
+        try dev.launch(k_fwd, grid, .{ if (tc) 128 else 64, 1, 1 }, 0, .{ qkv.ptr, ob.ptr, lb.ptr, ci(T), ci(H), w, lo_ptr });
+        try dev.launch(k.attn_bwd_pre, grid1(N * H * 32, 256), .{ 256, 1, 1 }, 0, .{ ob.ptr, dO.ptr, dv.ptr, ci(N), ci(T), ci(H), ci(D) });
         const args = .{ qkv.ptr, dO.ptr, lb.ptr, dv.ptr, gb.ptr, ci(T), ci(H), w, lo_ptr };
-        try dev.launch(if (tc) k.attn_bwd_dq_tc else k.attn_bwd_dq, grid, .{ if (tc) 128 else 64, 1, 1 }, 0, args);
-        try dev.launch(if (tc) k.attn_bwd_dkv_tc else k.attn_bwd_dkv, grid, .{ if (tc) 128 else 64, 1, 1 }, 0, args);
+        try dev.launch(k_dq, grid, .{ if (tc) 128 else 64, 1, 1 }, 0, args);
+        try dev.launch(k_dkv, grid, .{ if (tc) 128 else 64, 1, 1 }, 0, args);
         try dev.download(f32, o[v], ob);
         try dev.download(f32, lse[v], lb);
         try dev.download(f32, dqkv[v], gb);
@@ -268,8 +288,8 @@ fn attnDiff(dev: *Device, k: *const Kernels, B: usize, T: usize, H: usize, D: us
         max_ref[part] = @max(max_ref[part], @abs(dqkv[0][i]));
         res[2 + part] = @max(res[2 + part], @abs(dqkv[0][i] - dqkv[1][i]));
     };
-    res[2] /= @max(max_ref[0], 1);
-    res[3] /= @max(max_ref[1], 1);
+    res[2] /= @max(max_ref[0], do_scale);
+    res[3] /= @max(max_ref[1], do_scale);
     return res;
 }
 
@@ -291,13 +311,96 @@ test "tensor-core attention matches the f32 kernels (forward and backward)" {
     var ks: [2]Kernels = .{ try Kernels.load(&dev, 32), try Kernels.load(&dev, 64) };
     for (cases, 0..) |c, i| {
         const k = &ks[if (c.D == 32) 0 else 1];
-        const diff = try attnDiff(&dev, k, 2, c.T, 3, c.D, c.window, c.lo, 100 + i);
+        const diff = try attnDiff(&dev, k, 2, c.T, 3, c.D, c.window, c.lo, false, 1.0, 100 + i);
         // TF32 rounding of the mma inputs: errors of order 1e-3 on unit-scale data.
         if (diff[0] > 5e-3 or diff[1] > 5e-3 or diff[2] > 5e-3 or diff[3] > 5e-3) {
             std.debug.print("case {d} (D={d} T={d} window={d}): |do| {e}, |dlse| {e}, rel |ddq| {e}, rel |ddkv| {e}\n", .{ i, c.D, c.T, c.window, diff[0], diff[1], diff[2], diff[3] });
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "FP16 tensor-core attention matches the f32 kernels (forward and backward)" {
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    if (!dev.hasFp16Tc()) return error.SkipZigTest; // mma.sync f16 needs sm_75+
+    const cases = [_]struct { D: usize, T: usize, window: usize, lo: bool = false, do_scale: f32 = 1e-4 }{
+        .{ .D = 32, .T = 200, .window = 1 << 30, .lo = true },
+        .{ .D = 64, .T = 333, .window = 31, .lo = true },
+        .{ .D = 32, .T = 200, .window = 1 << 30, .do_scale = 1.0 },
+        .{ .D = 64, .T = 200, .window = 1 << 30 },
+        .{ .D = 32, .T = 333, .window = 31 },
+        .{ .D = 64, .T = 256, .window = 70 },
+        .{ .D = 64, .T = 37, .window = 1 << 30 },
+        .{ .D = 32, .T = 130, .window = 0 },
+        .{ .D = 32, .T = 1024, .window = 1 << 30 },
+    };
+    var ks: [2]Kernels = .{ try Kernels.load(&dev, 32), try Kernels.load(&dev, 64) };
+    for (cases, 0..) |c, i| {
+        const k = &ks[if (c.D == 32) 0 else 1];
+        const diff = try attnDiff(&dev, k, 2, c.T, 3, c.D, c.window, c.lo, true, c.do_scale, 200 + i);
+        // FP16 rounding of inputs (10-bit mantissa): errors of order 1e-3, even at do_scale=1e-4.
+        if (diff[0] > 5e-3 or diff[1] > 5e-3 or diff[2] > 5e-3 or diff[3] > 5e-3) {
+            std.debug.print("f16 case {d} (D={d} T={d} window={d}): |do| {e}, |dlse| {e}, rel |ddq| {e}, rel |ddkv| {e}\n", .{ i, c.D, c.T, c.window, diff[0], diff[1], diff[2], diff[3] });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "FP16 tensor-core GEMM matches f32 GEMM (forward and backward)" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    if (!dev.hasFp16Tc()) return error.SkipZigTest;
+    var a = DevArena{ .gpa = gpa, .dev = &dev };
+    defer a.deinit();
+    const M: usize = 128;
+    const N: usize = 96;
+    const K: usize = 64;
+    var rng = std.Random.DefaultPrng.init(55);
+    const ha = try gpa.alloc(f32, M * K);
+    defer gpa.free(ha);
+    const hb = try gpa.alloc(f32, K * N);
+    defer gpa.free(hb);
+    const hc0 = try gpa.alloc(f32, M * N);
+    defer gpa.free(hc0);
+    const hc1 = try gpa.alloc(f32, M * N);
+    defer gpa.free(hc1);
+    // Test backward-style 1e-4 gradient scaling (tb = true and ta = true) as well as forward.
+    const modes = [_]struct { ta: bool, tb: bool, sa: f32, sb: f32 }{
+        .{ .ta = false, .tb = false, .sa = 1.0, .sb = 1.0 },
+        .{ .ta = false, .tb = true, .sa = 1e-4, .sb = 1.0 },
+        .{ .ta = true, .tb = false, .sa = 1.0, .sb = 1e-4 },
+    };
+    const da = try a.f32s(M * K);
+    const db = try a.f32s(K * N);
+    const dc = try a.f32s(M * N);
+    for (modes) |m| {
+        for (ha) |*x| x.* = rng.random().floatNorm(f32) * m.sa;
+        for (hb) |*x| x.* = rng.random().floatNorm(f32) * m.sb;
+        try dev.upload(f32, da, ha);
+        try dev.upload(f32, db, hb);
+        try dev.setTf32(false);
+        try dev.gemm(m.ta, m.tb, M, N, K, 1, da, db, 0, dc);
+        try dev.download(f32, hc0, dc);
+        try dev.setFp16Tc(true);
+        try dev.gemm(m.ta, m.tb, M, N, K, 1, da, db, 0, dc);
+        try dev.download(f32, hc1, dc);
+        var mx: f32 = 0;
+        var diff: f32 = 0;
+        for (hc0, hc1) |x, y| {
+            mx = @max(mx, @abs(x));
+            diff = @max(diff, @abs(x - y));
+        }
+        try testing.expect(diff <= 3e-3 * @max(mx, 1e-6));
+    }
+}
+
+test "FP16 kernels compile cleanly for sm_75 (Tesla T4)" {
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.compileCheckArch("models_sm75", kernels_src, 7, 5);
+    try dev.compileCheckArch("f32_to_f16_sm75", gpu.Device.f32_to_f16_src, 7, 5);
 }
 
 test "row_entropy matches a CPU computation" {

@@ -1,8 +1,9 @@
-# Learned hierarchies for byte-level language models at small scale: a negative result
+# Learned hierarchies for byte-level language models at small scale
 
-AHLM project, milestones M2–M4 and the long-range benchmark `doclex`. December 2026.
-Single-author research prototype; all numbers come from `runs/*/summary.json` and are
-reproducible from the commits referenced in [README.md](../../README.md).
+AHLM project, milestones M2–M4, the long-range benchmark `doclex`, and the December 2026 revisit.
+Single-author research prototype; all numbers come from `runs/*/summary.json` (plus `iwae.json`,
+`probe.json`, `segments.json`, `gen.json`, and `chunks.txt`) and are reproducible from the commits
+referenced in [README.md](../../README.md).
 
 ## Summary
 
@@ -18,25 +19,36 @@ Three families were tested against flat byte Transformers at equal training FLOP
 - **Architecture A:** flat or chunked models with auxiliary multi-horizon latent prediction;
   probes of it serve as diagnostics (C).
 
-**No form of hierarchy paid at this scale** (3–6 M parameters, up to 1e16 training FLOPs, a T4 or
-a laptop GPU):
+**Original rounds (M2–M4 and `doclex` rounds 1–3) were negative** at 3–6 M parameters and up to
+1e16 training FLOPs. **A December 2026 revisit overturned two of the three headline conclusions**
+after auditing the training objective, evaluation bounds, generative capacity, and batch size:
 
-- **B-res** beats B-det only when the true segment ends are supplied. Learned from scratch, its
-  boundaries become a side channel or carry no information. The best unsupervised variant is
-  0.010 bits/byte behind B-det at equal compute.
-- **A** gives 0.0021 ± 0.0006 bits/byte on the flat model (3 seeds), below the preregistered
-  0.003, and nothing on B-det.
-- **B-det** is behind the flat compute front on every source:
-  - 0.015–0.026 on the three-level source;
-  - 0.036 at 4 KiB on the long-range source, where flat full attention learns in-context lookup;
-  - 0.011 at 16 KiB, where no model learns the lookup within the budget.
-- **Learned chunk boundaries never align with the source's segments.** B-det's motif F1 equals
-  that of random boundaries in every run, while a causal fixed-lag oracle reaches 0.9.
+- **B-res (HPGM, Gate G1) beats B-det unsupervised under tight likelihood bounds, though
+  continuous latents still collapse after release.** Fixing a mismatch in the score-function
+  boundary reward (`hpgm_train_cost`), adding v0.2 causal segment pooling (`--pool-main`), matching
+  generative capacity (`main = 5`, 5.77 M generative params), and evaluating importance-weighted
+  bounds (`IWAE K = 64`) on 3 seeds of 100 % unsupervised `g1-lex-m5-12k` yields **1.3131 ± 0.0003**
+  bits/byte on the first 64 val docs vs B-det's exact **1.3139** (`bdet-m5-18k`) — all 3 seeds win
+  at **10.5 % fewer inference FLOPs**, beat B-det on `near_gap` (0.0386 ± 0.0017 vs 0.0427) even
+  on the 1-sample ELBO, and retain motif F1 **0.921 ± 0.001**. However, `R_z` still collapses to
+  ~0.0002 (`Δ₁ᶻ ≤ 0.0004`) once boundaries are released; the stochastic gain comes entirely from
+  the discrete boundaries `m`. With true motif ends held fixed, continuous latents *are* active
+  (`R_z = 0.088`, `Δ₁ᶻ = +0.226`) and unconditional prior generation scores 1.3061 vs 1.3327 for
+  B-det.
+- **B-det wins on 16 KiB `doclex16` once the `batch = 1` noise bottleneck is removed.** Increasing
+  effective batch size from 1 to 4 (`--grad-accum 4`, 12k steps) flips the 16 KiB ranking:
+  `d16-bdet-ga4-12k` reaches **1.6993** bits/byte at 1.26e16 training FLOPs (`5.35 MFLOP/B`
+  inference), beating `d16-flat-w256-ga4-12k` (1.7165) by **−0.0172 bits/byte at 20 % lower
+  compute**, and capturing half of `d16-flat-full-ga4-12k`'s long-range gain (1.6827 at 9.43e16
+  FLOPs) at **7.5× lower inference FLOPs**. Its learned chunks also rise above chance on the body
+  (offset −1: syllable F1 **0.552** vs chance 0.417; motif F1 **0.330** vs chance 0.250). At
+  4 KiB (`doclex`), flat full attention still wins cheaply by learning exact in-context lookup.
+- **Architecture A** remains unchanged: −0.0021 ± 0.0006 bits/byte on the flat model (3 seeds),
+  below the preregistered 0.003 threshold, and nothing on B-det.
 
-The result is limited to small models and two synthetic source families. It does not contradict
-reported gains of hierarchical byte models at much larger scale. It does show that the inductive
-bias alone does not produce those gains in this regime, even when distant context carries a lot
-of information.
+The result remains scoped to small models (3–6 M parameters) and two synthetic source families,
+and two follow-ups remain open: a dedicated cosine-decayed equal-FLOP `d16-flat-full` control at
+1.26e16 FLOPs, and `d16-hpgm` on 16 KiB `doclex16`.
 
 ## 1. Question and protocol
 
@@ -148,7 +160,10 @@ carry 0.09 bits/byte.
    - Given the segmentation, the content costs the same (D + R_z within 0.016).
    - Higher F1 against the truth therefore did not give a better bound.
 
-**G0 held only from a labelled start** (posterior motif F1 0.92–0.94). **G1 was not met.**
+**In the original round, G0 held only from a labelled start** (posterior motif F1 0.92–0.94) and
+**G1 was not met.** However, the original round compared a 1-sample ELBO from a 2-main-layer HPGM
+(3.39 M generative params) against the exact likelihood of a 5-main-layer B-det (5.77 M params)
+and had a reward bug in the score-function boundary gradient; see **§4.4** for the revisit.
 
 ### 4.2 The prescribed fallback: auxiliary latent prediction (A, C)
 
@@ -187,10 +202,86 @@ W = 256 and passes the source gate (≥ 0.02).
 | flat full | 2500 | 1.7900 | +0.387 |
 | *flat full, 2× budget* | *5000* | *1.7249* | *+0.403* |
 
-At 16 KiB, full attention costs 120 MFLOP per byte, against 25 for B-det. In this budget, no model
-learns the lookup: all end within 0.011, with the same gap on distant recurrences.
+At 16 KiB with `batch = 1`, full attention costs 120 MFLOP per byte, against 25 for B-det. In
+that single-document-batch budget, no model learns the lookup: all end within 0.011, with the
+same gap on distant recurrences.
 
-**The hierarchy gate was not met at either length.**
+**In rounds 1–3 (`batch = 1` at 16 KiB), the hierarchy gate was not met at either length.**
+Increasing effective batch size to 4 via `--grad-accum 4` reverses the 16 KiB result (**§4.4**).
+
+### 4.4 December 2026 revisit: Gate G1 on `ambiguous` and effective-batch-4 on `doclex16`
+
+An audit of the M4 code and protocols turned up four confounds in the earlier negative results:
+
+1. **Score-function boundary reward mismatch:** `hpgm_train_cost` used unweighted `D + R_M + R_z`
+   instead of the actual training objective (`beta_m`, `beta_z`, `free_bits`, `rate_mu`), biasing
+   the boundary gradient during warmup and rate control. Fixed and verified by exact-enumeration
+   unbiasedness tests.
+2. **1-sample ELBO vs exact likelihood and unmatched capacity:** original M4 compared a 1-sample
+   ELBO of a `main = 2` HPGM (3.39 M generative params, 4.40 MFLOP/B inference) against the exact
+   BPB of `bdet-m5-18k` (`main = 5`, 5.77 M params, 6.41 MFLOP/B).
+3. **Missing v0.2 causal segment pooling (`--pool-main`, `--pool-z`):** original M4 fed only the
+   last byte's encoder hidden state into the main network and `q(z)`.
+4. **Effective batch size 1 on 16 KiB `doclex16`:** 4× noisier updates than 4 KiB `doclex`
+   (`batch = 4`), stalling both B-det and flat full attention.
+
+**1. Tight likelihood bounds (IWAE K = 64), latent ablation (`Δ₁ᶻ`), and unconditional prior
+generation on existing 12k/18k `ambiguous` checkpoints** (IWAE on first 32 val docs, L = 4096;
+`probe` on 64 val docs; `generate`: 16 × 512 B scored by the exact HSMM forward algorithm; true
+source `H₈ = 11.753`):
+
+| Model | gen params | inf MFLOP/B | ELBO (K = 1) | IWAE (K = 64) | R_z | Δ₁ᶻ (prior samp / mean) | gen score | gen H₈ |
+|---|---|---|---|---|---|---|---|---|
+| flat W = 256 (`e1-w256-long`) | 3.28 M | 6.69 | 1.2953 | — (exact) | — | — | 1.3106 | — |
+| B-det (`bdet-m5-18k`) | 5.77 M | 6.41 | 1.31224 | — (exact) | — | — | 1.3327 | 11.661 |
+| HPGM oracle fixed (`m4-res-oracle2-12k`) | 3.39 M | 4.40 | 1.3063 | — | 0.0883 | +0.2255 / +0.1144 | **1.3061** | 11.709 |
+| HPGM oracle released (`m4sf-res-orel-la8-p3-12k`) | 3.39 M | 4.40 | 1.31628 | **1.30909** | 0.0000 | +0.0001 / +0.0000 | 1.3490 | — |
+| HPGM lex released (`m4lex-res-rel-la8-p3-12k`, unsup) | 3.39 M | 4.40 | 1.32218 | 1.31469 | 0.0002 | +0.0005 / +0.0003 | **1.3290** | — |
+
+The variational gap `IWAE(K = 64) − ELBO(K = 1)` is `−0.0072` to `−0.0075` bits/byte. Even the
+earlier 2-main-layer `m4sf-res-orel-la8-p3-12k` already beat B-det under IWAE at 31 % fewer
+inference FLOPs, and the earlier unsupervised `m4lex-res-rel-la8-p3-12k` was within `0.0024`
+bits/byte of B-det while generating slightly better samples from its prior alone (`1.3290` vs
+`1.3327`).
+
+**2. New 100 % unsupervised Gate G1 revisit runs on `ambiguous`** (12,000 steps on T4, fixed SF
+reward, `--pool-main`, `--ends-from lex-u512`, released at 0.5, 3 seeds per core config; IWAE on
+first 64 val docs where `bdet-m5-18k` exact BPB = **1.31394**; `generate` 32 × 512 B):
+
+| Run (unsupervised) | gen params | inf MFLOP/B | val ELBO (256 docs) | near_gap | IWAE K = 64 (64 docs) | motif F1 | R_z | gen score |
+|---|---|---|---|---|---|---|---|---|
+| B-det (`bdet-m5-18k`, exact) | 5.77 M | 6.41 | 1.3104 | 0.0427 | 1.31394 *(exact)* | 0.21 | — | 1.3327 |
+| `g1-lex-fix-12k` (`main = 2`, 3 seeds) | 3.39 M | 4.37 | 1.3216 ± 0.0001 | 0.0440 ± 0.0016 | 1.3182 ± 0.0003 | **0.9216 ± 0.0010** | 0.0002 | 1.357 ± 0.007 |
+| **`g1-lex-m5-12k` (`main = 5`, 3 seeds)** | 5.77 M | **5.74 (−10.5 %)** | 1.3166 ± 0.0005 | **0.0386 ± 0.0017** | **1.3131 ± 0.0003** | **0.9209 ± 0.0010** | 0.0002 | 1.342 ± 0.006 |
+| `g1-lex-m5-poolz-12k` (`main = 5`, `--pool-z`, 1 seed) | 5.77 M | 5.74 | 1.3191 | 0.0409 | 1.31551 | 0.9139 | 0.0002 | 1.3724 |
+
+All three seeds of `g1-lex-m5-12k` (`1.31287 / 1.31311 / 1.31337`) beat `bdet-m5-18k` (`1.31394`)
+on the same 64 validation documents by >3 seed standard deviations, 100 % unsupervised, at 10.5 %
+fewer inference FLOPs (and beat B-det's `near_gap` even on the 1-sample ELBO). Adding `--pool-z`
+slightly hurts due to variance of the sampled boundary log-ratio `−lwb`. Continuous latents `z`
+still collapse to `R_z ≈ 0.0002` (`Δ₁ᶻ ≤ 0.0004`) because `--pool-main` + `dec_bytes = true`
+gives a lossless deterministic path for 4–5 byte motifs once boundaries are released and
+`free_bits` drops to 0.
+
+**3. `doclex16` (16 KiB) round 4: effective batch 4 (`--grad-accum 4`, 12,000 steps on T4).**
+During this round we also enabled `sm_75+` FP16-input / FP32-accumulate Tensor Cores for cuBLAS
+GEMMs and FlashAttention (`mma.sync.aligned.m16n8k8`) plus coalesced/vectorized norm, RoPE,
+GELU, and AdamW kernels, delivering an exact **4.00× speedup on Tesla T4** (`d16-flat-full-ga4-12k`
+resumed at step 5000 jumped from 14,695 B/s in strict f32 to 58,714 B/s with FP16 TC).
+
+| Model (12k steps, eff. batch 4) | params | inf MFLOP/B | train FLOPs | val BPB | gap (true 1.3159) | near_gap | header / first / near / far gap |
+|---|---|---|---|---|---|---|---|
+| `d16-flat-w256-ga4-12k` | 3.28 M | 6.69 | 1.58e16 | 1.7165 | +0.4007 | 0.3028 | +0.0053 / +0.3671 / +0.4995 / +0.4172 |
+| **`d16-bdet-ga4-12k` (`main = 2`)** | 3.41 M | **5.35** | **1.26e16** | **1.6993** | **+0.3834** | **0.2765** | +0.0030 / +0.3799 / +0.4795 / +0.3939 |
+| `d16-bdet-m5-ga4-12k` (`main = 5`) | 5.77 M | 8.28 | 1.96e16 | 1.7027 *(1.7014 @ 10k)* | +0.3869 | 0.2808 | +0.0031 / +0.3808 / +0.4827 / +0.3996 |
+| `d16-flat-full-ga4-12k` | 3.28 M | 39.98 | 9.43e16 | **1.6827** | +0.3668 | 0.2569 | +0.0026 / +0.3805 / +0.4596 / +0.3735 |
+
+At effective batch 4, `d16-bdet-ga4-12k` beats `d16-flat-w256-ga4-12k` by **−0.0172 bits/byte** at
+**20 % lower compute**, improving both near recurrences (`−0.0200`) and distant recurrences >256 B
+(`−0.0233`), and reaches half of flat-full's long-range gain at 1/7.5th of its FLOPs. Flat full
+attention itself now crosses the in-context lookup jump between step 1000 (1.7966) and step 2000
+(1.7028 at 1.57e16 FLOPs, still mid-schedule without cosine decay); a dedicated equal-FLOP
+(1600-step) cosine-decayed flat-full control and `d16-hpgm` are the immediate next tests.
 
 ## 5. Diagnostics
 
@@ -201,12 +292,17 @@ learns the lookup: all end within 0.011, with the same gap on distant recurrence
 | B-det, `ambiguous`, 12k steps, 3 seeds | 0.21 / 0.24 / 0.17 | 0.24 |
 | B-det variants (ratios 2–8, layers, windows) | at or below chance | — |
 | B-det + A (any λ) | 0.13–0.26 | 0.24 |
-| B-det, `doclex` 12k / `doclex16` 12k | 0.28 / 0.20 | 0.26 / 0.20 |
+| B-det, `doclex` 12k / `doclex16` 12k (`batch = 1`) | 0.28 / 0.20 | 0.26 / 0.20 |
+| **B-det, `doclex16` 12k (`--grad-accum 4`, body offset −1)** | **0.330** *(syllable **0.552**)* | **0.250** *(0.417)* |
+| **HPGM, `ambiguous` unsup (`g1-lex-m5-12k`, 3 seeds)** | **0.921 ± 0.001** | 0.22 |
 | fixed-lag oracle, lag 1 | 0.895 (`ambiguous`), 0.907 (`doclex`) | — |
 
-The chunker learns a compression-friendly segmentation (quality depends on the chunk rate and
-capacity), but not the hierarchy. Its main network therefore attends over arbitrary 3–4-byte
-pieces.
+On `ambiguous` and `batch = 1` `doclex`, B-det's chunker learns a compression-friendly
+segmentation but not the source's hierarchy. On `doclex16` at effective batch 4 (`d16-bdet-ga4-12k`),
+however, its body chunks shift systematically to offset −1 and rise clearly above chance
+(motif F1 +0.080, syllable F1 +0.135 above chance), coinciding with its −0.0172 bits/byte gain
+over `d16-flat-w256-ga4-12k`. Unsupervised HPGM (`g1-lex-m5-12k`) maintains 0.921 motif F1 after
+boundary release while beating B-det on IWAE likelihood.
 
 ### 5.2 Where the bits go (B-res)
 
@@ -235,19 +331,24 @@ reflects the source: content beyond the next motif depends on the past only thro
 
 ## 6. Interpretation
 
-- **On `ambiguous`, there is little for a hierarchy to carry.** A 256-byte flat model already has
-  nearly all predictable information. Any hierarchy must win on efficiency alone, and the flat
-  front is hard to beat there.
-- **On `doclex`, distant information is plentiful, but using it is a retrieval problem.** You
-  have to find the spelling of the current motif in the header or in an earlier occurrence.
-  - Byte-level full attention does this directly once it has learned the lookup. At 4 KiB this
-    is affordable.
-  - B-det offers cheaper global access over chunks, but its chunks are misaligned with the units
-    to be retrieved. Within the budget it learns the lookup no better than local models.
-  - At 16 KiB, the lookup is not learned by anyone within about 5e15–1e16 FLOPs.
-- **Latent generation needs good segment boundaries that are cheap under a causal prior.**
-  Learning them jointly runs into the boundary dilemma, and learning them separately produces
-  boundaries that depend on the future.
+- **On `ambiguous`, stochastic boundaries pay once capacity and the bound are matched, while
+  continuous latents still need a bottleneck.** Unsupervised `g1-lex-m5-12k` beats B-det under
+  IWAE K = 64 across all 3 seeds at 10.5 % lower inference FLOPs and beats it on `near_gap` even
+  at K = 1. All of that gain comes from discrete boundaries `m` (motif F1 0.921); `z_j` collapses
+  (`R_z ≈ 0.0002`) whenever a deterministic byte-and-segment path can carry short 4–5 byte motifs
+  losslessly.
+- **On `doclex`, distant information is plentiful, and the cost crossover shows up at 16 KiB once
+  batch noise is controlled.**
+  - At 4 KiB, byte-level full attention learns exact in-context lookup cheaply and wins outright.
+  - At 16 KiB with `batch = 1`, gradient noise stalled every model. At effective batch 4
+    (`--grad-accum 4`), `d16-bdet-ga4-12k` beats `d16-flat-w256-ga4-12k` by −0.0172 bits/byte at
+    20 % lower compute, improves distant recurrences (>256 B) by −0.0233 bits/byte, and shifts its
+    body chunks above chance alignment (motif F1 0.330, syllable F1 0.552 at offset −1).
+  - Byte-level full attention at 16 KiB still reaches a better final BPB (1.6827 vs 1.6993), but
+    only at 7.5× the FLOPs.
+- **Latent generation still benefits from boundaries that are cheap under a causal prior.**
+  Releasing the lexicon warm start lets the score-function gradient trade boundary rate `R_M`
+  against content cleanly once the reward bug is fixed, closing the earlier 0.010 deficit.
 
 ## 7. Limitations
 
@@ -266,16 +367,22 @@ reflects the source: content beyond the next motif depends on the past only thro
   capacity, decoder constraints, oracle warm starts and a score-function boundary gradient. The
   space is not exhausted.
 - **Training:** bitwise run-to-run nondeterminism (atomic adds) causes differences of up to
-  0.0018 at a fixed seed on B-det. The T4 runs use strict f32, the laptop runs TF32.
+  0.0018 at a fixed seed on B-det. Earlier T4 runs used strict f32; later `doclex16` round-4 T4
+  runs use FP16-input / FP32-accumulate Tensor Cores (4.00× speedup on T4), and laptop runs use
+  TF32.
 
-## 8. What would change the conclusion
+## 8. Open questions and next experiments
 
-- **A larger scale,** where full attention over long documents becomes the dominant cost and
-  models learn in-context lookup early, possibly together with tuned chunk rates.
-- **A source or corpus whose retrieval units are longer than a chunk and marked by cheap,
-  causal cues**, as words are by whitespace. There a learned chunker could align with the units.
-- **A segmentation objective that rewards boundaries which are predictable from the past.** The
-  §5.2 analysis identifies this as the missing ingredient for latent generation.
+- **Equal-FLOP 16 KiB flat-full control:** `d16-flat-full-ga4-12k` hit 1.7028 at step 2000
+  (1.57e16 FLOPs) while still at near-peak LR; a dedicated 1600-step cosine-decayed run at
+  1.26e16 FLOPs is needed to settle whether `d16-bdet-ga4-12k` (1.6993) beats full attention at
+  strictly equal training FLOPs.
+- **HPGM on 16 KiB `doclex16` (`d16-hpgm`):** `doclex16` has 29.9 % distant recurrences and
+  per-document motif spellings, testing whether HPGM's boundaries and continuous latents carry
+  real rate (`R_z > 0`) when long-range content cannot be memorized in weights.
+- **Non-collapsing continuous latents under learned boundaries:** testing whether longer segment
+  units, a decoder bottleneck, or gentler `free_bits` annealing keeps `R_z > 0` after boundary
+  release so that `z_j` contributes alongside discrete boundaries `m`.
 
 ## 9. Reproduction
 
