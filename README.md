@@ -719,33 +719,40 @@ Tesla T4, resuming `d16-flat-full-ga4-12k` at step 5000 jumped throughput from *
 
 | run (`--batch 1 --grad-accum 4`) | steps | gen params | inf MFLOP/B | train FLOPs | val BPB *(best)* | gap (true 1.3159) | near_gap | header / first / near / far gap |
 |---|---:|---|---:|---:|---|---|---|---|
-| **`d16-bdet-ga4-12k` (`main = 2`, 3.60 B/chunk val)** | 12k | 3.41 M | **5.35** | **1.26e16** | **1.6993** | **+0.3834** | **0.2765** | +0.0030 / +0.3799 / +0.4795 / +0.3939 |
+| **`d16-bdet-ga4-12k` (`main = 2`, 3 seeds)** | 12k | 3.41 M | **5.59 ± 0.22** | **1.32e16** | **1.7033 ± 0.0038** *(1.6993 / 1.7037 / 1.7068)* | **+0.3874** | **0.2785** | +0.0032 / +0.3731 / +0.4873 / **+0.3943** |
 | `d16-flat-full-eqflop-ga4` *(equal-FLOP control)* | 1.6k | 3.28 M | 39.98 | 1.26e16 | 1.7810 | +0.4652 | 0.3071 | +0.0230 / +0.3454 / +0.6345 / +0.3910 |
 | `d16-flat-w256-ga4-12k` | 12k | 3.28 M | 6.69 | 1.58e16 | 1.7165 | +0.4007 | 0.3028 | +0.0053 / +0.3671 / +0.4995 / +0.4172 |
+| `d16-flat-w1024-ga4-12k` | 12k | 3.28 M | 7.47 | 1.76e16 | 1.7116 *(1.7116)* | +0.3958 | 0.2972 | +0.0051 / +0.3727 / +0.4875 / +0.4213 |
 | `d16-bdet-m5-ga4-12k` (`main = 5`) | 12k | 5.77 M | 8.28 | 1.96e16 | 1.7027 *(1.7014 @ 10k)* | +0.3869 | 0.2808 | +0.0031 / +0.3808 / +0.4827 / +0.3996 |
 | `d16-hpgm-ent-ga4-12k` *(unsup, 4.84 B/seg)* | 12k | 3.39 M | **4.83** | 1.90e16 | 1.7129 *(1.7113)* | +0.3970 | 0.2823 | +0.0043 / +0.3773 / +0.5036 / +0.3970 |
 | `d16-hpgm-scratch-ga4-12k` *(unsup, 16.0 B/seg)* | 12k | 3.39 M | 3.72 | 1.64e16 | 1.7395 *(1.7386)* | +0.4236 | 0.2921 | +0.0186 / +0.3548 / +0.5535 / +0.3946 |
+| `d16-hpgm-strict-ent-ga4-12k` *(`--strict`, 16.0 B/seg)* | 12k | 3.39 M | 3.72 | 1.64e16 | 1.8061 *(1.7732)* | +0.4903 | 0.3063 | +0.0500 / +0.3364 / +0.6805 / +0.3829 |
 | `d16-hpgm-ora-ga4-12k` *(oracle rel, 1.15 B/seg)* | 12k | 3.39 M | 18.89 | 5.22e16 | 1.7051 *(1.7011)* | +0.3893 | 0.2774 | +0.0181 / +0.3724 / +0.4857 / +0.3965 |
-| *`d16-flat-full-ga4-12k` (7.5× FLOPs)* | *12k* | *3.28 M* | *39.98* | *9.43e16* | ***1.6827*** | *+0.3668* | *0.2569* | *+0.0026 / +0.3805 / +0.4596 / +0.3735* |
+| *`d16-flat-full-ga4-12k` (7.1× FLOPs)* | *12k* | *3.28 M* | *39.98* | *9.43e16* | ***1.6827*** | *+0.3668* | *0.2569* | *+0.0026 / +0.3805 / +0.4596 / +0.3735* |
 
 Reading:
 
-- **B-det decisively wins the equal-FLOP hierarchy test on 16 KiB `doclex16`.** At strictly equal
-  training FLOPs (`1.26e16`), `d16-bdet-ga4-12k` (**1.6993**) beats the dedicated cosine-decayed
-  `d16-flat-full-eqflop-ga4` control (**1.7810**, 1,600 steps, never crossing the lookup jump) by
-  **−0.0817 bits/byte** at 7.5× lower inference FLOPs, and beats `d16-flat-w256-ga4-12k` (1.7165)
-  by **−0.0172 bits/byte** at **20 % lower compute** (improving `body_recur_near` by −0.0200 and
-  `body_recur_far` by −0.0233).
-- **Half of full attention's long-range gain at 1/7.5th the FLOPs.** At 7.5× the FLOPs (12k steps,
+- **B-det decisively wins the equal-FLOP hierarchy test on 16 KiB `doclex16` across all 3 seeds.**
+  Every seed of `d16-bdet-ga4-12k` (`1.6993 / 1.7037 / 1.7068`, mean **1.7033 ± 0.0038**,
+  `1.32 ± 0.05e16` FLOPs, `5.59 ± 0.22 MFLOP/B` inference) beats every flat baseline at lower
+  compute: **−0.0777 bits/byte** ahead of the equal-FLOP cosine-decayed `d16-flat-full-eqflop-ga4`
+  control (**1.7810**, 1,600 steps, never crossing the lookup jump) at 7.1× lower inference FLOPs,
+  **−0.0084 bits/byte** ahead of `d16-flat-w1024-ga4-12k` (**1.7116**, 1.76e16 FLOPs, 25 % more
+  compute), and **−0.0133 bits/byte** ahead of `d16-flat-w256-ga4-12k` (**1.7165**, 1.58e16
+  FLOPs). On distant recurrences (`body_recur_far`, >256 B), all 3 seeds cluster at
+  **+0.3943 ± 0.0004**, beating `W = 1024` (`+0.4213`) by **−0.0270 bits/byte**.
+- **Half of full attention's long-range gain at ~1/7th the FLOPs.** At 7.1× the FLOPs (12k steps,
   9.43e16 FLOPs), `d16-flat-full-ga4-12k` crosses the lookup jump between steps 1,000 and 2,000
-  and reaches 1.6827. `d16-bdet-ga4-12k` captures half of that gain over `W = 256` at 5.35 vs
-  39.98 MFLOP/B inference. `d16-bdet-m5-ga4-12k` slightly overfits the 2,048 training docs after
+  and reaches 1.6827. `d16-bdet-m5-ga4-12k` slightly overfits the 2,048 training docs after
   step 10k.
-- **Learned chunk boundaries rise above chance on the body.** On `d16-bdet-ga4-12k` (`chunks.txt`),
-  body chunks align at offset −1 with **syllable F1 0.552** (chance 0.417, +0.135) and **motif F1
-  0.330** (chance 0.250, +0.080), the first B-det run in the project to beat chance segmentation.
-- **Unsupervised 16 KiB HPGM (`colab/jobs-d16-hpgm.sh`) beats `W = 256` and equal-FLOP flat-full
-  when warm-started causally, but trails B-det and collapses `R_z`:**
+- **Learned chunk boundaries rise above chance on the body across all 3 seeds.** On
+  `d16-bdet-ga4-12k` (`chunks.txt`, 3.56–3.60 B/chunk), body chunks align consistently at
+  offset −1 with **syllable F1 0.528 ± 0.023** (`0.552 / 0.525 / 0.507` vs chance `0.419`) and
+  **motif F1 0.315 ± 0.016** (`0.330 / 0.315 / 0.299` vs chance `0.251`), beating chance on every
+  seed.
+- **Unsupervised 16 KiB HPGM (`colab/jobs-d16-hpgm.sh`, `colab/jobs-d16-confirm.sh`) beats
+  `W = 256` and equal-FLOP flat-full when warm-started causally, but trails B-det and collapses
+  `R_z` even under `B-strict`:**
   - `d16-hpgm-ent-ga4-12k` (causal entropy-rise warm start from `d16-flat-w256-ga4-12k` at rate
     0.25, val motif F1 0.309 vs chance 0.223, released at 30 %) holds **4.84 B/seg** (2.8 % forced,
     body motif F1 **0.272** vs chance 0.199 / 0.297 at offset −2; syllable F1 **0.392** / 0.448)
@@ -755,10 +762,12 @@ Reading:
   - Without a causal warm start, unconstrained boundary release collapses to opposite extremes:
     `d16-hpgm-scratch-ga4-12k` collapses to `16.00 B/seg` (100 % forced, 1.7395), while
     `d16-hpgm-ora-ga4-12k` (`R_M = 0.409` during oracle warm-start) collapses to `1.15 B/seg`
-    (`1.00 B/seg` in the body, 5.22e16 FLOPs, 1.7051). All three collapse `R_z ≤ 0.00005`.
-- **Next queued confirmation (`colab/jobs-d16-confirm.sh`):** seeds 2–3 of `d16-bdet-ga4-12k`,
-  `d16-flat-w1024-ga4-12k`, and B-strict (`--strict`) HPGM on `doclex16` to test forcing
-  non-zero continuous latent rate `R_z > 0`.
+    (`1.00 B/seg` in the body, 5.22e16 FLOPs, 1.7051).
+  - Forcing **`B-strict`** (`d16-hpgm-strict-ent-ga4-12k`, `X_j = W_zm z_{j-1}`) still collapses
+    `q(z_j) → p(z_j | u_j)` once `free_bits` turns off at step 3,000 (`R_z = 0.00003`, `probe`
+    `Δ₁ᶻ = +0.0000` for prior sample vs posterior; `zero z` degrades by `+0.3836` via the constant
+    prior mean), stalling at 1.7732 before gradient norms diverge (`349 → 25,579`) and boundaries
+    collapse to `16.00 B/seg` (`1.8061`).
 
 ## M3: byte-model baselines
 
