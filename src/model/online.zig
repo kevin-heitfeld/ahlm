@@ -618,7 +618,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
                 if (reservoir.items.len >= 2) {
                     const a = reservoir.items[rng.below(reservoir.items.len)];
                     const bb = reservoir.items[rng.below(reservoir.items.len)];
-                    drv.setSlot(b, drv.streamDoc(a), drv.streamDoc(bb), true, true);
+                    drv.setSlot(b, drv.streamDoc(a), drv.streamDoc(bb), false, true);
                 } else drv.maskSlot(b);
             }
             try model.setBatch(inputs, targets);
@@ -816,6 +816,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var f_sum: f64 = 0;
     var f_n: usize = 0;
     // per world: after at τ / end / start, ctx at start, controls' never at τ / end / start
+    // all_* covers every recurring world at the final checkpoint (for Gate G6 capacity η̄,
+    // without dropping worlds whose last document falls in the final checkpoint interval).
     var r_tau: Tally = .{};
     var r_end: Tally = .{};
     var r_a0: Tally = .{};
@@ -823,9 +825,22 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var r_ntau: Tally = .{};
     var r_nend: Tally = .{};
     var r_n0: Tally = .{};
+    var all_r_end: Tally = .{};
+    var all_r_a0: Tally = .{};
+    var all_r_c0: Tally = .{};
+    var all_r_n: usize = 0;
     {
         var it = last_doc.iterator();
         while (it.next()) |kv| {
+            const w = kv.key_ptr.*;
+            const z = sumOf(fin_rs, probes, w, .after);
+            const a0_w = baseOf(base, probes, w, .after);
+            const c0_w = baseOf(base, probes, w, .ctx);
+            all_r_end.add(z);
+            all_r_a0.add(a0_w);
+            all_r_c0.add(c0_w);
+            all_r_n += 1;
+
             var tau_ev: ?usize = null;
             for (events, 0..) |e, x| if (e.kind == .checkpoint and e.after_doc >= kv.value_ptr.*) {
                 tau_ev = x;
@@ -833,18 +848,16 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
             };
             const te = tau_ev orelse continue;
             if (te == final_ev) continue;
-            const w = kv.key_ptr.*;
             const tau_rs = recs.items[ev_range[te].a..ev_range[te].b];
             const a = sumOf(tau_rs, probes, w, .after);
-            const z = sumOf(fin_rs, probes, w, .after);
             const n_tau = sumOf(tau_rs, probes, null, .never);
             f_raw_sum += z.delta() - a.delta();
             f_sum += (z.delta() - a.delta()) - (n_end.delta() - n_tau.delta());
             f_n += 1;
             r_tau.add(a);
             r_end.add(z);
-            r_a0.add(baseOf(base, probes, w, .after));
-            r_c0.add(baseOf(base, probes, w, .ctx));
+            r_a0.add(a0_w);
+            r_c0.add(c0_w);
             r_ntau.add(n_tau);
             r_nend.add(n_end);
             r_n0.add(n_0);
@@ -856,6 +869,12 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     const mean_f_raw = if (f_n > 0) f_raw_sum / fn_ else nan;
     const eta_rec_tau = etaPaired(r_a0, r_tau, r_n0, r_ntau, r_a0, r_c0);
     const eta_rec_end = etaPaired(r_a0, r_end, r_n0, r_nend, r_a0, r_c0);
+    const eta_rec_all_end = etaPaired(all_r_a0, all_r_end, n_0, n_end, all_r_a0, all_r_c0);
+    var eta_bar: f64 = nan;
+    for (eta) |row| if (row.delay == 64) {
+        eta_bar = 0.5 * (row.eta() + eta_rec_all_end);
+        break;
+    };
     // share of the retention at τ lost by the end (G5 forgetting, restated 2026-12-04)
     const forget_share = 1 - eta_rec_end / eta_rec_tau;
     // damage to the use of the context: Δctx of all stream worlds at the end minus at the start
@@ -953,10 +972,13 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.key("forgetting");
         try j.beginObject();
         try j.fieldInt("worlds", f_n);
+        try j.fieldInt("recurring_worlds_all", all_r_n);
         try j.fieldFloat("mean_F", mean_f);
         try j.fieldFloat("mean_F_raw", mean_f_raw);
         try j.fieldFloat("eta_recurring_at_tau", eta_rec_tau);
         try j.fieldFloat("eta_recurring_at_end", eta_rec_end);
+        try j.fieldFloat("eta_recurring_all_at_end", eta_rec_all_end);
+        try j.fieldFloat("eta_bar", eta_bar);
         try j.fieldFloat("forgetting_share", forget_share);
         try j.fieldFloat("benefit_0", r_a0.delta() - r_c0.delta());
         try j.fieldFloat("delta_after_at_tau", r_tau.delta());
@@ -1008,8 +1030,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         eta[0].delay, eta[0].p_after_pre.delta() - eta[0].p_after.delta(), eta[0].p_never_pre.delta() - eta[0].p_never.delta(),
         eta[0].p_after0.delta() - eta[0].p_ctx0.delta(), eta[0].p_ctx.delta() - eta[0].p_ctx0.delta(),
     });
-    try log.print("\nrecurring worlds ({d}): retention η at τ {d:.3}, at end {d:.3} (share lost {d:.2}); forgetting F {d:.4} (drift-corrected), {d:.4} raw\n", .{
-        f_n, eta_rec_tau, eta_rec_end, forget_share, mean_f, mean_f_raw,
+    try log.print("\nrecurring worlds ({d} for F, {d} all): retention η at τ {d:.3}, at end {d:.3} (all {d:.3}, η̄ {d:.3}; share lost {d:.2}); forgetting F {d:.4} (drift-corrected), {d:.4} raw\n", .{
+        f_n, all_r_n, eta_rec_tau, eta_rec_end, eta_rec_all_end, eta_bar, forget_share, mean_f, mean_f_raw,
     });
     try log.print("end of stream: Δctx change {d:.4} (use of the context), controls' Δnever change {d:.4} (drift)\n", .{ ctx_damage_end, drift_end });
     try log.print("prequential Δ: introductions {d:.4}, later documents {d:.4}; wrote {s}/summary.json\n", .{ preq_all[0].delta(), preq_all[1].delta(), run_dir });

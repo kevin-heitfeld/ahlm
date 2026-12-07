@@ -2656,6 +2656,16 @@ Retrieval on the package's own interleaved stream (no update):
 - **R(16 KiB) = 0.291** (tuning stream 0.284). G6 therefore asks the fast memory for η̄ ≥ 0.44
   (1.5 × 0.291 = 0.437; 0.291 + 0.15 = 0.441) on this stream.
 - `fifo` 64 on the blocked stream: retention 1.000 at τ, 0.123 at the end (share lost 0.88).
+- *Audit note (2026-12-07):* on `interleaved`, the forgetting loop (`online.zig`) skips the 27 of
+  64 recurring worlds whose last document falls in the final checkpoint interval (`te == final_ev`),
+  so the `eta_recurring_at_end` column above averages over 37 older recurring worlds. Recomputing
+  over all 64 recurring worlds from `probes.csv` leaves `intros 8` almost unchanged (`0.0086` vs
+  `0.0154`, η̄ = `0.287` vs `0.291`, since late episodic intros fill the 8-slot LRU cache), raises
+  `fifo 64` (`0.337` vs `0.232`, η̄ = `0.169` vs `0.116`), and raises B0 `1e-4 × 4` (`0.049` vs
+  `0.033`, η̄ = `0.040` vs `0.032`). `online.zig` now reports `eta_recurring_all_at_end` (all 64
+  worlds) and `eta_bar` directly for G6 alongside the forgetting subset, and gives `replay` 1:1
+  token weighting with slot 0. Note also that `--train-context mixed` stores 196,608 B (`last_of`,
+  logged in `summary.json`), making B0 stronger for G5a/G6.
 
 **G5 on meta seed 1 (second Colab session, 2026-12-05).** Best B0 by the amended rule: 1e-4 × 4
 (tuning stream: η(16) 0.022, prequential Δ 0.438 against 0.443 frozen). On the package's streams:
@@ -2847,12 +2857,15 @@ Open after M3:
 - Open: a larger long-range effect needs a source whose exact BPB(W) is not computable (e.g. a
   document header that fixes per-document lexicons).
 - M4: the latent-segmentation model, judged against B-det on boundary F1 (bound: the fixed-lag
-  oracle) as well as on BPB. Closed as a negative result: G1 is not met without labels, and the v0.2
-  fallback (Architecture A) stays below its gate (0.0021 on the flat model, nothing on B-det);
-  see [the conclusion](#architecture-a-round-2-seeds-colab-t4-gate-not-met-m4-closed).
-- Open: the benchmark and scale decision (M8). The source's structure beyond the next motif is
-  mostly the regime, which a 256-byte flat model already tracks, so there is little for a
-  hierarchy to carry here.
-  Tested on a source with a high-entropy, document-long latent ([`doclex`](#per-document-lexicon-source-doclex)):
-  the hierarchy does not beat the flat front at 4 or 16 KiB either; see
-  [round 3](#doclex16-round-3-equal-flops-at-16-kib-colab-t4-hierarchy-gate-not-met).
+  oracle) as well as on BPB. Originally closed negative (with fallback Architecture A at −0.0021
+  on flat, below 0.003); a December 2026 revisit (SF reward fix, `--pool-main`, matched `main = 5`,
+  IWAE K = 64) found 3-seed unsupervised `g1-lex-m5-12k` beats `bdet-m5-18k` (`1.3131 ± 0.0003`
+  vs `1.3139` at −10.5 % inference FLOPs, motif F1 `0.921`), while `R_z` still collapses after
+  boundary release; see [the M4 Gate G1 revisit](#m4-gate-g1-revisit-sf-reward-fix-causal-pooling-matched-capacity-and-tight-bounds).
+- Open: the benchmark and scale decision (M8). On the per-document-lexicon source
+  ([`doclex`](#per-document-lexicon-source-doclex)): at 4 KiB, flat full attention wins cheaply;
+  at 16 KiB (`doclex16`, effective batch 4 via `--grad-accum 4`), 3-seed `d16-bdet-ga4-12k`
+  (`1.7033 ± 0.0038`) decisively beats every flat baseline at lower compute (`W = 1024` `1.7116`,
+  `W = 256` `1.7165`, equal-FLOP `flat-full` `1.7810`) with above-chance body chunk alignment;
+  see [round 4](#doclex16-round-4-effective-batch-4---grad-accum-4-and-fp16-tensor-cores-on-t4)
+  and [the hierarchy report](docs/reports/hierarchy_at_small_scale.md).
