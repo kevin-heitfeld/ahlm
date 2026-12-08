@@ -41,6 +41,7 @@ const cfgmod = @import("config.zig");
 const gpt = @import("gpt.zig");
 const ops = @import("ops.zig");
 const auxmod = @import("auxpred.zig");
+const fastmem = @import("fastmem.zig");
 const train = @import("train.zig");
 const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
@@ -48,7 +49,7 @@ const Rng = @import("../core/rng.zig").Rng;
 const ws = @import("../synth/worldstream.zig");
 const Config = cfgmod.Config;
 
-pub const Method = enum { frozen, ogd, replay, retrieve };
+pub const Method = enum { frozen, ogd, replay, retrieve, fastmem };
 
 /// What `retrieve` keeps (`--retrieve-policy`).
 pub const RetrievePolicy = enum {
@@ -370,10 +371,48 @@ const Driver = struct {
         return r;
     }
 
+    /// Fill single-document slot 0 (length N) for fastmem stream/probe evaluation.
+    fn setSingleDoc(self: *Driver, doc: []const u8) void {
+        const N = self.N;
+        const in = self.inputs[0..N];
+        const tg = self.targets[0..N];
+        in[0] = @intCast(cfgmod.bos);
+        for (0..N) |t| {
+            tg[t] = doc[t];
+            if (t + 1 < N) in[t + 1] = doc[t];
+        }
+    }
+
     /// Score probes (forward only) in batches of B; results into `out`. `prefix[x]`, if given and
     /// not null, replaces the first half of probe ids[x] by that stream document (`retrieve`).
-    fn scoreProbes(self: *Driver, ids: []const usize, results: []Tally, prefix: ?[]const ?usize) !void {
+    fn scoreProbes(self: *Driver, ids: []const usize, results: []Tally, prefix: ?[]const ?usize, fm_state: ?ops.Buf, probes_info: []const ProbeInfo) !void {
         const W = 2 * self.N;
+        if (fm_state) |ms| {
+            for (ids, results) |p, *out| {
+                const is_ctx = probes_info[p].variant == .ctx or probes_info[p].variant == .ctx_control;
+                if (is_ctx) {
+                    try self.model.resetMem();
+                    self.model.setShape(1, self.T);
+                    self.model.setMemMode(1, self.T, false);
+                    self.setSlot(0, self.probe[p * W ..][0..self.N], self.probe[p * W + self.N ..][0..self.N], false, true);
+                    try self.model.setBatch(self.inputs[0..self.T], self.targets[0..self.T]);
+                    try self.model.forward(false);
+                    try self.model.getLosses(self.losses[0..self.T]);
+                    out.* = self.tally(0, 1, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
+                } else {
+                    try self.model.dev.copy(f32, self.model.fm.m_init.slice(0, ms.len), ms);
+                    self.model.setShape(1, self.N);
+                    self.model.setMemMode(1, self.N, false);
+                    self.setSingleDoc(self.probe[p * W + self.N ..][0..self.N]);
+                    try self.model.setBatch(self.inputs[0..self.N], self.targets[0..self.N]);
+                    try self.model.forward(false);
+                    try self.model.getLosses(self.losses[0..self.N]);
+                    out.* = self.tally(0, 0, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
+                }
+                self.bytes_scored += self.N;
+            }
+            return;
+        }
         var out = results;
         var i: usize = 0;
         while (i < ids.len) {
@@ -404,7 +443,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     // ---- meta-trained run ----
     const Summary = struct {
         data_dir: []const u8,
-        model: struct { arch: []const u8, d_model: u32, n_layers: u32, n_heads: u32, d_ff: u32, seq_len: u32, context: std.json.Value, aux: ?auxmod.SummaryAux = null },
+        model: struct { arch: []const u8, d_model: u32, n_layers: u32, n_heads: u32, d_ff: u32, seq_len: u32, context: std.json.Value, aux: ?auxmod.SummaryAux = null, mem: ?fastmem.SummaryMem = null },
     };
     const sum_text = try readFile(gpa, io, "runs/{s}/summary.json", .{o.meta_run});
     defer gpa.free(sum_text);
@@ -412,7 +451,11 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     defer parsed.deinit();
     const m = parsed.value.model;
     if (!std.mem.eql(u8, m.arch, "flat")) return error.NotFlat;
-    var c: Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = m.seq_len, .aux = try auxmod.SummaryAux.config(m.aux) };
+    var c: Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = m.seq_len, .aux = try auxmod.SummaryAux.config(m.aux), .mem = fastmem.SummaryMem.toConfig(m.mem) };
+    if (o.method == .fastmem and !c.mem.enabled()) {
+        std.log.err("online --method fastmem requires a meta run trained with --mem-heads > 0", .{});
+        return error.InvalidConfig;
+    }
     c.context = switch (m.context) {
         .integer => |w| @intCast(w),
         else => null,
@@ -510,7 +553,13 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     };
     var hp: ops.AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
     var updates: u64 = 0;
-    const learn = o.method != .frozen and o.method != .retrieve;
+    const learn = o.method != .frozen and o.method != .retrieve and o.method != .fastmem;
+    var m_stream: ?ops.Buf = null;
+    defer if (m_stream) |ms| dev.free(ms);
+    if (o.method == .fastmem) {
+        m_stream = try dev.alloc(f32, c.mem.stateElems());
+        try dev.zero(f32, m_stream.?);
+    }
     // a separate prequential forward when the training window differs from [i-1, i]
     const own_preq = learn and o.train_context != .previous;
     var last_of = std.AutoHashMap(u64, usize).init(arena);
@@ -530,6 +579,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     if (o.train_context == .mixed) try log.print(", training context mixed (same world with p = {d:.2})", .{o.ctx_prob});
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
+    if (o.method == .fastmem) try log.print(", FastMem ({s} H={d} dk={d} dv={d} topk={d}, {d} B stored)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.storedBytes() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), model.paramCount(), train.forwardFlopsPerByte(c) * 1e-6 });
     try log.flush();
@@ -565,7 +615,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     const base = try arena.alloc(Tally, P);
     {
         for (0..P) |j| try ids.append(arena, j);
-        try drv.scoreProbes(ids.items, base, null);
+        try drv.scoreProbes(ids.items, base, null, m_stream, probes);
         eval_flops_bytes += P * T;
         @memcpy(cache, base);
         @memset(cache_version, drv.version);
@@ -576,81 +626,97 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     }
 
     for (0..S) |i| {
-        // prequential window [i-1, i] (document 0: [0, 1], first half)
-        const retrieved: ?usize = if (o.method == .retrieve) fifo.oldest(try ws.parseTag(drv.streamDoc(i))) else null;
-        const first = if (i == 0) drv.streamDoc(0) else if (retrieved) |r| drv.streamDoc(r) else drv.streamDoc(i - 1);
-        const second = if (i == 0) drv.streamDoc(@min(1, S - 1)) else drv.streamDoc(i);
-        const half: usize = if (i == 0) 0 else 1;
-        if (own_preq) {
-            drv.setSlot(0, first, second, half == 0, half == 1);
-            for (1..B) |b| drv.maskSlot(b);
-            try model.setBatch(inputs, targets);
+        if (o.method == .fastmem) {
+            // Strictly causal prequential scoring + persistent fast-memory write on document i (length N).
+            const ms = m_stream.?;
+            try dev.copy(f32, model.fm.m_init.slice(0, ms.len), ms);
+            model.setShape(1, N);
+            model.setMemMode(1, N, true);
+            drv.setSingleDoc(drv.streamDoc(i));
+            try model.setBatch(inputs[0..N], targets[0..N]);
             try model.forward(false);
-            try model.getLosses(losses);
-            preq[i] = drv.tally(0, half, stream_nll[i * N ..], stream_cls[i * N ..]);
-        }
-        // training window: [i-1, i], or [the world's previous document, i] / [i alone]
-        var t_first = first;
-        var t_second = second;
-        var t_half = half;
-        const same = switch (o.train_context) {
-            .previous => false,
-            .same_world => true,
-            .mixed => ctx_rng.bernoulli(o.ctx_prob),
-        };
-        if (learn and same) same_world_windows += 1;
-        if (same) {
-            if (last_of.get(docs[i].world)) |prev| {
-                t_first = drv.streamDoc(prev);
-                t_second = drv.streamDoc(i);
-                t_half = 1;
-            } else {
-                t_first = drv.streamDoc(i);
-                t_second = drv.streamDoc(i);
-                t_half = 0;
-            }
-        }
-        try last_of.put(docs[i].world, i);
-        const steps: u32 = if (learn) o.steps_per_doc else 1;
-        for (0..steps) |s| {
-            drv.setSlot(0, t_first, t_second, t_half == 0, t_half == 1);
-            for (1..B) |b| {
-                if (reservoir.items.len >= 2) {
-                    const a = reservoir.items[rng.below(reservoir.items.len)];
-                    const bb = reservoir.items[rng.below(reservoir.items.len)];
-                    drv.setSlot(b, drv.streamDoc(a), drv.streamDoc(bb), false, true);
-                } else drv.maskSlot(b);
-            }
-            try model.setBatch(inputs, targets);
-            try model.forward(learn);
-            if (s == 0 and !own_preq) {
+            try model.getLosses(losses[0..N]);
+            preq[i] = drv.tally(0, 0, stream_nll[i * N ..], stream_cls[i * N ..]);
+            try model.commitMem(1);
+            try dev.copy(f32, ms, model.fm.m_init.slice(0, ms.len));
+            drv.version += 1;
+        } else {
+            // prequential window [i-1, i] (document 0: [0, 1], first half)
+            const retrieved: ?usize = if (o.method == .retrieve) fifo.oldest(try ws.parseTag(drv.streamDoc(i))) else null;
+            const first = if (i == 0) drv.streamDoc(0) else if (retrieved) |r| drv.streamDoc(r) else drv.streamDoc(i - 1);
+            const second = if (i == 0) drv.streamDoc(@min(1, S - 1)) else drv.streamDoc(i);
+            const half: usize = if (i == 0) 0 else 1;
+            if (own_preq) {
+                drv.setSlot(0, first, second, half == 0, half == 1);
+                for (1..B) |b| drv.maskSlot(b);
+                try model.setBatch(inputs, targets);
+                try model.forward(false);
                 try model.getLosses(losses);
                 preq[i] = drv.tally(0, half, stream_nll[i * N ..], stream_cls[i * N ..]);
             }
-            if (learn) {
-                try model.backward();
-                updates += 1;
-                hp.lr = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;
-                _ = try model.optimizerStep(hp);
-                drv.version += 1;
-                for (0..B) |b| {
-                    for (targets[b * T ..][0..T]) |x| drv.bytes_trained += @intFromBool(x >= 0);
+            // training window: [i-1, i], or [the world's previous document, i] / [i alone]
+            var t_first = first;
+            var t_second = second;
+            var t_half = half;
+            const same = switch (o.train_context) {
+                .previous => false,
+                .same_world => true,
+                .mixed => ctx_rng.bernoulli(o.ctx_prob),
+            };
+            if (learn and same) same_world_windows += 1;
+            if (same) {
+                if (last_of.get(docs[i].world)) |prev| {
+                    t_first = drv.streamDoc(prev);
+                    t_second = drv.streamDoc(i);
+                    t_half = 1;
+                } else {
+                    t_first = drv.streamDoc(i);
+                    t_second = drv.streamDoc(i);
+                    t_half = 0;
                 }
             }
-        }
-        if (o.method == .retrieve) {
-            const is_intro = hasHeader(stream_cls[i * N ..][0..N]);
-            if (is_intro != (docs[i].k == 0)) return error.BadDataFile;
-            fifo.add(i, try ws.parseTag(drv.streamDoc(i)), is_intro);
-        }
-        // reservoir sampling over the stream documents (replay)
-        if (o.method == .replay and o.replay_docs > 0) {
-            seen += 1;
-            if (reservoir.items.len < o.replay_docs) {
-                try reservoir.append(arena, i);
-            } else {
-                const j = rng.below(seen);
-                if (j < o.replay_docs) reservoir.items[j] = i;
+            try last_of.put(docs[i].world, i);
+            const steps: u32 = if (learn) o.steps_per_doc else 1;
+            for (0..steps) |s| {
+                drv.setSlot(0, t_first, t_second, t_half == 0, t_half == 1);
+                for (1..B) |b| {
+                    if (reservoir.items.len >= 2) {
+                        const a = reservoir.items[rng.below(reservoir.items.len)];
+                        const bb = reservoir.items[rng.below(reservoir.items.len)];
+                        drv.setSlot(b, drv.streamDoc(a), drv.streamDoc(bb), false, true);
+                    } else drv.maskSlot(b);
+                }
+                try model.setBatch(inputs, targets);
+                try model.forward(learn);
+                if (s == 0 and !own_preq) {
+                    try model.getLosses(losses);
+                    preq[i] = drv.tally(0, half, stream_nll[i * N ..], stream_cls[i * N ..]);
+                }
+                if (learn) {
+                    try model.backward();
+                    updates += 1;
+                    hp.lr = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;
+                    _ = try model.optimizerStep(hp);
+                    drv.version += 1;
+                    for (0..B) |b| {
+                        for (targets[b * T ..][0..T]) |x| drv.bytes_trained += @intFromBool(x >= 0);
+                    }
+                }
+            }
+            if (o.method == .retrieve) {
+                const is_intro = hasHeader(stream_cls[i * N ..][0..N]);
+                if (is_intro != (docs[i].k == 0)) return error.BadDataFile;
+                fifo.add(i, try ws.parseTag(drv.streamDoc(i)), is_intro);
+            }
+            // reservoir sampling over the stream documents (replay)
+            if (o.method == .replay and o.replay_docs > 0) {
+                seen += 1;
+                if (reservoir.items.len < o.replay_docs) {
+                    try reservoir.append(arena, i);
+                } else {
+                    const j = rng.below(seen);
+                    if (j < o.replay_docs) reservoir.items[j] = i;
+                }
             }
         }
 
@@ -675,13 +741,15 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
                     fifo.oldest(try ws.parseTag(probe[j * T + N ..][0..N]))
                 else
                     null;
-                if (cache_version[j] != drv.version or !std.meta.eql(cache_pre[j], pre)) {
+                // fastmem: ctx / ctx_control probes use M=0 and static weights, so cache_version 0 stays valid
+                const static_ctx = o.method == .fastmem and (probes[j].variant == .ctx or probes[j].variant == .ctx_control);
+                if (!static_ctx and (cache_version[j] != drv.version or !std.meta.eql(cache_pre[j], pre))) {
                     try pending.append(arena, j);
                     try pre_ids.append(arena, pre);
                     cache_pre[j] = pre;
                 }
             }
-            try drv.scoreProbes(pending.items, tmp[0..pending.items.len], if (o.method == .retrieve) pre_ids.items else null);
+            try drv.scoreProbes(pending.items, tmp[0..pending.items.len], if (o.method == .retrieve) pre_ids.items else null, m_stream, probes);
             eval_flops_bytes += pending.items.len * T;
             for (pending.items, 0..) |j, x| {
                 cache[j] = tmp[x];
@@ -939,8 +1007,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         try j.fieldFloat("train_flops", 3 * fwd * @as(f64, @floatFromInt(drv.bytes_trained)));
         try j.fieldFloat("prequential_flops", fwd * @as(f64, @floatFromInt(S * T)));
         try j.fieldFloat("probe_eval_flops", fwd * @as(f64, @floatFromInt(eval_flops_bytes)));
-        // replay buffer, plus one document per world for the same-world training context
-        const stored = (if (o.method == .replay or o.method == .retrieve) o.replay_docs * N else 0) + (if (own_preq) last_of.count() * N else 0);
+        // replay buffer, fast memory persistent state, plus one document per world for same-world training context
+        const stored = (if (o.method == .fastmem) c.mem.storedBytes() else 0) +
+            (if (o.method == .replay or o.method == .retrieve) o.replay_docs * N else 0) +
+            (if (own_preq) last_of.count() * N else 0);
         try j.fieldInt("stored_bytes", stored);
         try j.fieldFloat("seconds", secs);
         try j.endObject();

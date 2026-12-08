@@ -80,6 +80,20 @@ pub const Kernels = struct {
     // auxiliary latent prediction (auxpred.zig)
     aux_cos: Kernel,
     aux_nsum: Kernel,
+    // FastMem (N4, fastmem.zig)
+    fm_l2norm_fwd: Kernel,
+    fm_l2norm_bwd: Kernel,
+    fm_gate_fwd: Kernel,
+    fm_gate_bwd: Kernel,
+    fm_quant_f16: Kernel,
+    fm_route_fwd: Kernel,
+    fm_route_bwd: Kernel,
+    fm_dense_fwd: Kernel,
+    fm_dense_bwd: Kernel,
+    fm_routed_fwd: Kernel,
+    fm_routed_combine_fwd: Kernel,
+    fm_routed_bwd: Kernel,
+    fm_routed_reduce_bwd: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);
@@ -297,7 +311,7 @@ test "tensor-core attention matches the f32 kernels (forward and backward)" {
     var dev = try gpu.testDevice();
     defer dev.deinit();
     if (!dev.hasTf32()) return error.SkipZigTest; // mma.sync TF32 needs sm_80+
-    const cases = [_]struct { D: usize, T: usize, window: usize, lo: bool = false }{
+    const cases = [_]struct { D: usize, T: usize, window: usize, lo: bool = false, do_scale: f32 = 1.0 }{
         .{ .D = 32, .T = 200, .window = 1 << 30, .lo = true },
         .{ .D = 64, .T = 333, .window = 31, .lo = true },
         .{ .D = 32, .T = 200, .window = 1 << 30 },
@@ -307,11 +321,12 @@ test "tensor-core attention matches the f32 kernels (forward and backward)" {
         .{ .D = 64, .T = 37, .window = 1 << 30 },
         .{ .D = 32, .T = 130, .window = 0 },
         .{ .D = 32, .T = 1024, .window = 1 << 30 },
+        .{ .D = 32, .T = 4096, .window = 1 << 30, .do_scale = 3e-5 },
     };
     var ks: [2]Kernels = .{ try Kernels.load(&dev, 32), try Kernels.load(&dev, 64) };
     for (cases, 0..) |c, i| {
         const k = &ks[if (c.D == 32) 0 else 1];
-        const diff = try attnDiff(&dev, k, 2, c.T, 3, c.D, c.window, c.lo, false, 1.0, 100 + i);
+        const diff = try attnDiff(&dev, k, 2, c.T, 3, c.D, c.window, c.lo, false, c.do_scale, 100 + i);
         // TF32 rounding of the mma inputs: errors of order 1e-3 on unit-scale data.
         if (diff[0] > 5e-3 or diff[1] > 5e-3 or diff[2] > 5e-3 or diff[3] > 5e-3) {
             std.debug.print("case {d} (D={d} T={d} window={d}): |do| {e}, |dlse| {e}, rel |ddq| {e}, rel |ddkv| {e}\n", .{ i, c.D, c.T, c.window, diff[0], diff[1], diff[2], diff[3] });
@@ -334,6 +349,7 @@ test "FP16 tensor-core attention matches the f32 kernels (forward and backward)"
         .{ .D = 64, .T = 37, .window = 1 << 30 },
         .{ .D = 32, .T = 130, .window = 0 },
         .{ .D = 32, .T = 1024, .window = 1 << 30 },
+        .{ .D = 32, .T = 4096, .window = 1 << 30, .do_scale = 3e-5 },
     };
     var ks: [2]Kernels = .{ try Kernels.load(&dev, 32), try Kernels.load(&dev, 64) };
     for (cases, 0..) |c, i| {

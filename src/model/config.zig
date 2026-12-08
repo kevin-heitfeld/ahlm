@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const auxmod = @import("auxpred.zig");
+const fastmem = @import("fastmem.zig");
 
 pub const bos: u32 = 256;
 
@@ -37,6 +38,8 @@ pub const Config = struct {
     /// Auxiliary latent prediction (Architecture A / C probes, auxpred.zig) over patches of
     /// `aux.stride` bytes: the top-layer state predicts the layer-1 state k patches ahead.
     aux: auxmod.AuxConfig = .{},
+    /// Persistent fast associative memory layer (N4, fastmem.zig), inserted after layer L/2.
+    mem: fastmem.MemConfig = .{},
 
     pub fn headDim(c: Config) u32 {
         return c.d_model / c.n_heads;
@@ -58,6 +61,8 @@ pub const Config = struct {
         if (!ok) return error.InvalidConfig;
         try c.aux.validate();
         if (c.aux.enabled() and (c.n_layers < 2 or c.d_model > 512)) return error.InvalidConfig;
+        try c.mem.validate();
+        if (c.mem.enabled() and (c.n_layers < 2 or c.d_model > 512)) return error.InvalidConfig;
     }
 };
 
@@ -88,6 +93,8 @@ pub const Layout = struct {
     layers: []LayerParams,
     gf: Tensor, // [d]
     wout: Tensor, // [d, vocab_out]
+    /// Fast memory layer parameters (after wout, before aux heads; empty when disabled).
+    mem: fastmem.MemParams,
     /// Auxiliary prediction heads [d, d] (first `aux_n`), after all model tensors.
     aux: [auxmod.max_horizons]Tensor,
     aux_n: usize,
@@ -121,6 +128,7 @@ pub const Layout = struct {
         }
         self.gf = T(&off, 1, d, false);
         self.wout = T(&off, d, c.vocab_out, true);
+        self.mem = fastmem.MemParams.init(&off, d, c.mem);
         self.aux_off = off;
         self.aux_n = c.aux.count();
         self.aux = @splat(.{ .off = off, .rows = 0, .cols = 0, .decay = false });
@@ -141,12 +149,13 @@ pub const Layout = struct {
         }
         try f(ctx, self.gf);
         try f(ctx, self.wout);
+        try self.mem.forEach(ctx, f);
         for (self.aux[0..self.aux_n]) |h| try f(ctx, h);
     }
 
     /// Parameter count (without alignment padding).
     pub fn count(self: *const Layout) usize {
-        var n: usize = self.emb.len() + self.gf.len() + self.wout.len();
+        var n: usize = self.emb.len() + self.gf.len() + self.wout.len() + self.mem.count();
         for (self.layers) |lp| n += lp.g1.len() + lp.wqkv.len() + lp.wo.len() + lp.g2.len() + lp.w1.len() + lp.w2.len();
         for (self.aux[0..self.aux_n]) |h| n += h.len();
         return n;
@@ -179,6 +188,7 @@ pub fn initParams(lay: *const Layout, c: Config, params: []f32, seed: u64) void 
         }
     };
     lay.forEach(Ctx{ .p = params, .rng = &rng, .lay = lay, .rs = resid_scale }, Ctx.f) catch unreachable;
+    lay.mem.initSpecial(c.mem, params, resid_scale);
 }
 
 fn gaussian(rng: anytype) f64 {

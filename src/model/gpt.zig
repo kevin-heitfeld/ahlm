@@ -10,6 +10,7 @@ const cfgmod = @import("config.zig");
 const ops = @import("ops.zig");
 const stackmod = @import("stack.zig");
 const auxmod = @import("auxpred.zig");
+const fastmem = @import("fastmem.zig");
 const perf = @import("../core/perf.zig");
 const Config = cfgmod.Config;
 const Layout = cfgmod.Layout;
@@ -31,6 +32,8 @@ pub const Model = struct {
     B: usize,
     T: usize,
     N: usize,
+    max_n: usize,
+    max_t: usize,
     k: ops.Kernels,
     arena: ops.DevArena,
     params: Buf,
@@ -40,6 +43,11 @@ pub const Model = struct {
     inputs: IBuf,
     targets: IBuf,
     stack: stackmod.Stack,
+    stack_hi: ?stackmod.Stack,
+    fm: fastmem.FastMem,
+    mem_streams: usize,
+    mem_lseq: usize,
+    mem_write: bool,
     ws: stackmod.Workspace,
     hf: Buf,
     rf: Buf,
@@ -71,6 +79,11 @@ pub const Model = struct {
         self.B = B;
         self.T = c.seq_len;
         self.N = B * c.seq_len;
+        self.max_n = self.N;
+        self.max_t = self.T;
+        self.mem_streams = B;
+        self.mem_lseq = self.T;
+        self.mem_write = true;
         self.step = 0;
         self.arena = .{ .gpa = gpa, .dev = dev };
         errdefer self.arena.deinit();
@@ -101,8 +114,19 @@ pub const Model = struct {
         var windows: [64]u32 = undefined;
         for (0..c.n_layers) |l| windows[l] = c.layerWindow(@intCast(l));
         const dims: stackmod.Dims = .{ .B = B, .T = self.T, .d = d, .H = c.n_heads, .ff = c.d_ff, .rope_base = c.rope_base, .eps = c.eps };
-        self.stack = try stackmod.Stack.init(gpa, a, dims, self.lay.layers, windows[0..c.n_layers]);
-        errdefer self.stack.deinit(gpa);
+        if (c.mem.enabled()) {
+            const mid: usize = c.n_layers / 2;
+            self.stack = try stackmod.Stack.init(gpa, a, dims, self.lay.layers[0..mid], windows[0..mid]);
+            errdefer self.stack.deinit(gpa);
+            self.stack_hi = try stackmod.Stack.init(gpa, a, dims, self.lay.layers[mid..c.n_layers], windows[mid..c.n_layers]);
+            errdefer self.stack_hi.?.deinit(gpa);
+            self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, N, @max(B, 1), self.lay.mem);
+        } else {
+            self.stack = try stackmod.Stack.init(gpa, a, dims, self.lay.layers, windows[0..c.n_layers]);
+            errdefer self.stack.deinit(gpa);
+            self.stack_hi = null;
+            self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, 0, 0, self.lay.mem);
+        }
         self.ws = try stackmod.Workspace.init(a, N, d, c.d_ff, c.n_heads);
         self.hf = try a.f32s(N * d);
         self.rf = try a.f32s(N);
@@ -143,10 +167,45 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         self.aux.deinit();
         self.gpa.free(self.host_pcount);
+        if (self.stack_hi) |*sh| sh.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.arena.deinit();
         self.gpa.free(self.tensors);
         self.lay.deinit(self.gpa);
+    }
+
+    /// Re-shape the active [B, T] grid within the pre-allocated N_max buffer (zero reallocation).
+    /// Enables mixing e.g. (B=8, T=2048) mini-stream steps with (B=4, T=4096) in-context steps.
+    pub fn setShape(self: *Model, B_cur: usize, T_cur: usize) void {
+        std.debug.assert(B_cur * T_cur <= self.max_n and T_cur <= self.max_t and B_cur > 0 and T_cur > 0);
+        self.B = B_cur;
+        self.T = T_cur;
+        self.N = B_cur * T_cur;
+        self.stack.dims.B = B_cur;
+        self.stack.dims.T = T_cur;
+        if (self.stack_hi) |*sh| {
+            sh.dims.B = B_cur;
+            sh.dims.T = T_cur;
+        }
+    }
+
+    pub fn setMemMode(self: *Model, n_streams: usize, l_seq: usize, do_write: bool) void {
+        std.debug.assert(n_streams * l_seq == self.N);
+        self.mem_streams = n_streams;
+        self.mem_lseq = l_seq;
+        self.mem_write = do_write;
+    }
+
+    pub fn resetMem(self: *Model) !void {
+        try self.fm.resetState(self.dev);
+    }
+
+    pub fn commitMem(self: *Model, n_streams: usize) !void {
+        try self.fm.commitState(self.dev, &self.k, n_streams);
+    }
+
+    pub fn memBalanceLoss(self: *Model) !f64 {
+        return self.fm.balanceLoss(self.dev);
     }
 
     /// Bytes of device memory held by the model.
@@ -185,13 +244,13 @@ pub const Model = struct {
     /// Upload a batch: `inputs` and `targets` hold B*T symbols each (inputs may contain BOS).
     pub fn setBatch(self: *Model, inputs: []const i32, targets: []const i32) !void {
         std.debug.assert(inputs.len == self.N and targets.len == self.N);
-        try self.dev.upload(i32, self.inputs, inputs);
-        try self.dev.upload(i32, self.targets, targets);
+        try self.dev.upload(i32, self.inputs.slice(0, self.N), inputs);
+        try self.dev.upload(i32, self.targets.slice(0, self.N), targets);
     }
 
     /// Per-token losses (nats) of the last forward pass.
     pub fn getLosses(self: *Model, host: []f32) !void {
-        try self.dev.download(f32, host, self.loss_tok);
+        try self.dev.download(f32, host, self.loss_tok.slice(0, host.len));
     }
 
     /// Forward pass over the current batch. With `want_grad`, the logits buffer is replaced by
@@ -207,15 +266,20 @@ pub const Model = struct {
         const P = self.params;
         try dev.launch(k.embed_fwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, t(P, self.lay.emb).ptr, self.stack.input().ptr, ci(N), ci(d) });
         try self.stack.forward(dev, k, P);
+        const top_out = if (self.stack_hi) |*sh| blk: {
+            try self.fm.forward(dev, k, P, self.stack.output(), sh.input(), self.mem_streams, self.mem_lseq, c.eps, self.mem_write, want_grad);
+            try sh.forward(dev, k, P);
+            break :blk sh.output();
+        } else self.stack.output();
         if (self.aux.nh > 0) {
             const B = self.B;
             const T = self.T;
             const Tn = self.Tn;
-            try dev.launch(k.gather_rows, grid1(B * Tn * d, 256), .{ 256, 1, 1 }, 0, .{ self.stack.output().ptr, self.pstart.ptr, self.pcount.ptr, self.zrows.ptr, ci(B), ci(T), ci(Tn), ci(d) });
+            try dev.launch(k.gather_rows, grid1(B * Tn * d, 256), .{ 256, 1, 1 }, 0, .{ top_out.ptr, self.pstart.ptr, self.pcount.ptr, self.zrows.ptr, ci(B), ci(T), ci(Tn), ci(d) });
             try dev.launch(k.gather_rows, grid1(B * Tn * d, 256), .{ 256, 1, 1 }, 0, .{ self.stack.xs[1].ptr, self.pstart.ptr, self.pcount.ptr, self.xrows.ptr, ci(B), ci(T), ci(Tn), ci(d) });
             try self.aux.forward(dev, k, P, self.zrows, self.xrows, self.pcount, self.host_pcount, B, Tn, want_grad);
         }
-        try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.stack.output().ptr, t(P, self.lay.gf).ptr, self.hf.ptr, self.rf.ptr, ci(N), ci(d), c.eps });
+        try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ top_out.ptr, t(P, self.lay.gf).ptr, self.hf.ptr, self.rf.ptr, ci(N), ci(d), c.eps });
         try dev.gemm(false, false, N, c.vocab_out, d, 1, self.hf, t(P, self.lay.wout), 0, self.logits);
         const gscale: f32 = if (want_grad) 1.0 / @as(f32, @floatFromInt(N)) else 0;
         try dev.launch(k.xent, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.logits.ptr, self.targets.ptr, self.loss_tok.ptr, ci(N), ci(c.vocab_out), gscale });
@@ -236,12 +300,13 @@ pub const Model = struct {
         const lay = &self.lay;
         const rms_blocks: u32 = @intCast(@min((N + 7) / 8, @as(usize, dev.sm_count) * 8));
         const rms_shared: u32 = @intCast(8 * d * @sizeOf(f32));
+        const top_out = if (self.stack_hi) |*sh| sh.output() else self.stack.output();
 
         try dev.zero(f32, G);
         try dev.gemm(true, false, d, V, N, 1, self.hf, self.logits, 0, t(G, lay.wout));
         try dev.gemm(false, true, N, d, V, 1, self.logits, t(P, lay.wout), 0, self.dh);
         try dev.zero(f32, self.dx);
-        try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.stack.output().ptr, t(P, lay.gf).ptr, self.rf.ptr, self.dh.ptr, self.dx.ptr, t(G, lay.gf).ptr, ci(N), ci(d) });
+        try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ top_out.ptr, t(P, lay.gf).ptr, self.rf.ptr, self.dh.ptr, self.dx.ptr, t(G, lay.gf).ptr, ci(N), ci(d) });
         if (self.aux.nh > 0) {
             const B = self.B;
             const T = self.T;
@@ -249,6 +314,10 @@ pub const Model = struct {
             try dev.zero(f32, self.dzrows);
             try self.aux.backward(dev, P, G, self.zrows, self.dzrows, B * Tn);
             if (!c.aux.probe) try dev.launch(k.scatter_add_rows, grid1(B * Tn * d, 256), .{ 256, 1, 1 }, 0, .{ self.dzrows.ptr, self.pstart.ptr, self.pcount.ptr, self.dx.ptr, ci(B), ci(T), ci(Tn), ci(d) });
+        }
+        if (self.stack_hi) |*sh| {
+            try sh.backward(dev, k, P, G, self.ws, self.dx);
+            try self.fm.backward(dev, k, P, G, self.stack.output(), self.dx);
         }
         try self.stack.backward(dev, k, P, G, self.ws, self.dx);
         const emb_blocks = [3]u32{ c.vocab_in, @intCast((d + 127) / 128), 1 };

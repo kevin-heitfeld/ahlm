@@ -46,7 +46,7 @@ const usage =
     \\  presets  list the source presets with their main parameters
     \\  train    train a byte Transformer baseline on a benchmark package (GPU)
     \\  online   online learning on a WorldStream evaluation stream (GPU): --run META (a flat run
-    \\           trained on the package)  --schedule S (interleaved)  --method frozen|ogd|replay|retrieve
+    \\           trained on the package)  --schedule S (interleaved)  --method frozen|ogd|replay|retrieve|fastmem
     \\           --lr X (1e-4)  --wd X (0)  --steps-per-doc N (1)  --warmup-docs N (linear lr
     \\           warm-up over the first N updates, 0)  --replay-docs N (64; replay: reservoir,
     \\           retrieve: buffer of raw documents)  --replay-batch N (1)
@@ -127,6 +127,11 @@ const usage =
     \\         --aux-horizons LIST (e.g. 1,2,4: rows ahead; B-det rows are chunks, flat rows
     \\           patches of --aux-stride bytes, default 4) --aux-weight X (weight of the loss)
     \\         --aux-probe (C: heads trained as probes, no gradient into the model)
+    \\  FastMem (N4 persistent associative memory, flat; fastmem.zig):
+    \\         --mem-heads N (0 = off; dense heads or routed banks) --mem-dk N (32) --mem-dv N (16)
+    \\         --mem-topk R (0 = dense, 1..4 = sparse top-r routed) --mem-f32 (disable fp16 state)
+    \\         --mem-decay (enable learned decay gamma in (0.5, 1)) --mem-bal X (0.01)
+    \\         --mem-reset N (WorldStream mini-stream reset docs, default 96)
     \\  HPGM:  --enc-layers --main-layers --dec-layers --window --n-max as for B-det, and
     \\         --post-layers N (posterior encoder, default 1) --post-window W (default: --window)
     \\         --d-z N (latent dimension, 32) --d-hazard N (hazard MLP width, 256)
@@ -256,6 +261,14 @@ const Args = struct {
     warmup_docs: u32 = 0,
     train_context: []const u8 = "previous",
     retrieve_policy: []const u8 = "fifo",
+    mem_heads: u32 = 0,
+    mem_dk: u32 = 32,
+    mem_dv: u32 = 16,
+    mem_topk: u32 = 0,
+    mem_fp16: bool = true,
+    mem_decay: bool = false,
+    mem_bal: f32 = 0.01,
+    mem_reset: usize = 96,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -315,6 +328,14 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--no-dec-bytes")) {
             a.dec_bytes = false;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--mem-f32")) {
+            a.mem_fp16 = false;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--mem-decay")) {
+            a.mem_decay = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -502,6 +523,18 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.ctx_prob = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--release-over")) {
             a.release_over = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-heads")) {
+            a.mem_heads = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-dk")) {
+            a.mem_dk = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-dv")) {
+            a.mem_dv = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-topk")) {
+            a.mem_topk = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-bal")) {
+            a.mem_bal = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-reset")) {
+            a.mem_reset = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--ends-from")) {
             a.ends_from = val;
         } else if (std.mem.eql(u8, opt, "--params")) {
@@ -698,6 +731,15 @@ pub fn main(init: std.process.Init) !u8 {
                 .d_ff = args.d_ff,
                 .context = args.context,
                 .aux = aux_cfg,
+                .mem = .{
+                    .heads = args.mem_heads,
+                    .d_k = args.mem_dk,
+                    .d_v = args.mem_dv,
+                    .topk = args.mem_topk,
+                    .fp16_state = args.mem_fp16,
+                    .decay = args.mem_decay,
+                    .balance_weight = args.mem_bal,
+                },
             } } else {
                 std.log.err("unknown --arch '{s}' (flat | bdet | hpgm)", .{args.arch});
                 return 2;
@@ -718,6 +760,7 @@ pub fn main(init: std.process.Init) !u8 {
             .save_every = args.save_every,
             .resume_run = args.resume_run,
             .ckpt_every = args.ckpt_every,
+            .mem_reset_docs = args.mem_reset,
             .hpgm = .{
                 .kl_warmup = args.kl_warmup,
                 .free_bits = args.free_bits,
@@ -792,7 +835,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     } else if (std.mem.eql(u8, args.command, "online")) {
         const method = std.meta.stringToEnum(online.Method, args.method) orelse {
-            std.log.err("--method: frozen, ogd, replay or retrieve, got '{s}'", .{args.method});
+            std.log.err("--method: frozen, ogd, replay, retrieve or fastmem, got '{s}'", .{args.method});
             return 2;
         };
         const train_context: online.TrainContext = if (std.mem.eql(u8, args.train_context, "previous"))
@@ -1141,6 +1184,7 @@ test {
     _ = @import("model/ops.zig");
     _ = @import("synth/lagoracle.zig");
     _ = @import("model/stack.zig");
+    _ = @import("model/fastmem.zig");
     _ = @import("model/auxpred.zig");
     _ = @import("model/bdet_config.zig");
     _ = @import("model/ref_bdet.zig");

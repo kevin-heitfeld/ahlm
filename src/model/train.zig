@@ -24,6 +24,7 @@ const bdet = @import("bdet.zig");
 const bc = @import("bdet_config.zig");
 const hpgm = @import("hpgm.zig");
 const hc = @import("hpgm_config.zig");
+const fastmem = @import("fastmem.zig");
 const auxmod = @import("auxpred.zig");
 const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
@@ -138,6 +139,8 @@ pub const Options = struct {
     /// Write the resumable checkpoint runs/<name>/ckpt.bin every this many steps (0 = off). It
     /// is written to ckpt.tmp and renamed, and deleted once summary.json is written.
     ckpt_every: usize = 1000,
+    /// FastMem meta-training: reset persistent state M every N stream documents (0 = never).
+    mem_reset_docs: usize = 96,
     hpgm: HpgmTraining = .{},
 };
 
@@ -489,8 +492,92 @@ pub fn forwardFlopsPerByte(c: Config) f64 {
         attn += 4 * d * keys / @as(f64, @floatFromInt(T));
     }
     const mat = L * 2 * (d * 3 * d + d * d + 2 * d * ff) + 2 * d * @as(f64, @floatFromInt(c.vocab_out));
-    return mat + attn;
+    return mat + attn + c.mem.flopsPerByte(c.d_model);
 }
+
+/// Stateful multi-world mini-stream sampler built on the fly from `WorldSet.train` ctx windows
+/// in `train.bytes` (each ctx window holds [intro(w), later(w)] of length 2 * N).
+const WsMiniStream = struct {
+    ctx_ids: []usize,
+    cursor: usize = 0,
+    rng: Rng,
+    ring: [128]?usize = @splat(null),
+    pos: usize = 0,
+    docs_since_reset: usize = 0,
+
+    fn init(gpa: std.mem.Allocator, data: Data, T: usize, seed: u64) !WsMiniStream {
+        const N = T / 2;
+        var list: std.ArrayList(usize) = .empty;
+        errdefer list.deinit(gpa);
+        for (0..data.docs) |i| {
+            const win = data.bytes[i * T ..][0..T];
+            const t0 = ws.parseTag(win[0..N]) catch continue;
+            const t1 = ws.parseTag(win[N..T]) catch continue;
+            if (t0 == t1) try list.append(gpa, i);
+        }
+        const ids = try list.toOwnedSlice(gpa);
+        var rng = Rng.derive(seed, 0x464D_5354, 0);
+        rng.shuffle(usize, ids);
+        return .{ .ctx_ids = ids, .rng = rng };
+    }
+
+    fn deinit(self: *WsMiniStream, gpa: std.mem.Allocator) void {
+        gpa.free(self.ctx_ids);
+    }
+
+    fn nextCtx(self: *WsMiniStream) usize {
+        if (self.cursor == self.ctx_ids.len) {
+            self.rng.shuffle(usize, self.ctx_ids);
+            self.cursor = 0;
+        }
+        const id = self.ctx_ids[self.cursor];
+        self.cursor += 1;
+        return id;
+    }
+
+    /// Fill `s_seg` sequential documents of length N = T/2 into `inputs`/`targets`.
+    /// Returns true if persistent state M should be reset before this segment.
+    fn nextSegment(self: *WsMiniStream, data: Data, T: usize, s_seg: usize, reset_docs: usize, inputs: []i32, targets: []i32) bool {
+        const N = T / 2;
+        var do_reset = false;
+        if (reset_docs > 0 and self.docs_since_reset >= reset_docs) {
+            do_reset = true;
+            self.docs_since_reset = 0;
+            @memset(&self.ring, null);
+        }
+        for (0..s_seg) |b| {
+            const slot = self.pos % self.ring.len;
+            const doc_bytes: []const u8 = if (self.ring[slot]) |win_id| blk: {
+                self.ring[slot] = null;
+                break :blk data.bytes[win_id * T + N ..][0..N];
+            } else blk: {
+                const win_id = self.nextCtx();
+                const short_hi: usize = @max(2, s_seg);
+                const delay: usize = if (self.rng.uniform() < 0.75)
+                    1 + self.rng.below(short_hi - 1)
+                else
+                    short_hi + self.rng.below((64 -| short_hi) + 1);
+                var off = delay;
+                while (off < self.ring.len - 1) : (off += 1) {
+                    const dst = (self.pos + off) % self.ring.len;
+                    if (self.ring[dst] == null) {
+                        self.ring[dst] = win_id;
+                        break;
+                    }
+                }
+                break :blk data.bytes[win_id * T ..][0..N];
+            };
+            self.pos += 1;
+            self.docs_since_reset += 1;
+            inputs[b * N] = @intCast(cfgmod.bos);
+            for (0..N) |t| {
+                targets[b * N + t] = doc_bytes[t];
+                if (t + 1 < N) inputs[b * N + t + 1] = doc_bytes[t];
+            }
+        }
+        return do_reset;
+    }
+};
 
 pub fn lrAt(o: Options, step: usize) f32 {
     if (step < o.warmup) return o.lr * @as(f32, @floatFromInt(step + 1)) / @as(f32, @floatFromInt(o.warmup));
@@ -619,7 +706,19 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
         const c = cfg;
         const ctx_str = if (c.context) |w| try std.fmt.allocPrint(gpa, "{d}", .{w}) else try gpa.dupe(u8, "full");
         defer gpa.free(ctx_str);
-        try log.print("model: flat, d={d} L={d} H={d} ff={d} context={s}, {d} params, {d:.2} MFLOP/byte fwd\n", .{ c.d_model, c.n_layers, c.n_heads, c.d_ff, ctx_str, n_params, forwardFlopsPerByte(c) * 1e-6 });
+        try log.print("model: flat, d={d} L={d} H={d} ff={d} context={s}, {d} params, {d:.2} MFLOP/byte fwd", .{ c.d_model, c.n_layers, c.n_heads, c.d_ff, ctx_str, n_params, forwardFlopsPerByte(c) * 1e-6 });
+        if (c.mem.enabled()) {
+            try log.print(", FastMem({s} H={d} dk={d} dv={d} topk={d} S={d} B{s})", .{
+                if (c.mem.isRouted()) "routed" else "dense",
+                c.mem.heads,
+                c.mem.d_k,
+                c.mem.d_v,
+                c.mem.topk,
+                c.mem.storedBytes(),
+                if (c.mem.decay) " decay" else "",
+            });
+        }
+        try log.writeAll("\n");
     } else if (@TypeOf(cfg) == hc.HpgmConfig) {
         const c = cfg;
         try log.print("model: HPGM (L=1, {s}), d={d} H={d} ff={d} layers enc/post/main/dec {d}/{d}/{d}/{d}, windows {d}/{d}/{d}, d_z {d}, n_max {d}, lookahead {d}, z lookahead {d}, {d} params\n", .{
@@ -803,6 +902,26 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         cursor += 1;
     };
 
+    const has_mem = comptime (M == gpt.Model);
+    const mem_on = if (comptime has_mem) c.mem.enabled() else false;
+    var mem_stream: ?WsMiniStream = null;
+    defer if (mem_stream) |*ms| ms.deinit(gpa);
+    var mem_saved: ?@import("ops.zig").Buf = null;
+    defer if (mem_saved) |sb| dev.free(sb);
+    if (comptime has_mem) {
+        if (c.mem.enabled()) {
+            mem_saved = try dev.alloc(f32, @max(B, 1) * c.mem.stateElems());
+            try dev.zero(f32, mem_saved.?);
+            if (classes) |*cl| if (cl.worldstream and T % 2 == 0) {
+                var ms = try WsMiniStream.init(gpa, train, T, o.seed);
+                if (ms.ctx_ids.len > 0) {
+                    try log.print("FastMem meta-training: {d} train ctx worlds, stateful {d}-doc mini-streams (reset every {d} docs, 25% in-context windows)\n", .{ ms.ctx_ids.len, 2 * B, o.mem_reset_docs });
+                    mem_stream = ms;
+                } else ms.deinit(gpa);
+            };
+        }
+    }
+
     var rate_mu: f32 = if (resumed) |h| h.rate_mu else 0;
     var last_rate: f64 = std.math.nan(f64);
     const hp_base: @import("ops.zig").AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
@@ -854,16 +973,73 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         if (grad_acc) |gbuf| try dev.zero(f32, gbuf);
         const inv_ga: f32 = 1.0 / @as(f32, @floatFromInt(ga));
         var rate_sum: f64 = 0;
+        var mem_used_stream = false;
         for (0..ga) |micro| {
-            for (0..B) |b| {
-                if (cursor == train.docs) {
-                    rng.shuffle(usize, perm);
-                    cursor = 0;
+            if (comptime has_mem) {
+                if (mem_on) {
+                    if (mem_stream) |*ms| {
+                        const is_ctx_step = (step % 4 == 3);
+                        if (!is_ctx_step) {
+                            mem_used_stream = true;
+                            const s_seg = 2 * B;
+                            const doc_len = T / 2;
+                            if (ms.nextSegment(train, T, s_seg, o.mem_reset_docs, inputs, targets)) {
+                                try model.resetMem();
+                            }
+                            model.setShape(s_seg, doc_len);
+                            model.setMemMode(1, B * T, true);
+                        } else {
+                            // 25% in-context steps: save persistent M, run standard 4096-B windows with M=0 read-only.
+                            try dev.copy(f32, mem_saved.?, model.fm.m_init);
+                            try model.resetMem();
+                            model.setShape(B, T);
+                            model.setMemMode(B, T, false);
+                            for (0..B) |b| {
+                                if (cursor == train.docs) {
+                                    rng.shuffle(usize, perm);
+                                    cursor = 0;
+                                }
+                                ids[b] = perm[cursor];
+                                cursor += 1;
+                            }
+                            makeBatch(train, ids[0..B], T, inputs, targets);
+                        }
+                    } else {
+                        try model.resetMem();
+                        model.setShape(B, T);
+                        model.setMemMode(B, T, true);
+                        for (0..B) |b| {
+                            if (cursor == train.docs) {
+                                rng.shuffle(usize, perm);
+                                cursor = 0;
+                            }
+                            ids[b] = perm[cursor];
+                            cursor += 1;
+                        }
+                        makeBatch(train, ids[0..B], T, inputs, targets);
+                    }
+                } else {
+                    for (0..B) |b| {
+                        if (cursor == train.docs) {
+                            rng.shuffle(usize, perm);
+                            cursor = 0;
+                        }
+                        ids[b] = perm[cursor];
+                        cursor += 1;
+                    }
+                    makeBatch(train, ids[0..B], T, inputs, targets);
                 }
-                ids[b] = perm[cursor];
-                cursor += 1;
+            } else {
+                for (0..B) |b| {
+                    if (cursor == train.docs) {
+                        rng.shuffle(usize, perm);
+                        cursor = 0;
+                    }
+                    ids[b] = perm[cursor];
+                    cursor += 1;
+                }
+                makeBatch(train, ids[0..B], T, inputs, targets);
             }
-            makeBatch(train, ids[0..B], T, inputs, targets);
             try model.setBatch(inputs, targets);
             if (comptime is_hpgm) {
                 try setOracle(&model, train, ids[0..B], T, oracle_buf);
@@ -877,6 +1053,15 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                 }
             }
             try model.backward();
+            if (comptime has_mem) {
+                if (mem_on and mem_stream != null) {
+                    if (mem_used_stream) {
+                        try model.commitMem(1);
+                    } else {
+                        try dev.copy(f32, model.fm.m_init, mem_saved.?);
+                    }
+                }
+            }
             if (grad_acc) |gbuf| {
                 const ntot = model.paramTotal();
                 try dev.launch(model.k.axpy, @import("ops.zig").grid1(ntot, 256), .{ 256, 1, 1 }, 0, .{ gbuf.ptr, model.grads.ptr, inv_ga, @as(i64, @intCast(ntot)) });
@@ -910,12 +1095,16 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&nbuf, "params_step{d}.bin", .{step + 1}), .data = std.mem.sliceAsBytes(params) });
         }
         var train_rates: [3]f64 = @splat(std.math.nan(f64));
+        var last_bal: f64 = 0;
         if (do_log or do_eval) {
             try model.getLosses(losses);
             var s: f64 = 0;
             for (losses) |x| s += x;
             acc_loss += s;
             acc_n += losses.len;
+            if (comptime has_mem) {
+                if (mem_on and model.c.mem.isRouted()) last_bal = try model.memBalanceLoss();
+            }
             if (comptime is_hpgm) {
                 const st = try model.stats();
                 train_rates = .{ st.ce / std.math.ln2, st.klb / std.math.ln2, st.klz / std.math.ln2 };
@@ -924,7 +1113,18 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         var last_near: f64 = std.math.nan(f64);
         var last_ev: EvalResult = .{ .bpb = std.math.nan(f64), .by_pos = undefined };
         if (do_eval) {
+            if (comptime has_mem) {
+                if (mem_on) {
+                    try dev.copy(f32, mem_saved.?, model.fm.m_init);
+                    try model.resetMem();
+                    model.setShape(B, T);
+                    model.setMemMode(B, T, false);
+                }
+            }
             const ev = try evaluate(gpa, &model, val, T, near, cls_ptr, null);
+            if (comptime has_mem) {
+                if (mem_on) try dev.copy(f32, model.fm.m_init, mem_saved.?);
+            }
             last_ev = ev;
             last_val = ev.bpb;
             last_near = ev.near_bpb;
@@ -945,6 +1145,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             if (auxOf(&model) != null) try csv.print("{d:.5}\n", .{aux_mean}) else try csv.writeAll("\n");
             try csv.flush();
             try log.print("step {d:>6}  lr {e:.2}  train {d:.4}  |g| {d:.3}  {d:>7.0} B/s", .{ step + 1, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), bps });
+            if (comptime has_mem) {
+                if (mem_on and model.c.mem.isRouted()) try log.print("  bal {d:.3}", .{last_bal});
+            }
             if (is_bdet) try log.print("  B/chunk {d:.2}", .{model.bytesPerChunk()});
             if (is_hpgm and o.hpgm.target_rate > 0) try log.print("  rate {d:.3} mu {d:.3}", .{ last_rate, rate_mu });
             if (is_hpgm) try log.print("  B/seg {d:.2}  D/R_M/R_z {d:.3}/{d:.3}/{d:.3}  beta_z {d:.2} tau {d:.2}", .{ model.bytesPerChunk(), train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau });
@@ -989,6 +1192,13 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     const train_secs = secs_before + seconds(io, t_start);
 
     // ---- final evaluation and outputs ----
+    if (comptime has_mem) {
+        if (mem_on) {
+            try model.resetMem();
+            model.setShape(B, T);
+            model.setMemMode(B, T, false);
+        }
+    }
     const val_nll = try gpa.alloc(f32, val.bytes.len);
     defer gpa.free(val_nll);
     const ev = try evaluate(gpa, &model, val, T, near, cls_ptr, val_nll);
@@ -1066,6 +1276,21 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         }
         try j.endArray();
         try auxJson(&j, c.aux, true);
+        if (c.mem.enabled()) {
+            try j.key("mem");
+            try j.beginObject();
+            try j.fieldInt("heads", c.mem.heads);
+            try j.fieldInt("d_k", c.mem.d_k);
+            try j.fieldInt("d_v", c.mem.d_v);
+            try j.fieldInt("topk", c.mem.topk);
+            try j.fieldBool("fp16_state", c.mem.fp16_state);
+            try j.fieldBool("decay", c.mem.decay);
+            try j.fieldFloat("balance_weight", c.mem.balance_weight);
+            try j.fieldFloat("beta_bias_init", c.mem.beta_bias_init);
+            try j.fieldFloat("gamma_bias_init", c.mem.gamma_bias_init);
+            try j.fieldInt("stored_bytes", c.mem.storedBytes());
+            try j.endObject();
+        }
     } else {
         try j.fieldStr("arch", "bdet");
         try j.fieldInt("d_model", c.d_model);
