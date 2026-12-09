@@ -48,13 +48,21 @@ pub const MemConfig = struct {
     decay: bool = false,
     /// Switch load-balancing auxiliary loss weight (routed mode only).
     balance_weight: f32 = 0.01,
-    /// Initial write-gate bias (sigmoid(-2) ~ 0.12).
+    /// EMA decay rate for routed bank usage `bank_f_ema` (1.0 = instantaneous per-step).
+    bal_ema: f32 = 0.01,
+    /// Insertion depth: 0 = auto (n_layers / 2); 1..n_layers-1 = after that Transformer layer.
+    layer: u32 = 0,
+    /// Initial write-gate bias (sigmoid(-2) ~ 0.12; -4.5 ~ 0.011 preserves intro headers).
     beta_bias_init: f32 = -2.0,
     /// Initial decay-gate bias when decay == true (0.5 + 0.5*sigmoid(4) ~ 0.991).
     gamma_bias_init: f32 = 4.0,
 
     pub fn enabled(c: MemConfig) bool {
         return c.heads > 0;
+    }
+
+    pub fn insertAfter(c: MemConfig, n_layers: u32) usize {
+        return if (c.layer == 0) @as(usize, n_layers) / 2 else @as(usize, c.layer);
     }
 
     pub fn isRouted(c: MemConfig) bool {
@@ -87,7 +95,8 @@ pub const MemConfig = struct {
         if (c.heads == 0) return;
         const ok = c.d_k >= 4 and c.d_k <= 32 and c.d_v >= 4 and c.d_v <= 16 and
             c.topk <= 4 and c.topk <= c.heads and c.heads <= 512 and
-            c.balance_weight >= 0 and (!c.isRouted() or c.heads <= 256);
+            c.balance_weight >= 0 and c.bal_ema > 0 and c.bal_ema <= 1.0 and
+            (!c.isRouted() or c.heads <= 256);
         if (!ok) return error.InvalidConfig;
     }
 
@@ -119,6 +128,8 @@ pub const SummaryMem = struct {
     fp16_state: bool = true,
     decay: bool = false,
     balance_weight: f32 = 0.01,
+    bal_ema: f32 = 0.01,
+    layer: u32 = 0,
     beta_bias_init: f32 = -2.0,
     gamma_bias_init: f32 = 4.0,
 
@@ -131,6 +142,8 @@ pub const SummaryMem = struct {
             .fp16_state = c.fp16_state,
             .decay = c.decay,
             .balance_weight = c.balance_weight,
+            .bal_ema = c.bal_ema,
+            .layer = c.layer,
             .beta_bias_init = c.beta_bias_init,
             .gamma_bias_init = c.gamma_bias_init,
         };
@@ -146,6 +159,8 @@ pub const SummaryMem = struct {
             .fp16_state = s.fp16_state,
             .decay = s.decay,
             .balance_weight = s.balance_weight,
+            .bal_ema = s.bal_ema,
+            .layer = s.layer,
             .beta_bias_init = s.beta_bias_init,
             .gamma_bias_init = s.gamma_bias_init,
         };
@@ -251,6 +266,7 @@ pub const FastMem = struct {
     topk_idx: IBuf, // [N, topk]
     topk_w: Buf, // [N, topk]
     bank_f: Buf, // [G]
+    bank_f_ema: Buf, // [G] long-horizon EMA of bank_f for world-level load balancing
     bank_p: Buf, // [G]
     yp_buf: Buf, // [N, topk, d_v]
     // Shared state & output
@@ -316,6 +332,7 @@ pub const FastMem = struct {
             .topk_idx = iempty,
             .topk_w = empty,
             .bank_f = empty,
+            .bank_f_ema = empty,
             .bank_p = empty,
             .yp_buf = empty,
             .e_buf = empty,
@@ -376,7 +393,14 @@ pub const FastMem = struct {
             self.topk_idx = try arena.i32s(max_n * r);
             self.topk_w = try arena.f32s(max_n * r);
             self.bank_f = try arena.f32s(c.heads);
+            self.bank_f_ema = try arena.f32s(c.heads);
             self.bank_p = try arena.f32s(c.heads);
+            {
+                const init_f = try arena.gpa.alloc(f32, c.heads);
+                defer arena.gpa.free(init_f);
+                @memset(init_f, 1.0 / @as(f32, @floatFromInt(c.heads)));
+                try dev.upload(f32, self.bank_f_ema, init_f);
+            }
             self.yp_buf = try arena.f32s(max_n * r * c.d_v);
             self.e_buf = try arena.f32s(max_n * r * c.d_v);
             self.dq_sl = try arena.f32s(max_n * r * c.d_k);
@@ -490,6 +514,15 @@ pub const FastMem = struct {
                 self.bank_f.ptr,   self.bank_p.ptr,  ci(N),             ci(c.heads),
                 ci(c.topk),
             });
+            if (want_grad and do_write) {
+                if (c.bal_ema >= 1.0) {
+                    try dev.copy(f32, self.bank_f_ema, self.bank_f);
+                } else {
+                    try dev.launch(k.fm_ema_update, grid1(c.heads, 64), .{ 64, 1, 1 }, 0, .{
+                        self.bank_f_ema.ptr, self.bank_f.ptr, c.bal_ema, ci(c.heads),
+                    });
+                }
+            }
             try dev.launch(k.fm_routed_fwd, .{ c.heads, @intCast(n_streams), 1 }, .{ 32, 1, 1 }, 0, .{
                 self.q.ptr,       self.k.ptr,     self.v.ptr,        self.beta.ptr,
                 gamma_ptr,        self.topk_idx.ptr, self.topk_w.ptr, self.m_init.ptr,
@@ -522,7 +555,7 @@ pub const FastMem = struct {
         var bf: [256]f32 = undefined;
         var bp: [256]f32 = undefined;
         const G: usize = self.c.heads;
-        try dev.download(f32, bf[0..G], self.bank_f);
+        try dev.download(f32, bf[0..G], self.bank_f_ema);
         try dev.download(f32, bp[0..G], self.bank_p);
         var s: f64 = 0;
         for (0..G) |g| s += @as(f64, bf[g]) * @as(f64, bp[g]);
@@ -585,9 +618,9 @@ pub const FastMem = struct {
             }
             const bal_scale: f32 = if (self.last_write) c.balance_weight else 0;
             try dev.launch(k.fm_route_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
-                self.r_probs.ptr, self.topk_idx.ptr, self.topk_w.ptr, self.dw_sl.ptr,
-                self.bank_f.ptr,  self.dr_logits.ptr, ci(N),          ci(c.heads),
-                ci(r),            bal_scale,
+                self.r_probs.ptr,    self.topk_idx.ptr, self.topk_w.ptr, self.dw_sl.ptr,
+                self.bank_f_ema.ptr, self.dr_logits.ptr, ci(N),          ci(c.heads),
+                ci(r),               bal_scale,
             });
         } else {
             try dev.launch(k.fm_dense_bwd, .{ c.heads, @intCast(n_streams), 1 }, .{ 32, 1, 1 }, bwd_smem, .{
@@ -1333,9 +1366,9 @@ test "FastMem GPU forward and backward match f64 CPU reference (spanning checkpo
     // l_seq = 140 > ckpt_stride (16) spans 9 checkpoint chunks in backward replay.
     try checkGpuVsRef(&dev, &k, .{ .heads = 4, .d_k = 16, .d_v = 8, .topk = 0, .decay = false }, 140, true, 201);
     try checkGpuVsRef(&dev, &k, .{ .heads = 4, .d_k = 16, .d_v = 8, .topk = 0, .decay = true }, 140, true, 202);
-    try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .balance_weight = 0.02 }, 140, true, 203);
-    try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = true, .balance_weight = 0.02 }, 140, true, 204);
-    try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false }, 40, false, 205);
+    try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .balance_weight = 0.02, .bal_ema = 1.0 }, 140, true, 203);
+    try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = true, .balance_weight = 0.02, .bal_ema = 1.0 }, 140, true, 204);
+    try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .bal_ema = 1.0 }, 40, false, 205);
 }
 
 test "FastMem storedBytes matches exact Gate G6 16 KiB budget" {

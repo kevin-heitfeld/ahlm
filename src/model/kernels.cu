@@ -2703,3 +2703,9 @@ extern "C" __global__ void fm_routed_reduce_bwd(const float* src_sl, float* dst,
     for (int a = 0; a < topk; a++) sum += src_sl[(tok * topk + a) * D + j];
     dst[idx] = sum;
 }
+
+extern "C" __global__ void fm_ema_update(float* ema, const float* cur, float alpha, int G) {
+    int g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= G) return;
+    ema[g] = (1.f - alpha) * ema[g] + alpha * cur[g];
+}

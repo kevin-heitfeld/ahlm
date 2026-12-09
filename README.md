@@ -2687,16 +2687,44 @@ Retrieval on the package's own interleaved stream (no update):
 
 - **G5a holds:** η(16) = 0.017 for the best B0, a factor 30 below 0.5. No setting, damaged or
   not, exceeds 0.10 on either stream.
-- **G5b holds on seed 1:** on the blocked stream the best B0 stores a world while it reads the
-  world's 8 consecutive documents (retention η 0.372 at τ, well above the 0.05 floor) and keeps
-  0.029 of it at the end: 92 % lost. Every undamaged setting loses 60–98 %. This is the forgetting
-  the plan expected (H2), visible once forgetting is measured against what was stored.
-- G5b is within a factor 2 of its threshold (0.92 against 0.5), so by the seed rule it is
-  confirmed on two more meta seeds (queued: `ws0-l1-36k-s2`, `-s3`, each with B0 on both
-  schedules). G5a needs no further seeds.
-- The best B0's η̄ (mean of η(64) and the retention at the end, interleaved) is 0.032, so G6's
-  "twice the best B0" asks for 0.064; the retrieval condition (η̄ ≥ 0.44) is the binding one.
-- With G5a and G5b met, N4 (fast memory) and N5 (consolidation) are both open.
+- **G5b holds across all 3 seeds (confirmed 2026-12-08):** on the blocked stream the best B0
+  (`ogd --train-context mixed --lr 1e-4 --steps-per-doc 4`) stores a world while it reads the
+  world's 8 consecutive documents and loses **92.4 % ± 0.2 %** of it by the end:
+
+  | Meta run | Precision | Val BPB | G4 gain / share | `blk` η(τ) / η(end) | `blk` share lost | `blk` F (drift-corr.) | `blk` Δctx dmg | `int` η(end) / η̄ |
+  |---|---|---|---|---|---|---|---|---|
+  | `ws0-l1-36k` (s1) | strict f32 | 1.59324 | 0.1764 / 1.149 | 0.372 / 0.029 | **0.923** | +0.0354 | −0.004 | 0.033 / 0.032 |
+  | `ws0-l1-36k-s2` | FP16 TC (scaled `dS`) | 1.58047 | 0.1894 / 1.125 | 0.349 / 0.026 | **0.926** | +0.0362 | −0.001 | 0.016 / 0.022 |
+  | `ws0-l1-36k-s3` | FP16 TC (scaled `dS`) | 1.57199 | 0.2021 / 1.171 | 0.363 / 0.028 | **0.923** | +0.0407 | +0.005 | 0.040 / 0.037 |
+
+  An earlier FP16 TC attempt on `s2`/`s3` (fixed `dO * 512` scaling) destabilised at 20k–26k steps
+  because `dS = p(dP − D)` underflowed FP16 subnormals at `T = 4096`; dynamic per-warp tile
+  scaling (`f16_mm_pn_scaled` in `kernels.cu`, tested at `T = 4096, do_scale = 3e-5`) resolved it
+  and matched/beat strict f32 at 3× speed (`1.26 h` vs `3.74 h`).
+- The best B0's η̄ (interleaved, 3-seed mean) is `0.030 ± 0.008`, so G6's retrieval floor
+  (`η̄ ≥ 0.44` at `S = 16 KiB`) remains the binding threshold.
+- With G5a and G5b confirmed on 3 seeds, N4 (fast memory) and N5 (consolidation) are both open.
+
+### N4 Fast Memory — Phase 2 (Colab T4, exact S = 16 KiB, 2026-12-08)
+
+First gated delta-rule test (`fastmem.zig`, `fp16`-quantized `S = 16,384 B` state at layer `L/2 = 2`,
+`bb = −2.0`, 75 % stateful 8-doc mini-streams reset every 96 docs + 25 % in-context windows, 36k steps):
+
+| Run | Geometry | Params | Val BPB | G4 share | Online `int` / `blk` / `spc` η(1..64) | η̄ (int) | Δctx dmg |
+|---|---|---|---|---|---|---|---|
+| `ws0-fm-routed-16k` | routed `G=64, dk=16, dv=8, topk=2, bal=0.01` | 3.31 M | 1.58570 | 1.169 | 0.000 | −0.001 | 0.0000 |
+| `ws0-fm-dense-16k` | dense `H=16, dk=32, dv=16` | 3.68 M | 1.61804 | 0.896 | 0.000 | −0.001 | 0.0000 |
+
+**Diagnosis of the `η = 0.000` negative:** both models met G4 with healthy, non-collapsed weights
+and nonzero control drift (−0.0018 / −0.0047), confirming `M` was written and read, but learned
+zero world-specific retention due to three coupled bottlenecks: (1) **step-0 self-erasure** — at
+`bb = −2.0` (β ≈ 0.12), `intro(w)`'s own 1,500 body bytes attenuate the 550-byte header by
+`(1 − 0.12/32)^1500 = 0.0036` before `intro(w)` finishes, vanishing BPTT gradients from `later(w)`;
+(2) **per-segment Switch penalty** (`bal = 0.01` over 8 docs ≈ 5 worlds) penalises world-level bank
+routing by `+0.092 bits/B` (> the entire `0.072` possible gain), forcing uniform per-token bank
+scattering (`bal = 0.010`); (3) **shallow placement (`L/2 = 2`)** leaves only 2 layers below memory
+to bind `#tag` with delimiter-stripped motifs. Next: Rung-1 (`--mem-reset 2` single-world ceiling)
+and Rung-2 (`--mem-layer 3`, `--mem-bb -4.5`, long-horizon EMA router balance).
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 

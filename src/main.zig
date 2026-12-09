@@ -131,7 +131,9 @@ const usage =
     \\         --mem-heads N (0 = off; dense heads or routed banks) --mem-dk N (32) --mem-dv N (16)
     \\         --mem-topk R (0 = dense, 1..4 = sparse top-r routed) --mem-f32 (disable fp16 state)
     \\         --mem-decay (enable learned decay gamma in (0.5, 1)) --mem-bal X (0.01)
-    \\         --mem-reset N (WorldStream mini-stream reset docs, default 96)
+    \\         --mem-bal-ema X (EMA decay for routed bank usage, default 0.01)
+    \\         --mem-layer N (insert after layer N, 0 = L/2) --mem-bb X (write-gate bias init, -2.0)
+    \\         --mem-reset N (WorldStream mini-stream reset docs, default 96; 2 = Rung-1 pairs)
     \\  HPGM:  --enc-layers --main-layers --dec-layers --window --n-max as for B-det, and
     \\         --post-layers N (posterior encoder, default 1) --post-window W (default: --window)
     \\         --d-z N (latent dimension, 32) --d-hazard N (hazard MLP width, 256)
@@ -268,6 +270,9 @@ const Args = struct {
     mem_fp16: bool = true,
     mem_decay: bool = false,
     mem_bal: f32 = 0.01,
+    mem_bal_ema: f32 = 0.01,
+    mem_layer: u32 = 0,
+    mem_bb: f32 = -2.0,
     mem_reset: usize = 96,
 };
 
@@ -533,6 +538,12 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.mem_topk = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--mem-bal")) {
             a.mem_bal = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-bal-ema")) {
+            a.mem_bal_ema = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-layer")) {
+            a.mem_layer = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-bb")) {
+            a.mem_bb = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--mem-reset")) {
             a.mem_reset = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--ends-from")) {
@@ -739,6 +750,9 @@ pub fn main(init: std.process.Init) !u8 {
                     .fp16_state = args.mem_fp16,
                     .decay = args.mem_decay,
                     .balance_weight = args.mem_bal,
+                    .bal_ema = args.mem_bal_ema,
+                    .layer = args.mem_layer,
+                    .beta_bias_init = args.mem_bb,
                 },
             } } else {
                 std.log.err("unknown --arch '{s}' (flat | bdet | hpgm)", .{args.arch});

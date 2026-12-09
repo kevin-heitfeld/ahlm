@@ -62,7 +62,7 @@ pub const Config = struct {
         try c.aux.validate();
         if (c.aux.enabled() and (c.n_layers < 2 or c.d_model > 512)) return error.InvalidConfig;
         try c.mem.validate();
-        if (c.mem.enabled() and (c.n_layers < 2 or c.d_model > 512)) return error.InvalidConfig;
+        if (c.mem.enabled() and (c.n_layers < 2 or c.d_model > 512 or c.mem.insertAfter(c.n_layers) == 0 or c.mem.insertAfter(c.n_layers) >= c.n_layers)) return error.InvalidConfig;
     }
 };
 

@@ -115,12 +115,12 @@ pub const Model = struct {
         for (0..c.n_layers) |l| windows[l] = c.layerWindow(@intCast(l));
         const dims: stackmod.Dims = .{ .B = B, .T = self.T, .d = d, .H = c.n_heads, .ff = c.d_ff, .rope_base = c.rope_base, .eps = c.eps };
         if (c.mem.enabled()) {
-            const mid: usize = c.n_layers / 2;
+            const mid: usize = c.mem.insertAfter(c.n_layers);
             self.stack = try stackmod.Stack.init(gpa, a, dims, self.lay.layers[0..mid], windows[0..mid]);
             errdefer self.stack.deinit(gpa);
             self.stack_hi = try stackmod.Stack.init(gpa, a, dims, self.lay.layers[mid..c.n_layers], windows[mid..c.n_layers]);
             errdefer self.stack_hi.?.deinit(gpa);
-            self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, N, @max(B, 1), self.lay.mem);
+            self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, N, @max(2 * B, 1), self.lay.mem);
         } else {
             self.stack = try stackmod.Stack.init(gpa, a, dims, self.lay.layers, windows[0..c.n_layers]);
             errdefer self.stack.deinit(gpa);

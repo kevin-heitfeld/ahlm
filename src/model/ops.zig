@@ -94,6 +94,7 @@ pub const Kernels = struct {
     fm_routed_combine_fwd: Kernel,
     fm_routed_bwd: Kernel,
     fm_routed_reduce_bwd: Kernel,
+    fm_ema_update: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);
