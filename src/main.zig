@@ -134,6 +134,7 @@ const usage =
     \\         --mem-bal-ema X (EMA decay for routed bank usage, default 0.01)
     \\         --mem-layer N (insert after layer N, 0 = L/2) --mem-bb X (write-gate bias init, -2.0)
     \\         --mem-reset N (WorldStream mini-stream reset docs, default 96; 2 = Rung-1 pairs)
+    \\         --mem-reset-sched LIST (curriculum of reset horizons, e.g. 2,4,8,16,32,96)
     \\  HPGM:  --enc-layers --main-layers --dec-layers --window --n-max as for B-det, and
     \\         --post-layers N (posterior encoder, default 1) --post-window W (default: --window)
     \\         --d-z N (latent dimension, 32) --d-hazard N (hazard MLP width, 256)
@@ -274,6 +275,7 @@ const Args = struct {
     mem_layer: u32 = 0,
     mem_bb: f32 = -2.0,
     mem_reset: usize = 96,
+    mem_reset_sched: ?[]const u8 = null,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -546,6 +548,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.mem_bb = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--mem-reset")) {
             a.mem_reset = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-reset-sched")) {
+            a.mem_reset_sched = val;
         } else if (std.mem.eql(u8, opt, "--ends-from")) {
             a.ends_from = val;
         } else if (std.mem.eql(u8, opt, "--params")) {
@@ -698,6 +702,11 @@ pub fn main(init: std.process.Init) !u8 {
             std.log.err("--aux-* applies to --arch flat and bdet only", .{});
             return 2;
         }
+        var mem_sched_buf: [16]usize = undefined;
+        const mem_sched: []const usize = if (args.mem_reset_sched) |s|
+            parseList("--mem-reset-sched", s, &mem_sched_buf) catch return 2
+        else
+            &.{};
         try train.run(gpa, io, .{
             .data_dir = args.data,
             .run_name = args.run,
@@ -775,6 +784,7 @@ pub fn main(init: std.process.Init) !u8 {
             .resume_run = args.resume_run,
             .ckpt_every = args.ckpt_every,
             .mem_reset_docs = args.mem_reset,
+            .mem_reset_sched = mem_sched,
             .hpgm = .{
                 .kl_warmup = args.kl_warmup,
                 .free_bits = args.free_bits,

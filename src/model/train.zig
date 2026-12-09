@@ -141,8 +141,16 @@ pub const Options = struct {
     ckpt_every: usize = 1000,
     /// FastMem meta-training: reset persistent state M every N stream documents (0 = never).
     mem_reset_docs: usize = 96,
+    /// Optional FastMem curriculum schedule of reset horizons (e.g. 2,4,8,16,32,96 across training).
+    mem_reset_sched: []const usize = &.{},
     hpgm: HpgmTraining = .{},
 };
+
+fn memResetAt(o: Options, step: usize) usize {
+    if (o.mem_reset_sched.len == 0) return o.mem_reset_docs;
+    const idx = @min(o.mem_reset_sched.len - 1, (step * o.mem_reset_sched.len) / @max(1, o.steps));
+    return o.mem_reset_sched[idx];
+}
 
 /// Header of runs/<name>/ckpt.bin, followed by the parameters and the AdamW moments m and v
 /// (f32 each, `n_params` values). Everything else a step depends on is a function of the step:
@@ -420,10 +428,12 @@ fn logWsDeltas(log: *Io.Writer, cl: *const Classes, ev: *const EvalResult) !void
     if (std.math.isFinite(ev.delta_mem) and std.math.isFinite(ev.delta_mem_zero)) {
         const denom = ev.delta_mem_zero - d_ctx;
         const eta0 = if (@abs(denom) > 1e-9) (ev.delta_mem_zero - ev.delta_mem) / denom else std.math.nan(f64);
+        const eta4 = if (@abs(denom) > 1e-9 and std.math.isFinite(ev.delta_mem_k4)) (ev.delta_mem_zero - ev.delta_mem_k4) / denom else std.math.nan(f64);
+        const eta16 = if (@abs(denom) > 1e-9 and std.math.isFinite(ev.delta_mem_k16)) (ev.delta_mem_zero - ev.delta_mem_k16) / denom else std.math.nan(f64);
         const denom_f = ev.delta_mem_zero_first - cl.wsDelta(ev, .ctx, .body_first);
         const eta0_f = if (@abs(denom_f) > 1e-9) (ev.delta_mem_zero_first - ev.delta_mem_first) / denom_f else std.math.nan(f64);
-        try log.print("FastMem Rung-1 (d=0, single world): Δmem {d:.4} vs M=0 {d:.4} (gain {d:.4}, η_mem0 {d:.3}; first {d:.4} vs {d:.4}, η_first {d:.3})\n", .{
-            ev.delta_mem, ev.delta_mem_zero, ev.delta_mem_zero - ev.delta_mem, eta0, ev.delta_mem_first, ev.delta_mem_zero_first, eta0_f,
+        try log.print("FastMem val probe (K=1/4/16 worlds): Δmem {d:.4}/{d:.4}/{d:.4} vs M=0 {d:.4} (η {d:.3}/{d:.3}/{d:.3}; K=1 first {d:.4} vs {d:.4}, η_first {d:.3})\n", .{
+            ev.delta_mem, ev.delta_mem_k4, ev.delta_mem_k16, ev.delta_mem_zero, eta0, eta4, eta16, ev.delta_mem_first, ev.delta_mem_zero_first, eta0_f,
         });
     }
 }
@@ -663,8 +673,10 @@ const EvalResult = struct {
     aux: auxmod.EvalStats = .{},
     /// doclex: bits per byte per byte class (header, body first / near / far recurrence).
     cls_bpb: [max_classes]f64 = @splat(std.math.nan(f64)),
-    /// FastMem Rung-1 (d=0, single world) val probe: Δ on later(w) body bytes with M(intro) vs M=0.
+    /// FastMem val probe: Δ on later(w) body bytes with K=1/4/16 worlds in M vs M=0.
     delta_mem: f64 = std.math.nan(f64),
+    delta_mem_k4: f64 = std.math.nan(f64),
+    delta_mem_k16: f64 = std.math.nan(f64),
     delta_mem_zero: f64 = std.math.nan(f64),
     delta_mem_first: f64 = std.math.nan(f64),
     delta_mem_zero_first: f64 = std.math.nan(f64),
@@ -824,6 +836,63 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                     res.delta_mem = d_mem / n_all;
                     res.delta_mem_zero = d_zero / n_all;
                 }
+                // Multi-world K=4 and K=16 val probes: write K intros into M (fp16-committed between docs),
+                // then score all K corresponding later(w) documents read-only from that shared M.
+                for ([_]struct { k: usize, out: *f64 }{ .{ .k = 4, .out = &res.delta_mem_k4 }, .{ .k = 16, .out = &res.delta_mem_k16 } }) |probe| {
+                    const K = probe.k;
+                    const n_groups = ctx_list.items.len / K;
+                    if (n_groups == 0) continue;
+                    var mk_cls: [max_classes]f64 = @splat(0);
+                    var mk_cnt: [max_classes]usize = @splat(0);
+                    var g: usize = 0;
+                    while (g < n_groups) {
+                        const ng = @min(B, n_groups - g);
+                        try model.resetMem();
+                        model.setShape(B, N);
+                        for (0..K) |j| {
+                            for (0..B) |b| {
+                                const d = ctx_list.items[(g + @min(b, ng - 1)) * K + j];
+                                WsMiniStream.writeDoc(data.bytes[d * T ..][0..N], b, N, inputs, targets);
+                            }
+                            model.setMemMode(B, N, true);
+                            try model.setBatch(inputs[0 .. B * N], targets[0 .. B * N]);
+                            try model.forward(false);
+                            try model.commitMem(B);
+                        }
+                        for (0..K) |j| {
+                            for (0..B) |b| {
+                                const d = ctx_list.items[(g + @min(b, ng - 1)) * K + j];
+                                WsMiniStream.writeDoc(data.bytes[d * T + N ..][0..N], b, N, inputs, targets);
+                            }
+                            model.setMemMode(B, N, false);
+                            try model.setBatch(inputs[0 .. B * N], targets[0 .. B * N]);
+                            try model.forward(false);
+                            try model.getLosses(losses[0 .. B * N]);
+                            for (0..ng) |b| {
+                                const base = ctx_list.items[(g + b) * K + j] * T + N;
+                                for (losses[b * N ..][0..N], 0..) |x, t| {
+                                    const ci_ = cl.cls[base + t];
+                                    mk_cls[ci_] += x;
+                                    mk_cnt[ci_] += 1;
+                                }
+                            }
+                        }
+                        g += ng;
+                    }
+                    var na: f64 = 0;
+                    var dm: f64 = 0;
+                    for ([_]ws.Class{ .body_shared, .body_first, .body_recur }) |cc| {
+                        const ck = @as(usize, @intFromEnum(ws.Role.ctx)) * ws.n_classes + @intFromEnum(cc);
+                        if (mk_cnt[ck] == 0) continue;
+                        const cnt: f64 = @floatFromInt(mk_cnt[ck]);
+                        na += cnt;
+                        dm += (mk_cls[ck] / (cnt * ln2) - cl.exactBpb(ck)) * cnt;
+                    }
+                    if (na > 0) probe.out.* = dm / na;
+                }
+                model.setShape(B, T);
+                model.setMemMode(B, T, false);
+                try model.resetMem();
             }
         };
     }
@@ -1059,8 +1128,14 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                 var ms = try WsMiniStream.init(gpa, train, T, o.seed);
                 if (ms.ctx_ids.len > 0) {
                     const s_seg = 2 * B;
-                    const par: usize = if (o.mem_reset_docs > 0 and o.mem_reset_docs < s_seg and s_seg % o.mem_reset_docs == 0) s_seg / o.mem_reset_docs else 1;
-                    try log.print("FastMem meta-training: {d} train ctx worlds, {d}x{d}-doc mini-streams (reset every {d} docs, 25% in-context windows)\n", .{ ms.ctx_ids.len, par, s_seg / par, o.mem_reset_docs });
+                    const r0 = memResetAt(o, start);
+                    const par: usize = if (r0 > 0 and r0 < s_seg and s_seg % r0 == 0) s_seg / r0 else 1;
+                    try log.print("FastMem meta-training: {d} train ctx worlds, {d}x{d}-doc mini-streams (reset every {d} docs", .{ ms.ctx_ids.len, par, s_seg / par, r0 });
+                    if (o.mem_reset_sched.len > 0) {
+                        try log.writeAll(", sched");
+                        for (o.mem_reset_sched, 0..) |rv, si| try log.print("{s}{d}", .{ if (si == 0) " " else "->", rv });
+                    }
+                    try log.writeAll(", 25% in-context windows)\n");
                     mem_stream = ms;
                 } else ms.deinit(gpa);
             };
@@ -1083,8 +1158,25 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     defer profiler.deinit();
     const prof_first: usize = 5;
 
+    var cur_mem_reset: usize = memResetAt(o, start);
+
     for (start..o.steps) |step| {
         if (o.profile_steps > 0 and step == prof_first) dev.prof = &profiler;
+        if (comptime has_mem) {
+            if (mem_on) if (mem_stream) |*ms| {
+                const want_reset = memResetAt(o, step);
+                if (want_reset != cur_mem_reset) {
+                    cur_mem_reset = want_reset;
+                    ms.docs_since_reset = 0;
+                    @memset(&ms.ring, null);
+                    try model.resetMem();
+                    const s_seg = 2 * B;
+                    const par: usize = if (want_reset > 0 and want_reset < s_seg and s_seg % want_reset == 0) s_seg / want_reset else 1;
+                    try log.print("step {d}: FastMem curriculum -> reset every {d} docs ({d}x{d}-doc streams)\n", .{ step, want_reset, par, s_seg / par });
+                    try log.flush();
+                }
+            };
+        }
         const sched = o.hpgm.at(step, o.steps);
         if (comptime is_hpgm) {
             // oracle phase ends: release the boundaries (evaluation follows suit)
@@ -1129,7 +1221,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                             mem_used_stream = true;
                             const s_seg = 2 * B;
                             const doc_len = T / 2;
-                            const seg = ms.nextSegment(train, T, s_seg, o.mem_reset_docs, inputs, targets);
+                            const seg = ms.nextSegment(train, T, s_seg, cur_mem_reset, inputs, targets);
                             mem_n_streams = seg.n_streams;
                             if (seg.reset) try model.resetMem();
                             model.setShape(s_seg, doc_len);
@@ -1309,7 +1401,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                 if (std.math.isFinite(last_ev.delta_mem) and std.math.isFinite(last_ev.delta_mem_zero)) {
                     const denom = last_ev.delta_mem_zero - d_ctx;
                     const eta0 = if (@abs(denom) > 1e-9) (last_ev.delta_mem_zero - last_ev.delta_mem) / denom else std.math.nan(f64);
-                    try log.print("  Δmem {d:.4}/{d:.4} η0 {d:.3}", .{ last_ev.delta_mem, last_ev.delta_mem_zero, eta0 });
+                    const eta4 = if (@abs(denom) > 1e-9 and std.math.isFinite(last_ev.delta_mem_k4)) (last_ev.delta_mem_zero - last_ev.delta_mem_k4) / denom else std.math.nan(f64);
+                    const eta16 = if (@abs(denom) > 1e-9 and std.math.isFinite(last_ev.delta_mem_k16)) (last_ev.delta_mem_zero - last_ev.delta_mem_k16) / denom else std.math.nan(f64);
+                    try log.print("  Δmem {d:.4}/{d:.4} η(1/4/16) {d:.3}/{d:.3}/{d:.3}", .{ last_ev.delta_mem, last_ev.delta_mem_zero, eta0, eta4, eta16 });
                 }
             };
             if (auxOf(&model)) |ax| {
@@ -1589,6 +1683,16 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                 try j.fieldFloat("delta_mem_body_first", ev.delta_mem_first);
                 try j.fieldFloat("delta_mem_zero_body_first", ev.delta_mem_zero_first);
                 try j.fieldFloat("eta_mem_d0", eta0);
+                if (std.math.isFinite(ev.delta_mem_k4)) {
+                    const eta4 = if (@abs(denom) > 1e-9) (ev.delta_mem_zero - ev.delta_mem_k4) / denom else std.math.nan(f64);
+                    try j.fieldFloat("delta_mem_k4", ev.delta_mem_k4);
+                    try j.fieldFloat("eta_mem_k4", eta4);
+                }
+                if (std.math.isFinite(ev.delta_mem_k16)) {
+                    const eta16 = if (@abs(denom) > 1e-9) (ev.delta_mem_zero - ev.delta_mem_k16) / denom else std.math.nan(f64);
+                    try j.fieldFloat("delta_mem_k16", ev.delta_mem_k16);
+                    try j.fieldFloat("eta_mem_k16", eta16);
+                }
             }
             try j.endObject();
         }

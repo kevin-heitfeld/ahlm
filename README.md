@@ -2723,8 +2723,24 @@ zero world-specific retention due to three coupled bottlenecks: (1) **step-0 sel
 (2) **per-segment Switch penalty** (`bal = 0.01` over 8 docs ≈ 5 worlds) penalises world-level bank
 routing by `+0.092 bits/B` (> the entire `0.072` possible gain), forcing uniform per-token bank
 scattering (`bal = 0.010`); (3) **shallow placement (`L/2 = 2`)** leaves only 2 layers below memory
-to bind `#tag` with delimiter-stripped motifs. Next: Rung-1 (`--mem-reset 2` single-world ceiling)
-and Rung-2 (`--mem-layer 3`, `--mem-bb -4.5`, long-horizon EMA router balance).
+to bind `#tag` with delimiter-stripped motifs.
+
+**Phase 2b — Ladder-of-Complexity diagnostic (`L = 3`, `bb = −4.5`, EMA `bal_ema = 0.01`, `S = 16 KiB`, 2026-12-09):**
+
+| Run | Mode / Reset | Steps | Val BPB | G4 share | Val `Δmem` vs `M=0` (`T=2048`) | `η_mem0` (peak) | `body_first` gain (`η_first`) | Online `blk` τ / `int` η̄ |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `ws0-fm-r1-routed-16k` | routed `G=64, dk=16, dv=8, topk=2` / `reset=2` | 18k | 1.63433 | 0.798 | **0.3885 / 0.4252** (−0.0367) | **+0.699** (**+0.774** @ 8k) | **−0.0881** (**0.615**) | — (Rung-1) |
+| `ws0-fm-r1-dense-16k` | dense `H=16, dk=32, dv=16` / `reset=2` | 18k | 1.61613 | 1.051 | 0.4027 / 0.4170 (−0.0142) | +0.228 (+0.238 @ 17k) | −0.0787 (0.347) | — (Rung-1) |
+| `ws0-fm-r2-routed-16k` | routed `G=64` / `reset=96` from step 0 | 36k | 1.59287 | 1.219 | 0.4054 / 0.4054 (0.0000) | +0.000 | −0.0176 (0.089) | +0.011 / +0.001 |
+| `ws0-fm-r2-dense-16k` | dense `H=16` / `reset=96` from step 0 | 36k | 1.61655 | 0.928 | 0.4016 / 0.4049 (−0.0033) | +0.057 | −0.0450 (0.255) | −0.006 / −0.003 |
+
+- **Rung 1 confirms sparse top-2 routed FastMem:** `ws0-fm-r1-routed-16k` recovers **70–77 %** of
+  full in-context benefit (`−0.0881 bits/B` on `body_first`) through `fp16` `S = 16 KiB` state
+  alone (3.3× dense, 1.4× faster, +29K params).
+- **Rung 2 cold-start trap:** starting directly at `reset = 96` fills `M` with ~50 unrelated worlds
+  before the write/read circuit forms (`go` shrinks to `0.59` vs `2.19` in Rung 1). Next (Phase 2c):
+  horizon curriculum (`--mem-reset-sched 2,4,8,16,32,96`, 48k steps) + live `K = 1/4/16`-world val
+  probes across `G = 64`, `G = 128`, and `G = 64 + decay`.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 
