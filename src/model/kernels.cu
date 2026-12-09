@@ -2285,13 +2285,13 @@ extern "C" __global__ void fm_gate_fwd(const float* raw, const float* bias, floa
     out[idx] = lo + (hi - lo) * s;
 }
 
-extern "C" __global__ void fm_gate_bwd(const float* out, const float* dout, float* draw, int N, int H, float lo, float hi) {
+extern "C" __global__ void fm_gate_bwd(const float* out, const float* dout, float* draw, int N, int H, float lo, float hi, float add_g) {
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     long tot = (long)N * H;
     if (idx >= tot) return;
     float span = hi - lo;
     float s = (out[idx] - lo) / span;
-    draw[idx] = dout[idx] * span * s * (1.f - s);
+    draw[idx] = (dout[idx] + add_g) * span * s * (1.f - s);
 }
 
 // Straight-through fp16 rounding of carried persistent memory state (honest 2 B/element accounting).
@@ -2304,6 +2304,33 @@ extern "C" __global__ void fm_quant_f16(float* x, int n) {
     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
     asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(h));
     x[i] = out;
+}
+
+// Per-bank symmetric int8 quantization with fp16 scale (honest 1 B/elem + 2 B/bank accounting).
+// 1 warp per bank.
+extern "C" __global__ void fm_quant_i8(float* x, int n_banks, int bank_elems) {
+    int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (b >= n_banks) return;
+    float* row = x + (long)b * bank_elems;
+    float mx = 0.f;
+    for (int i = lane; i < bank_elems; i += 32) mx = fmaxf(mx, fabsf(row[i]));
+    mx = warp_max(mx);
+    if (mx <= 1e-12f) {
+        for (int i = lane; i < bank_elems; i += 32) row[i] = 0.f;
+        return;
+    }
+    float sc = fminf(mx / 127.f, 65504.f);
+    unsigned short h;
+    float scale;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(sc));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(scale) : "h"(h));
+    scale = fmaxf(scale, 6.1035156e-5f);
+    float inv = 1.f / scale;
+    for (int i = lane; i < bank_elems; i += 32) {
+        float q = rintf(fminf(fmaxf(row[i] * inv, -127.f), 127.f));
+        row[i] = q * scale;
+    }
 }
 
 // Top-r bank router forward (G <= 256, topk <= 4): 1 warp per token.

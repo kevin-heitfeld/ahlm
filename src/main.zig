@@ -129,9 +129,10 @@ const usage =
     \\         --aux-probe (C: heads trained as probes, no gradient into the model)
     \\  FastMem (N4 persistent associative memory, flat; fastmem.zig):
     \\         --mem-heads N (0 = off; dense heads or routed banks) --mem-dk N (32) --mem-dv N (16)
-    \\         --mem-topk R (0 = dense, 1..4 = sparse top-r routed) --mem-f32 (disable fp16 state)
+    \\         --mem-topk R (0 = dense, 1..4 = sparse top-r routed) --mem-f32 / --mem-int8 (state bits, def 16)
     \\         --mem-decay (enable learned decay gamma in (0.5, 1)) --mem-bal X (0.01)
     \\         --mem-bal-ema X (EMA decay for routed bank usage, default 0.01)
+    \\         --mem-write-l1 X (L1 sparsity penalty on write gate beta, default 0)
     \\         --mem-layer N (insert after layer N, 0 = L/2) --mem-bb X (write-gate bias init, -2.0)
     \\         --mem-reset N (WorldStream mini-stream reset docs, default 96; 2 = Rung-1 pairs)
     \\         --mem-reset-sched LIST (curriculum of reset horizons, e.g. 2,4,8,16,32,96)
@@ -269,9 +270,11 @@ const Args = struct {
     mem_dv: u32 = 16,
     mem_topk: u32 = 0,
     mem_fp16: bool = true,
+    mem_state_bits: u8 = 16,
     mem_decay: bool = false,
     mem_bal: f32 = 0.01,
     mem_bal_ema: f32 = 0.01,
+    mem_write_l1: f32 = 0.0,
     mem_layer: u32 = 0,
     mem_bb: f32 = -2.0,
     mem_reset: usize = 96,
@@ -339,6 +342,12 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--mem-f32")) {
             a.mem_fp16 = false;
+            a.mem_state_bits = 32;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--mem-int8")) {
+            a.mem_fp16 = false;
+            a.mem_state_bits = 8;
             continue;
         }
         if (std.mem.eql(u8, opt, "--mem-decay")) {
@@ -542,6 +551,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.mem_bal = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--mem-bal-ema")) {
             a.mem_bal_ema = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-write-l1")) {
+            a.mem_write_l1 = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--mem-layer")) {
             a.mem_layer = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--mem-bb")) {
@@ -756,10 +767,12 @@ pub fn main(init: std.process.Init) !u8 {
                     .d_k = args.mem_dk,
                     .d_v = args.mem_dv,
                     .topk = args.mem_topk,
-                    .fp16_state = args.mem_fp16,
+                    .fp16_state = args.mem_state_bits == 16,
+                    .state_bits = args.mem_state_bits,
                     .decay = args.mem_decay,
                     .balance_weight = args.mem_bal,
                     .bal_ema = args.mem_bal_ema,
+                    .write_l1 = args.mem_write_l1,
                     .layer = args.mem_layer,
                     .beta_bias_init = args.mem_bb,
                 },

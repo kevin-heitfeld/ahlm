@@ -430,10 +430,11 @@ fn logWsDeltas(log: *Io.Writer, cl: *const Classes, ev: *const EvalResult) !void
         const eta0 = if (@abs(denom) > 1e-9) (ev.delta_mem_zero - ev.delta_mem) / denom else std.math.nan(f64);
         const eta4 = if (@abs(denom) > 1e-9 and std.math.isFinite(ev.delta_mem_k4)) (ev.delta_mem_zero - ev.delta_mem_k4) / denom else std.math.nan(f64);
         const eta16 = if (@abs(denom) > 1e-9 and std.math.isFinite(ev.delta_mem_k16)) (ev.delta_mem_zero - ev.delta_mem_k16) / denom else std.math.nan(f64);
+        const eta64 = if (@abs(denom) > 1e-9 and std.math.isFinite(ev.delta_mem_k64)) (ev.delta_mem_zero - ev.delta_mem_k64) / denom else std.math.nan(f64);
         const denom_f = ev.delta_mem_zero_first - cl.wsDelta(ev, .ctx, .body_first);
         const eta0_f = if (@abs(denom_f) > 1e-9) (ev.delta_mem_zero_first - ev.delta_mem_first) / denom_f else std.math.nan(f64);
-        try log.print("FastMem val probe (K=1/4/16 worlds): Δmem {d:.4}/{d:.4}/{d:.4} vs M=0 {d:.4} (η {d:.3}/{d:.3}/{d:.3}; K=1 first {d:.4} vs {d:.4}, η_first {d:.3})\n", .{
-            ev.delta_mem, ev.delta_mem_k4, ev.delta_mem_k16, ev.delta_mem_zero, eta0, eta4, eta16, ev.delta_mem_first, ev.delta_mem_zero_first, eta0_f,
+        try log.print("FastMem val probe (K=1/4/16/64 worlds): Δmem {d:.4}/{d:.4}/{d:.4}/{d:.4} vs M=0 {d:.4} (η {d:.3}/{d:.3}/{d:.3}/{d:.3}; K=1 first {d:.4} vs {d:.4}, η_first {d:.3})\n", .{
+            ev.delta_mem, ev.delta_mem_k4, ev.delta_mem_k16, ev.delta_mem_k64, ev.delta_mem_zero, eta0, eta4, eta16, eta64, ev.delta_mem_first, ev.delta_mem_zero_first, eta0_f,
         });
     }
 }
@@ -520,7 +521,7 @@ const WsMiniStream = struct {
     ctx_ids: []usize,
     cursor: usize = 0,
     rng: Rng,
-    ring: [128]?usize = @splat(null),
+    ring: [512]?usize = @splat(null),
     pos: usize = 0,
     docs_since_reset: usize = 0,
 
@@ -620,14 +621,20 @@ const WsMiniStream = struct {
                 break :blk data.bytes[win_id * T + N ..][0..N];
             } else blk: {
                 const win_id = self.nextCtx();
-                const rem: usize = if (reset_docs > 0) (reset_docs -| 1) -| self.docs_since_reset else 64;
+                const rem: usize = if (reset_docs > 0) (reset_docs -| 1) -| self.docs_since_reset else 256;
                 if (rem >= 1) {
                     const short_hi: usize = @min(rem + 1, @max(2, s_seg));
-                    const long_hi: usize = @min(rem, 64);
-                    const delay: usize = if (short_hi > long_hi or self.rng.uniform() < 0.75)
+                    const long_hi: usize = @min(rem, 256);
+                    const p_short: f64 = if (reset_docs >= 16 or reset_docs == 0) 0.5 else 0.75;
+                    const delay: usize = if (short_hi > long_hi or self.rng.uniform() < p_short)
                         1 + self.rng.below(short_hi - 1)
-                    else
-                        short_hi + self.rng.below((long_hi - short_hi) + 1);
+                    else blk_d: {
+                        // Log-uniform long-range delay in [short_hi, long_hi] covering 8..256 docs smoothly.
+                        const lo_f: f64 = @floatFromInt(short_hi);
+                        const hi_f: f64 = @floatFromInt(long_hi);
+                        const d_f = @round(lo_f * std.math.pow(f64, hi_f / lo_f, self.rng.uniform()));
+                        break :blk_d @min(long_hi, @max(short_hi, @as(usize, @intFromFloat(d_f))));
+                    };
                     var off = delay;
                     const max_off = @min(rem, self.ring.len - 1);
                     while (off <= max_off) : (off += 1) {
@@ -673,10 +680,11 @@ const EvalResult = struct {
     aux: auxmod.EvalStats = .{},
     /// doclex: bits per byte per byte class (header, body first / near / far recurrence).
     cls_bpb: [max_classes]f64 = @splat(std.math.nan(f64)),
-    /// FastMem val probe: Δ on later(w) body bytes with K=1/4/16 worlds in M vs M=0.
+    /// FastMem val probe: Δ on later(w) body bytes with K=1/4/16/64 worlds in M vs M=0.
     delta_mem: f64 = std.math.nan(f64),
     delta_mem_k4: f64 = std.math.nan(f64),
     delta_mem_k16: f64 = std.math.nan(f64),
+    delta_mem_k64: f64 = std.math.nan(f64),
     delta_mem_zero: f64 = std.math.nan(f64),
     delta_mem_first: f64 = std.math.nan(f64),
     delta_mem_zero_first: f64 = std.math.nan(f64),
@@ -836,9 +844,9 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                     res.delta_mem = d_mem / n_all;
                     res.delta_mem_zero = d_zero / n_all;
                 }
-                // Multi-world K=4 and K=16 val probes: write K intros into M (fp16-committed between docs),
+                // Multi-world K=4, K=16, and K=64 val probes: write K intros into M (quantized between docs),
                 // then score all K corresponding later(w) documents read-only from that shared M.
-                for ([_]struct { k: usize, out: *f64 }{ .{ .k = 4, .out = &res.delta_mem_k4 }, .{ .k = 16, .out = &res.delta_mem_k16 } }) |probe| {
+                for ([_]struct { k: usize, out: *f64 }{ .{ .k = 4, .out = &res.delta_mem_k4 }, .{ .k = 16, .out = &res.delta_mem_k16 }, .{ .k = 64, .out = &res.delta_mem_k64 } }) |probe| {
                     const K = probe.k;
                     const n_groups = ctx_list.items.len / K;
                     if (n_groups == 0) continue;
@@ -918,7 +926,7 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
         defer gpa.free(ctx_str);
         try log.print("model: flat, d={d} L={d} H={d} ff={d} context={s}, {d} params, {d:.2} MFLOP/byte fwd", .{ c.d_model, c.n_layers, c.n_heads, c.d_ff, ctx_str, n_params, forwardFlopsPerByte(c) * 1e-6 });
         if (c.mem.enabled()) {
-            try log.print(", FastMem({s} L={d} H={d} dk={d} dv={d} topk={d} bb={d:.1} S={d} B{s})", .{
+            try log.print(", FastMem({s} L={d} H={d} dk={d} dv={d} topk={d} bb={d:.1} wl1={d:.3} {d}b S={d} B{s})", .{
                 if (c.mem.isRouted()) "routed" else "dense",
                 c.mem.insertAfter(c.n_layers),
                 c.mem.heads,
@@ -926,6 +934,8 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
                 c.mem.d_v,
                 c.mem.topk,
                 c.mem.beta_bias_init,
+                c.mem.write_l1,
+                c.mem.effectiveStateBits(),
                 c.mem.storedBytes(),
                 if (c.mem.decay) " decay" else "",
             });
@@ -1334,6 +1344,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         }
         var train_rates: [3]f64 = @splat(std.math.nan(f64));
         var last_bal: f64 = 0;
+        var last_beta: f64 = 0;
         if (do_log or do_eval) {
             try model.getLosses(losses);
             var s: f64 = 0;
@@ -1341,7 +1352,10 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             acc_loss += s;
             acc_n += losses.len;
             if (comptime has_mem) {
-                if (mem_on and model.c.mem.isRouted()) last_bal = try model.memBalanceLoss();
+                if (mem_on) {
+                    if (model.c.mem.isRouted()) last_bal = try model.memBalanceLoss();
+                    last_beta = try model.memMeanBeta();
+                }
             }
             if (comptime is_hpgm) {
                 const st = try model.stats();
@@ -1384,7 +1398,10 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try csv.flush();
             try log.print("step {d:>6}  lr {e:.2}  train {d:.4}  |g| {d:.3}  {d:>7.0} B/s", .{ step + 1, hp.lr, train_bpb, acc_gn / @as(f64, @floatFromInt(steps_in)), bps });
             if (comptime has_mem) {
-                if (mem_on and model.c.mem.isRouted()) try log.print("  bal {d:.3}", .{last_bal});
+                if (mem_on) {
+                    if (model.c.mem.isRouted()) try log.print("  bal {d:.3}", .{last_bal});
+                    try log.print("  β̄ {d:.4}", .{last_beta});
+                }
             }
             if (is_bdet) try log.print("  B/chunk {d:.2}", .{model.bytesPerChunk()});
             if (is_hpgm and o.hpgm.target_rate > 0) try log.print("  rate {d:.3} mu {d:.3}", .{ last_rate, rate_mu });
@@ -1403,7 +1420,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     const eta0 = if (@abs(denom) > 1e-9) (last_ev.delta_mem_zero - last_ev.delta_mem) / denom else std.math.nan(f64);
                     const eta4 = if (@abs(denom) > 1e-9 and std.math.isFinite(last_ev.delta_mem_k4)) (last_ev.delta_mem_zero - last_ev.delta_mem_k4) / denom else std.math.nan(f64);
                     const eta16 = if (@abs(denom) > 1e-9 and std.math.isFinite(last_ev.delta_mem_k16)) (last_ev.delta_mem_zero - last_ev.delta_mem_k16) / denom else std.math.nan(f64);
-                    try log.print("  Δmem {d:.4}/{d:.4} η(1/4/16) {d:.3}/{d:.3}/{d:.3}", .{ last_ev.delta_mem, last_ev.delta_mem_zero, eta0, eta4, eta16 });
+                    const eta64 = if (@abs(denom) > 1e-9 and std.math.isFinite(last_ev.delta_mem_k64)) (last_ev.delta_mem_zero - last_ev.delta_mem_k64) / denom else std.math.nan(f64);
+                    try log.print("  Δmem {d:.4}/{d:.4} η(1/4/16/64) {d:.3}/{d:.3}/{d:.3}/{d:.3}", .{ last_ev.delta_mem, last_ev.delta_mem_zero, eta0, eta4, eta16, eta64 });
                 }
             };
             if (auxOf(&model)) |ax| {
@@ -1531,10 +1549,12 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try j.fieldInt("d_k", c.mem.d_k);
             try j.fieldInt("d_v", c.mem.d_v);
             try j.fieldInt("topk", c.mem.topk);
-            try j.fieldBool("fp16_state", c.mem.fp16_state);
+            try j.fieldBool("fp16_state", c.mem.effectiveStateBits() == 16);
+            try j.fieldInt("state_bits", c.mem.effectiveStateBits());
             try j.fieldBool("decay", c.mem.decay);
             try j.fieldFloat("balance_weight", c.mem.balance_weight);
             try j.fieldFloat("bal_ema", c.mem.bal_ema);
+            try j.fieldFloat("write_l1", c.mem.write_l1);
             try j.fieldInt("layer", c.mem.layer);
             try j.fieldFloat("beta_bias_init", c.mem.beta_bias_init);
             try j.fieldFloat("gamma_bias_init", c.mem.gamma_bias_init);
@@ -1692,6 +1712,11 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     const eta16 = if (@abs(denom) > 1e-9) (ev.delta_mem_zero - ev.delta_mem_k16) / denom else std.math.nan(f64);
                     try j.fieldFloat("delta_mem_k16", ev.delta_mem_k16);
                     try j.fieldFloat("eta_mem_k16", eta16);
+                }
+                if (std.math.isFinite(ev.delta_mem_k64)) {
+                    const eta64 = if (@abs(denom) > 1e-9) (ev.delta_mem_zero - ev.delta_mem_k64) / denom else std.math.nan(f64);
+                    try j.fieldFloat("delta_mem_k64", ev.delta_mem_k64);
+                    try j.fieldFloat("eta_mem_k64", eta64);
                 }
             }
             try j.endObject();

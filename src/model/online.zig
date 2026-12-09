@@ -579,7 +579,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     if (o.train_context == .mixed) try log.print(", training context mixed (same world with p = {d:.2})", .{o.ctx_prob});
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
-    if (o.method == .fastmem) try log.print(", FastMem ({s} H={d} dk={d} dv={d} topk={d}, {d} B stored)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.storedBytes() });
+    if (o.method == .fastmem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b, {d} B stored)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(c.n_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), c.mem.storedBytes() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), model.paramCount(), train.forwardFlopsPerByte(c) * 1e-6 });
     try log.flush();

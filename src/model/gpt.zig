@@ -208,6 +208,10 @@ pub const Model = struct {
         return self.fm.balanceLoss(self.dev);
     }
 
+    pub fn memMeanBeta(self: *const Model) !f64 {
+        return self.fm.meanBeta(self.dev, self.gpa);
+    }
+
     /// Bytes of device memory held by the model.
     pub fn deviceBytes(self: *const Model) usize {
         return self.arena.bytes();

@@ -42,14 +42,19 @@ pub const MemConfig = struct {
     d_v: u32 = 16,
     /// 0 = dense multi-head; 1..4 = top-r sparse-routed banked delta rule.
     topk: u32 = 0,
-    /// Quantize persistent state M to fp16 between segments/documents (2 B/element).
+    /// Quantize persistent state M to fp16 between segments/documents (legacy flag; superseded by state_bits).
     fp16_state: bool = true,
+    /// Persistent state precision in bits: 32 (f32), 16 (fp16), 8 (per-bank symmetric int8 + fp16 scale).
+    /// 0 means infer from `fp16_state` (backwards-compatible with older summary.json files).
+    state_bits: u8 = 0,
     /// Optional learned decay gate gamma in (0.5, 1.0); false = gamma == 1 (no decay).
     decay: bool = false,
     /// Switch load-balancing auxiliary loss weight (routed mode only).
     balance_weight: f32 = 0.01,
     /// EMA decay rate for routed bank usage `bank_f_ema` (1.0 = instantaneous per-step).
     bal_ema: f32 = 0.01,
+    /// L1 sparsity penalty on write gate beta: `write_l1 * mean(beta)` (nats) during writes.
+    write_l1: f32 = 0.0,
     /// Insertion depth: 0 = auto (n_layers / 2); 1..n_layers-1 = after that Transformer layer.
     layer: u32 = 0,
     /// Initial write-gate bias (sigmoid(-2) ~ 0.12; -4.5 ~ 0.011 preserves intro headers).
@@ -86,16 +91,26 @@ pub const MemConfig = struct {
         return @as(usize, c.heads) * c.d_k * c.d_v;
     }
 
+    pub fn effectiveStateBits(c: MemConfig) u8 {
+        return if (c.state_bits != 0) c.state_bits else if (c.fp16_state) 16 else 32;
+    }
+
     /// Honest persistent state size in bytes (Gate G6 budget S).
     pub fn storedBytes(c: MemConfig) usize {
-        return c.stateElems() * @as(usize, if (c.fp16_state) 2 else 4);
+        return switch (c.effectiveStateBits()) {
+            8 => @as(usize, c.heads) * (@as(usize, c.d_k) * c.d_v + 2), // 1 B/elem + 2 B fp16 scale/bank
+            16 => c.stateElems() * 2,
+            else => c.stateElems() * 4,
+        };
     }
 
     pub fn validate(c: MemConfig) error{InvalidConfig}!void {
         if (c.heads == 0) return;
+        const sb = c.effectiveStateBits();
         const ok = c.d_k >= 4 and c.d_k <= 32 and c.d_v >= 4 and c.d_v <= 16 and
             c.topk <= 4 and c.topk <= c.heads and c.heads <= 512 and
             c.balance_weight >= 0 and c.bal_ema > 0 and c.bal_ema <= 1.0 and
+            c.write_l1 >= 0 and (sb == 8 or sb == 16 or sb == 32) and
             (!c.isRouted() or c.heads <= 256);
         if (!ok) return error.InvalidConfig;
     }
@@ -126,9 +141,11 @@ pub const SummaryMem = struct {
     d_v: u32 = 16,
     topk: u32 = 0,
     fp16_state: bool = true,
+    state_bits: u8 = 0,
     decay: bool = false,
     balance_weight: f32 = 0.01,
     bal_ema: f32 = 0.01,
+    write_l1: f32 = 0.0,
     layer: u32 = 0,
     beta_bias_init: f32 = -2.0,
     gamma_bias_init: f32 = 4.0,
@@ -139,10 +156,12 @@ pub const SummaryMem = struct {
             .d_k = c.d_k,
             .d_v = c.d_v,
             .topk = c.topk,
-            .fp16_state = c.fp16_state,
+            .fp16_state = c.effectiveStateBits() == 16,
+            .state_bits = c.effectiveStateBits(),
             .decay = c.decay,
             .balance_weight = c.balance_weight,
             .bal_ema = c.bal_ema,
+            .write_l1 = c.write_l1,
             .layer = c.layer,
             .beta_bias_init = c.beta_bias_init,
             .gamma_bias_init = c.gamma_bias_init,
@@ -157,9 +176,11 @@ pub const SummaryMem = struct {
             .d_v = s.d_v,
             .topk = s.topk,
             .fp16_state = s.fp16_state,
+            .state_bits = s.state_bits,
             .decay = s.decay,
             .balance_weight = s.balance_weight,
             .bal_ema = s.bal_ema,
+            .write_l1 = s.write_l1,
             .layer = s.layer,
             .beta_bias_init = s.beta_bias_init,
             .gamma_bias_init = s.gamma_bias_init,
@@ -450,14 +471,32 @@ pub const FastMem = struct {
         try dev.zero(f32, self.m_init);
     }
 
-    /// Carry `m_final` -> `m_init` (applying fp16 quantization when `c.fp16_state` is true).
+    /// Carry `m_final` -> `m_init` (applying fp16 or per-bank int8 quantization per `state_bits`).
     pub fn commitState(self: *FastMem, dev: *Device, k: *const ops.Kernels, n_streams: usize) !void {
         if (!self.c.enabled()) return;
         const elems = n_streams * self.c.stateElems();
         try dev.copy(f32, self.m_init.slice(0, elems), self.m_final.slice(0, elems));
-        if (self.c.fp16_state) {
-            try dev.launch(k.fm_quant_f16, grid1(elems, 256), .{ 256, 1, 1 }, 0, .{ self.m_init.ptr, ci(elems) });
+        switch (self.c.effectiveStateBits()) {
+            8 => {
+                const n_banks = n_streams * self.c.heads;
+                const bank_elems = @as(usize, self.c.d_k) * self.c.d_v;
+                try dev.launch(k.fm_quant_i8, grid1(n_banks * 32, 256), .{ 256, 1, 1 }, 0, .{ self.m_init.ptr, ci(n_banks), ci(bank_elems) });
+            },
+            16 => try dev.launch(k.fm_quant_f16, grid1(elems, 256), .{ 256, 1, 1 }, 0, .{ self.m_init.ptr, ci(elems) }),
+            else => {},
         }
+    }
+
+    /// Mean write gate beta over the last forward pass (for periodic logging; downloads N * H_proj floats).
+    pub fn meanBeta(self: *const FastMem, dev: *Device, gpa: std.mem.Allocator) !f64 {
+        if (!self.c.enabled() or self.last_lseq == 0) return 0;
+        const n = self.last_streams * self.last_lseq * self.c.projHeads();
+        const host = try gpa.alloc(f32, n);
+        defer gpa.free(host);
+        try dev.download(f32, host, self.beta.slice(0, n));
+        var s: f64 = 0;
+        for (host) |x| s += x;
+        return s / @as(f64, @floatFromInt(n));
     }
 
     /// Forward pass: `x_in` [N, d] -> `x_out` [N, d] (x_out = x_in + RMSNorm(y) * W_o).
@@ -635,7 +674,8 @@ pub const FastMem = struct {
         // 3. Through L2-norm, gates, projections, and input RMSNorm (accumulating into dx)
         try dev.launch(k.fm_l2norm_bwd, grid1(N * hp * 32, 256), .{ 256, 1, 1 }, 0, .{ self.q.ptr, self.q_inv.ptr, self.dq.ptr, self.dq_raw.ptr, ci(N * hp), ci(c.d_k) });
         try dev.launch(k.fm_l2norm_bwd, grid1(N * hp * 32, 256), .{ 256, 1, 1 }, 0, .{ self.k.ptr, self.k_inv.ptr, self.dk.ptr, self.dk_raw.ptr, ci(N * hp), ci(c.d_k) });
-        try dev.launch(k.fm_gate_bwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.beta.ptr, self.dbeta.ptr, self.db_raw.ptr, ci(N), ci(hp), @as(f32, 0), @as(f32, 1) });
+        const l1_add: f32 = if (self.last_write and c.write_l1 > 0) c.write_l1 / @as(f32, @floatFromInt(N * hp)) else 0;
+        try dev.launch(k.fm_gate_bwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.beta.ptr, self.dbeta.ptr, self.db_raw.ptr, ci(N), ci(hp), @as(f32, 0), @as(f32, 1), l1_add });
 
         try dev.gemm(true, false, d, dk, N, 1, self.u, self.dq_raw, 0, t(G, self.mp.wq));
         try dev.gemm(false, true, N, d, dk, 1, self.dq_raw, t(P, self.mp.wq), 0, self.du);
@@ -647,7 +687,7 @@ pub const FastMem = struct {
         try dev.gemm(true, false, 1, hp, N, 1, self.ones, self.db_raw, 0, t(G, self.mp.bb));
         try dev.gemm(false, true, N, d, hp, 1, self.db_raw, t(P, self.mp.wb), 1, self.du);
         if (c.decay) {
-            try dev.launch(k.fm_gate_bwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.gamma.ptr, self.dgamma.ptr, self.dg_raw.ptr, ci(N), ci(hp), @as(f32, 0.5), @as(f32, 1) });
+            try dev.launch(k.fm_gate_bwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.gamma.ptr, self.dgamma.ptr, self.dg_raw.ptr, ci(N), ci(hp), @as(f32, 0.5), @as(f32, 1), @as(f32, 0) });
             try dev.gemm(true, false, d, hp, N, 1, self.u, self.dg_raw, 0, t(G, self.mp.wg));
             try dev.gemm(true, false, 1, hp, N, 1, self.ones, self.dg_raw, 0, t(G, self.mp.bg));
             try dev.gemm(false, true, N, d, hp, 1, self.dg_raw, t(P, self.mp.wg), 1, self.du);
@@ -811,6 +851,11 @@ pub fn refRun(
     const bank_p = try gpa.alloc(f64, if (c.isRouted()) c.heads else 1);
     defer gpa.free(bank_p);
     var bal_loss: f64 = 0;
+    if (do_write and c.write_l1 > 0) {
+        var bs: f64 = 0;
+        for (beta) |b| bs += b;
+        bal_loss += @as(f64, c.write_l1) * bs / @as(f64, @floatFromInt(N * hp));
+    }
 
     if (c.isRouted()) {
         const G: usize = c.heads;
@@ -857,7 +902,7 @@ pub fn refRun(
         if (do_write and c.balance_weight > 0) {
             var sum_fp: f64 = 0;
             for (0..G) |g| sum_fp += bank_f[g] * bank_p[g];
-            bal_loss = @as(f64, c.balance_weight) * @as(f64, @floatFromInt(G)) * sum_fp;
+            bal_loss += @as(f64, c.balance_weight) * @as(f64, @floatFromInt(G)) * sum_fp;
         }
     }
 
@@ -1106,9 +1151,10 @@ pub fn refRun(
     const db_raw = try gpa.alloc(f64, N * hp);
     defer gpa.free(db_raw);
     const dbb = sliceF64Mut(grads, mp.bb);
+    const l1_add64: f64 = if (do_write and c.write_l1 > 0) @as(f64, c.write_l1) / @as(f64, @floatFromInt(N * hp)) else 0;
     for (0..N) |n| for (0..hp) |h| {
         const b = beta[n * hp + h];
-        const dr = dbeta[n * hp + h] * b * (1.0 - b);
+        const dr = (dbeta[n * hp + h] + l1_add64) * b * (1.0 - b);
         db_raw[n * hp + h] = dr;
         dbb[h] += dr;
     };
@@ -1258,7 +1304,7 @@ fn checkFd(c: MemConfig, do_write: bool, seed: u64) !void {
 test "FastMem f64 reference gradients match finite differences (dense, routed, decay, read-only)" {
     try checkFd(.{ .heads = 2, .d_k = 8, .d_v = 4, .topk = 0, .decay = false }, true, 101);
     try checkFd(.{ .heads = 2, .d_k = 8, .d_v = 4, .topk = 0, .decay = true }, true, 102);
-    try checkFd(.{ .heads = 6, .d_k = 8, .d_v = 4, .topk = 2, .decay = false, .balance_weight = 0.05 }, true, 103);
+    try checkFd(.{ .heads = 6, .d_k = 8, .d_v = 4, .topk = 2, .decay = false, .balance_weight = 0.05, .write_l1 = 0.1 }, true, 103);
     try checkFd(.{ .heads = 6, .d_k = 8, .d_v = 4, .topk = 2, .decay = true, .balance_weight = 0.05 }, true, 104);
     try checkFd(.{ .heads = 2, .d_k = 8, .d_v = 4, .topk = 0, .decay = false }, false, 105);
     try checkFd(.{ .heads = 6, .d_k = 8, .d_v = 4, .topk = 2, .decay = false }, false, 106);
@@ -1321,7 +1367,7 @@ fn checkGpuVsRef(dev: *Device, k: *const ops.Kernels, c: MemConfig, l_seq: usize
     var fm = try FastMem.init(&arena, dev, c, d, N, n_streams, mp);
     try dev.upload(f32, fm.m_init, m32);
     try fm.forward(dev, k, dP, dXin, dXout, n_streams, l_seq, 1e-5, do_write, true);
-    const bal_gpu = if (do_write) try fm.balanceLoss(dev) else 0;
+    const bal_gpu = if (do_write) try fm.balanceLoss(dev) + (if (c.write_l1 > 0) @as(f64, c.write_l1) * try fm.meanBeta(dev, gpa) else 0) else 0;
     try fm.backward(dev, k, dP, dG, dXin, dDx);
 
     const hXout = try gpa.alloc(f32, N * d);
@@ -1366,16 +1412,69 @@ test "FastMem GPU forward and backward match f64 CPU reference (spanning checkpo
     // l_seq = 140 > ckpt_stride (16) spans 9 checkpoint chunks in backward replay.
     try checkGpuVsRef(&dev, &k, .{ .heads = 4, .d_k = 16, .d_v = 8, .topk = 0, .decay = false }, 140, true, 201);
     try checkGpuVsRef(&dev, &k, .{ .heads = 4, .d_k = 16, .d_v = 8, .topk = 0, .decay = true }, 140, true, 202);
-    try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .balance_weight = 0.02, .bal_ema = 1.0 }, 140, true, 203);
+    try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .balance_weight = 0.02, .bal_ema = 1.0, .write_l1 = 0.05 }, 140, true, 203);
     try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = true, .balance_weight = 0.02, .bal_ema = 1.0 }, 140, true, 204);
     try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .bal_ema = 1.0 }, 40, false, 205);
+
+    // Verify per-bank int8 quantization kernel (fm_quant_i8) bounds and zero-bank invariance.
+    {
+        const gpa = testing.allocator;
+        var arena: ops.DevArena = .{ .gpa = gpa, .dev = &dev };
+        defer arena.deinit();
+        const n_banks: usize = 4;
+        const bank_elems: usize = 64;
+        const dX = try arena.f32s(n_banks * bank_elems);
+        const hIn = try gpa.alloc(f32, n_banks * bank_elems);
+        defer gpa.free(hIn);
+        const hOut = try gpa.alloc(f32, n_banks * bank_elems);
+        defer gpa.free(hOut);
+        var rng = Rng.init(303);
+        for (0..n_banks) |b| {
+            const scale: f32 = switch (b) {
+                0 => 0.0,
+                1 => 0.05,
+                2 => 2.5,
+                else => 40.0,
+            };
+            for (0..bank_elems) |i| hIn[b * bank_elems + i] = @floatCast(randNorm(&rng) * scale);
+        }
+        try dev.upload(f32, dX, hIn);
+        try dev.launch(k.fm_quant_i8, grid1(n_banks * 32, 256), .{ 256, 1, 1 }, 0, .{ dX.ptr, ci(n_banks), ci(bank_elems) });
+        try dev.download(f32, hOut, dX);
+        for (0..n_banks) |b| {
+            var mx: f32 = 0;
+            var err: f32 = 0;
+            for (0..bank_elems) |i| {
+                const a = hIn[b * bank_elems + i];
+                const y = hOut[b * bank_elems + i];
+                try testing.expect(std.math.isFinite(y));
+                mx = @max(mx, @abs(a));
+                err = @max(err, @abs(a - y));
+            }
+            if (b == 0) {
+                try testing.expectEqual(@as(f32, 0), err);
+            } else {
+                // Symmetric int8 step is mx/127, max quantization error <= 0.55 * mx / 127 + fp16 rounding.
+                try testing.expect(err <= mx / 120.0 + 1e-4);
+            }
+        }
+    }
 }
 
-test "FastMem storedBytes matches exact Gate G6 16 KiB budget" {
-    const dense16: MemConfig = .{ .heads = 16, .d_k = 32, .d_v = 16, .topk = 0, .fp16_state = true };
-    const routed16: MemConfig = .{ .heads = 64, .d_k = 16, .d_v = 8, .topk = 2, .fp16_state = true };
+test "FastMem storedBytes matches exact Gate G6 16 KiB budget (fp16 and int8)" {
+    const dense16: MemConfig = .{ .heads = 16, .d_k = 32, .d_v = 16, .topk = 0, .state_bits = 16 };
+    const routed16: MemConfig = .{ .heads = 64, .d_k = 16, .d_v = 8, .topk = 2, .state_bits = 16 };
+    const routed_dv4: MemConfig = .{ .heads = 128, .d_k = 16, .d_v = 4, .topk = 2, .state_bits = 16 };
+    const routed_i8: MemConfig = .{ .heads = 248, .d_k = 16, .d_v = 4, .topk = 2, .state_bits = 8 };
+    const routed_i8_w: MemConfig = .{ .heads = 124, .d_k = 32, .d_v = 4, .topk = 2, .state_bits = 8 };
     try dense16.validate();
     try routed16.validate();
+    try routed_dv4.validate();
+    try routed_i8.validate();
+    try routed_i8_w.validate();
     try testing.expectEqual(@as(usize, 16384), dense16.storedBytes());
     try testing.expectEqual(@as(usize, 16384), routed16.storedBytes());
+    try testing.expectEqual(@as(usize, 16384), routed_dv4.storedBytes());
+    try testing.expectEqual(@as(usize, 16368), routed_i8.storedBytes());
+    try testing.expectEqual(@as(usize, 16120), routed_i8_w.storedBytes());
 }

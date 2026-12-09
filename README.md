@@ -2738,9 +2738,29 @@ to bind `#tag` with delimiter-stripped motifs.
   full in-context benefit (`−0.0881 bits/B` on `body_first`) through `fp16` `S = 16 KiB` state
   alone (3.3× dense, 1.4× faster, +29K params).
 - **Rung 2 cold-start trap:** starting directly at `reset = 96` fills `M` with ~50 unrelated worlds
-  before the write/read circuit forms (`go` shrinks to `0.59` vs `2.19` in Rung 1). Next (Phase 2c):
-  horizon curriculum (`--mem-reset-sched 2,4,8,16,32,96`, 48k steps) + live `K = 1/4/16`-world val
-  probes across `G = 64`, `G = 128`, and `G = 64 + decay`.
+  before the write/read circuit forms (`go` shrinks to `0.59` vs `2.19` in Rung 1).
+
+**Phase 2c — Horizon curriculum (`2→4→8→16→32→96`, 48k steps, `L = 3`, `bb = −4.5`, `bal = 0.002`, `bal_ema = 0.01`, exact `S = 16 KiB`, 2026-12-09):**
+
+| Run (`S = 16,384 B`, `0` test train FLOPs) | Val BPB (G4 share) | Val `η(K=1/4/16)` | Sched | `η(1)` | `η(4)` | `η(8)` | `η(16)` | `η(32)` | `η(64)` | `τ` / `end` | `η̄` | `Δctx` dmg |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`ws0-fm-cur-routed64-16k`** (`G=64, dk=16, dv=8`) | **1.57173** (1.178) | 0.433 / 0.281 / 0.171 | `int` | 0.521 | 0.471 | 0.406 | **0.288** | **0.163** | **0.066** | 0.018 / 0.004 | **0.034** | 0.0000 |
+| `ws0-fm-cur-routed64-16k` | | | `blk` | 0.556 | 0.489 | 0.426 | **0.299** | 0.157 | 0.057 | **0.285 / 0.048** | 0.055 | 0.0000 |
+| `ws0-fm-cur-routed64-16k` | | | `spc` | 0.517 | 0.467 | 0.404 | 0.270 | 0.148 | 0.061 | 0.024 / 0.021 | 0.034 | 0.0000 |
+| `ws0-fm-cur-routed128-16k` (`G=128, dk=8, dv=8`) | 1.58541 (1.184) | 0.474 / 0.287 / 0.125 | `int` | 0.524 | 0.453 | 0.383 | 0.236 | 0.119 | 0.031 | −0.040 / −0.011 | 0.005 | 0.0000 |
+| `ws0-fm-cur-routed64-dec-16k` (`G=64 + decay`) | 1.58220 (1.181) | 0.400 / 0.234 / 0.104 | `int` | **0.719** | **0.616** | 0.414 | 0.073 | 0.004 | −0.007 | 0.009 / 0.001 | −0.006 | 0.0000 |
+
+- **Curriculum breaks the cold-start trap:** `ws0-fm-cur-routed64-16k` achieves our best val BPB on
+  `ws0` (`1.57173`, beating baseline `ws0-l1-36k`) and jumps from `η = 0.000` to **`η(1) = 0.521`**,
+  **`η(16) = 0.288`** (17× B0 OGD `0.017`) at `0.0000` context damage; `routed64 + decay` confirms
+  the BPTT-horizon mechanism by tuning `γ` to the 8-doc BPTT window (`η(1) = 0.719`, `η(4) = 0.616`,
+  then dropping at `d ≥ 16`).
+- **Remaining gap to Gate G6 (`η̄ ≥ 0.44` at `d = 64` & `end`):** without decay, `routed64` still
+  decays with half-life ~20 docs (`η(64) = 0.066`, `end = 0.004`) due to (1) unnecessary writes on
+  body-only `later(w)` docs (`448/544` of the stream) and (2) linear key-space crowding (`G·d_k = 1,024`
+  for `96 × 48 = 4,608` motifs). Next (Phase 3): write-gate L1 sparsity (`--mem-write-l1`), narrower
+  `d_v = 4` (`2,048` key dims in `fp16` `16 KiB`), per-bank `int8` state (`~4,000` key dims in exact
+  `16 KiB`), longer stream horizon (`ring = 512`, delays up to `256`), and `S = 16 / 64 KiB` scaling.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 

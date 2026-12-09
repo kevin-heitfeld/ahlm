@@ -86,6 +86,7 @@ pub const Kernels = struct {
     fm_gate_fwd: Kernel,
     fm_gate_bwd: Kernel,
     fm_quant_f16: Kernel,
+    fm_quant_i8: Kernel,
     fm_route_fwd: Kernel,
     fm_route_bwd: Kernel,
     fm_dense_fwd: Kernel,
