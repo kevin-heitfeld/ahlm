@@ -39,6 +39,8 @@ const Io = std.Io;
 const gpu = @import("../gpu/device.zig");
 const cfgmod = @import("config.zig");
 const gpt = @import("gpt.zig");
+const bdet = @import("bdet.zig");
+const bdet_cfg = @import("bdet_config.zig");
 const ops = @import("ops.zig");
 const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
@@ -313,158 +315,205 @@ fn kindOf(f: []const u8) !ws.WorldKind {
 
 // ------------------------------------------------------------------ driver
 
-const Driver = struct {
-    gpa: std.mem.Allocator,
-    model: *gpt.Model,
-    B: usize,
-    T: usize,
-    N: usize,
-    inputs: []i32,
-    targets: []i32,
-    losses: []f32,
-    stream: []const u8,
-    stream_nll: []const f32,
-    stream_cls: []const u8,
-    probe: []const u8,
-    probe_nll: []const f32,
-    probe_cls: []const u8,
-    /// Model version: incremented by every update (probe cache key).
-    version: u64 = 0,
-    bytes_trained: u64 = 0,
-    bytes_scored: u64 = 0,
+fn Driver(comptime M: type) type {
+    return struct {
+        const Self = @This();
+        gpa: std.mem.Allocator,
+        model: *M,
+        B: usize,
+        T: usize,
+        N: usize,
+        inputs: []i32,
+        targets: []i32,
+        losses: []f32,
+        stream: []const u8,
+        stream_nll: []const f32,
+        stream_cls: []const u8,
+        probe: []const u8,
+        probe_nll: []const f32,
+        probe_cls: []const u8,
+        /// Model version: incremented by every update (probe cache key).
+        version: u64 = 0,
+        bytes_trained: u64 = 0,
+        bytes_scored: u64 = 0,
 
-    /// Fill batch slot b with a window of two documents; `train_first` / `train_second` select
-    /// which halves have targets (the other positions are masked).
-    fn setSlot(self: *Driver, b: usize, first: []const u8, second: []const u8, train_first: bool, train_second: bool) void {
-        const T = self.T;
-        const N = self.N;
-        const in = self.inputs[b * T ..][0..T];
-        const tg = self.targets[b * T ..][0..T];
-        in[0] = @intCast(cfgmod.bos);
-        for (0..T) |t| {
-            const x: u8 = if (t < N) first[t] else second[t - N];
-            tg[t] = if ((t < N and train_first) or (t >= N and train_second)) x else -1;
-            if (t + 1 < T) in[t + 1] = x;
+        /// Fill batch slot b with a window of two documents; `train_first` / `train_second` select
+        /// which halves have targets (the other positions are masked).
+        fn setSlot(self: *Self, b: usize, first: []const u8, second: []const u8, train_first: bool, train_second: bool) void {
+            const T = self.T;
+            const N = self.N;
+            const in = self.inputs[b * T ..][0..T];
+            const tg = self.targets[b * T ..][0..T];
+            in[0] = @intCast(cfgmod.bos);
+            for (0..T) |t| {
+                const x: u8 = if (t < N) first[t] else second[t - N];
+                tg[t] = if ((t < N and train_first) or (t >= N and train_second)) x else -1;
+                if (t + 1 < T) in[t + 1] = x;
+            }
         }
-    }
 
-    fn maskSlot(self: *Driver, b: usize) void {
-        @memset(self.targets[b * self.T ..][0..self.T], -1);
-        @memset(self.inputs[b * self.T ..][0..self.T], 0);
-        self.inputs[b * self.T] = @intCast(cfgmod.bos);
-    }
-
-    fn streamDoc(self: *const Driver, i: usize) []const u8 {
-        return self.stream[i * self.N ..][0..self.N];
-    }
-
-    /// Tally the losses of batch slot b, half `h` (0 or 1), against exact bits and classes.
-    fn tally(self: *const Driver, b: usize, h: usize, nll: []const f32, cls: []const u8) Tally {
-        var r: Tally = .{};
-        const l = self.losses[b * self.T + h * self.N ..][0..self.N];
-        for (l, nll[0..self.N], cls[0..self.N]) |x, e, c| {
-            const i = bodyIndex(c) orelse continue;
-            r.model[i] += x / std.math.ln2;
-            r.exact[i] += e;
-            r.count[i] += 1;
+        fn maskSlot(self: *Self, b: usize) void {
+            @memset(self.targets[b * self.T ..][0..self.T], -1);
+            @memset(self.inputs[b * self.T ..][0..self.T], 0);
+            self.inputs[b * self.T] = @intCast(cfgmod.bos);
         }
-        return r;
-    }
 
-    /// Fill single-document slot 0 (length N) for fastmem stream/probe evaluation.
-    fn setSingleDoc(self: *Driver, doc: []const u8) void {
-        const N = self.N;
-        const in = self.inputs[0..N];
-        const tg = self.targets[0..N];
-        in[0] = @intCast(cfgmod.bos);
-        for (0..N) |t| {
-            tg[t] = doc[t];
-            if (t + 1 < N) in[t + 1] = doc[t];
+        fn streamDoc(self: *const Self, i: usize) []const u8 {
+            return self.stream[i * self.N ..][0..self.N];
         }
-    }
 
-    /// Score probes (forward only) in batches of B; results into `out`. `prefix[x]`, if given and
-    /// not null, replaces the first half of probe ids[x] by that stream document (`retrieve`).
-    fn scoreProbes(self: *Driver, ids: []const usize, results: []Tally, prefix: ?[]const ?usize, fm_state: ?ops.Buf, probes_info: []const ProbeInfo) !void {
-        const W = 2 * self.N;
-        if (fm_state) |ms| {
-            for (ids, results) |p, *out| {
-                const is_ctx = probes_info[p].variant == .ctx or probes_info[p].variant == .ctx_control;
-                if (is_ctx) {
-                    try self.model.resetMem();
-                    self.model.setShape(1, self.T);
-                    self.model.setMemMode(1, self.T, false);
-                    self.setSlot(0, self.probe[p * W ..][0..self.N], self.probe[p * W + self.N ..][0..self.N], false, true);
-                    try self.model.setBatch(self.inputs[0..self.T], self.targets[0..self.T]);
-                    try self.model.forward(false);
-                    try self.model.getLosses(self.losses[0..self.T]);
-                    out.* = self.tally(0, 1, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
-                } else {
-                    try self.model.dev.copy(f32, self.model.fm.m_init.slice(0, ms.len), ms);
-                    self.model.setShape(1, self.N);
-                    self.model.setMemMode(1, self.N, false);
-                    self.setSingleDoc(self.probe[p * W + self.N ..][0..self.N]);
-                    try self.model.setBatch(self.inputs[0..self.N], self.targets[0..self.N]);
-                    try self.model.forward(false);
-                    try self.model.getLosses(self.losses[0..self.N]);
-                    out.* = self.tally(0, 0, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
+        /// Tally the losses of batch slot b, half `h` (0 or 1), against exact bits and classes.
+        fn tally(self: *const Self, b: usize, h: usize, nll: []const f32, cls: []const u8) Tally {
+            var r: Tally = .{};
+            const l = self.losses[b * self.T + h * self.N ..][0..self.N];
+            for (l, nll[0..self.N], cls[0..self.N]) |x, e, c| {
+                const i = bodyIndex(c) orelse continue;
+                r.model[i] += x / std.math.ln2;
+                r.exact[i] += e;
+                r.count[i] += 1;
+            }
+            return r;
+        }
+
+        /// Fill single-document slot 0 (length N) for fastmem stream/probe evaluation.
+        fn setSingleDoc(self: *Self, doc: []const u8) void {
+            const N = self.N;
+            const in = self.inputs[0..N];
+            const tg = self.targets[0..N];
+            in[0] = @intCast(cfgmod.bos);
+            for (0..N) |t| {
+                tg[t] = doc[t];
+                if (t + 1 < N) in[t + 1] = doc[t];
+            }
+        }
+
+        /// Score probes (forward only) in batches of B; results into `out`. `prefix[x]`, if given and
+        /// not null, replaces the first half of probe ids[x] by that stream document (`retrieve`).
+        fn scoreProbes(self: *Self, ids: []const usize, results: []Tally, prefix: ?[]const ?usize, fm_state: ?ops.Buf, probes_info: []const ProbeInfo) !void {
+            const W = 2 * self.N;
+            if (fm_state) |ms| {
+                for (ids, results) |p, *out| {
+                    const is_ctx = probes_info[p].variant == .ctx or probes_info[p].variant == .ctx_control;
+                    if (is_ctx) {
+                        try self.model.resetMem();
+                        self.model.setShape(1, self.T);
+                        self.model.setMemMode(1, self.T, false);
+                        self.setSlot(0, self.probe[p * W ..][0..self.N], self.probe[p * W + self.N ..][0..self.N], false, true);
+                        try self.model.setBatch(self.inputs[0..self.T], self.targets[0..self.T]);
+                        try self.model.forward(false);
+                        try self.model.getLosses(self.losses[0..self.T]);
+                        out.* = self.tally(0, 1, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
+                    } else {
+                        try self.model.dev.copy(f32, self.model.fm.m_init.slice(0, ms.len), ms);
+                        self.model.setShape(1, self.N);
+                        self.model.setMemMode(1, self.N, false);
+                        self.setSingleDoc(self.probe[p * W + self.N ..][0..self.N]);
+                        try self.model.setBatch(self.inputs[0..self.N], self.targets[0..self.N]);
+                        try self.model.forward(false);
+                        try self.model.getLosses(self.losses[0..self.N]);
+                        out.* = self.tally(0, 0, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
+                    }
+                    self.bytes_scored += self.N;
                 }
-                self.bytes_scored += self.N;
+                return;
             }
-            return;
-        }
-        var out = results;
-        var i: usize = 0;
-        while (i < ids.len) {
-            const n = @min(self.B, ids.len - i);
-            for (0..self.B) |b| {
-                if (b < n) {
+            var out = results;
+            var i: usize = 0;
+            while (i < ids.len) {
+                const n = @min(self.B, ids.len - i);
+                for (0..self.B) |b| {
+                    if (b < n) {
+                        const p = ids[i + b];
+                        const pre = if (prefix) |px| px[i + b] else null;
+                        const first = if (pre) |d| self.streamDoc(d) else self.probe[p * W ..][0..self.N];
+                        self.setSlot(b, first, self.probe[p * W + self.N ..][0..self.N], false, true);
+                    } else self.maskSlot(b);
+                }
+                try self.model.setBatch(self.inputs, self.targets);
+                try self.model.forward(false);
+                try self.model.getLosses(self.losses);
+                for (0..n) |b| {
                     const p = ids[i + b];
-                    const pre = if (prefix) |px| px[i + b] else null;
-                    const first = if (pre) |d| self.streamDoc(d) else self.probe[p * W ..][0..self.N];
-                    self.setSlot(b, first, self.probe[p * W + self.N ..][0..self.N], false, true);
-                } else self.maskSlot(b);
+                    out[b] = self.tally(b, 1, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
+                }
+                self.bytes_scored += n * self.N;
+                i += n;
+                out = out[n..];
             }
-            try self.model.setBatch(self.inputs, self.targets);
-            try self.model.forward(false);
-            try self.model.getLosses(self.losses);
-            for (0..n) |b| {
-                const p = ids[i + b];
-                out[b] = self.tally(b, 1, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
-            }
-            self.bytes_scored += n * self.N;
-            i += n;
-            out = out[n..];
         }
-    }
-};
+    };
+}
 
 pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     // ---- meta-trained run ----
     const Summary = struct {
         data_dir: []const u8,
-        model: struct { arch: []const u8, d_model: u32, n_layers: u32, n_heads: u32, d_ff: u32, seq_len: u32, context: std.json.Value, aux: ?auxmod.SummaryAux = null, mem: ?fastmem.SummaryMem = null },
+        model: struct {
+            arch: []const u8,
+            d_model: u32,
+            n_layers: u32,
+            n_heads: u32,
+            d_ff: u32,
+            seq_len: u32,
+            context: std.json.Value,
+            enc_layers: u32 = 1,
+            main_layers: u32 = 2,
+            dec_layers: u32 = 1,
+            enc_window: u32 = 31,
+            dec_window: u32 = 31,
+            n_max: u32 = 16,
+            target_ratio: f32 = 4,
+            ratio_weight: f32 = 0.03,
+            bytes_per_chunk: f64 = 4,
+            aux: ?auxmod.SummaryAux = null,
+            mem: ?fastmem.SummaryMem = null,
+        },
     };
     const sum_text = try readFile(gpa, io, "runs/{s}/summary.json", .{o.meta_run});
     defer gpa.free(sum_text);
     const parsed = try std.json.parseFromSlice(Summary, gpa, sum_text, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const m = parsed.value.model;
-    if (!std.mem.eql(u8, m.arch, "flat")) return error.NotFlat;
-    var c: Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = m.seq_len, .aux = try auxmod.SummaryAux.config(m.aux), .mem = fastmem.SummaryMem.toConfig(m.mem) };
+    const data = o.data_dir orelse parsed.value.data_dir;
+    if (std.mem.eql(u8, m.arch, "flat")) {
+        var c: Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = m.seq_len, .aux = try auxmod.SummaryAux.config(m.aux), .mem = fastmem.SummaryMem.toConfig(m.mem) };
+        c.context = switch (m.context) {
+            .integer => |w| @intCast(w),
+            else => null,
+        };
+        try c.validate();
+        try runWithModel(gpt.Model, c, train.forwardFlopsPerByte(c), c.n_layers, gpa, io, o, data, log);
+    } else if (std.mem.eql(u8, m.arch, "bdet")) {
+        const c: bdet_cfg.BdetConfig = .{
+            .d_model = m.d_model,
+            .n_heads = m.n_heads,
+            .d_ff = m.d_ff,
+            .enc_layers = m.enc_layers,
+            .main_layers = m.main_layers,
+            .dec_layers = m.dec_layers,
+            .enc_window = m.enc_window,
+            .dec_window = m.dec_window,
+            .n_max = m.n_max,
+            .target_ratio = m.target_ratio,
+            .ratio_weight = m.ratio_weight,
+            .seq_len = m.seq_len,
+            .aux = try auxmod.SummaryAux.config(m.aux),
+            .mem = fastmem.SummaryMem.toConfig(m.mem),
+        };
+        try c.validate();
+        const bpc = if (m.bytes_per_chunk > 1.0) m.bytes_per_chunk else @as(f64, c.target_ratio);
+        try runWithModel(bdet.Model, c, bdet_cfg.forwardFlopsPerByte(c, bpc), c.main_layers, gpa, io, o, data, log);
+    } else return error.NotFlat;
+}
+
+fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, gpa: std.mem.Allocator, io: Io, o: Options, data: []const u8, log: *Io.Writer) !void {
     if (o.method == .fastmem and !c.mem.enabled()) {
         std.log.err("online --method fastmem requires a meta run trained with --mem-heads > 0", .{});
         return error.InvalidConfig;
     }
-    c.context = switch (m.context) {
-        .integer => |w| @intCast(w),
-        else => null,
-    };
-    try c.validate();
     const T: usize = c.seq_len;
     if (T % 2 != 0) return error.BadDataFile;
     const N = T / 2;
-    const data = o.data_dir orelse parsed.value.data_dir;
     const sch = o.schedule;
 
     // ---- stream, probes, events ----
@@ -519,7 +568,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var dev = try gpu.Device.init(gpa, io);
     defer dev.deinit();
     if (!o.tf32) try dev.setTf32(false);
-    var model = try gpt.Model.init(gpa, &dev, c, B);
+    var model = try M.init(gpa, &dev, c, B);
     defer model.deinit();
     const params_raw = try readFile(gpa, io, "runs/{s}/params.bin", .{o.meta_run});
     defer gpa.free(params_raw);
@@ -535,7 +584,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     defer gpa.free(targets);
     const losses = try gpa.alloc(f32, B * T);
     defer gpa.free(losses);
-    var drv: Driver = .{
+    var drv: Driver(M) = .{
         .gpa = gpa,
         .model = &model,
         .B = B,
@@ -579,9 +628,9 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     if (o.train_context == .mixed) try log.print(", training context mixed (same world with p = {d:.2})", .{o.ctx_prob});
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
-    if (o.method == .fastmem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b, {d} B stored)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(c.n_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), c.mem.storedBytes() });
+    if (o.method == .fastmem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b, {d} B stored)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), c.mem.storedBytes() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
-    try log.print("\ndevice {s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), model.paramCount(), train.forwardFlopsPerByte(c) * 1e-6 });
+    try log.print("\ndevice {s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), model.paramCount(), fwd * 1e-6 });
     try log.flush();
 
     // ---- the stream ----
@@ -972,7 +1021,6 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
     var preq_all: [2]Tally = @splat(.{});
     for (docs, preq) |d, t| preq_all[@intFromBool(d.k > 0)].add(t);
 
-    const fwd = train.forwardFlopsPerByte(c);
     {
         var f = try dir.createFile(io, "summary.json", .{});
         defer f.close(io);

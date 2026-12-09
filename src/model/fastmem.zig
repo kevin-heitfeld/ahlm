@@ -67,7 +67,7 @@ pub const MemConfig = struct {
     }
 
     pub fn insertAfter(c: MemConfig, n_layers: u32) usize {
-        return if (c.layer == 0) @as(usize, n_layers) / 2 else @as(usize, c.layer);
+        return if (c.layer == 0) @max(@as(usize, 1), @as(usize, n_layers) / 2) else @as(usize, c.layer);
     }
 
     pub fn isRouted(c: MemConfig) bool {
@@ -325,6 +325,9 @@ pub const FastMem = struct {
     last_lseq: usize = 0,
     last_write: bool = false,
     last_bal_loss: f64 = 0,
+    last_ccount: u64 = 0,
+    last_doc_tc: usize = 0,
+    last_n_valid: usize = 0,
 
     pub fn init(arena: *ops.DevArena, dev: *Device, c: MemConfig, d: usize, max_n: usize, max_streams: usize, mp: MemParams) !FastMem {
         const empty: Buf = .{ .ptr = 0, .len = 0 };
@@ -487,16 +490,18 @@ pub const FastMem = struct {
         }
     }
 
-    /// Mean write gate beta over the last forward pass (for periodic logging; downloads N * H_proj floats).
+    /// Mean write gate beta over valid positions of the last forward pass (for periodic logging).
     pub fn meanBeta(self: *const FastMem, dev: *Device, gpa: std.mem.Allocator) !f64 {
         if (!self.c.enabled() or self.last_lseq == 0) return 0;
-        const n = self.last_streams * self.last_lseq * self.c.projHeads();
+        const hp: usize = self.c.projHeads();
+        const n = self.last_streams * self.last_lseq * hp;
+        const denom = @max(@as(usize, 1), self.last_n_valid) * hp;
         const host = try gpa.alloc(f32, n);
         defer gpa.free(host);
         try dev.download(f32, host, self.beta.slice(0, n));
         var s: f64 = 0;
         for (host) |x| s += x;
-        return s / @as(f64, @floatFromInt(n));
+        return s / @as(f64, @floatFromInt(denom));
     }
 
     /// Forward pass: `x_in` [N, d] -> `x_out` [N, d] (x_out = x_in + RMSNorm(y) * W_o).
@@ -514,13 +519,39 @@ pub const FastMem = struct {
         do_write: bool,
         want_grad: bool,
     ) !void {
+        try self.forwardMasked(dev, k, P, x_in, x_out, n_streams, l_seq, eps, do_write, want_grad, 0, 0, n_streams * l_seq);
+    }
+
+    /// Forward pass with optional per-doc valid-chunk mask (`ccount_ptr != 0`): position `tok` belongs
+    /// to doc `tok / doc_tc` at chunk `tok % doc_tc`, and padded slots (`>= ccount[doc]`) are exact
+    /// state no-ops with zero router/write-L1 contribution.
+    pub fn forwardMasked(
+        self: *FastMem,
+        dev: *Device,
+        k: *const ops.Kernels,
+        P: Buf,
+        x_in: Buf,
+        x_out: Buf,
+        n_streams: usize,
+        l_seq: usize,
+        eps: f32,
+        do_write: bool,
+        want_grad: bool,
+        ccount_ptr: u64,
+        doc_tc: usize,
+        n_valid: usize,
+    ) !void {
         const c = self.c;
         const N = n_streams * l_seq;
         std.debug.assert(c.enabled() and N <= self.max_n and n_streams <= self.max_streams);
+        const nv = @max(@as(usize, 1), n_valid);
         self.last_streams = n_streams;
         self.last_lseq = l_seq;
         self.last_write = do_write;
         self.last_bal_loss = 0;
+        self.last_ccount = ccount_ptr;
+        self.last_doc_tc = doc_tc;
+        self.last_n_valid = nv;
         const d = self.d;
         const hp: usize = c.projHeads();
         const dk = c.dkTotal();
@@ -534,10 +565,10 @@ pub const FastMem = struct {
         try dev.gemm(false, false, N, hp, d, 1, self.u, t(P, self.mp.wb), 0, self.b_raw);
         try dev.launch(k.fm_l2norm_fwd, grid1(N * hp * 32, 256), .{ 256, 1, 1 }, 0, .{ self.q_raw.ptr, self.q.ptr, self.q_inv.ptr, ci(N * hp), ci(c.d_k) });
         try dev.launch(k.fm_l2norm_fwd, grid1(N * hp * 32, 256), .{ 256, 1, 1 }, 0, .{ self.k_raw.ptr, self.k.ptr, self.k_inv.ptr, ci(N * hp), ci(c.d_k) });
-        try dev.launch(k.fm_gate_fwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.b_raw.ptr, t(P, self.mp.bb).ptr, self.beta.ptr, ci(N), ci(hp), @as(f32, 0), @as(f32, 1) });
+        try dev.launch(k.fm_gate_fwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.b_raw.ptr, t(P, self.mp.bb).ptr, self.beta.ptr, ci(N), ci(hp), @as(f32, 0), @as(f32, 1), ccount_ptr, ci(doc_tc) });
         if (c.decay) {
             try dev.gemm(false, false, N, hp, d, 1, self.u, t(P, self.mp.wg), 0, self.g_raw);
-            try dev.launch(k.fm_gate_fwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.g_raw.ptr, t(P, self.mp.bg).ptr, self.gamma.ptr, ci(N), ci(hp), @as(f32, 0.5), @as(f32, 1) });
+            try dev.launch(k.fm_gate_fwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.g_raw.ptr, t(P, self.mp.bg).ptr, self.gamma.ptr, ci(N), ci(hp), @as(f32, 0.5), @as(f32, 1), ccount_ptr, ci(doc_tc) });
         }
 
         // 2. Recurrent delta-rule core
@@ -551,7 +582,7 @@ pub const FastMem = struct {
             try dev.launch(k.fm_route_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
                 self.r_logits.ptr, self.r_probs.ptr, self.topk_idx.ptr, self.topk_w.ptr,
                 self.bank_f.ptr,   self.bank_p.ptr,  ci(N),             ci(c.heads),
-                ci(c.topk),
+                ci(c.topk),        ccount_ptr,       ci(doc_tc),        ci(nv),
             });
             if (want_grad and do_write) {
                 if (c.bal_ema >= 1.0) {
@@ -637,6 +668,9 @@ pub const FastMem = struct {
         const dgamma_ptr: u64 = if (c.decay) (if (c.isRouted()) self.dg_sl.ptr else self.dgamma.ptr) else 0;
         const wr_flag: c_int = if (self.last_write) 1 else 0;
         const bwd_smem: u32 = if (self.last_write) @intCast(ckpt_stride * c.d_k * c.d_v * @sizeOf(f32)) else 0;
+        const ccount_ptr = self.last_ccount;
+        const doc_tc = self.last_doc_tc;
+        const nv = @max(@as(usize, 1), self.last_n_valid);
         if (c.isRouted()) {
             const r: usize = c.topk;
             try dev.launch(k.fm_routed_bwd, .{ c.heads, @intCast(n_streams), 1 }, .{ 32, 1, 1 }, bwd_smem, .{
@@ -648,18 +682,19 @@ pub const FastMem = struct {
                 ci(n_streams),    ci(l_seq),        ci(c.heads),      ci(c.d_k),
                 ci(c.d_v),        ci(r),            ci(ckpt_stride),  wr_flag,
             });
-            try dev.launch(k.fm_routed_reduce_bwd, grid1(N * c.d_k, 256), .{ 256, 1, 1 }, 0, .{ self.dq_sl.ptr, self.dq.ptr, ci(N), ci(c.d_k), ci(r) });
-            try dev.launch(k.fm_routed_reduce_bwd, grid1(N * c.d_k, 256), .{ 256, 1, 1 }, 0, .{ self.dk_sl.ptr, self.dk.ptr, ci(N), ci(c.d_k), ci(r) });
-            try dev.launch(k.fm_routed_reduce_bwd, grid1(N * c.d_v, 256), .{ 256, 1, 1 }, 0, .{ self.dv_sl.ptr, self.dv.ptr, ci(N), ci(c.d_v), ci(r) });
-            try dev.launch(k.fm_routed_reduce_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.db_sl.ptr, self.dbeta.ptr, ci(N), ci(1), ci(r) });
+            try dev.launch(k.fm_routed_reduce_bwd, grid1(N * c.d_k, 256), .{ 256, 1, 1 }, 0, .{ self.dq_sl.ptr, self.dq.ptr, ci(N), ci(c.d_k), ci(r), ccount_ptr, ci(doc_tc) });
+            try dev.launch(k.fm_routed_reduce_bwd, grid1(N * c.d_k, 256), .{ 256, 1, 1 }, 0, .{ self.dk_sl.ptr, self.dk.ptr, ci(N), ci(c.d_k), ci(r), ccount_ptr, ci(doc_tc) });
+            try dev.launch(k.fm_routed_reduce_bwd, grid1(N * c.d_v, 256), .{ 256, 1, 1 }, 0, .{ self.dv_sl.ptr, self.dv.ptr, ci(N), ci(c.d_v), ci(r), ccount_ptr, ci(doc_tc) });
+            try dev.launch(k.fm_routed_reduce_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.db_sl.ptr, self.dbeta.ptr, ci(N), ci(1), ci(r), ccount_ptr, ci(doc_tc) });
             if (c.decay) {
-                try dev.launch(k.fm_routed_reduce_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.dg_sl.ptr, self.dgamma.ptr, ci(N), ci(1), ci(r) });
+                try dev.launch(k.fm_routed_reduce_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.dg_sl.ptr, self.dgamma.ptr, ci(N), ci(1), ci(r), ccount_ptr, ci(doc_tc) });
             }
             const bal_scale: f32 = if (self.last_write) c.balance_weight else 0;
             try dev.launch(k.fm_route_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
                 self.r_probs.ptr,    self.topk_idx.ptr, self.topk_w.ptr, self.dw_sl.ptr,
                 self.bank_f_ema.ptr, self.dr_logits.ptr, ci(N),          ci(c.heads),
-                ci(r),               bal_scale,
+                ci(r),               bal_scale,          ccount_ptr,     ci(doc_tc),
+                ci(nv),
             });
         } else {
             try dev.launch(k.fm_dense_bwd, .{ c.heads, @intCast(n_streams), 1 }, .{ 32, 1, 1 }, bwd_smem, .{
@@ -674,8 +709,8 @@ pub const FastMem = struct {
         // 3. Through L2-norm, gates, projections, and input RMSNorm (accumulating into dx)
         try dev.launch(k.fm_l2norm_bwd, grid1(N * hp * 32, 256), .{ 256, 1, 1 }, 0, .{ self.q.ptr, self.q_inv.ptr, self.dq.ptr, self.dq_raw.ptr, ci(N * hp), ci(c.d_k) });
         try dev.launch(k.fm_l2norm_bwd, grid1(N * hp * 32, 256), .{ 256, 1, 1 }, 0, .{ self.k.ptr, self.k_inv.ptr, self.dk.ptr, self.dk_raw.ptr, ci(N * hp), ci(c.d_k) });
-        const l1_add: f32 = if (self.last_write and c.write_l1 > 0) c.write_l1 / @as(f32, @floatFromInt(N * hp)) else 0;
-        try dev.launch(k.fm_gate_bwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.beta.ptr, self.dbeta.ptr, self.db_raw.ptr, ci(N), ci(hp), @as(f32, 0), @as(f32, 1), l1_add });
+        const l1_add: f32 = if (self.last_write and c.write_l1 > 0) c.write_l1 / @as(f32, @floatFromInt(nv * hp)) else 0;
+        try dev.launch(k.fm_gate_bwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.beta.ptr, self.dbeta.ptr, self.db_raw.ptr, ci(N), ci(hp), @as(f32, 0), @as(f32, 1), l1_add, ccount_ptr, ci(doc_tc) });
 
         try dev.gemm(true, false, d, dk, N, 1, self.u, self.dq_raw, 0, t(G, self.mp.wq));
         try dev.gemm(false, true, N, d, dk, 1, self.dq_raw, t(P, self.mp.wq), 0, self.du);
@@ -687,7 +722,7 @@ pub const FastMem = struct {
         try dev.gemm(true, false, 1, hp, N, 1, self.ones, self.db_raw, 0, t(G, self.mp.bb));
         try dev.gemm(false, true, N, d, hp, 1, self.db_raw, t(P, self.mp.wb), 1, self.du);
         if (c.decay) {
-            try dev.launch(k.fm_gate_bwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.gamma.ptr, self.dgamma.ptr, self.dg_raw.ptr, ci(N), ci(hp), @as(f32, 0.5), @as(f32, 1), @as(f32, 0) });
+            try dev.launch(k.fm_gate_bwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.gamma.ptr, self.dgamma.ptr, self.dg_raw.ptr, ci(N), ci(hp), @as(f32, 0.5), @as(f32, 1), @as(f32, 0), ccount_ptr, ci(doc_tc) });
             try dev.gemm(true, false, d, hp, N, 1, self.u, self.dg_raw, 0, t(G, self.mp.wg));
             try dev.gemm(true, false, 1, hp, N, 1, self.ones, self.dg_raw, 0, t(G, self.mp.bg));
             try dev.gemm(false, true, N, d, hp, 1, self.dg_raw, t(P, self.mp.wg), 1, self.du);

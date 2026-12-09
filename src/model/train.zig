@@ -948,9 +948,25 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
         });
     } else {
         const c = cfg;
-        try log.print("model: B-det, d={d} H={d} ff={d} layers enc/main/dec {d}/{d}/{d}, windows {d}/{d}, n_max {d}, target {d} B/chunk (weight {d}), {d} params\n", .{
+        try log.print("model: B-det, d={d} H={d} ff={d} layers enc/main/dec {d}/{d}/{d}, windows {d}/{d}, n_max {d}, target {d} B/chunk (weight {d}), {d} params", .{
             c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.main_layers, c.dec_layers, c.enc_window, c.dec_window, c.n_max, c.target_ratio, c.ratio_weight, n_params,
         });
+        if (c.mem.enabled()) {
+            try log.print(", FastMem({s} main-L={d} H={d} dk={d} dv={d} topk={d} bb={d:.1} wl1={d:.3} {d}b S={d} B{s})", .{
+                if (c.mem.isRouted()) "routed" else "dense",
+                c.mem.insertAfter(c.main_layers),
+                c.mem.heads,
+                c.mem.d_k,
+                c.mem.d_v,
+                c.mem.topk,
+                c.mem.beta_bias_init,
+                c.mem.write_l1,
+                c.mem.effectiveStateBits(),
+                c.mem.storedBytes(),
+                if (c.mem.decay) " decay" else "",
+            });
+        }
+        try log.writeAll("\n");
     }
 }
 
@@ -1124,7 +1140,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         cursor += 1;
     };
 
-    const has_mem = comptime (M == gpt.Model);
+    const has_mem = comptime (M == gpt.Model or M == bdet.Model);
     const mem_on = if (comptime has_mem) c.mem.enabled() else false;
     var mem_stream: ?WsMiniStream = null;
     defer if (mem_stream) |*ms| ms.deinit(gpa);
@@ -1580,6 +1596,25 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.key("context");
         try j.str("full");
         try auxJson(&j, c.aux, false);
+        if (c.mem.enabled()) {
+            try j.key("mem");
+            try j.beginObject();
+            try j.fieldInt("heads", c.mem.heads);
+            try j.fieldInt("d_k", c.mem.d_k);
+            try j.fieldInt("d_v", c.mem.d_v);
+            try j.fieldInt("topk", c.mem.topk);
+            try j.fieldBool("fp16_state", c.mem.effectiveStateBits() == 16);
+            try j.fieldInt("state_bits", c.mem.effectiveStateBits());
+            try j.fieldBool("decay", c.mem.decay);
+            try j.fieldFloat("balance_weight", c.mem.balance_weight);
+            try j.fieldFloat("bal_ema", c.mem.bal_ema);
+            try j.fieldFloat("write_l1", c.mem.write_l1);
+            try j.fieldInt("layer", c.mem.layer);
+            try j.fieldFloat("beta_bias_init", c.mem.beta_bias_init);
+            try j.fieldFloat("gamma_bias_init", c.mem.gamma_bias_init);
+            try j.fieldInt("stored_bytes", c.mem.storedBytes());
+            try j.endObject();
+        }
     }
     try j.fieldInt("params", n_params);
     if (comptime M == hpgm.Model) {

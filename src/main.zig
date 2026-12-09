@@ -45,7 +45,7 @@ const usage =
     \\  perf     throughput microbenchmark of sampler and forward algorithm
     \\  presets  list the source presets with their main parameters
     \\  train    train a byte Transformer baseline on a benchmark package (GPU)
-    \\  online   online learning on a WorldStream evaluation stream (GPU): --run META (a flat run
+    \\  online   online learning on a WorldStream evaluation stream (GPU): --run META (flat or B-det run
     \\           trained on the package)  --schedule S (interleaved)  --method frozen|ogd|replay|retrieve|fastmem
     \\           --lr X (1e-4)  --wd X (0)  --steps-per-doc N (1)  --warmup-docs N (linear lr
     \\           warm-up over the first N updates, 0)  --replay-docs N (64; replay: reservoir,
@@ -127,7 +127,7 @@ const usage =
     \\         --aux-horizons LIST (e.g. 1,2,4: rows ahead; B-det rows are chunks, flat rows
     \\           patches of --aux-stride bytes, default 4) --aux-weight X (weight of the loss)
     \\         --aux-probe (C: heads trained as probes, no gradient into the model)
-    \\  FastMem (N4 persistent associative memory, flat; fastmem.zig):
+    \\  FastMem (N4 persistent associative memory, flat and B-det; fastmem.zig):
     \\         --mem-heads N (0 = off; dense heads or routed banks) --mem-dk N (32) --mem-dv N (16)
     \\         --mem-topk R (0 = dense, 1..4 = sparse top-r routed) --mem-f32 / --mem-int8 (state bits, def 16)
     \\         --mem-decay (enable learned decay gamma in (0.5, 1)) --mem-bal X (0.01)
@@ -718,6 +718,20 @@ pub fn main(init: std.process.Init) !u8 {
             parseList("--mem-reset-sched", s, &mem_sched_buf) catch return 2
         else
             &.{};
+        const mem_cfg: @import("model/fastmem.zig").MemConfig = .{
+            .heads = args.mem_heads,
+            .d_k = args.mem_dk,
+            .d_v = args.mem_dv,
+            .topk = args.mem_topk,
+            .fp16_state = args.mem_state_bits == 16,
+            .state_bits = args.mem_state_bits,
+            .decay = args.mem_decay,
+            .balance_weight = args.mem_bal,
+            .bal_ema = args.mem_bal_ema,
+            .write_l1 = args.mem_write_l1,
+            .layer = args.mem_layer,
+            .beta_bias_init = args.mem_bb,
+        };
         try train.run(gpa, io, .{
             .data_dir = args.data,
             .run_name = args.run,
@@ -734,6 +748,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .target_ratio = args.target_ratio,
                 .ratio_weight = args.ratio_weight,
                 .aux = aux_cfg,
+                .mem = mem_cfg,
             } } else if (std.mem.eql(u8, args.arch, "hpgm")) .{ .hpgm = .{
                 .d_model = args.d_model,
                 .n_heads = args.heads,
@@ -762,20 +777,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .d_ff = args.d_ff,
                 .context = args.context,
                 .aux = aux_cfg,
-                .mem = .{
-                    .heads = args.mem_heads,
-                    .d_k = args.mem_dk,
-                    .d_v = args.mem_dv,
-                    .topk = args.mem_topk,
-                    .fp16_state = args.mem_state_bits == 16,
-                    .state_bits = args.mem_state_bits,
-                    .decay = args.mem_decay,
-                    .balance_weight = args.mem_bal,
-                    .bal_ema = args.mem_bal_ema,
-                    .write_l1 = args.mem_write_l1,
-                    .layer = args.mem_layer,
-                    .beta_bias_init = args.mem_bb,
-                },
+                .mem = mem_cfg,
             } } else {
                 std.log.err("unknown --arch '{s}' (flat | bdet | hpgm)", .{args.arch});
                 return 2;

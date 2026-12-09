@@ -11,6 +11,7 @@ const ops = @import("ops.zig");
 const stackmod = @import("stack.zig");
 const bc = @import("bdet_config.zig");
 const auxmod = @import("auxpred.zig");
+const fastmem = @import("fastmem.zig");
 const perf = @import("../core/perf.zig");
 const Device = gpu.Device;
 const Buf = ops.Buf;
@@ -27,6 +28,9 @@ pub const Model = struct {
     B: usize,
     T: usize,
     N: usize,
+    max_b: usize,
+    max_t: usize,
+    max_n: usize,
     k: ops.Kernels,
     arena: ops.DevArena,
     params: Buf,
@@ -37,6 +41,9 @@ pub const Model = struct {
     targets: IBuf,
     enc: stackmod.Stack,
     main: stackmod.Stack,
+    main_hi: ?stackmod.Stack,
+    fm: fastmem.FastMem,
+    fm_out: Buf,
     dec: stackmod.Stack,
     ws: stackmod.Workspace,
     qr: Buf,
@@ -58,9 +65,12 @@ pub const Model = struct {
     scalar: Buf,
     aux: auxmod.Aux,
     step: u64 = 0,
+    mem_streams: usize = 1,
+    mem_write: bool = false,
     // per-step host state
     Tc: usize = 1,
     chunks: usize = 0,
+    chunks_bytes: usize = 0,
     ratio_loss: f64 = 0,
     dp_extra: f32 = 0,
     host_counts: []i32,
@@ -74,18 +84,25 @@ pub const Model = struct {
         self.c = c;
         self.lay = try bc.Layout.init(gpa, c);
         errdefer self.lay.deinit(gpa);
+        const max_b_alloc = @max(2 * B, 1);
         self.B = B;
         self.T = c.seq_len;
         self.N = B * c.seq_len;
+        self.max_b = max_b_alloc;
+        self.max_t = c.seq_len;
+        self.max_n = self.N;
         self.step = 0;
+        self.mem_streams = B;
+        self.mem_write = false;
         self.Tc = 1;
         self.chunks = 0;
+        self.chunks_bytes = 0;
         self.ratio_loss = 0;
         self.dp_extra = 0;
         self.arena = .{ .gpa = gpa, .dev = dev };
         errdefer self.arena.deinit();
         self.k = try ops.Kernels.load(dev, c.headDim());
-        self.host_counts = try gpa.alloc(i32, B);
+        self.host_counts = try gpa.alloc(i32, max_b_alloc);
         errdefer gpa.free(self.host_counts);
         self.host_prob = try gpa.alloc(f32, self.N);
         errdefer gpa.free(self.host_prob);
@@ -106,8 +123,25 @@ pub const Model = struct {
         var w_main: [64]u32 = @splat(std.math.maxInt(u32));
         self.enc = try stackmod.Stack.init(gpa, a, dims, self.lay.enc, w_enc[0..c.enc_layers]);
         errdefer self.enc.deinit(gpa);
-        self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main, w_main[0..c.main_layers]);
+        if (c.mem.enabled()) {
+            const mid = c.mem.insertAfter(c.main_layers);
+            self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main[0..mid], w_main[0..mid]);
+            if (mid < c.main_layers) {
+                self.main_hi = try stackmod.Stack.init(gpa, a, dims, self.lay.main[mid..c.main_layers], w_main[mid..c.main_layers]);
+                self.fm_out = .{ .ptr = 0, .len = 0 };
+            } else {
+                self.main_hi = null;
+                self.fm_out = try a.f32s(N * d);
+            }
+            self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, N, max_b_alloc, self.lay.mem);
+        } else {
+            self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main, w_main[0..c.main_layers]);
+            self.main_hi = null;
+            self.fm_out = .{ .ptr = 0, .len = 0 };
+            self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, N, 1, self.lay.mem);
+        }
         errdefer self.main.deinit(gpa);
+        errdefer if (self.main_hi) |*mh| mh.deinit(gpa);
         self.dec = try stackmod.Stack.init(gpa, a, dims, self.lay.dec, w_dec[0..c.dec_layers]);
         errdefer self.dec.deinit(gpa);
         self.ws = try stackmod.Workspace.init(a, N, d, c.d_ff, c.n_heads);
@@ -118,7 +152,7 @@ pub const Model = struct {
         self.bnd = try a.i32s(N);
         self.cid = try a.i32s(N);
         self.cstart = try a.i32s(N);
-        self.ccount = try a.i32s(B);
+        self.ccount = try a.i32s(max_b_alloc);
         self.zs = try a.f32s(N * d);
         self.dzs = try a.f32s(N * d);
         self.hf = try a.f32s(N * d);
@@ -138,12 +172,50 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         self.aux.deinit();
         self.enc.deinit(self.gpa);
+        if (self.main_hi) |*mh| mh.deinit(self.gpa);
         self.main.deinit(self.gpa);
         self.dec.deinit(self.gpa);
         self.arena.deinit();
         self.gpa.free(self.host_counts);
         self.gpa.free(self.host_prob);
         self.lay.deinit(self.gpa);
+    }
+
+    /// Re-shape the active [B, T] grid within the pre-allocated N_max buffer (zero reallocation).
+    pub fn setShape(self: *Model, B_cur: usize, T_cur: usize) void {
+        std.debug.assert(B_cur * T_cur <= self.max_n and T_cur <= self.max_t and B_cur <= self.max_b and B_cur > 0 and T_cur > 0);
+        self.B = B_cur;
+        self.T = T_cur;
+        self.N = B_cur * T_cur;
+        self.enc.dims.B = B_cur;
+        self.enc.dims.T = T_cur;
+        self.dec.dims.B = B_cur;
+        self.dec.dims.T = T_cur;
+        self.main.dims.B = B_cur;
+        if (self.main_hi) |*mh| mh.dims.B = B_cur;
+    }
+
+    /// Configure persistent FastMem mode (chunk-level sequence length is computed per step from Tc).
+    pub fn setMemMode(self: *Model, n_streams: usize, l_seq_bytes: usize, do_write: bool) void {
+        std.debug.assert(n_streams * l_seq_bytes == self.N and n_streams <= self.B and self.B % n_streams == 0);
+        self.mem_streams = n_streams;
+        self.mem_write = do_write;
+    }
+
+    pub fn resetMem(self: *Model) !void {
+        try self.fm.resetState(self.dev);
+    }
+
+    pub fn commitMem(self: *Model, n_streams: usize) !void {
+        try self.fm.commitState(self.dev, &self.k, n_streams);
+    }
+
+    pub fn memBalanceLoss(self: *Model) !f64 {
+        return self.fm.balanceLoss(self.dev);
+    }
+
+    pub fn memMeanBeta(self: *const Model) !f64 {
+        return self.fm.meanBeta(self.dev, self.gpa);
     }
 
     pub fn deviceBytes(self: *const Model) usize {
@@ -180,17 +252,17 @@ pub const Model = struct {
 
     pub fn setBatch(self: *Model, inputs: []const i32, targets: []const i32) !void {
         std.debug.assert(inputs.len == self.N and targets.len == self.N);
-        try self.dev.upload(i32, self.inputs, inputs);
-        try self.dev.upload(i32, self.targets, targets);
+        try self.dev.upload(i32, self.inputs.slice(0, self.N), inputs);
+        try self.dev.upload(i32, self.targets.slice(0, self.N), targets);
     }
 
     pub fn getLosses(self: *Model, host: []f32) !void {
-        try self.dev.download(f32, host, self.loss_tok);
+        try self.dev.download(f32, host, self.loss_tok.slice(0, host.len));
     }
 
     /// Mean chunk length (bytes per chunk) of the last forward pass.
     pub fn bytesPerChunk(self: *const Model) f64 {
-        return @as(f64, @floatFromInt(self.N)) / @as(f64, @floatFromInt(@max(1, self.chunks)));
+        return @as(f64, @floatFromInt(self.chunks_bytes)) / @as(f64, @floatFromInt(@max(1, self.chunks)));
     }
 
     pub fn forward(self: *Model, want_grad: bool) !void {
@@ -213,21 +285,37 @@ pub const Model = struct {
         try dev.gemm(false, false, N, d, d, 1, h, t(P, lay.wk), 0, self.kr);
         try dev.launch(k.route_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qr.ptr, self.kr.ptr, self.prob.ptr, ci(B), ci(T), ci(d) });
         try dev.launch(k.segment_scan, grid1(B, 64), .{ 64, 1, 1 }, 0, .{ self.prob.ptr, self.bnd.ptr, self.cid.ptr, self.cstart.ptr, self.ccount.ptr, ci(B), ci(T), ci(c.n_max) });
-        try dev.download(i32, self.host_counts, self.ccount);
+        try dev.download(i32, self.host_counts[0..B], self.ccount.slice(0, B));
         var Tc: usize = 1;
         var chunks: usize = 0;
-        for (self.host_counts) |n| {
+        for (self.host_counts[0..B]) |n| {
             Tc = @max(Tc, @as(usize, @intCast(n)));
             chunks += @intCast(n);
         }
         self.Tc = Tc;
         self.chunks = chunks;
+        self.chunks_bytes = N;
 
+        self.main.dims.B = B;
         self.main.dims.T = Tc;
         try dev.launch(k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try self.main.forward(dev, k, P);
-        if (self.aux.nh > 0) try self.aux.forward(dev, k, P, self.main.output(), self.main.input(), self.ccount, self.host_counts, B, Tc, want_grad);
-        try dev.launch(k.ema_fwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ self.main.output().ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.zs.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+        const main_out = if (c.mem.enabled()) blk: {
+            const fm_dst = if (self.main_hi) |*mh| mh.input() else self.fm_out;
+            const n_str = @min(self.mem_streams, B);
+            std.debug.assert(B % n_str == 0);
+            const l_seq_c = (B / n_str) * Tc;
+            try self.fm.forwardMasked(dev, k, P, self.main.output(), fm_dst, n_str, l_seq_c, c.eps, self.mem_write, want_grad, self.ccount.ptr, Tc, chunks);
+            if (self.main_hi) |*mh| {
+                mh.dims.B = B;
+                mh.dims.T = Tc;
+                try mh.forward(dev, k, P);
+                break :blk mh.output();
+            }
+            break :blk self.fm_out;
+        } else self.main.output();
+        if (self.aux.nh > 0) try self.aux.forward(dev, k, P, main_out, self.main.input(), self.ccount, self.host_counts[0..B], B, Tc, want_grad);
+        try dev.launch(k.ema_fwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ main_out.ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.zs.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try dev.launch(k.dechunk_fwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.zs.ptr, self.cid.ptr, self.dec.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try self.dec.forward(dev, k, P);
         try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.dec.output().ptr, t(P, lay.gf).ptr, self.hf.ptr, self.rf.ptr, ci(N), ci(d), c.eps });
@@ -236,9 +324,9 @@ pub const Model = struct {
         try dev.launch(k.xent, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.logits.ptr, self.targets.ptr, self.loss_tok.ptr, ci(N), ci(256), gscale });
 
         // ratio loss (F = chunks / bytes is treated as a constant, as in H-Net)
-        try dev.download(f32, self.host_prob, self.prob);
+        try dev.download(f32, self.host_prob[0..N], self.prob.slice(0, N));
         var G: f64 = 0;
-        for (self.host_prob) |v| G += v;
+        for (self.host_prob[0..N]) |v| G += v;
         const nf: f64 = @floatFromInt(N);
         G /= nf;
         const F = @as(f64, @floatFromInt(chunks)) / nf;
@@ -266,21 +354,26 @@ pub const Model = struct {
         const h = self.enc.output();
 
         try dev.zero(f32, G);
-        try dev.zero(f32, self.dprob);
+        try dev.zero(f32, self.dprob.slice(0, N));
         // head, final norm, decoder
         try dev.gemm(true, false, d, 256, N, 1, self.hf, self.logits, 0, t(G, lay.wout));
         try dev.gemm(false, true, N, d, 256, 1, self.logits, t(P, lay.wout), 0, self.dh);
-        try dev.zero(f32, self.dx);
+        try dev.zero(f32, self.dx.slice(0, N * d));
         try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.dec.output().ptr, t(P, lay.gf).ptr, self.rf.ptr, self.dh.ptr, self.dx.ptr, t(G, lay.gf).ptr, ci(N), ci(d) });
         try self.dec.backward(dev, k, P, G, self.ws, self.dx); // dx = d y
         // dechunk: dh = dy (residual), dzs, dp (straight-through confidence)
         try dev.zero(f32, self.dzs.slice(0, B * Tc * d));
         try dev.launch(k.dechunk_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.dx.ptr, self.zs.ptr, self.cid.ptr, self.bnd.ptr, self.dzs.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
-        try dev.copy(f32, self.dh, self.dx);
+        try dev.copy(f32, self.dh.slice(0, N * d), self.dx.slice(0, N * d));
         // smoothing -> d(main output) into dx (reused as chunk gradient buffer [B, Tc, d])
+        const main_out = if (self.main_hi) |*mh| mh.output() else if (c.mem.enabled()) self.fm_out else self.main.output();
         const dmain = self.dx.slice(0, B * Tc * d);
-        try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ self.main.output().ptr, self.zs.ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.dzs.ptr, dmain.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
-        if (self.aux.nh > 0) try self.aux.backward(dev, P, G, self.main.output(), dmain, B * Tc);
+        try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ main_out.ptr, self.zs.ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.dzs.ptr, dmain.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+        if (self.aux.nh > 0) try self.aux.backward(dev, P, G, main_out, dmain, B * Tc);
+        if (c.mem.enabled()) {
+            if (self.main_hi) |*mh| try mh.backward(dev, k, P, G, self.ws, dmain);
+            try self.fm.backward(dev, k, P, G, self.main.output(), dmain);
+        }
         try self.main.backward(dev, k, P, G, self.ws, dmain);
         try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         // routing (dq -> qr buffer is still needed: write dq/dk into ws scratch)
@@ -387,5 +480,134 @@ fn compareWithReference(c: bc.BdetConfig) !void {
         for (g32[tensor.off..][0..tensor.len()], g64[tensor.off..][0..tensor.len()]) |a, b| {
             try testing.expectApproxEqAbs(b, @as(f64, a), 1e-4 * mx + 1e-7);
         }
+    }
+}
+
+test "B-det + FastMem: routed & dense gradients match finite differences with padded chunks and setShape" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const configs = [_]fastmem.MemConfig{
+        .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .decay = false, .balance_weight = 0.05, .bal_ema = 1.0, .write_l1 = 0.02, .layer = 1, .beta_bias_init = -0.3 },
+        .{ .heads = 2, .d_k = 8, .d_v = 4, .topk = 0, .decay = true, .write_l1 = 0.02, .layer = 2, .beta_bias_init = -0.3, .gamma_bias_init = 0.5 },
+    };
+
+    for (configs) |mem_cfg| {
+        const c: bc.BdetConfig = .{
+            .d_model = 64,
+            .n_heads = 2,
+            .d_ff = 128,
+            .enc_layers = 1,
+            .main_layers = 2,
+            .dec_layers = 1,
+            .enc_window = 5,
+            .dec_window = 5,
+            .n_max = 4,
+            .target_ratio = 2.5,
+            .ratio_weight = 0.03,
+            .seq_len = 24,
+            .mem = mem_cfg,
+        };
+        const B: usize = 2;
+        var model = try Model.init(gpa, &dev, c, B);
+        defer model.deinit();
+
+        const p = try gpa.alloc(f32, model.paramTotal());
+        defer gpa.free(p);
+        model.initParams(p, 19);
+        // Add small non-zero noise to wo/wq/wk/wv/wb/wr so gradients are well-conditioned.
+        var rng = Rng.init(41);
+        for (p) |*x| x.* += @floatCast((rng.uniform() - 0.5) * 0.08);
+        try model.setParams(p);
+
+        // Exercise setShape(2*B, T/2) with 2 parallel 2-doc streams (variable ccount per doc -> padded chunks!).
+        const s_seg = 2 * B;
+        const doc_len = c.seq_len / 2;
+        const N = s_seg * doc_len;
+        const inputs = try gpa.alloc(i32, N);
+        defer gpa.free(inputs);
+        const targets = try gpa.alloc(i32, N);
+        defer gpa.free(targets);
+        for (0..s_seg) |b| {
+            inputs[b * doc_len] = 256;
+            for (0..doc_len) |t| {
+                const sym: i32 = @intCast((b * 37 + t * 13 + (if (b % 2 == 0) t / 2 else t)) % 256);
+                targets[b * doc_len + t] = sym;
+                if (t + 1 < doc_len) inputs[b * doc_len + t + 1] = sym;
+            }
+        }
+        const losses = try gpa.alloc(f32, N);
+        defer gpa.free(losses);
+
+        model.setShape(s_seg, doc_len);
+        model.setMemMode(B, 2 * doc_len, true);
+        try model.resetMem();
+        try model.setBatch(inputs, targets);
+        try model.forward(true);
+        // Verify variable chunk counts exist (so padded-chunk masking is actively exercised).
+        var min_c: i32 = std.math.maxInt(i32);
+        var max_c: i32 = 0;
+        for (model.host_counts[0..s_seg]) |cnt| {
+            min_c = @min(min_c, cnt);
+            max_c = @max(max_c, cnt);
+        }
+        try testing.expect(max_c >= 2);
+        try testing.expect(model.chunks > 0);
+        try testing.expect(model.bytesPerChunk() > 1.0);
+
+        try model.backward();
+        const grads = try gpa.alloc(f32, model.paramTotal());
+        defer gpa.free(grads);
+        try model.getGrads(grads);
+
+        // Finite-difference check on FastMem parameters (wq, wk, wv, wb, bb, wo, go, gn, [wr], [wg/bg])
+        // plus main_lo/main_hi weights (boundaries held fixed because perturbation is tiny).
+        const evalLoss = struct {
+            fn f(m: *Model, params_h: []const f32, loss_h: []f32) !f64 {
+                try m.setParams(params_h);
+                try m.resetMem();
+                try m.forward(false);
+                try m.getLosses(loss_h);
+                var ce: f64 = 0;
+                for (loss_h) |x| ce += x;
+                ce /= @floatFromInt(loss_h.len);
+                const bal = try m.memBalanceLoss();
+                const mb = try m.memMeanBeta();
+                return ce + bal + @as(f64, m.c.mem.write_l1) * mb;
+            }
+        }.f;
+
+        const mp = model.lay.mem;
+        const check_tensors = [_]Tensor{ mp.gn, mp.wq, mp.wk, mp.wv, mp.wb, mp.bb, mp.go, mp.wo, mp.wr, mp.wg, mp.bg };
+        const eps: f32 = 1e-3;
+        var checked: usize = 0;
+        for (check_tensors) |ten| {
+            if (ten.len() == 0) continue;
+            const idx = ten.off + @min(ten.len() - 1, 3);
+            const orig = p[idx];
+            p[idx] = orig + eps;
+            const lp = try evalLoss(&model, p, losses);
+            p[idx] = orig - eps;
+            const lm = try evalLoss(&model, p, losses);
+            p[idx] = orig;
+            const fd = (lp - lm) / (2.0 * @as(f64, eps));
+            const ana: f64 = grads[idx];
+            try testing.expectApproxEqAbs(fd, ana, 2e-2 * @max(@abs(fd), @abs(ana)) + 2e-4);
+            checked += 1;
+        }
+        try testing.expect(checked >= 8);
+
+        // Verify commitMem carries state cleanly across segments and restores shape cleanly.
+        try model.setParams(p);
+        try model.resetMem();
+        try model.forward(false);
+        try model.commitMem(B);
+        model.setShape(B, c.seq_len);
+        model.setMemMode(B, c.seq_len, false);
+        try model.setBatch(inputs, targets);
+        try model.forward(false);
+        try testing.expect(model.bytesPerChunk() > 1.0);
     }
 }

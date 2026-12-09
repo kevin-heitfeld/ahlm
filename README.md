@@ -2758,9 +2758,27 @@ to bind `#tag` with delimiter-stripped motifs.
 - **Remaining gap to Gate G6 (`η̄ ≥ 0.44` at `d = 64` & `end`):** without decay, `routed64` still
   decays with half-life ~20 docs (`η(64) = 0.066`, `end = 0.004`) due to (1) unnecessary writes on
   body-only `later(w)` docs (`448/544` of the stream) and (2) linear key-space crowding (`G·d_k = 1,024`
-  for `96 × 48 = 4,608` motifs). Next (Phase 3): write-gate L1 sparsity (`--mem-write-l1`), narrower
-  `d_v = 4` (`2,048` key dims in `fp16` `16 KiB`), per-bank `int8` state (`~4,000` key dims in exact
-  `16 KiB`), longer stream horizon (`ring = 512`, delays up to `256`), and `S = 16 / 64 KiB` scaling.
+  for `96 × 48 = 4,608` motifs).
+
+**Phase 3 — Write-L1 sparsity, `d_v = 4`, per-bank `int8` state, `256`-doc horizon, and `S = 16 / 64 KiB` scaling (`L = 3`, `bb = −4.5`, curriculum `2→4→8→16→64→256`, 48k steps, 2026-12-09):**
+
+| Run (`0` test train FLOPs, `0.0000` Δctx dmg) | State / `wl1` | `β̄` | Val BPB (G4) | Val `η(1/4/16/64)` | `int` `η(1)` | `int` `η(16)` | `int` `η(64)` | `int` `end` | `int` `F` | `int` `η̄` |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| `ws0-fm-p3-r128-dv4-16k` (`G=128, dk=16, dv=4`) | fp16 `16,384 B` / `0.05` | 0.0020 | 1.58147 (1.198) | 0.103 / 0.067 / 0.042 / 0.029 | 0.041 | 0.039 | 0.033 | **0.028** | **+0.0001** | 0.030 |
+| `ws0-fm-p3-r248-i8-16k` (`G=248, dk=16, dv=4`) | int8 `16,368 B` / `0.05` | 0.0012 | 1.58364 (1.187) | 0.076 / 0.073 / 0.056 / 0.046 | 0.021 | 0.019 | 0.017 | 0.013 | +0.0000 | 0.015 |
+| `ws0-fm-p3-r64-dk32-16k` (`G=64, dk=32, dv=4`) | fp16 `16,384 B` / `0.15` | 0.0002 | 1.58576 (1.189) | 0.033 / 0.028 / 0.022 / 0.019 | 0.008 | 0.008 | 0.006 | 0.009 | +0.0000 | 0.006 |
+| `ws0-fm-p3-r256-64k` (`G=256, dk=32, dv=4`) | fp16 `65,536 B` / `0.05` | 0.0015 | 1.58012 (1.178) | 0.084 / 0.063 / 0.040 / 0.026 | 0.034 | 0.031 | 0.028 | 0.022 | +0.0001 | 0.023 |
+
+- **Half-life solved (> 200 docs, near-zero forgetting `F = +0.0001`), but `wl1 = 0.05` over-damped `β`:**
+  `r128-dv4-16k` kept **80 %** of `η(1)` at `d = 64` and **68 %** all the way to the end of the
+  544-doc stream (`7×` Phase 2c's `end`), and `S = 64 KiB` matched `16 KiB` — proving `wl1 = 0.05`
+  exceeded the `~0.02 nats/B` memory gain and throttled `β̄` to `0.001–0.002` from step 0 (crushing
+  `η(1)` from `0.52` to `0.04`).
+- **Next — `B-det + FastMem` (combining Track 1 hierarchy with Track 2 persistent memory) + gentle
+  `wl1` (`0.002–0.005`):** inserting `FastMem` inside `B-det`'s chunk-level `main` stack operates at
+  ~512 chunks/doc instead of 2,048 bytes/doc — naturally cutting memory writes 4× per doc (4× longer
+  half-life without crushing `β`), feeding syllable/motif-pooled keys/values, and speeding up the
+  recurrence ~4×.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 

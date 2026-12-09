@@ -18,6 +18,7 @@
 const std = @import("std");
 const cfgmod = @import("config.zig");
 const auxmod = @import("auxpred.zig");
+const fastmem = @import("fastmem.zig");
 const Tensor = cfgmod.Tensor;
 const LayerParams = cfgmod.LayerParams;
 
@@ -45,6 +46,8 @@ pub const BdetConfig = struct {
     /// Auxiliary latent prediction (Architecture A / C probes, auxpred.zig): the main network
     /// output of chunk j predicts the main network input of chunk j + k.
     aux: auxmod.AuxConfig = .{},
+    /// Optional persistent fast-memory layer inserted inside the chunk-level `main` stack (N4).
+    mem: fastmem.MemConfig = .{},
 
     pub fn headDim(c: BdetConfig) u32 {
         return c.d_model / c.n_heads;
@@ -57,6 +60,11 @@ pub const BdetConfig = struct {
             c.enc_layers + c.main_layers + c.dec_layers <= 64;
         if (!ok) return error.InvalidConfig;
         try c.aux.validate();
+        try c.mem.validate();
+        if (c.mem.enabled()) {
+            const mid = c.mem.insertAfter(c.main_layers);
+            if (mid == 0 or mid > c.main_layers) return error.InvalidConfig;
+        }
     }
 };
 
@@ -69,6 +77,7 @@ pub const Layout = struct {
     dec: []LayerParams,
     gf: Tensor,
     wout: Tensor,
+    mem: fastmem.MemParams,
     /// Auxiliary prediction heads [d, d] (first `aux_n`), after all model tensors.
     aux: [auxmod.max_horizons]Tensor,
     aux_n: usize,
@@ -113,6 +122,13 @@ pub const Layout = struct {
         errdefer gpa.free(self.dec);
         self.gf = try T.t(&off, &list, gpa, 1, d, false);
         self.wout = try T.t(&off, &list, gpa, d, 256, true);
+        self.mem = fastmem.MemParams.init(&off, d, c.mem);
+        const MemCtx = struct { l: *std.ArrayList(Tensor), a: std.mem.Allocator };
+        try self.mem.forEach(MemCtx{ .l = &list, .a = gpa }, struct {
+            fn add(ctx: MemCtx, tensor: Tensor) !void {
+                try ctx.l.append(ctx.a, tensor);
+            }
+        }.add);
         self.aux_off = off;
         self.aux_n = c.aux.count();
         self.aux = @splat(.{ .off = off, .rows = 0, .cols = 0, .decay = false });
@@ -162,6 +178,7 @@ pub fn initParams(lay: *const Layout, c: BdetConfig, params: []f32, seed: u64) v
             }
         }
     }
+    lay.mem.initSpecial(c.mem, params, rs);
 }
 
 /// Analytic forward FLOPs per byte given the mean chunk length (bytes per chunk).
@@ -174,5 +191,6 @@ pub fn forwardFlopsPerByte(c: BdetConfig, bytes_per_chunk: f64) f64 {
     const local = @as(f64, @floatFromInt(c.enc_layers)) * (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.enc_window)) + 1, T / 2)) +
         @as(f64, @floatFromInt(c.dec_layers)) * (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.dec_window)) + 1, T / 2));
     const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc + 1) / 2) / bytes_per_chunk;
-    return local + main + 2 * 2 * d * d + 2 * d * 256;
+    const mem_f = c.mem.flopsPerByte(c.d_model) / bytes_per_chunk;
+    return local + main + mem_f + 2 * 2 * d * d + 2 * d * 256;
 }

@@ -2275,20 +2275,32 @@ extern "C" __global__ void fm_l2norm_bwd(const float* out, const float* inv_norm
     if (lane < D) dxr[lane] = (dy - y * dot) * inv;
 }
 
-extern "C" __global__ void fm_gate_fwd(const float* raw, const float* bias, float* out, int N, int H, float lo, float hi) {
+extern "C" __global__ void fm_gate_fwd(const float* raw, const float* bias, float* out, int N, int H, float lo, float hi,
+                                       const int* ccount, int doc_tc) {
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     long tot = (long)N * H;
     if (idx >= tot) return;
+    long tok = idx / H;
+    if (ccount != nullptr && (int)(tok % doc_tc) >= ccount[tok / doc_tc]) {
+        out[idx] = (lo > 0.f) ? 1.f : 0.f;
+        return;
+    }
     int h = (int)(idx % H);
     float x = raw[idx] + bias[h];
     float s = 1.f / (1.f + expf(-x));
     out[idx] = lo + (hi - lo) * s;
 }
 
-extern "C" __global__ void fm_gate_bwd(const float* out, const float* dout, float* draw, int N, int H, float lo, float hi, float add_g) {
+extern "C" __global__ void fm_gate_bwd(const float* out, const float* dout, float* draw, int N, int H, float lo, float hi, float add_g,
+                                       const int* ccount, int doc_tc) {
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     long tot = (long)N * H;
     if (idx >= tot) return;
+    long tok = idx / H;
+    if (ccount != nullptr && (int)(tok % doc_tc) >= ccount[tok / doc_tc]) {
+        draw[idx] = 0.f;
+        return;
+    }
     float span = hi - lo;
     float s = (out[idx] - lo) / span;
     draw[idx] = (dout[idx] + add_g) * span * s * (1.f - s);
@@ -2335,10 +2347,18 @@ extern "C" __global__ void fm_quant_i8(float* x, int n_banks, int bank_elems) {
 
 // Top-r bank router forward (G <= 256, topk <= 4): 1 warp per token.
 extern "C" __global__ void fm_route_fwd(const float* logits, float* probs, int* topk_idx, float* topk_w,
-                                        float* bank_f, float* bank_p, int N, int G, int topk) {
+                                        float* bank_f, float* bank_p, int N, int G, int topk,
+                                        const int* ccount, int doc_tc, int n_valid) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp >= N) return;
+    if (ccount != nullptr && (warp % doc_tc) >= ccount[warp / doc_tc]) {
+        if (lane < topk) {
+            topk_idx[(long)warp * topk + lane] = -1;
+            topk_w[(long)warp * topk + lane] = 0.f;
+        }
+        return;
+    }
     const float* lr = logits + (long)warp * G;
     float* pr = probs + (long)warp * G;
     float mx = NEG_INF;
@@ -2352,7 +2372,7 @@ extern "C" __global__ void fm_route_fwd(const float* logits, float* probs, int* 
     }
     s = warp_sum(s);
     float inv_s = 1.f / s;
-    float inv_n = 1.f / (float)N;
+    float inv_n = 1.f / (float)n_valid;
     for (int g = lane; g < G; g += 32) {
         float p = pr[g] * inv_s;
         pr[g] = p;
@@ -2376,7 +2396,7 @@ extern "C" __global__ void fm_route_fwd(const float* logits, float* probs, int* 
             sel[a] = best_g;
             vals[a] = best_p;
             z += best_p;
-            atomicAdd(&bank_f[best_g], 1.f / ((float)N * (float)topk));
+            atomicAdd(&bank_f[best_g], 1.f / ((float)n_valid * (float)topk));
         }
         float inv_z = 1.f / fmaxf(z, 1e-12f);
         for (int a = 0; a < topk; a++) {
@@ -2387,12 +2407,17 @@ extern "C" __global__ void fm_route_fwd(const float* logits, float* probs, int* 
 }
 
 extern "C" __global__ void fm_route_bwd(const float* probs, const int* topk_idx, const float* topk_w, const float* dtopk_w,
-                                        const float* bank_f, float* dlogits, int N, int G, int topk, float bal_scale) {
+                                        const float* bank_f, float* dlogits, int N, int G, int topk, float bal_scale,
+                                        const int* ccount, int doc_tc, int n_valid) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp >= N) return;
-    const float* pr = probs + (long)warp * G;
     float* dlr = dlogits + (long)warp * G;
+    if (ccount != nullptr && (warp % doc_tc) >= ccount[warp / doc_tc]) {
+        for (int g = lane; g < G; g += 32) dlr[g] = 0.f;
+        return;
+    }
+    const float* pr = probs + (long)warp * G;
     int sel[4];
     float dw[4];
     float z = 0.f, dot_g = 0.f;
@@ -2404,7 +2429,7 @@ extern "C" __global__ void fm_route_bwd(const float* probs, const int* topk_idx,
         dot_g += topk_w[(long)warp * topk + a] * dw[a];
     }
     float inv_z = 1.f / fmaxf(z, 1e-12f);
-    float bal_c = bal_scale * (float)G / (float)N;
+    float bal_c = bal_scale * (float)G / (float)n_valid;
     float sum_pdp = 0.f;
     for (int g = lane; g < G; g += 32) {
         float dp = bal_c * bank_f[g];
@@ -2602,7 +2627,10 @@ extern "C" __global__ void fm_routed_combine_fwd(const float* yp_buf, const floa
     long tok = idx / d_v;
     int j = (int)(idx % d_v);
     float sum = 0.f;
-    for (int a = 0; a < topk; a++) sum += topk_w[tok * topk + a] * yp_buf[(tok * topk + a) * d_v + j];
+    for (int a = 0; a < topk; a++) {
+        float w = topk_w[tok * topk + a];
+        if (w != 0.f) sum += w * yp_buf[(tok * topk + a) * d_v + j];
+    }
     y[idx] = sum;
 }
 
@@ -2720,11 +2748,16 @@ extern "C" __global__ void fm_routed_bwd(const float* q, const float* k, const f
     }
 }
 
-extern "C" __global__ void fm_routed_reduce_bwd(const float* src_sl, float* dst, int N, int D, int topk) {
+extern "C" __global__ void fm_routed_reduce_bwd(const float* src_sl, float* dst, int N, int D, int topk,
+                                                const int* ccount, int doc_tc) {
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     long tot = (long)N * D;
     if (idx >= tot) return;
     long tok = idx / D;
+    if (ccount != nullptr && (int)(tok % doc_tc) >= ccount[tok / doc_tc]) {
+        dst[idx] = 0.f;
+        return;
+    }
     int j = (int)(idx % D);
     float sum = 0.f;
     for (int a = 0; a < topk; a++) sum += src_sl[(tok * topk + a) * D + j];
