@@ -296,6 +296,13 @@ pub const FastMem = struct {
     bank_f_ema: Buf, // [G] long-horizon EMA of bank_f for world-level load balancing
     bank_p: Buf, // [G]
     yp_buf: Buf, // [N, topk, d_v]
+    // Compacted per-bank CSR buffers (routed mode)
+    csr_tile_cnt: IBuf, // [max_streams * max_tiles * G]
+    csr_tile_off: IBuf, // [max_streams * max_tiles * G]
+    csr_bank_off: IBuf, // [max_streams * G]
+    csr_bank_len: IBuf, // [max_streams * G]
+    csr_ckpt_off: IBuf, // [max_streams * G]
+    csr_bank_evt: IBuf, // [max_n * topk]
     // Shared state & output
     e_buf: Buf, // [N, D_v] (dense) or [N, topk, d_v] (routed)
     y: Buf, // [N, D_v]
@@ -365,6 +372,12 @@ pub const FastMem = struct {
             .bank_f_ema = empty,
             .bank_p = empty,
             .yp_buf = empty,
+            .csr_tile_cnt = iempty,
+            .csr_tile_off = iempty,
+            .csr_bank_off = iempty,
+            .csr_bank_len = iempty,
+            .csr_ckpt_off = iempty,
+            .csr_bank_evt = iempty,
             .e_buf = empty,
             .y = empty,
             .yn = empty,
@@ -433,6 +446,13 @@ pub const FastMem = struct {
             }
             self.yp_buf = try arena.f32s(max_n * r * c.d_v);
             self.e_buf = try arena.f32s(max_n * r * c.d_v);
+            const max_tiles = (max_n + 511) / 512 + max_streams;
+            self.csr_tile_cnt = try arena.i32s(max_streams * max_tiles * c.heads);
+            self.csr_tile_off = try arena.i32s(max_streams * max_tiles * c.heads);
+            self.csr_bank_off = try arena.i32s(max_streams * c.heads);
+            self.csr_bank_len = try arena.i32s(max_streams * c.heads);
+            self.csr_ckpt_off = try arena.i32s(max_streams * c.heads);
+            self.csr_bank_evt = try arena.i32s(max_n * r);
             self.dq_sl = try arena.f32s(max_n * r * c.d_k);
             self.dk_sl = try arena.f32s(max_n * r * c.d_k);
             self.dv_sl = try arena.f32s(max_n * r * c.d_v);
@@ -448,7 +468,12 @@ pub const FastMem = struct {
         self.ry = try arena.f32s(max_n);
         self.m_init = try arena.f32s(max_streams * se);
         self.m_final = try arena.f32s(max_streams * se);
-        self.m_ckpt = try arena.f32s(max_total_ckpts * se);
+        if (c.isRouted()) {
+            const max_routed_ckpts = (max_n * c.topk) / ckpt_stride + max_streams * c.heads;
+            self.m_ckpt = try arena.f32s(max_routed_ckpts * c.d_k * c.d_v);
+        } else {
+            self.m_ckpt = try arena.f32s(max_total_ckpts * se);
+        }
         try dev.zero(f32, self.m_init);
         try dev.zero(f32, self.m_final);
 
@@ -563,17 +588,18 @@ pub const FastMem = struct {
         const dk = c.dkTotal();
         const dv = c.dvTotal();
 
-        // 1. Input RMSNorm & projections
+        // 1. Input RMSNorm & projections (grouped consecutively so self.u casts to FP16 only once)
         try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x_in.ptr, t(P, self.mp.gn).ptr, self.u.ptr, self.ru.ptr, ci(N), ci(d), eps });
         try dev.gemm(false, false, N, dk, d, 1, self.u, t(P, self.mp.wq), 0, self.q_raw);
         try dev.gemm(false, false, N, dk, d, 1, self.u, t(P, self.mp.wk), 0, self.k_raw);
         try dev.gemm(false, false, N, dv, d, 1, self.u, t(P, self.mp.wv), 0, self.v);
         try dev.gemm(false, false, N, hp, d, 1, self.u, t(P, self.mp.wb), 0, self.b_raw);
+        if (c.decay) try dev.gemm(false, false, N, hp, d, 1, self.u, t(P, self.mp.wg), 0, self.g_raw);
+        if (c.isRouted()) try dev.gemm(false, false, N, c.heads, d, 1, self.u, t(P, self.mp.wr), 0, self.r_logits);
         try dev.launch(k.fm_l2norm_fwd, grid1(N * hp * 32, 256), .{ 256, 1, 1 }, 0, .{ self.q_raw.ptr, self.q.ptr, self.q_inv.ptr, ci(N * hp), ci(c.d_k) });
         try dev.launch(k.fm_l2norm_fwd, grid1(N * hp * 32, 256), .{ 256, 1, 1 }, 0, .{ self.k_raw.ptr, self.k.ptr, self.k_inv.ptr, ci(N * hp), ci(c.d_k) });
         try dev.launch(k.fm_gate_fwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.b_raw.ptr, t(P, self.mp.bb).ptr, self.beta.ptr, ci(N), ci(hp), @as(f32, 0), @as(f32, 1), ccount_ptr, ci(doc_tc) });
         if (c.decay) {
-            try dev.gemm(false, false, N, hp, d, 1, self.u, t(P, self.mp.wg), 0, self.g_raw);
             try dev.launch(k.fm_gate_fwd, grid1(N * hp, 256), .{ 256, 1, 1 }, 0, .{ self.g_raw.ptr, t(P, self.mp.bg).ptr, self.gamma.ptr, ci(N), ci(hp), @as(f32, 0.5), @as(f32, 1), ccount_ptr, ci(doc_tc) });
         }
 
@@ -582,7 +608,6 @@ pub const FastMem = struct {
         const gamma_ptr: u64 = if (c.decay) self.gamma.ptr else 0;
         const wr_flag: c_int = if (do_write) 1 else 0;
         if (c.isRouted()) {
-            try dev.gemm(false, false, N, c.heads, d, 1, self.u, t(P, self.mp.wr), 0, self.r_logits);
             try dev.zero(f32, self.bank_f);
             try dev.zero(f32, self.bank_p);
             try dev.launch(k.fm_route_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
@@ -599,12 +624,28 @@ pub const FastMem = struct {
                     });
                 }
             }
-            try dev.launch(k.fm_routed_fwd, .{ c.heads, @intCast(n_streams), 1 }, .{ 32, 1, 1 }, 0, .{
-                self.q.ptr,       self.k.ptr,     self.v.ptr,        self.beta.ptr,
-                gamma_ptr,        self.topk_idx.ptr, self.topk_w.ptr, self.m_init.ptr,
-                self.yp_buf.ptr,  self.e_buf.ptr, ckpt_ptr,          self.m_final.ptr,
-                ci(n_streams),    ci(l_seq),      ci(c.heads),       ci(c.d_k),
-                ci(c.d_v),        ci(c.topk),     ci(ckpt_stride),   wr_flag,
+            const n_tiles = @max(@as(usize, 1), (l_seq + 511) / 512);
+            try dev.launch(k.fm_csr_count, .{ @intCast(n_tiles), @intCast(n_streams), 1 }, .{ 256, 1, 1 }, 0, .{
+                self.topk_idx.ptr, self.csr_tile_cnt.ptr, ci(n_streams), ci(l_seq), ci(c.heads), ci(c.topk), ci(n_tiles),
+            });
+            try dev.launch(k.fm_csr_scan, .{ @intCast(n_streams), 1, 1 }, .{ 256, 1, 1 }, 0, .{
+                self.csr_tile_cnt.ptr, self.csr_tile_off.ptr, self.csr_bank_off.ptr, self.csr_bank_len.ptr,
+                self.csr_ckpt_off.ptr, ci(n_streams),         ci(l_seq),             ci(c.heads),
+                ci(c.topk),            ci(n_tiles),           ci(ckpt_stride),
+            });
+            try dev.launch(k.fm_csr_scatter, .{ @intCast(n_tiles), @intCast(n_streams), 1 }, .{ 256, 1, 1 }, 0, .{
+                self.topk_idx.ptr, self.csr_tile_cnt.ptr, self.csr_tile_off.ptr, self.csr_bank_evt.ptr,
+                ci(n_streams),     ci(l_seq),             ci(c.heads),           ci(c.topk),
+                ci(n_tiles),
+            });
+            const fwd_warps: u32 = 4;
+            try dev.launch(k.fm_routed_fwd, .{ (c.heads + fwd_warps - 1) / fwd_warps, @intCast(n_streams), 1 }, .{ fwd_warps * 32, 1, 1 }, 0, .{
+                self.q.ptr,            self.k.ptr,            self.v.ptr,            self.beta.ptr,
+                gamma_ptr,             self.csr_bank_off.ptr, self.csr_bank_len.ptr, self.csr_ckpt_off.ptr,
+                self.csr_bank_evt.ptr, self.topk_w.ptr,       self.m_init.ptr,
+                self.yp_buf.ptr,       self.e_buf.ptr,        ckpt_ptr,              self.m_final.ptr,
+                ci(n_streams),         ci(l_seq),             ci(c.heads),           ci(c.d_k),
+                ci(c.d_v),             ci(c.topk),            ci(ckpt_stride),       wr_flag,
             });
             try dev.launch(k.fm_routed_combine_fwd, grid1(N * c.d_v, 256), .{ 256, 1, 1 }, 0, .{
                 self.yp_buf.ptr, self.topk_w.ptr, self.y.ptr, ci(N), ci(c.d_v), ci(c.topk),
@@ -680,14 +721,16 @@ pub const FastMem = struct {
         const nv = @max(@as(usize, 1), self.last_n_valid);
         if (c.isRouted()) {
             const r: usize = c.topk;
-            try dev.launch(k.fm_routed_bwd, .{ c.heads, @intCast(n_streams), 1 }, .{ 32, 1, 1 }, bwd_smem, .{
-                self.q.ptr,       self.k.ptr,       self.beta.ptr,    gamma_ptr,
-                self.topk_idx.ptr, self.topk_w.ptr, self.yp_buf.ptr,  self.e_buf.ptr,
-                self.m_ckpt.ptr,  self.m_final.ptr, self.dy.ptr,
-                self.dq_sl.ptr,   self.dk_sl.ptr,   self.dv_sl.ptr,   self.db_sl.ptr,
-                dgamma_ptr,       self.dw_sl.ptr,
-                ci(n_streams),    ci(l_seq),        ci(c.heads),      ci(c.d_k),
-                ci(c.d_v),        ci(r),            ci(ckpt_stride),  wr_flag,
+            const bwd_warps: u32 = if (bwd_smem == 0 or bwd_smem * 4 <= 48 * 1024) 4 else 1;
+            try dev.launch(k.fm_routed_bwd, .{ (c.heads + bwd_warps - 1) / bwd_warps, @intCast(n_streams), 1 }, .{ bwd_warps * 32, 1, 1 }, bwd_smem * bwd_warps, .{
+                self.q.ptr,            self.k.ptr,            self.beta.ptr,         gamma_ptr,
+                self.csr_bank_off.ptr, self.csr_bank_len.ptr, self.csr_ckpt_off.ptr, self.csr_bank_evt.ptr,
+                self.topk_w.ptr,       self.yp_buf.ptr,       self.e_buf.ptr,
+                self.m_ckpt.ptr,       self.m_final.ptr,      self.dy.ptr,
+                self.dq_sl.ptr,        self.dk_sl.ptr,        self.dv_sl.ptr,        self.db_sl.ptr,
+                dgamma_ptr,            self.dw_sl.ptr,
+                ci(n_streams),         ci(l_seq),             ci(c.heads),           ci(c.d_k),
+                ci(c.d_v),             ci(r),                 ci(ckpt_stride),       wr_flag,
             });
             try dev.launch(k.fm_routed_reduce_bwd, grid1(N * c.d_k, 256), .{ 256, 1, 1 }, 0, .{ self.dq_sl.ptr, self.dq.ptr, ci(N), ci(c.d_k), ci(r), ccount_ptr, ci(doc_tc) });
             try dev.launch(k.fm_routed_reduce_bwd, grid1(N * c.d_k, 256), .{ 256, 1, 1 }, 0, .{ self.dk_sl.ptr, self.dk.ptr, ci(N), ci(c.d_k), ci(r), ccount_ptr, ci(doc_tc) });

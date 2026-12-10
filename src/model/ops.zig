@@ -34,7 +34,10 @@ pub const Kernels = struct {
     xent: Kernel,
     row_entropy: Kernel,
     sumsq: Kernel,
+    sum_f32: Kernel,
     adamw: Kernel,
+    adamw_fused: Kernel,
+    f32_to_f16_buf: Kernel,
     axpy: Kernel,
     // B-det (hierarchy) kernels
     route_fwd: Kernel,
@@ -91,6 +94,9 @@ pub const Kernels = struct {
     fm_route_bwd: Kernel,
     fm_dense_fwd: Kernel,
     fm_dense_bwd: Kernel,
+    fm_csr_count: Kernel,
+    fm_csr_scan: Kernel,
+    fm_csr_scatter: Kernel,
     fm_routed_fwd: Kernel,
     fm_routed_combine_fwd: Kernel,
     fm_routed_bwd: Kernel,
@@ -184,9 +190,99 @@ pub const AdamW = struct {
     /// The clipping norm covers the first `norm_len` gradient entries (0 = all). Models set it to
     /// leave out auxiliary probe heads, so that they do not change the model's own updates.
     norm_len: usize = 0,
+    /// When true, `OptimState.step` skips the synchronous grad-norm download (norm is accumulated
+    /// on GPU into `gn_acc` and retrieved once per log interval via `takeGradNormSum`).
+    async_norm: bool = false,
 };
 
 const Tensor = @import("config.zig").Tensor;
+
+/// Single-kernel device-side AdamW state: per-float4 weight-decay bitmask, optional persistent
+/// FP16 shadow weights (eliminates weight casts in fp16_tc GEMMs), and device grad-norm accumulator.
+pub const OptimState = struct {
+    dev: *Device,
+    total: usize,
+    decay_mask: gpu.Buffer(u32) = .{},
+    params_f16: gpu.Buffer(u16) = .{},
+    gn_acc: Buf = .{},
+
+    pub fn init(gpa: std.mem.Allocator, dev: *Device, tensors: []const Tensor, total: usize) !OptimState {
+        std.debug.assert(total % 4 == 0);
+        const n4 = total >> 2;
+        const words = @max(@as(usize, 1), (n4 + 31) >> 5);
+        const host = try gpa.alloc(u32, words);
+        defer gpa.free(host);
+        @memset(host, 0);
+        for (tensors) |t| {
+            if (!t.decay) continue;
+            const q0 = t.off >> 2;
+            const q1 = (t.off + std.mem.alignForward(usize, t.len(), 4)) >> 2;
+            for (q0..q1) |idx| host[idx >> 5] |= @as(u32, 1) << @intCast(idx & 31);
+        }
+        const mask = try dev.alloc(u32, words);
+        errdefer dev.free(mask);
+        try dev.upload(u32, mask, host);
+        const gn_acc = try dev.allocZero(f32, 1);
+        errdefer dev.free(gn_acc);
+        const p16: gpu.Buffer(u16) = if (dev.fp16_tc) try dev.alloc(u16, total) else .{};
+        return .{ .dev = dev, .total = total, .decay_mask = mask, .params_f16 = p16, .gn_acc = gn_acc };
+    }
+
+    pub fn deinit(self: *OptimState) void {
+        if (self.dev.shadow_f16_base == self.params_f16.ptr and self.params_f16.ptr != 0) {
+            self.dev.bindParamsShadow(.{}, .{});
+        }
+        self.dev.free(self.decay_mask);
+        self.dev.free(self.params_f16);
+        self.dev.free(self.gn_acc);
+    }
+
+    pub fn bytes(self: *const OptimState) usize {
+        return self.decay_mask.bytes() + self.params_f16.bytes() + self.gn_acc.bytes();
+    }
+
+    /// Refresh FP16 shadow weights after `setParams` (no-op when `fp16_tc` is off).
+    pub fn syncParamsF16(self: *OptimState, k: *const Kernels, params: Buf) !void {
+        if (self.params_f16.ptr == 0) return;
+        const n4 = self.total >> 2;
+        try self.dev.launch(k.f32_to_f16_buf, grid1(n4, 256), .{ 256, 1, 1 }, 0, .{ params.ptr, self.params_f16.ptr, @as(i64, @intCast(self.total)) });
+        self.dev.bindParamsShadow(params, self.params_f16);
+    }
+
+    /// Download and reset the GPU-accumulated gradient norm sum (called once per log interval).
+    pub fn takeGradNormSum(self: *OptimState) !f64 {
+        var v: [1]f32 = undefined;
+        try self.dev.download(f32, &v, self.gn_acc);
+        try self.dev.zero(f32, self.gn_acc);
+        return v[0];
+    }
+
+    /// Single-kernel AdamW update with device-side clipping and in-place FP16 shadow weight update.
+    /// Returns the pre-clip gradient norm when `!hp.async_norm`, or `0` (accumulated in `gn_acc`) when `hp.async_norm`.
+    pub fn step(self: *OptimState, k: *const Kernels, params: Buf, grads: Buf, m: Buf, v: Buf, scalar: Buf, step_n: u64, hp: AdamW) !f32 {
+        const dev = self.dev;
+        if (self.params_f16.ptr != 0) dev.bindParamsShadow(params, self.params_f16);
+        try dev.zero(f32, scalar);
+        const nl = if (hp.norm_len > 0) @min(hp.norm_len, grads.len) else grads.len;
+        try dev.launch(k.sumsq, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ grads.ptr, @as(i64, @intCast(nl)), scalar.ptr });
+        const s: f32 = @floatFromInt(step_n);
+        const bc1 = 1 - std.math.pow(f32, hp.beta1, s);
+        const bc2 = 1 - std.math.pow(f32, hp.beta2, s);
+        const gn_ptr: u64 = if (hp.async_norm) self.gn_acc.ptr else 0;
+        const n4 = self.total >> 2;
+        try dev.launch(k.adamw_fused, grid1(n4, 256), .{ 256, 1, 1 }, 0, .{
+            params.ptr,          self.params_f16.ptr, grads.ptr, m.ptr,
+            v.ptr,               self.decay_mask.ptr, scalar.ptr, gn_ptr,
+            @as(i64, @intCast(self.total)), hp.lr,    hp.beta1,  hp.beta2,
+            hp.eps,              hp.weight_decay,     bc1,       bc2,
+            hp.clip,
+        });
+        if (hp.async_norm) return 0;
+        var sq: [1]f32 = undefined;
+        try dev.download(f32, &sq, scalar);
+        return @sqrt(sq[0]);
+    }
+};
 
 /// One AdamW update over all `tensors` (weight decay where `tensor.decay`), with global-norm
 /// clipping over the gradient buffer (or its first `hp.norm_len` entries). `step` is the 1-based step count after this update.
@@ -452,5 +548,84 @@ test "row_entropy matches a CPU computation" {
             if (p > 0) want -= p * @log(p);
         }
         try std.testing.expectApproxEqAbs(want, h[n], 1e-4);
+    }
+}
+
+test "OptimState fused AdamW matches adamwStep and updates shadow FP16 weights" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    if (dev.hasFp16Tc()) try dev.setFp16Tc(true);
+    const k = try Kernels.load(&dev, 32);
+
+    const tensors = [_]Tensor{
+        .{ .off = 0, .rows = 1, .cols = 64, .decay = false },
+        .{ .off = 64, .rows = 16, .cols = 16, .decay = true },
+        .{ .off = 320, .rows = 1, .cols = 12, .decay = false },
+        .{ .off = 332, .rows = 8, .cols = 16, .decay = true },
+    };
+    const total: usize = 332 + 128;
+
+    var prng = std.Random.DefaultPrng.init(99);
+    const r = prng.random();
+    const p0 = try gpa.alloc(f32, total);
+    defer gpa.free(p0);
+    const g0 = try gpa.alloc(f32, total);
+    defer gpa.free(g0);
+    for (p0, g0) |*p, *g| {
+        p.* = (r.float(f32) - 0.5) * 2.0;
+        g.* = (r.float(f32) - 0.5) * 3.0;
+    }
+
+    var a = DevArena{ .gpa = gpa, .dev = &dev };
+    defer a.deinit();
+    const dp_ref = try a.f32s(total);
+    const dm_ref = try a.f32s(total);
+    const dv_ref = try a.f32s(total);
+    const dp_fus = try a.f32s(total);
+    const dm_fus = try a.f32s(total);
+    const dv_fus = try a.f32s(total);
+    const dg = try a.f32s(total);
+    const sc = try a.f32s(1);
+
+    try dev.upload(f32, dp_ref, p0);
+    try dev.upload(f32, dp_fus, p0);
+    try dev.upload(f32, dg, g0);
+    try dev.zero(f32, dm_ref);
+    try dev.zero(f32, dv_ref);
+    try dev.zero(f32, dm_fus);
+    try dev.zero(f32, dv_fus);
+
+    var opt = try OptimState.init(gpa, &dev, &tensors, total);
+    defer opt.deinit();
+    try opt.syncParamsF16(&k, dp_fus);
+
+    var sum_ref: f64 = 0;
+    for (1..5) |s| {
+        const hp_ref: AdamW = .{ .lr = 2e-3, .weight_decay = 0.1, .clip = if (s % 2 == 1) 1.0 else 0.0 };
+        var hp_fus = hp_ref;
+        hp_fus.async_norm = true;
+        sum_ref += try adamwStep(&dev, &k, &tensors, dp_ref, dg, dm_ref, dv_ref, sc, s, hp_ref);
+        _ = try opt.step(&k, dp_fus, dg, dm_fus, dv_fus, sc, s, hp_fus);
+    }
+    const sum_fus = try opt.takeGradNormSum();
+    try testing.expectApproxEqRel(sum_ref, sum_fus, 1e-6);
+
+    const hp1 = try gpa.alloc(f32, total);
+    defer gpa.free(hp1);
+    const hp2 = try gpa.alloc(f32, total);
+    defer gpa.free(hp2);
+    try dev.download(f32, hp1, dp_ref);
+    try dev.download(f32, hp2, dp_fus);
+    for (hp1, hp2) |x, y| try testing.expectApproxEqAbs(x, y, 1e-6);
+
+    if (opt.params_f16.ptr != 0) {
+        const h16 = try gpa.alloc(u16, total);
+        defer gpa.free(h16);
+        try dev.download(u16, h16, opt.params_f16);
+        for (hp2, h16) |x, b| {
+            const f: f32 = @floatCast(@as(f16, @bitCast(b)));
+            try testing.expectApproxEqAbs(x, f, 2e-3);
+        }
     }
 }

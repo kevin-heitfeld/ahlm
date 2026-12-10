@@ -33,6 +33,7 @@ pub const Model = struct {
     max_n: usize,
     k: ops.Kernels,
     arena: ops.DevArena,
+    opt: ops.OptimState,
     params: Buf,
     grads: Buf,
     adam_m: Buf,
@@ -74,7 +75,6 @@ pub const Model = struct {
     ratio_loss: f64 = 0,
     dp_extra: f32 = 0,
     host_counts: []i32,
-    host_prob: []f32,
 
     pub fn init(gpa: std.mem.Allocator, dev: *Device, c: bc.BdetConfig, B: usize) !Model {
         try c.validate();
@@ -104,8 +104,6 @@ pub const Model = struct {
         self.k = try ops.Kernels.load(dev, c.headDim());
         self.host_counts = try gpa.alloc(i32, max_b_alloc);
         errdefer gpa.free(self.host_counts);
-        self.host_prob = try gpa.alloc(f32, self.N);
-        errdefer gpa.free(self.host_prob);
 
         const N = self.N;
         const d: usize = c.d_model;
@@ -164,12 +162,15 @@ pub const Model = struct {
         self.scalar = try a.f32s(1);
         self.aux = try auxmod.Aux.init(gpa, a, c.aux, d, N, self.lay.aux);
         errdefer self.aux.deinit();
+        self.opt = try ops.OptimState.init(gpa, dev, self.lay.tensors, self.lay.total);
+        errdefer self.opt.deinit();
         try dev.zero(f32, self.adam_m);
         try dev.zero(f32, self.adam_v);
         return self;
     }
 
     pub fn deinit(self: *Model) void {
+        self.opt.deinit();
         self.aux.deinit();
         self.enc.deinit(self.gpa);
         if (self.main_hi) |*mh| mh.deinit(self.gpa);
@@ -177,7 +178,6 @@ pub const Model = struct {
         self.dec.deinit(self.gpa);
         self.arena.deinit();
         self.gpa.free(self.host_counts);
-        self.gpa.free(self.host_prob);
         self.lay.deinit(self.gpa);
     }
 
@@ -219,7 +219,7 @@ pub const Model = struct {
     }
 
     pub fn deviceBytes(self: *const Model) usize {
-        return self.arena.bytes();
+        return self.arena.bytes() + self.opt.bytes();
     }
 
     pub fn paramCount(self: *const Model) usize {
@@ -240,6 +240,7 @@ pub const Model = struct {
 
     pub fn setParams(self: *Model, host: []const f32) !void {
         try self.dev.upload(f32, self.params, host);
+        try self.opt.syncParamsF16(&self.k, self.params);
     }
 
     pub fn getParams(self: *Model, host: []f32) !void {
@@ -277,6 +278,7 @@ pub const Model = struct {
         const N = self.N;
         const d: usize = c.d_model;
         const P = self.params;
+        if (self.opt.params_f16.ptr != 0) dev.bindParamsShadow(P, self.opt.params_f16);
 
         try dev.launch(k.embed_fwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, t(P, lay.emb).ptr, self.enc.input().ptr, ci(N), ci(d) });
         try self.enc.forward(dev, k, P);
@@ -324,11 +326,12 @@ pub const Model = struct {
         try dev.launch(k.xent, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.logits.ptr, self.targets.ptr, self.loss_tok.ptr, ci(N), ci(256), gscale });
 
         // ratio loss (F = chunks / bytes is treated as a constant, as in H-Net)
-        try dev.download(f32, self.host_prob[0..N], self.prob.slice(0, N));
-        var G: f64 = 0;
-        for (self.host_prob[0..N]) |v| G += v;
+        try dev.zero(f32, self.scalar);
+        try dev.launch(k.sum_f32, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.prob.ptr, @as(i64, @intCast(N)), self.scalar.ptr });
+        var psum: [1]f32 = undefined;
+        try dev.download(f32, &psum, self.scalar);
         const nf: f64 = @floatFromInt(N);
-        G /= nf;
+        const G: f64 = @as(f64, psum[0]) / nf;
         const F = @as(f64, @floatFromInt(chunks)) / nf;
         const R: f64 = c.target_ratio;
         self.ratio_loss = R / (R - 1) * ((R - 1) * F * G + (1 - F) * (1 - G));
@@ -396,7 +399,11 @@ pub const Model = struct {
         self.step += 1;
         var h = hp;
         if (self.c.aux.probe) h.norm_len = self.lay.aux_off; // probes do not affect the model
-        return ops.adamwStep(self.dev, &self.k, self.lay.tensors, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, h);
+        return self.opt.step(&self.k, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, h);
+    }
+
+    pub fn takeGradNormSum(self: *Model) !f64 {
+        return self.opt.takeGradNormSum();
     }
 };
 

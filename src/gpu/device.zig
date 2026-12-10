@@ -48,6 +48,12 @@ pub const Module = struct {
     }
 };
 
+const Fp16CacheTag = struct {
+    src: api.CUdeviceptr = 0,
+    n: usize = 0,
+    scale: f32 = 0,
+};
+
 pub const Device = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -76,6 +82,11 @@ pub const Device = struct {
     fp16_tc: bool = false,
     fp16_a: Buffer(u16) = .{},
     fp16_b: Buffer(u16) = .{},
+    fp16_tag_a: Fp16CacheTag = .{},
+    fp16_tag_b: Fp16CacheTag = .{},
+    shadow_f32_base: api.CUdeviceptr = 0,
+    shadow_f32_bytes: usize = 0,
+    shadow_f16_base: api.CUdeviceptr = 0,
     f32_to_f16_k: ?Kernel = null,
     f32_to_f16_mod: api.CUmodule = null,
 
@@ -91,6 +102,11 @@ pub const Device = struct {
         self.fp16_tc = false;
         self.fp16_a = .{};
         self.fp16_b = .{};
+        self.fp16_tag_a = .{};
+        self.fp16_tag_b = .{};
+        self.shadow_f32_base = 0;
+        self.shadow_f32_bytes = 0;
+        self.shadow_f16_base = 0;
         self.f32_to_f16_k = null;
         self.f32_to_f16_mod = null;
 
@@ -237,19 +253,27 @@ pub const Device = struct {
         return b;
     }
 
+    fn invalidateFp16Cache(self: *Device) void {
+        self.fp16_tag_a.src = 0;
+        self.fp16_tag_b.src = 0;
+    }
+
     pub fn free(self: *Device, buf: anytype) void {
+        self.invalidateFp16Cache();
         if (buf.ptr != 0) _ = self.cu.cuMemFree_v2(buf.ptr);
     }
 
     pub fn zero(self: *Device, comptime T: type, buf: Buffer(T)) Error!void {
         comptime std.debug.assert(@sizeOf(T) % 4 == 0);
         if (buf.len == 0) return;
+        self.invalidateFp16Cache();
         try self.check(self.cu.cuMemsetD32_v2(buf.ptr, 0, buf.bytes() / 4));
     }
 
     pub fn upload(self: *Device, comptime T: type, dst: Buffer(T), src: []const T) Error!void {
         std.debug.assert(src.len <= dst.len);
         if (src.len == 0) return;
+        self.invalidateFp16Cache();
         try self.check(self.cu.cuMemcpyHtoD_v2(dst.ptr, src.ptr, src.len * @sizeOf(T)));
     }
 
@@ -262,6 +286,7 @@ pub const Device = struct {
     pub fn copy(self: *Device, comptime T: type, dst: Buffer(T), src: Buffer(T)) Error!void {
         std.debug.assert(src.len <= dst.len);
         if (src.len == 0) return;
+        self.invalidateFp16Cache();
         try self.check(self.cu.cuMemcpyDtoD_v2(dst.ptr, src.ptr, src.bytes()));
     }
 
@@ -369,6 +394,7 @@ pub const Device = struct {
             @memcpy(storage[i][0..@sizeOf(FT)], std.mem.asBytes(&v));
             ptrs[i] = @ptrCast(&storage[i]);
         }
+        if (self.f32_to_f16_k == null or k.f != self.f32_to_f16_k.?.f) self.invalidateFp16Cache();
         const ev = try self.profBegin();
         const r = self.cu.cuLaunchKernel(k.f, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared, null, if (fields.len > 0) &ptrs else null, null);
         if (r != 0) std.log.err("launch of {s} failed", .{k.name});
@@ -475,9 +501,38 @@ pub const Device = struct {
         return k;
     }
 
-    fn castToFp16(self: *Device, dst_slot: *Buffer(u16), src: Buffer(f32), n: usize, scale: f32) Error!api.CUdeviceptr {
+    /// Bind a persistent FP16 shadow buffer mirroring `params_f32` (updated in-place by adamw_fused
+    /// and setParams) so `fp16_tc` GEMMs read weight matrices directly with zero cast overhead.
+    pub fn bindParamsShadow(self: *Device, params_f32: Buffer(f32), params_f16: Buffer(u16)) void {
+        if (params_f16.ptr == 0 or params_f32.ptr == 0) {
+            self.shadow_f32_base = 0;
+            self.shadow_f32_bytes = 0;
+            self.shadow_f16_base = 0;
+            return;
+        }
+        std.debug.assert(params_f16.len >= params_f32.len);
+        self.shadow_f32_base = params_f32.ptr;
+        self.shadow_f32_bytes = params_f32.bytes();
+        self.shadow_f16_base = params_f16.ptr;
+    }
+
+    fn shadowPtr(self: *const Device, src: Buffer(f32), n: usize, scale: f32) ?api.CUdeviceptr {
+        if (scale == 1.0 and self.shadow_f16_base != 0 and src.ptr >= self.shadow_f32_base) {
+            const rel_bytes = src.ptr - self.shadow_f32_base;
+            if (rel_bytes + n * @sizeOf(f32) <= self.shadow_f32_bytes) {
+                return self.shadow_f16_base + (rel_bytes >> 1);
+            }
+        }
+        return null;
+    }
+
+    fn tagMatches(tag: Fp16CacheTag, src: Buffer(f32), n: usize, scale: f32) bool {
+        return tag.src != 0 and tag.src == src.ptr and tag.n == n and tag.scale == scale;
+    }
+
+    fn castToFp16Slot(self: *Device, dst_slot: *Buffer(u16), tag: *Fp16CacheTag, src: Buffer(f32), n: usize, scale: f32) Error!api.CUdeviceptr {
         if (dst_slot.len < n) {
-            self.free(dst_slot.*);
+            if (dst_slot.ptr != 0) _ = self.cu.cuMemFree_v2(dst_slot.ptr);
             dst_slot.* = try self.alloc(u16, n);
         }
         const k = try self.ensureFp16Cast();
@@ -488,7 +543,66 @@ pub const Device = struct {
         self.prof = null;
         defer self.prof = saved_prof;
         try self.launch(k, grid, .{ 256, 1, 1 }, 0, .{ src.ptr, dst_slot.ptr, @as(i64, @intCast(n)), scale });
+        tag.* = .{ .src = src.ptr, .n = n, .scale = scale };
         return dst_slot.ptr;
+    }
+
+    fn resolveFp16Pair(self: *Device, A: Buffer(f32), na: usize, scale_a: f32, B: Buffer(f32), nb: usize, scale_b: f32) Error![2]api.CUdeviceptr {
+        var pa: api.CUdeviceptr = 0;
+        var pb: api.CUdeviceptr = 0;
+        var pin_a = false;
+        var pin_b = false;
+
+        if (self.shadowPtr(A, na, scale_a)) |p| {
+            pa = p;
+        } else if (tagMatches(self.fp16_tag_a, A, na, scale_a)) {
+            pa = self.fp16_a.ptr;
+            pin_a = true;
+        } else if (tagMatches(self.fp16_tag_b, A, na, scale_a)) {
+            pa = self.fp16_b.ptr;
+            pin_b = true;
+        }
+
+        if (self.shadowPtr(B, nb, scale_b)) |p| {
+            pb = p;
+        } else if (tagMatches(self.fp16_tag_a, B, nb, scale_b)) {
+            pb = self.fp16_a.ptr;
+            pin_a = true;
+        } else if (tagMatches(self.fp16_tag_b, B, nb, scale_b)) {
+            pb = self.fp16_b.ptr;
+            pin_b = true;
+        }
+
+        if (pa == 0) {
+            if (!pin_a) {
+                pa = try self.castToFp16Slot(&self.fp16_a, &self.fp16_tag_a, A, na, scale_a);
+                pin_a = true;
+            } else {
+                pa = try self.castToFp16Slot(&self.fp16_b, &self.fp16_tag_b, A, na, scale_a);
+                pin_b = true;
+            }
+        }
+        if (pb == 0) {
+            if (tagMatches(self.fp16_tag_a, B, nb, scale_b)) {
+                pb = self.fp16_a.ptr;
+            } else if (tagMatches(self.fp16_tag_b, B, nb, scale_b)) {
+                pb = self.fp16_b.ptr;
+            } else if (!pin_b) {
+                pb = try self.castToFp16Slot(&self.fp16_b, &self.fp16_tag_b, B, nb, scale_b);
+            } else {
+                pb = try self.castToFp16Slot(&self.fp16_a, &self.fp16_tag_a, B, nb, scale_b);
+            }
+        }
+        return .{ pa, pb };
+    }
+
+    fn invalidateRange(tag: *Fp16CacheTag, ptr: api.CUdeviceptr, bytes: usize) void {
+        if (tag.src == 0) return;
+        const a0 = tag.src;
+        const a1 = a0 + tag.n * @sizeOf(f32);
+        const b0 = ptr;
+        const b1 = b0 + bytes;
+        if (a0 < b1 and b0 < a1) tag.src = 0;
     }
 
     /// Strided batched version of `gemm` (strides in elements).
@@ -523,8 +637,12 @@ pub const Device = struct {
             const scale_a: f32 = if (tb and !ta) 512.0 else 1.0;
             const scale_b: f32 = if (ta and !tb) 512.0 else 1.0;
             const alpha_eff: f32 = alpha / (scale_a * scale_b);
-            const pa = try self.castToFp16(&self.fp16_a, A, na, scale_a);
-            const pb = try self.castToFp16(&self.fp16_b, B, nb, scale_b);
+            const pair = try self.resolveFp16Pair(A, na, scale_a, B, nb, scale_b);
+            const pa = pair[0];
+            const pb = pair[1];
+            const nc = if (batch > 1) stride_c * batch else M * N;
+            invalidateRange(&self.fp16_tag_a, C.ptr, nc * @sizeOf(f32));
+            invalidateRange(&self.fp16_tag_b, C.ptr, nc * @sizeOf(f32));
             try self.checkBlas(self.blas.cublasGemmStridedBatchedEx(
                 self.blas_handle,
                 op_b,
@@ -552,6 +670,9 @@ pub const Device = struct {
             ));
             return;
         }
+        const nc_f32 = if (batch > 1) stride_c * batch else M * N;
+        invalidateRange(&self.fp16_tag_a, C.ptr, nc_f32 * @sizeOf(f32));
+        invalidateRange(&self.fp16_tag_b, C.ptr, nc_f32 * @sizeOf(f32));
         try self.checkBlas(self.blas.cublasSgemmStridedBatched(
             self.blas_handle,
             op_b,

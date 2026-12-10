@@ -11,6 +11,15 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_sum_k(float v, int d_k) {
+    if (d_k > 16) v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
 __device__ __forceinline__ float warp_max(float v) {
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
@@ -240,30 +249,29 @@ extern "C" __global__ void rmsnorm_bwd(const float* x, const float* g, const flo
 // ---------------------------------------------------------------- RoPE
 
 // Rotates q and k of every head in place; sign = -1 applies the inverse (backward).
-// One thread per (n, p) computes frequency & sincosf once and applies it across all H heads.
+// Full-occupancy 1 thread per (token, head, pair) with coalesced access and fast SFU __expf/__sincosf.
 extern "C" __global__ void rope(float* qkv, int N, int T, int H, int D, float base, float sign) {
     int half = D >> 1;
-    long total = (long)N * half;
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    int p = (int)(i % half);
-    long n = i / half;
-    int t = (int)(n % T);
+    int d = H * D;
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long total = (long)N * H * half;
+    if (idx >= total) return;
+    int p = (int)(idx % half);
+    long nh = idx / half;
+    int h = (int)(nh % H);
+    int n = (int)(nh / H);
+    int t = n % T;
     float freq = __expf((-2.0f * (float)p / (float)D) * __logf(base));
     float s, c;
-    sincosf(sign * (float)t * freq, &s, &c);
-    int d = H * D;
-    float* base_row = qkv + n * 3 * d;
-    for (int h = 0; h < H; h++) {
-        float* row = base_row + h * D;
-        float aq = row[p], bq = row[p + half];
-        row[p] = aq * c - bq * s;
-        row[p + half] = aq * s + bq * c;
-        float* krow = row + d;
-        float ak = krow[p], bk = krow[p + half];
-        krow[p] = ak * c - bk * s;
-        krow[p + half] = ak * s + bk * c;
-    }
+    __sincosf(sign * (float)t * freq, &s, &c);
+    float* qp = qkv + (long)n * 3 * d + h * D + p;
+    float* kp = qp + d;
+    float aq = qp[0], bq = qp[half];
+    qp[0] = aq * c - bq * s;
+    qp[half] = aq * s + bq * c;
+    float ak = kp[0], bk = kp[half];
+    kp[0] = ak * c - bk * s;
+    kp[half] = ak * s + bk * c;
 }
 
 // ---------------------------------------------------------------- attention
@@ -2571,49 +2579,175 @@ extern "C" __global__ void fm_dense_bwd(const float* q, const float* k, const fl
     }
 }
 
-// Sparse top-r routed banked gated delta-rule forward: 1 warp per (stream s, bank h).
-// Grid: (G, S_str, 1), Block: (32, 1, 1). Zero atomics: each active bank writes to its slot a in [0, topk).
+#define FM_CSR_TILE 512
+
+// Compacted per-bank CSR builder (Pass 1): count active events per (stream s, tile ti, bank h).
+// Grid: (n_tiles, S_str, 1), Block: (256, 1, 1). G <= 256.
+extern "C" __global__ void fm_csr_count(const int* topk_idx, int* tile_cnt, int S_str, int L_seq, int G, int topk, int n_tiles) {
+    __shared__ int sh_cnt[256];
+    int ti = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
+    if (ti >= n_tiles || s >= S_str) return;
+    if (tid < G) sh_cnt[tid] = 0;
+    __syncthreads();
+    int t0 = ti * FM_CSR_TILE;
+    int t1 = t0 + FM_CSR_TILE < L_seq ? t0 + FM_CSR_TILE : L_seq;
+    long base = ((long)s * L_seq + t0) * topk;
+    int n_ent = (t1 - t0) * topk;
+    for (int i = tid; i < n_ent; i += blockDim.x) {
+        int h = topk_idx[base + i];
+        if (h >= 0 && h < G) atomicAdd(&sh_cnt[h], 1);
+    }
+    __syncthreads();
+    if (tid < G) tile_cnt[((long)s * n_tiles + ti) * G + tid] = sh_cnt[tid];
+}
+
+// Compacted per-bank CSR builder (Pass 2): exclusive scans -> bank_off, bank_len, ckpt_off, tile_off.
+// Grid: (S_str, 1, 1), Block: (256, 1, 1). G <= 256.
+extern "C" __global__ void fm_csr_scan(const int* tile_cnt, int* tile_off, int* bank_off, int* bank_len, int* ckpt_off,
+                                       int S_str, int L_seq, int G, int topk, int n_tiles, int ckpt_stride) {
+    __shared__ int sh_tot[256];
+    __shared__ int sh_ck[256];
+    int s = blockIdx.x, h = threadIdx.x;
+    if (s >= S_str) return;
+    int sum = 0;
+    if (h < G) {
+        for (int ti = 0; ti < n_tiles; ti++) {
+            long idx = ((long)s * n_tiles + ti) * G + h;
+            tile_off[idx] = sum;
+            sum += tile_cnt[idx];
+        }
+        sh_tot[h] = sum;
+        sh_ck[h] = (sum + ckpt_stride - 1) / ckpt_stride;
+    }
+    __syncthreads();
+    if (h == 0) {
+        int acc_e = s * L_seq * topk;
+        int ck_stride_stream = (L_seq * topk) / ckpt_stride + G;
+        int acc_c = s * ck_stride_stream;
+        for (int g = 0; g < G; g++) {
+            int c = sh_tot[g];
+            int k = sh_ck[g];
+            sh_tot[g] = acc_e;
+            sh_ck[g] = acc_c;
+            acc_e += c;
+            acc_c += k;
+        }
+    }
+    __syncthreads();
+    if (h < G) {
+        int bo = sh_tot[h];
+        bank_off[s * G + h] = bo;
+        bank_len[s * G + h] = sum;
+        ckpt_off[s * G + h] = sh_ck[h];
+        for (int ti = 0; ti < n_tiles; ti++) {
+            long idx = ((long)s * n_tiles + ti) * G + h;
+            tile_off[idx] += bo;
+        }
+    }
+}
+
+// Compacted per-bank CSR builder (Pass 3): strictly-increasing-t scatter into bank_evt (zero global atomics).
+// Grid: (n_tiles, S_str, 1), Block: (256, 1, 1).
+extern "C" __global__ void fm_csr_scatter(const int* topk_idx, const int* tile_cnt, const int* tile_off, int* bank_evt,
+                                          int S_str, int L_seq, int G, int topk, int n_tiles) {
+    __shared__ int sh_idx[FM_CSR_TILE * 4];
+    int ti = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
+    if (ti >= n_tiles || s >= S_str) return;
+    int t0 = ti * FM_CSR_TILE;
+    int t1 = t0 + FM_CSR_TILE < L_seq ? t0 + FM_CSR_TILE : L_seq;
+    int tlen = t1 - t0;
+    long base = ((long)s * L_seq + t0) * topk;
+    int n_ent = tlen * topk;
+    for (int i = tid; i < n_ent; i += blockDim.x) sh_idx[i] = topk_idx[base + i];
+    __syncthreads();
+    if (tid < G) {
+        long t_idx = ((long)s * n_tiles + ti) * G + tid;
+        if (tile_cnt[t_idx] == 0) return;
+        int pos = tile_off[t_idx];
+        for (int u = 0; u < tlen; u++) {
+            int row = u * topk;
+            for (int a = 0; a < topk; a++) {
+                if (sh_idx[row + a] == tid) {
+                    bank_evt[pos++] = ((t0 + u) << 2) | a;
+                }
+            }
+        }
+    }
+}
+
+// Sparse top-r routed banked gated delta-rule forward (compacted CSR event list): 1 warp per (stream s, bank h).
+// Multi-warp blocks: Grid (ceil(G / W), S_str, 1), Block (W * 32, 1, 1). Vectorized float4 path for d_v == 4.
 extern "C" __global__ void fm_routed_fwd(const float* q, const float* k, const float* v, const float* beta, const float* gamma,
-                                         const int* topk_idx, const float* topk_w, const float* M_init,
+                                         const int* bank_off, const int* bank_len, const int* ckpt_off, const int* bank_evt,
+                                         const float* topk_w, const float* M_init,
                                          float* yp_buf, float* e_buf, float* M_ckpt, float* M_final,
                                          int S_str, int L_seq, int G, int d_k, int d_v, int topk, int ckpt_stride, int do_write) {
-    int h = blockIdx.x, s = blockIdx.y, lane = threadIdx.x;
+    int w_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int h = blockIdx.x * (blockDim.x >> 5) + w_id;
+    int s = blockIdx.y;
     if (h >= G || s >= S_str) return;
-    long m_off = ((long)s * G + h) * d_k * d_v;
-    int n_ckpts = (L_seq + ckpt_stride - 1) / ckpt_stride;
+    int sg = s * G + h;
+    long m_off = (long)sg * d_k * d_v;
     float m[16];
     for (int j = 0; j < d_v; j++) m[j] = lane < d_k ? M_init[m_off + (long)lane * d_v + j] : 0.f;
+    int e0 = bank_off[sg];
+    int cnt = bank_len[sg];
+    int cbase = ckpt_off[sg];
     long base_t = (long)s * L_seq;
-    for (int t = 0; t < L_seq; t++) {
-        if (M_ckpt != nullptr && (t % ckpt_stride == 0)) {
-            int ci = t / ckpt_stride;
-            long coff = (((long)s * G + h) * n_ckpts + ci) * d_k * d_v;
+    for (int r = 0; r < cnt; r++) {
+        if (M_ckpt != nullptr && (r % ckpt_stride == 0)) {
+            int ci = r / ckpt_stride;
+            long coff = (long)(cbase + ci) * d_k * d_v;
             if (lane < d_k) for (int j = 0; j < d_v; j++) M_ckpt[coff + (long)lane * d_v + j] = m[j];
         }
+        int ev = bank_evt[e0 + r];
+        int t = ev >> 2;
+        int slot = ev & 3;
         long tok = base_t + t;
-        int slot = -1;
-        for (int a = 0; a < topk; a++) if (topk_idx[tok * topk + a] == h) { slot = a; break; }
-        if (slot < 0) continue;
         long sl = tok * topk + slot;
         long qk_off = tok * d_k;
         long v_off = tok * d_v;
         long sl_v = sl * d_v;
         float qi = lane < d_k ? q[qk_off + lane] : 0.f;
-        for (int j = 0; j < d_v; j++) {
-            float yj = warp_sum(qi * m[j]);
-            if (lane == 0) yp_buf[sl_v + j] = yj;
-        }
-        if (do_write) {
-            float ki = lane < d_k ? k[qk_off + lane] : 0.f;
-            float w = topk_w[sl];
-            float b = w * beta[tok];
-            float g = gamma != nullptr ? gamma[tok] : 1.f;
-            float bki = b * ki;
+        if (d_v == 4) {
+            float y0 = warp_sum_k(qi * m[0], d_k);
+            float y1 = warp_sum_k(qi * m[1], d_k);
+            float y2 = warp_sum_k(qi * m[2], d_k);
+            float y3 = warp_sum_k(qi * m[3], d_k);
+            if (lane == 0) *reinterpret_cast<float4*>(yp_buf + sl_v) = make_float4(y0, y1, y2, y3);
+            if (do_write) {
+                float ki = lane < d_k ? k[qk_off + lane] : 0.f;
+                float bki = topk_w[sl] * beta[tok] * ki;
+                float g = gamma != nullptr ? gamma[tok] : 1.f;
+                float4 vv = *reinterpret_cast<const float4*>(v + v_off);
+                float e0v = vv.x - warp_sum_k(ki * m[0], d_k);
+                float e1v = vv.y - warp_sum_k(ki * m[1], d_k);
+                float e2v = vv.z - warp_sum_k(ki * m[2], d_k);
+                float e3v = vv.w - warp_sum_k(ki * m[3], d_k);
+                if (lane == 0) *reinterpret_cast<float4*>(e_buf + sl_v) = make_float4(e0v, e1v, e2v, e3v);
+                if (lane < d_k) {
+                    m[0] = g * m[0] + bki * e0v;
+                    m[1] = g * m[1] + bki * e1v;
+                    m[2] = g * m[2] + bki * e2v;
+                    m[3] = g * m[3] + bki * e3v;
+                }
+            }
+        } else {
             for (int j = 0; j < d_v; j++) {
-                float rj = warp_sum(ki * m[j]);
-                float ej = v[v_off + j] - rj;
-                if (lane == 0) e_buf[sl_v + j] = ej;
-                if (lane < d_k) m[j] = g * m[j] + bki * ej;
+                float yj = warp_sum_k(qi * m[j], d_k);
+                if (lane == 0) yp_buf[sl_v + j] = yj;
+            }
+            if (do_write) {
+                float ki = lane < d_k ? k[qk_off + lane] : 0.f;
+                float bki = topk_w[sl] * beta[tok] * ki;
+                float g = gamma != nullptr ? gamma[tok] : 1.f;
+                for (int j = 0; j < d_v; j++) {
+                    float rj = warp_sum_k(ki * m[j], d_k);
+                    float ej = v[v_off + j] - rj;
+                    if (lane == 0) e_buf[sl_v + j] = ej;
+                    if (lane < d_k) m[j] = g * m[j] + bki * ej;
+                }
             }
         }
     }
@@ -2634,25 +2768,34 @@ extern "C" __global__ void fm_routed_combine_fwd(const float* yp_buf, const floa
     y[idx] = sum;
 }
 
-// Exact chunked-replay sparse top-r routed banked delta-rule backward (zero division by gamma, zero atomics).
+// Exact chunked-replay sparse top-r routed banked delta-rule backward (compacted CSR event list, zero atomics).
 extern "C" __global__ void fm_routed_bwd(const float* q, const float* k, const float* beta, const float* gamma,
-                                         const int* topk_idx, const float* topk_w, const float* yp_buf, const float* e_buf,
+                                         const int* bank_off, const int* bank_len, const int* ckpt_off, const int* bank_evt,
+                                         const float* topk_w, const float* yp_buf, const float* e_buf,
                                          const float* M_ckpt, const float* M_final, const float* dy,
                                          float* dq_sl, float* dk_sl, float* dv_sl, float* db_sl, float* dg_sl, float* dw_sl,
                                          int S_str, int L_seq, int G, int d_k, int d_v, int topk, int ckpt_stride, int do_write) {
-    extern __shared__ float m_sh[];
-    int h = blockIdx.x, s = blockIdx.y, lane = threadIdx.x;
+    extern __shared__ float m_sh_all[];
+    int w_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int h = blockIdx.x * (blockDim.x >> 5) + w_id;
+    int s = blockIdx.y;
     if (h >= G || s >= S_str) return;
-    long m_off = ((long)s * G + h) * d_k * d_v;
+    float* m_sh = m_sh_all + (size_t)w_id * ckpt_stride * d_k * d_v;
+    int sg = s * G + h;
+    int e0 = bank_off[sg];
+    int cnt = bank_len[sg];
+    if (cnt == 0) return;
+    long m_off = (long)sg * d_k * d_v;
     long base_t = (long)s * L_seq;
     if (!do_write) {
         float m[16];
         for (int j = 0; j < d_v; j++) m[j] = lane < d_k ? M_final[m_off + (long)lane * d_v + j] : 0.f;
-        for (int t = L_seq - 1; t >= 0; t--) {
+        for (int r = cnt - 1; r >= 0; r--) {
+            int ev = bank_evt[e0 + r];
+            int t = ev >> 2;
+            int slot = ev & 3;
             long tok = base_t + t;
-            int slot = -1;
-            for (int a = 0; a < topk; a++) if (topk_idx[tok * topk + a] == h) { slot = a; break; }
-            if (slot < 0) continue;
             long sl = tok * topk + slot;
             long v_off = tok * d_v;
             long sl_qk = sl * d_k;
@@ -2674,38 +2817,49 @@ extern "C" __global__ void fm_routed_bwd(const float* q, const float* k, const f
         }
         return;
     }
-    int n_ckpts = (L_seq + ckpt_stride - 1) / ckpt_stride;
+    int cbase = ckpt_off[sg];
+    int n_ckpts = (cnt + ckpt_stride - 1) / ckpt_stride;
     float dm[16];
     for (int j = 0; j < d_v; j++) dm[j] = 0.f;
     for (int ci = n_ckpts - 1; ci >= 0; ci--) {
-        int c0 = ci * ckpt_stride;
-        int c1 = (c0 + ckpt_stride < L_seq) ? (c0 + ckpt_stride) : L_seq;
-        long coff = (((long)s * G + h) * n_ckpts + ci) * d_k * d_v;
+        int r0 = ci * ckpt_stride;
+        int r1 = (r0 + ckpt_stride < cnt) ? (r0 + ckpt_stride) : cnt;
+        long coff = (long)(cbase + ci) * d_k * d_v;
         float m[16];
         for (int j = 0; j < d_v; j++) m[j] = lane < d_k ? M_ckpt[coff + (long)lane * d_v + j] : 0.f;
-        for (int t = c0; t < c1; t++) {
-            long tok = base_t + t;
-            int slot = -1;
-            for (int a = 0; a < topk; a++) if (topk_idx[tok * topk + a] == h) { slot = a; break; }
-            if (slot < 0) continue;
-            int sh_off = ((t - c0) * d_k + lane) * d_v;
+        for (int r = r0; r < r1; r++) {
+            int sh_off = ((r - r0) * d_k + lane) * d_v;
             if (lane < d_k) for (int j = 0; j < d_v; j++) m_sh[sh_off + j] = m[j];
+            int ev = bank_evt[e0 + r];
+            int t = ev >> 2;
+            int slot = ev & 3;
+            long tok = base_t + t;
             long sl = tok * topk + slot;
             long qk_off = tok * d_k;
             long sl_v = sl * d_v;
             float ki = lane < d_k ? k[qk_off + lane] : 0.f;
             float bki = topk_w[sl] * beta[tok] * ki;
             float g = gamma != nullptr ? gamma[tok] : 1.f;
-            if (lane < d_k) for (int j = 0; j < d_v; j++) m[j] = g * m[j] + bki * e_buf[sl_v + j];
+            if (d_v == 4) {
+                float4 ev4 = *reinterpret_cast<const float4*>(e_buf + sl_v);
+                if (lane < d_k) {
+                    m[0] = g * m[0] + bki * ev4.x;
+                    m[1] = g * m[1] + bki * ev4.y;
+                    m[2] = g * m[2] + bki * ev4.z;
+                    m[3] = g * m[3] + bki * ev4.w;
+                }
+            } else {
+                if (lane < d_k) for (int j = 0; j < d_v; j++) m[j] = g * m[j] + bki * e_buf[sl_v + j];
+            }
         }
-        for (int t = c1 - 1; t >= c0; t--) {
-            long tok = base_t + t;
-            int slot = -1;
-            for (int a = 0; a < topk; a++) if (topk_idx[tok * topk + a] == h) { slot = a; break; }
-            if (slot < 0) continue;
-            int sh_off = ((t - c0) * d_k + lane) * d_v;
+        for (int r = r1 - 1; r >= r0; r--) {
+            int sh_off = ((r - r0) * d_k + lane) * d_v;
             float mprev[16];
             for (int j = 0; j < d_v; j++) mprev[j] = lane < d_k ? m_sh[sh_off + j] : 0.f;
+            int ev = bank_evt[e0 + r];
+            int t = ev >> 2;
+            int slot = ev & 3;
+            long tok = base_t + t;
             long sl = tok * topk + slot;
             long qk_off = tok * d_k;
             long v_off = tok * d_v;
@@ -2718,26 +2872,51 @@ extern "C" __global__ void fm_routed_bwd(const float* q, const float* k, const f
             float b = w * b_raw;
             float g = gamma != nullptr ? gamma[tok] : 1.f;
             float dqi = 0.f, dki = 0.f, db_eff = 0.f, dw_read = 0.f, dg_loc = 0.f;
-            for (int j = 0; j < d_v; j++) {
-                float dyj = dy[v_off + j];
-                float dypj = w * dyj;
-                float ej = e_buf[sl_v + j];
-                float uj = warp_sum(ki * dm[j]);
-                float dvj = b * uj;
-                if (lane == 0) dv_sl[sl_v + j] = dvj;
-                db_eff += uj * ej;
-                dw_read += dyj * yp_buf[sl_v + j];
-                dqi += mprev[j] * dypj;
-                dki += b * dm[j] * ej - mprev[j] * dvj;
-                if (dg_sl != nullptr) dg_loc += dm[j] * mprev[j];
-                if (lane < d_k) dm[j] = g * dm[j] + qi * dypj - ki * dvj;
+            if (d_v == 4) {
+                float4 dy4 = *reinterpret_cast<const float4*>(dy + v_off);
+                float4 ev4 = *reinterpret_cast<const float4*>(e_buf + sl_v);
+                float4 yp4 = *reinterpret_cast<const float4*>(yp_buf + sl_v);
+                float u0 = warp_sum_k(ki * dm[0], d_k);
+                float u1 = warp_sum_k(ki * dm[1], d_k);
+                float u2 = warp_sum_k(ki * dm[2], d_k);
+                float u3 = warp_sum_k(ki * dm[3], d_k);
+                float dv0 = b * u0, dv1 = b * u1, dv2 = b * u2, dv3 = b * u3;
+                if (lane == 0) *reinterpret_cast<float4*>(dv_sl + sl_v) = make_float4(dv0, dv1, dv2, dv3);
+                db_eff = u0 * ev4.x + u1 * ev4.y + u2 * ev4.z + u3 * ev4.w;
+                dw_read = dy4.x * yp4.x + dy4.y * yp4.y + dy4.z * yp4.z + dy4.w * yp4.w;
+                float dyp0 = w * dy4.x, dyp1 = w * dy4.y, dyp2 = w * dy4.z, dyp3 = w * dy4.w;
+                dqi = mprev[0] * dyp0 + mprev[1] * dyp1 + mprev[2] * dyp2 + mprev[3] * dyp3;
+                dki = b * (dm[0] * ev4.x + dm[1] * ev4.y + dm[2] * ev4.z + dm[3] * ev4.w)
+                    - (mprev[0] * dv0 + mprev[1] * dv1 + mprev[2] * dv2 + mprev[3] * dv3);
+                if (dg_sl != nullptr) dg_loc = dm[0] * mprev[0] + dm[1] * mprev[1] + dm[2] * mprev[2] + dm[3] * mprev[3];
+                if (lane < d_k) {
+                    dm[0] = g * dm[0] + qi * dyp0 - ki * dv0;
+                    dm[1] = g * dm[1] + qi * dyp1 - ki * dv1;
+                    dm[2] = g * dm[2] + qi * dyp2 - ki * dv2;
+                    dm[3] = g * dm[3] + qi * dyp3 - ki * dv3;
+                }
+            } else {
+                for (int j = 0; j < d_v; j++) {
+                    float dyj = dy[v_off + j];
+                    float dypj = w * dyj;
+                    float ej = e_buf[sl_v + j];
+                    float uj = warp_sum_k(ki * dm[j], d_k);
+                    float dvj = b * uj;
+                    if (lane == 0) dv_sl[sl_v + j] = dvj;
+                    db_eff += uj * ej;
+                    dw_read += dyj * yp_buf[sl_v + j];
+                    dqi += mprev[j] * dypj;
+                    dki += b * dm[j] * ej - mprev[j] * dvj;
+                    if (dg_sl != nullptr) dg_loc += dm[j] * mprev[j];
+                    if (lane < d_k) dm[j] = g * dm[j] + qi * dypj - ki * dvj;
+                }
             }
             if (lane < d_k) {
                 dq_sl[sl_qk + lane] = dqi;
                 dk_sl[sl_qk + lane] = dki;
             }
             if (dg_sl != nullptr) {
-                float dg = warp_sum(dg_loc);
+                float dg = warp_sum_k(dg_loc, d_k);
                 if (lane == 0) dg_sl[sl] = dg;
             }
             if (lane == 0) {
@@ -2768,4 +2947,74 @@ extern "C" __global__ void fm_ema_update(float* ema, const float* cur, float alp
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= G) return;
     ema[g] = (1.f - alpha) * ema[g] + alpha * cur[g];
+}
+
+// ================================================================ Fused single-kernel AdamW + shadow FP16 weights & GPU sum
+
+// Single-kernel device-side AdamW: reads global squared grad norm from `sq_ptr[0]` on GPU (zero host sync),
+// applies per-float4 weight decay from `decay_mask`, accumulates `norm` into `gn_acc[0]` (optional),
+// and updates persistent FP16 shadow weights `p16` in-place (optional, eliminates weight casts in fp16 GEMMs).
+extern "C" __global__ void adamw_fused(float* p, unsigned short* p16, const float* g, float* m, float* v,
+                                       const unsigned int* decay_mask, const float* sq_ptr, float* gn_acc,
+                                       long long n, float lr, float b1, float b2, float eps, float wd, float bc1, float bc2, float clip) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n4 = n >> 2;
+    float norm = sqrtf(sq_ptr[0]);
+    if (idx == 0 && gn_acc != nullptr) gn_acc[0] += norm;
+    if (idx >= n4) return;
+    float gscale = (clip > 0.f && norm > clip) ? (clip / norm) : 1.f;
+    float ibc1 = 1.f / bc1, ibc2 = 1.f / bc2;
+    float wdi = ((decay_mask[idx >> 5] >> (idx & 31)) & 1u) ? wd : 0.f;
+    float4 pv = reinterpret_cast<float4*>(p)[idx];
+    float4 gv = reinterpret_cast<const float4*>(g)[idx];
+    float4 mv = reinterpret_cast<float4*>(m)[idx];
+    float4 vv = reinterpret_cast<float4*>(v)[idx];
+    adamw_elem(pv.x, gv.x, mv.x, vv.x, lr, b1, b2, eps, wdi, ibc1, ibc2, gscale);
+    adamw_elem(pv.y, gv.y, mv.y, vv.y, lr, b1, b2, eps, wdi, ibc1, ibc2, gscale);
+    adamw_elem(pv.z, gv.z, mv.z, vv.z, lr, b1, b2, eps, wdi, ibc1, ibc2, gscale);
+    adamw_elem(pv.w, gv.w, mv.w, vv.w, lr, b1, b2, eps, wdi, ibc1, ibc2, gscale);
+    reinterpret_cast<float4*>(p)[idx] = pv;
+    reinterpret_cast<float4*>(m)[idx] = mv;
+    reinterpret_cast<float4*>(v)[idx] = vv;
+    if (p16 != nullptr) {
+        uint2 out;
+        out.x = pack_f16x2(pv.x, pv.y);
+        out.y = pack_f16x2(pv.z, pv.w);
+        reinterpret_cast<uint2*>(p16)[idx] = out;
+    }
+}
+
+extern "C" __global__ void f32_to_f16_buf(const float* src, unsigned short* dst, long long n) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n4 = n >> 2;
+    if (idx < n4) {
+        float4 v = reinterpret_cast<const float4*>(src)[idx];
+        uint2 out;
+        out.x = pack_f16x2(v.x, v.y);
+        out.y = pack_f16x2(v.z, v.w);
+        reinterpret_cast<uint2*>(dst)[idx] = out;
+        return;
+    }
+    long long tail = (n4 << 2) + (idx - n4);
+    if (tail < n) dst[tail] = (unsigned short)(pack_f16x2(src[tail], 0.f) & 0xffffu);
+}
+
+extern "C" __global__ void sum_f32(const float* x, long long n, float* out) {
+    __shared__ float sh[32];
+    float s = 0.f;
+    long long n4 = n >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long)gridDim.x * blockDim.x) {
+        float4 v = x4[i];
+        s += v.x + v.y + v.z + v.w;
+    }
+    if (blockIdx.x == 0 && threadIdx.x < (n & 3)) s += x[n4 * 4 + threadIdx.x];
+    s = warp_sum(s);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : 0.f;
+        s = warp_sum(s);
+        if (threadIdx.x == 0) atomicAdd(out, s);
+    }
 }

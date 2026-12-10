@@ -51,6 +51,7 @@ pub const Model = struct {
     N: usize,
     k: ops.Kernels,
     arena: ops.DevArena,
+    opt: ops.OptimState,
     params: Buf,
     grads: Buf,
     adam_m: Buf,
@@ -269,12 +270,15 @@ pub const Model = struct {
             @memset(host, 1);
             try dev.upload(f32, self.ones, host);
         }
+        self.opt = try ops.OptimState.init(gpa, dev, self.lay.tensors, self.lay.total);
+        errdefer self.opt.deinit();
         try dev.zero(f32, self.adam_m);
         try dev.zero(f32, self.adam_v);
         return self;
     }
 
     pub fn deinit(self: *Model) void {
+        self.opt.deinit();
         self.enc.deinit(self.gpa);
         self.post.deinit(self.gpa);
         self.main.deinit(self.gpa);
@@ -285,7 +289,7 @@ pub const Model = struct {
     }
 
     pub fn deviceBytes(self: *const Model) usize {
-        return self.arena.bytes();
+        return self.arena.bytes() + self.opt.bytes();
     }
 
     pub fn paramCount(self: *const Model) usize {
@@ -306,6 +310,7 @@ pub const Model = struct {
 
     pub fn setParams(self: *Model, host: []const f32) !void {
         try self.dev.upload(f32, self.params, host);
+        try self.opt.syncParamsF16(&self.k, self.params);
     }
 
     pub fn getParams(self: *Model, host: []f32) !void {
@@ -424,6 +429,7 @@ pub const Model = struct {
         const dz: usize = c.d_z;
         const dh: usize = c.d_hazard;
         const P = self.params;
+        if (self.opt.params_f16.ptr != 0) dev.bindParamsShadow(P, self.opt.params_f16);
         const nf: f32 = @floatFromInt(N);
 
         switch (self.noise_mode) {
@@ -644,7 +650,11 @@ pub const Model = struct {
         const z = perf.zone("hpgm.optimizer");
         defer z.end();
         self.step += 1;
-        return ops.adamwStep(self.dev, &self.k, self.lay.tensors, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, hp);
+        return self.opt.step(&self.k, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, hp);
+    }
+
+    pub fn takeGradNormSum(self: *Model) !f64 {
+        return self.opt.takeGradNormSum();
     }
 };
 

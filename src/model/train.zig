@@ -1429,8 +1429,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         if (grad_acc) |gbuf| try dev.copy(f32, model.grads, gbuf);
         var hp = hp_base;
         hp.lr = lrAt(o, step);
-        const gn = try model.optimizerStep(hp);
-        acc_gn += gn;
+        hp.async_norm = true;
+        _ = try model.optimizerStep(hp);
         if (dev.prof != null) {
             try profiler.collect(&dev);
             if (step + 1 == prof_first + o.profile_steps) {
@@ -1451,6 +1451,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         var last_bal: f64 = 0;
         var last_beta: f64 = 0;
         if (do_log or do_eval) {
+            acc_gn += try model.takeGradNormSum();
             try model.getLosses(losses);
             var s: f64 = 0;
             for (losses) |x| s += x;
