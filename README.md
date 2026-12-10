@@ -2797,10 +2797,29 @@ to bind `#tag` with delimiter-stripped motifs.
   back to unit norm (also causing the `M = 0` vs `M != 0` discontinuity and `-0.0119` control drift).
   The moment `reset = 16` triggered `fm_quant_f16` at step `24k`, those `1e-5` entries underflowed in
   FP16 (`|g|` spiked to `0.943`), forcing `β̄` to jump `350×` (`0.0001 → 0.0806`) and collapsing `η(1)`.
-- **Next (Phase 5) — `--mem-soft-norm` (`y * go / sqrt(mean(y^2) + 1.0)`) + `β̄_hdr/body` diagnostics + `B-det (enc=2, main=3, dec=2)`:**
-  Replacing readout `eps = 1e-5` with `eps = 1.0` removes the `M = 0` discontinuity, closes the
-  `write_l1` scale-cheating loophole (forcing genuine selective writing: high `β` on headers, `β ≈ 0`
-  on bodies), and keeps `M` at natural `O(0.1–1.0)` scale across FP16 commits.
+
+**Phase 5 — Readout soft-RMSNorm (`--mem-soft-norm`, `eps = 1.0`) & `B-det (2/3/2) + FastMem` (`S = 16,384 B` fp16, `bb = −3.5`, curriculum `2→4→8→16→64→256`, 48k steps, 2026-12-10):**
+
+| Run (`0` test train FLOPs, `0.0000` Δctx dmg) | Arch (`MF/B`) | `wl1` | `β_hdr / β_body` | Val BPB (G4) | `int` `η(1)` | `int` `η(16)` | `int` `η(64)` | `η(64)/η(1)` | `int` `η̄` | `blk` `end` / `η̄` | `drift_end` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ws0-fm-flat-sn-wl5-16k` (`G=64, dv=8`) | Flat (`14.87`) | `0.005` | `0.0013 / 0.0268` (`0.05×`) | `1.57613` (`1.136`) | `0.089` | `0.066` | `0.036` | `40.4%` | `0.023` | `0.021` / `0.029` | `-0.0050` |
+| **`ws0-fm-flat-sn-wl15-16k`** (`G=64, dv=8`) | Flat (`14.87`) | `0.015` | **`0.0555 / 0.0050` (`11.1×`)** | `1.58838` (`1.182`) | **0.286** | `0.198` | `0.074` | `25.9%` | `0.034` | `0.036` / `0.044` | **`-0.0022`** |
+| `ws0-fm-flat-sn-dv4-16k` (`G=128, dv=4`) | Flat (`14.90`) | `0.010` | `0.0009 / 0.0179` (`0.05×`) | `1.58562` (`1.178`) | `0.083` | `0.074` | `0.062` | **74.7%** | `0.023` | `-0.003` / `0.015` | **`+0.0015`** |
+| **`ws0-fm-bdet2-sn-wl5-16k`** (`G=64, dv=8`) | **B-det 2/3/2 (`9.06`)** | `0.005` | `0.0045 / 0.0741` (`0.06×`) | `1.63881` (`0.665`) | `0.244` | **0.205** | **0.145** | **59.4%** | **0.076** | `0.030` / **0.076** | **`-0.0021`** |
+
+- **`--mem-soft-norm` eliminated the FP16 cliff and unlocked spontaneous `11.1×` header selectivity:**
+  Every run crossed `reset = 8 → 16 → 64 → 256` smoothly (`|g| ≈ 0.20–0.30`, `drift` `-0.002` to `+0.0015`).
+  At `wl1 = 0.015`, `ws0-fm-flat-sn-wl15-16k` underwent a clean phase transition at step 16k: `β_hdr / β_body`
+  flipped from `0.1×` to **`11.1×` (`0.0555` on headers vs `0.0050` on bodies)**, tripling `η(1)` (`0.286` vs
+  `0.089`) and doubling `η(64)` (`0.074` vs `0.036`) over `wl1 = 0.005`.
+- **`B-det (2/3/2) + FastMem` set a new all-time long-horizon record at 39% fewer FLOPs/byte:**
+  `ws0-fm-bdet2-sn-wl5-16k` (`9.06 MF/B`, `3.05 B/chunk`) hit **`η(64) = 0.145`** (`+0.0066` bit gain —
+  **2.5× Phase 2c Flat** and **1.8× `flat-sn-wl15`**), retained **59.4 %** across 64 distractor docs, beat
+  every Flat run on `body_first` (`Δ = +0.0202 → +0.0173`), and hit **`η̄ = 0.076` across all 3 schedules**
+  (`2.2×` prior record) — *before* even crossing the `wl1 ≥ 0.015` header-selectivity threshold.
+- **2× banks (`G = 128, d_v = 4`) nearly doubled half-life at `S = 16 KiB`:**
+  `ws0-fm-flat-sn-dv4-16k` retained **74.7 %** of `η(1)` at `d = 64` even below the selectivity threshold.
+- **Next (Phase 6):** combine **`B-det 2/3/2` chunking + `soft-norm` + `wl1 = 0.015` header selectivity + `G = 128` 2× banks** (`64k` steps = same wall time and 19% fewer FLOPs than Flat `48k`), plus a clean `S = 64 KiB` (`G = 256, dk = 32, dv = 4`) Gate G6 capacity curve point and a Flat `G = 128, wl1 = 0.020` control.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 
