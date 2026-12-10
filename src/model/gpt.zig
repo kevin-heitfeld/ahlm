@@ -330,8 +330,7 @@ pub const Model = struct {
             try self.fm.backward(dev, k, P, G, self.stack.output(), self.dx);
         }
         try self.stack.backward(dev, k, P, G, self.ws, self.dx);
-        const emb_blocks = [3]u32{ c.vocab_in, @intCast((d + 127) / 128), 1 };
-        try dev.launch(k.embed_bwd, emb_blocks, .{ 128, 1, 1 }, 0, .{ self.inputs.ptr, self.dx.ptr, t(G, lay.emb).ptr, ci(N), ci(d) });
+        try dev.launch(k.embed_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, self.dx.ptr, t(G, lay.emb).ptr, ci(N), ci(d) });
     }
 
     /// One AdamW update with global-norm clipping. Returns the gradient norm before clipping.
@@ -523,4 +522,78 @@ test "GPU loss and gradients match the CPU reference (head dim 64, long sequence
     try compareWithReference(c, 2, 1, 1e-5);
     c.context = null;
     try compareWithReference(c, 1, 1, 1e-5);
+}
+
+test "FP16 direct activation pipeline matches f32 GPU forward and backward (D=32 and D=64)" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    if (!dev.hasFp16Tc()) return error.SkipZigTest;
+    const cfgs = [_]Config{
+        .{ .d_model = 128, .n_layers = 2, .n_heads = 4, .d_ff = 256, .seq_len = 96, .context = 48 },
+        .{ .d_model = 128, .n_layers = 2, .n_heads = 2, .d_ff = 256, .seq_len = 96, .context = null },
+    };
+    for (cfgs) |c| {
+        const B: usize = 2;
+        const N = B * c.seq_len;
+        try dev.setTf32(false);
+        var m32 = try Model.init(gpa, &dev, c, B);
+        defer m32.deinit();
+        const p = try gpa.alloc(f32, m32.paramTotal());
+        defer gpa.free(p);
+        m32.initParams(p, 77);
+
+        var rng = Rng.init(19);
+        const u_in = try gpa.alloc(u32, N);
+        defer gpa.free(u_in);
+        const u_tg = try gpa.alloc(u32, N);
+        defer gpa.free(u_tg);
+        ref.testBatch(&rng, u_in, u_tg, B, c.seq_len);
+        const in32 = try gpa.alloc(i32, N);
+        defer gpa.free(in32);
+        const tg32 = try gpa.alloc(i32, N);
+        defer gpa.free(tg32);
+        for (in32, u_in) |*a, b| a.* = @intCast(b);
+        for (tg32, u_tg) |*a, b| a.* = @intCast(b);
+
+        try m32.setParams(p);
+        try m32.setBatch(in32, tg32);
+        try m32.forward(true);
+        try m32.backward();
+        const l32 = try gpa.alloc(f32, N);
+        defer gpa.free(l32);
+        const g32 = try gpa.alloc(f32, m32.paramTotal());
+        defer gpa.free(g32);
+        try m32.getLosses(l32);
+        try m32.getGrads(g32);
+
+        try dev.setFp16Tc(true);
+        var m16 = try Model.init(gpa, &dev, c, B);
+        defer m16.deinit();
+        try m16.setParams(p);
+        try m16.setBatch(in32, tg32);
+        try m16.forward(true);
+        try m16.backward();
+        const l16 = try gpa.alloc(f32, N);
+        defer gpa.free(l16);
+        const g16 = try gpa.alloc(f32, m16.paramTotal());
+        defer gpa.free(g16);
+        try m16.getLosses(l16);
+        try m16.getGrads(g16);
+
+        var s32: f64 = 0;
+        var s16: f64 = 0;
+        for (l32, l16) |a, b| {
+            s32 += a;
+            s16 += b;
+        }
+        try testing.expectApproxEqRel(s32 / @as(f64, @floatFromInt(N)), s16 / @as(f64, @floatFromInt(N)), 2e-3);
+        for (m32.tensors) |ten| {
+            var mx: f32 = 0;
+            for (g32[ten.off..][0..ten.len()]) |x| mx = @max(mx, @abs(x));
+            for (g32[ten.off..][0..ten.len()], g16[ten.off..][0..ten.len()]) |a, b| {
+                try testing.expectApproxEqAbs(a, b, 8e-3 * @max(mx, 1e-4));
+            }
+        }
+    }
 }

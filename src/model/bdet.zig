@@ -389,8 +389,7 @@ pub const Model = struct {
         try dev.gemm(false, true, N, d, d, 1, dk, t(P, lay.wk), 1, self.dh);
         // encoder and embedding
         try self.enc.backward(dev, k, P, G, self.ws, self.dh);
-        const emb_blocks = [3]u32{ 257, @intCast((d + 127) / 128), 1 };
-        try dev.launch(k.embed_bwd, emb_blocks, .{ 128, 1, 1 }, 0, .{ self.inputs.ptr, self.dh.ptr, t(G, lay.emb).ptr, ci(N), ci(d) });
+        try dev.launch(k.embed_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, self.dh.ptr, t(G, lay.emb).ptr, ci(N), ci(d) });
     }
 
     pub fn optimizerStep(self: *Model, hp: ops.AdamW) !f32 {

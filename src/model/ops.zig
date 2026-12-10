@@ -6,6 +6,7 @@ const gpu = @import("../gpu/device.zig");
 const Device = gpu.Device;
 const Kernel = gpu.Kernel;
 pub const Buf = gpu.Buffer(f32);
+pub const Buf16 = gpu.Buffer(u16);
 pub const IBuf = gpu.Buffer(i32);
 
 const kernels_src = @embedFile("kernels.cu");
@@ -14,9 +15,12 @@ pub const Kernels = struct {
     embed_fwd: Kernel,
     embed_bwd: Kernel,
     rmsnorm_fwd: Kernel,
+    rmsnorm_fwd_f16: Kernel,
     rmsnorm_res_fwd: Kernel,
+    rmsnorm_res_fwd_f16: Kernel,
     rmsnorm_bwd: Kernel,
     rope: Kernel,
+    rope_bwd_f16: Kernel,
     attn_fwd: Kernel,
     attn_bwd_pre: Kernel,
     attn_bwd_dq: Kernel,
@@ -30,7 +34,9 @@ pub const Kernels = struct {
     attn_bwd_dq_f16: Kernel,
     attn_bwd_dkv_f16: Kernel,
     gelu_fwd: Kernel,
+    gelu_fwd_f16: Kernel,
     gelu_bwd: Kernel,
+    gelu_bwd_f16: Kernel,
     xent: Kernel,
     row_entropy: Kernel,
     sumsq: Kernel,
@@ -140,12 +146,20 @@ pub const DevArena = struct {
     gpa: std.mem.Allocator,
     dev: *Device,
     bufs: std.ArrayList(Buf) = .empty,
+    buf16s: std.ArrayList(Buf16) = .empty,
     ibufs: std.ArrayList(IBuf) = .empty,
 
     pub fn f32s(self: *DevArena, n: usize) !Buf {
         const b = try self.dev.alloc(f32, n);
         errdefer self.dev.free(b);
         try self.bufs.append(self.gpa, b);
+        return b;
+    }
+
+    pub fn u16s(self: *DevArena, n: usize) !Buf16 {
+        const b = try self.dev.alloc(u16, n);
+        errdefer self.dev.free(b);
+        try self.buf16s.append(self.gpa, b);
         return b;
     }
 
@@ -158,14 +172,17 @@ pub const DevArena = struct {
 
     pub fn deinit(self: *DevArena) void {
         for (self.bufs.items) |b| self.dev.free(b);
+        for (self.buf16s.items) |b| self.dev.free(b);
         for (self.ibufs.items) |b| self.dev.free(b);
         self.bufs.deinit(self.gpa);
+        self.buf16s.deinit(self.gpa);
         self.ibufs.deinit(self.gpa);
     }
 
     pub fn bytes(self: *const DevArena) usize {
         var n: usize = 0;
         for (self.bufs.items) |b| n += b.bytes();
+        for (self.buf16s.items) |b| n += b.bytes();
         for (self.ibufs.items) |b| n += b.bytes();
         return n;
     }

@@ -11,6 +11,7 @@ const cfgmod = @import("config.zig");
 const ops = @import("ops.zig");
 const Device = gpu.Device;
 const Buf = ops.Buf;
+const Buf16 = ops.Buf16;
 const Tensor = cfgmod.Tensor;
 const LayerParams = cfgmod.LayerParams;
 const grid1 = ops.grid1;
@@ -18,15 +19,18 @@ const ci = ops.ci;
 
 const LayerActs = struct {
     h1: Buf,
+    h1_f16: Buf16,
     r1: Buf,
     qkv: Buf,
     o: Buf,
     lse: Buf,
     x_mid: Buf,
     h2: Buf,
+    h2_f16: Buf16,
     r2: Buf,
     a: Buf,
     u: Buf,
+    u_f16: Buf16,
 };
 
 pub const Dims = struct {
@@ -54,15 +58,20 @@ pub const Workspace = struct {
     dh: Buf,
     dO: Buf,
     dqkv: Buf,
+    dqkv_f16: Buf16,
     du: Buf,
+    du_f16: Buf16,
     dvec: Buf,
 
     pub fn init(arena: *ops.DevArena, n_max: usize, d: usize, ff: usize, H: usize) !Workspace {
+        const use_f16 = arena.dev.fp16_tc;
         return .{
             .dh = try arena.f32s(n_max * d),
             .dO = try arena.f32s(n_max * d),
             .dqkv = try arena.f32s(n_max * 3 * d),
+            .dqkv_f16 = if (use_f16) try arena.u16s(n_max * 3 * d) else .{},
             .du = try arena.f32s(n_max * ff),
+            .du_f16 = if (use_f16) try arena.u16s(n_max * ff) else .{},
             .dvec = try arena.f32s(n_max * H),
         };
     }
@@ -92,18 +101,22 @@ pub const Stack = struct {
         for (self.xs) |*x| x.* = try arena.f32s(N * dims.d);
         self.acts = try gpa.alloc(LayerActs, L);
         errdefer gpa.free(self.acts);
+        const use_f16 = arena.dev.fp16_tc;
         for (self.acts) |*a| {
             a.* = .{
-                .h1 = try arena.f32s(N * dims.d),
+                .h1 = if (use_f16) .{} else try arena.f32s(N * dims.d),
+                .h1_f16 = if (use_f16) try arena.u16s(N * dims.d) else .{},
                 .r1 = try arena.f32s(N),
                 .qkv = try arena.f32s(N * 3 * dims.d),
                 .o = try arena.f32s(N * dims.d),
                 .lse = try arena.f32s(N * dims.H),
                 .x_mid = try arena.f32s(N * dims.d),
-                .h2 = try arena.f32s(N * dims.d),
+                .h2 = if (use_f16) .{} else try arena.f32s(N * dims.d),
+                .h2_f16 = if (use_f16) try arena.u16s(N * dims.d) else .{},
                 .r2 = try arena.f32s(N),
                 .a = try arena.f32s(N * dims.ff),
-                .u = try arena.f32s(N * dims.ff),
+                .u = if (use_f16) .{} else try arena.f32s(N * dims.ff),
+                .u_f16 = if (use_f16) try arena.u16s(N * dims.ff) else .{},
             };
         }
         return self;
@@ -140,14 +153,25 @@ pub const Stack = struct {
         const att_grid = [3]u32{ @intCast((dm.T + 63) / 64), @intCast(H), @intCast(dm.B) };
         const nff = N * ff;
         const gelu_grid = grid1((nff >> 2) + (nff & 3), 256);
+        const add_grid = grid1(((N * d) >> 2) + ((N * d) & 3), 256);
         for (self.layers, self.acts, 0..) |lp, a, l| {
             const x = self.xs[l];
-            if (l == 0) {
-                try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, t(P, lp.g1).ptr, a.h1.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+            const f16_acts = dev.fp16_tc and a.h1_f16.ptr != 0;
+            if (f16_acts) {
+                if (l == 0) {
+                    try dev.launch(k.rmsnorm_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, t(P, lp.g1).ptr, a.h1_f16.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                } else {
+                    try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.acts[l - 1].x_mid.ptr, x.ptr, t(P, lp.g1).ptr, x.ptr, a.h1_f16.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                }
+                try dev.gemmF16In(false, false, N, 3 * d, d, 1, a.h1_f16, 1.0, t(P, lp.wqkv), 1.0, 0, a.qkv);
             } else {
-                try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.acts[l - 1].x_mid.ptr, x.ptr, t(P, lp.g1).ptr, x.ptr, a.h1.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                if (l == 0) {
+                    try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, t(P, lp.g1).ptr, a.h1.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                } else {
+                    try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.acts[l - 1].x_mid.ptr, x.ptr, t(P, lp.g1).ptr, x.ptr, a.h1.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                }
+                try dev.gemm(false, false, N, 3 * d, d, 1, a.h1, t(P, lp.wqkv), 0, a.qkv);
             }
-            try dev.gemm(false, false, N, 3 * d, d, 1, a.h1, t(P, lp.wqkv), 0, a.qkv);
             try dev.launch(k.rope, grid1(N * d / 2, 256), .{ 256, 1, 1 }, 0, .{ a.qkv.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, 1) });
             if (dev.tf32)
                 try dev.launch(k.attn_fwd_tc, att_grid, .{ 128, 1, 1 }, 0, .{ a.qkv.ptr, a.o.ptr, a.lse.ptr, ci(dm.T), ci(H), self.windows[l], loPtr(dm) })
@@ -156,13 +180,20 @@ pub const Stack = struct {
             else
                 try dev.launch(k.attn_fwd, att_grid, .{ 64, 1, 1 }, 0, .{ a.qkv.ptr, a.o.ptr, a.lse.ptr, ci(dm.T), ci(H), self.windows[l], loPtr(dm) });
             try dev.gemm(false, false, N, d, d, 1, a.o, t(P, lp.wo), 0, a.x_mid);
-            try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
-            try dev.gemm(false, false, N, ff, d, 1, a.h2, t(P, lp.w1), 0, a.a);
-            try dev.launch(k.gelu_fwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u.ptr, @as(i64, @intCast(nff)) });
             const x_out = self.xs[l + 1];
-            try dev.gemm(false, false, N, d, ff, 1, a.u, t(P, lp.w2), 0, x_out);
+            if (f16_acts) {
+                try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                try dev.gemmF16In(false, false, N, ff, d, 1, a.h2_f16, 1.0, t(P, lp.w1), 1.0, 0, a.a);
+                try dev.launch(k.gelu_fwd_f16, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u_f16.ptr, @as(i64, @intCast(nff)) });
+                try dev.gemmF16In(false, false, N, d, ff, 1, a.u_f16, 1.0, t(P, lp.w2), 1.0, 0, x_out);
+            } else {
+                try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                try dev.gemm(false, false, N, ff, d, 1, a.h2, t(P, lp.w1), 0, a.a);
+                try dev.launch(k.gelu_fwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u.ptr, @as(i64, @intCast(nff)) });
+                try dev.gemm(false, false, N, d, ff, 1, a.u, t(P, lp.w2), 0, x_out);
+            }
             if (l + 1 == self.layers.len) {
-                try dev.launch(k.hpgm_add_inplace, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ x_out.ptr, a.x_mid.ptr, ci(N * d) });
+                try dev.launch(k.hpgm_add_inplace, add_grid, .{ 256, 1, 1 }, 0, .{ x_out.ptr, a.x_mid.ptr, ci(N * d) });
             }
         }
     }
@@ -186,12 +217,20 @@ pub const Stack = struct {
             l -= 1;
             const lp = self.layers[l];
             const a = self.acts[l];
+            const f16_acts = dev.fp16_tc and a.h1_f16.ptr != 0 and ws.du_f16.ptr != 0;
             // MLP
             try dev.gemm(false, true, N, ff, d, 1, dx, t(P, lp.w2), 0, ws.du);
-            try dev.gemm(true, false, ff, d, N, 1, a.u, dx, 0, t(G, lp.w2));
-            try dev.launch(k.gelu_bwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, ws.du.ptr, @as(i64, @intCast(nff)) });
-            try dev.gemm(true, false, d, ff, N, 1, a.h2, ws.du, 0, t(G, lp.w1));
-            try dev.gemm(false, true, N, d, ff, 1, ws.du, t(P, lp.w1), 0, ws.dh);
+            if (f16_acts) {
+                try dev.gemmF16In(true, false, ff, d, N, 1, a.u_f16, 1.0, dx, 512.0, 0, t(G, lp.w2));
+                try dev.launch(k.gelu_bwd_f16, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, ws.du.ptr, ws.du_f16.ptr, @as(i64, @intCast(nff)), @as(f32, 512.0) });
+                try dev.gemmF16In(true, false, d, ff, N, 1, a.h2_f16, 1.0, ws.du_f16, 512.0, 0, t(G, lp.w1));
+                try dev.gemmF16In(false, true, N, d, ff, 1, ws.du_f16, 512.0, t(P, lp.w1), 1.0, 0, ws.dh);
+            } else {
+                try dev.gemm(true, false, ff, d, N, 1, a.u, dx, 0, t(G, lp.w2));
+                try dev.launch(k.gelu_bwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, ws.du.ptr, @as(i64, @intCast(nff)) });
+                try dev.gemm(true, false, d, ff, N, 1, a.h2, ws.du, 0, t(G, lp.w1));
+                try dev.gemm(false, true, N, d, ff, 1, ws.du, t(P, lp.w1), 0, ws.dh);
+            }
             try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ a.x_mid.ptr, t(P, lp.g2).ptr, a.r2.ptr, ws.dh.ptr, dx.ptr, t(G, lp.g2).ptr, ci(N), ci(d) });
             // attention
             try dev.gemm(false, true, N, d, d, 1, dx, t(P, lp.wo), 0, ws.dO);
@@ -208,9 +247,15 @@ pub const Stack = struct {
                 try dev.launch(k.attn_bwd_dq, att_grid, .{ 64, 1, 1 }, 0, bwd_args);
                 try dev.launch(k.attn_bwd_dkv, att_grid, .{ 64, 1, 1 }, 0, bwd_args);
             }
-            try dev.launch(k.rope, grid1(N * d / 2, 256), .{ 256, 1, 1 }, 0, .{ ws.dqkv.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, -1) });
-            try dev.gemm(true, false, d, 3 * d, N, 1, a.h1, ws.dqkv, 0, t(G, lp.wqkv));
-            try dev.gemm(false, true, N, d, 3 * d, 1, ws.dqkv, t(P, lp.wqkv), 0, ws.dh);
+            if (f16_acts) {
+                try dev.launch(k.rope_bwd_f16, grid1(N * d / 2, 256), .{ 256, 1, 1 }, 0, .{ ws.dqkv.ptr, ws.dqkv_f16.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, 512.0) });
+                try dev.gemmF16In(true, false, d, 3 * d, N, 1, a.h1_f16, 1.0, ws.dqkv_f16, 512.0, 0, t(G, lp.wqkv));
+                try dev.gemmF16In(false, true, N, d, 3 * d, 1, ws.dqkv_f16, 512.0, t(P, lp.wqkv), 1.0, 0, ws.dh);
+            } else {
+                try dev.launch(k.rope, grid1(N * d / 2, 256), .{ 256, 1, 1 }, 0, .{ ws.dqkv.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, -1) });
+                try dev.gemm(true, false, d, 3 * d, N, 1, a.h1, ws.dqkv, 0, t(G, lp.wqkv));
+                try dev.gemm(false, true, N, d, 3 * d, 1, ws.dqkv, t(P, lp.wqkv), 0, ws.dh);
+            }
             try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.xs[l].ptr, t(P, lp.g1).ptr, a.r1.ptr, ws.dh.ptr, dx.ptr, t(G, lp.g1).ptr, ci(N), ci(d) });
         }
     }

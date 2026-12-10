@@ -25,6 +25,28 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
+__device__ __forceinline__ unsigned pack_f16x2(float a, float b) {
+    a = fminf(fmaxf(a, -65504.f), 65504.f);
+    b = fminf(fmaxf(b, -65504.f), 65504.f);
+    unsigned r;
+#if __CUDA_ARCH__ >= 800
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+#else
+    unsigned short ha, hb;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(ha) : "f"(a));
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hb) : "f"(b));
+    r = (unsigned)ha | ((unsigned)hb << 16);
+#endif
+    return r;
+}
+
+__device__ __forceinline__ unsigned short pack_f16(float a) {
+    a = fminf(fmaxf(a, -65504.f), 65504.f);
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(a));
+    return h;
+}
+
 // ---------------------------------------------------------------- embedding
 
 extern "C" __global__ void embed_fwd(const int* idx, const float* E, float* x, int N, int d) {
@@ -34,15 +56,12 @@ extern "C" __global__ void embed_fwd(const int* idx, const float* E, float* x, i
     x[i] = E[(long)idx[n] * d + f];
 }
 
-// grid (vocab, ceil(d / blockDim.x)): each thread sums dx over the tokens of one symbol.
+// grid1(N * d, 256): coalesced single pass over dx with atomicAdd into dE[idx[n], f].
 extern "C" __global__ void embed_bwd(const int* idx, const float* dx, float* dE, int N, int d) {
-    int v = blockIdx.x;
-    int f = blockIdx.y * blockDim.x + threadIdx.x;
-    if (f >= d) return;
-    float acc = 0.f;
-    for (int n = 0; n < N; n++)
-        if (idx[n] == v) acc += dx[(long)n * d + f];
-    dE[(long)v * d + f] += acc;
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)N * d) return;
+    int n = (int)(i / d), f = (int)(i % d);
+    atomicAdd(&dE[(long)idx[n] * d + f], dx[i]);
 }
 
 // ---------------------------------------------------------------- RMSNorm
@@ -147,6 +166,114 @@ extern "C" __global__ void rmsnorm_res_fwd(const float* x_res, const float* delt
     s = warp_sum(s);
     float r = rsqrtf(s / d + eps);
     for (int i = lane; i < d; i += 32) yr[i] = xo[i] * r * g[i];
+    if (lane == 0) rstd[warp] = r;
+}
+
+// Direct FP16-output RMSNorm (halves output bandwidth and skips f32_to_f16 cast before FP16 GEMM).
+extern "C" __global__ void rmsnorm_fwd_f16(const float* x, const float* g, unsigned short* y16, float* rstd, int N, int d, float eps) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    const float* xr = x + (long)warp * d;
+    unsigned short* yr = y16 + (long)warp * d;
+    if ((d & 3) == 0 && d <= 512) {
+        int d4 = d >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        uint2* y4 = reinterpret_cast<uint2*>(yr);
+        float4 xv[4];
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = x4[idx];
+                xv[c] = v;
+                s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s = warp_sum(s);
+        float r = rsqrtf(s / (float)d + eps);
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = xv[c];
+                float4 gv = g4[idx];
+                uint2 out;
+                out.x = pack_f16x2(v.x * r * gv.x, v.y * r * gv.y);
+                out.y = pack_f16x2(v.z * r * gv.z, v.w * r * gv.w);
+                y4[idx] = out;
+            }
+        }
+        if (lane == 0) rstd[warp] = r;
+        return;
+    }
+    float s = 0.f;
+    for (int i = lane; i < d; i += 32) s += xr[i] * xr[i];
+    s = warp_sum(s);
+    float r = rsqrtf(s / d + eps);
+    for (int i = lane; i < d; i += 32) yr[i] = pack_f16(xr[i] * r * g[i]);
+    if (lane == 0) rstd[warp] = r;
+}
+
+// Fused residual add + direct FP16-output RMSNorm.
+extern "C" __global__ void rmsnorm_res_fwd_f16(const float* x_res, const float* delta, const float* g, float* x_out,
+                                               unsigned short* y16, float* rstd, int N, int d, float eps) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    long off = (long)warp * d;
+    if ((d & 3) == 0 && d <= 512) {
+        int d4 = d >> 2;
+        const float4* xr4 = reinterpret_cast<const float4*>(x_res + off);
+        const float4* d4p = reinterpret_cast<const float4*>(delta + off);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        float4* xo4 = reinterpret_cast<float4*>(x_out + off);
+        uint2* y4 = reinterpret_cast<uint2*>(y16 + off);
+        float4 xv[4];
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 a = xr4[idx], b = d4p[idx];
+                float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+                xo4[idx] = v;
+                xv[c] = v;
+                s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s = warp_sum(s);
+        float r = rsqrtf(s / (float)d + eps);
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = xv[c];
+                float4 gv = g4[idx];
+                uint2 out;
+                out.x = pack_f16x2(v.x * r * gv.x, v.y * r * gv.y);
+                out.y = pack_f16x2(v.z * r * gv.z, v.w * r * gv.w);
+                y4[idx] = out;
+            }
+        }
+        if (lane == 0) rstd[warp] = r;
+        return;
+    }
+    const float* xr = x_res + off;
+    const float* dr = delta + off;
+    float* xo = x_out + off;
+    unsigned short* yr = y16 + off;
+    float s = 0.f;
+    for (int i = lane; i < d; i += 32) {
+        float v = xr[i] + dr[i];
+        xo[i] = v;
+        s += v * v;
+    }
+    s = warp_sum(s);
+    float r = rsqrtf(s / d + eps);
+    for (int i = lane; i < d; i += 32) yr[i] = pack_f16(xo[i] * r * g[i]);
     if (lane == 0) rstd[warp] = r;
 }
 
@@ -272,6 +399,38 @@ extern "C" __global__ void rope(float* qkv, int N, int T, int H, int D, float ba
     float ak = kp[0], bk = kp[half];
     kp[0] = ak * c - bk * s;
     kp[half] = ak * s + bk * c;
+}
+
+// Inverse RoPE (backward) fused with scaled FP16 conversion of [dQ | dK | dV] in one pass.
+extern "C" __global__ void rope_bwd_f16(const float* dqkv, unsigned short* dqkv16, int N, int T, int H, int D, float base, float scale) {
+    int half = D >> 1;
+    int d = H * D;
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long total = (long)N * H * half;
+    if (idx >= total) return;
+    int p = (int)(idx % half);
+    long nh = idx / half;
+    int h = (int)(nh % H);
+    int n = (int)(nh / H);
+    int t = n % T;
+    float freq = __expf((-2.0f * (float)p / (float)D) * __logf(base));
+    float s, c;
+    __sincosf(-(float)t * freq, &s, &c);
+    long row = (long)n * 3 * d + h * D + p;
+    const float* qp = dqkv + row;
+    const float* kp = qp + d;
+    const float* vp = kp + d;
+    unsigned short* q16 = dqkv16 + row;
+    unsigned short* k16 = q16 + d;
+    unsigned short* v16 = k16 + d;
+    float aq = qp[0], bq = qp[half];
+    q16[0] = pack_f16((aq * c - bq * s) * scale);
+    q16[half] = pack_f16((aq * s + bq * c) * scale);
+    float ak = kp[0], bk = kp[half];
+    k16[0] = pack_f16((ak * c - bk * s) * scale);
+    k16[half] = pack_f16((ak * s + bk * c) * scale);
+    v16[0] = pack_f16(vp[0] * scale);
+    v16[half] = pack_f16(vp[half] * scale);
 }
 
 // ---------------------------------------------------------------- attention
@@ -581,6 +740,39 @@ extern "C" __global__ void gelu_bwd(const float* a, float* du, long n) {
     }
     long tail = n4 * 4 + (idx - n4);
     if (tail < n) du[tail] *= gelu_grad_val(a[tail]);
+}
+
+// Direct FP16-output GELU forward (halves write bandwidth and skips f32_to_f16 casts in w2 fwd+bwd).
+extern "C" __global__ void gelu_fwd_f16(const float* a, unsigned short* u16, long long n) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n4 = n >> 2;
+    if (idx < n4) {
+        float4 v = reinterpret_cast<const float4*>(a)[idx];
+        uint2 out;
+        out.x = pack_f16x2(gelu_val(v.x), gelu_val(v.y));
+        out.y = pack_f16x2(gelu_val(v.z), gelu_val(v.w));
+        reinterpret_cast<uint2*>(u16)[idx] = out;
+        return;
+    }
+    long long tail = (n4 << 2) + (idx - n4);
+    if (tail < n) u16[tail] = pack_f16(gelu_val(a[tail]));
+}
+
+// Direct scaled FP16-output GELU backward: du16 = f16(du * gelu'(a) * scale) (no f32 write-back).
+extern "C" __global__ void gelu_bwd_f16(const float* a, const float* du, unsigned short* du16, long long n, float scale) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n4 = n >> 2;
+    if (idx < n4) {
+        float4 av = reinterpret_cast<const float4*>(a)[idx];
+        float4 dv = reinterpret_cast<const float4*>(du)[idx];
+        uint2 out;
+        out.x = pack_f16x2(dv.x * gelu_grad_val(av.x) * scale, dv.y * gelu_grad_val(av.y) * scale);
+        out.y = pack_f16x2(dv.z * gelu_grad_val(av.z) * scale, dv.w * gelu_grad_val(av.w) * scale);
+        reinterpret_cast<uint2*>(du16)[idx] = out;
+        return;
+    }
+    long long tail = (n4 << 2) + (idx - n4);
+    if (tail < n) du16[tail] = pack_f16(du[tail] * gelu_grad_val(a[tail]) * scale);
 }
 
 // ---------------------------------------------------------------- loss
@@ -1260,21 +1452,6 @@ TC_BWD_INSTANCES(64)
 // softmax & accumulation. Same contract as attn_*_impl. Backward scales dO/Dv by 512 before FP16
 // conversion and unscales outputs in FP32 to prevent subnormal underflow of 1/N-scaled gradients.
 
-__device__ __forceinline__ unsigned pack_f16x2(float a, float b) {
-    a = fminf(fmaxf(a, -65504.f), 65504.f);
-    b = fminf(fmaxf(b, -65504.f), 65504.f);
-    unsigned r;
-#if __CUDA_ARCH__ >= 800
-    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
-#else
-    unsigned short ha, hb;
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(ha) : "f"(a));
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hb) : "f"(b));
-    r = (unsigned)ha | ((unsigned)hb << 16);
-#endif
-    return r;
-}
-
 __device__ __forceinline__ void mma_f16(float c[4], const unsigned a[2], unsigned b0) {
 #if __CUDA_ARCH__ >= 750
     asm volatile(
@@ -1726,10 +1903,18 @@ extern "C" __global__ void hpgm_add_shift(const float* a, const float* h, float*
     out[i] = a[i] + h[((long)b * T + min(t + k, T - 1)) * d + f];
 }
 
-// dst += src
+// dst += src (vectorized float4 path)
 extern "C" __global__ void hpgm_add_inplace(float* dst, const float* src, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] += src[i];
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long n4 = n >> 2;
+    if (idx < n4) {
+        float4 a = reinterpret_cast<float4*>(dst)[idx];
+        float4 b = reinterpret_cast<const float4*>(src)[idx];
+        reinterpret_cast<float4*>(dst)[idx] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        return;
+    }
+    long tail = (n4 << 2) + (idx - n4);
+    if (tail < n) dst[tail] += src[tail];
 }
 
 // One thread per sequence: sample the segment ends left to right under q (logistic noise; zero
@@ -2491,7 +2676,10 @@ extern "C" __global__ void fm_dense_fwd(const float* q, const float* k, const fl
             }
         }
     }
-    if (lane < d_k) for (int j = 0; j < d_v; j++) M_final[m_off + (long)lane * d_v + j] = m[j];
+    if (lane < d_k) {
+        if (d_v == 4) *reinterpret_cast<float4*>(M_final + m_off + (long)lane * 4) = make_float4(m[0], m[1], m[2], m[3]);
+        else for (int j = 0; j < d_v; j++) M_final[m_off + (long)lane * d_v + j] = m[j];
+    }
 }
 
 // Exact chunked-replay dense multi-head gated delta-rule backward (zero division by gamma).
@@ -2690,7 +2878,16 @@ extern "C" __global__ void fm_routed_fwd(const float* q, const float* k, const f
     int sg = s * G + h;
     long m_off = (long)sg * d_k * d_v;
     float m[16];
-    for (int j = 0; j < d_v; j++) m[j] = lane < d_k ? M_init[m_off + (long)lane * d_v + j] : 0.f;
+    if (d_v == 4) {
+        if (lane < d_k) {
+            float4 mv = *reinterpret_cast<const float4*>(M_init + m_off + (long)lane * 4);
+            m[0] = mv.x; m[1] = mv.y; m[2] = mv.z; m[3] = mv.w;
+        } else {
+            m[0] = 0.f; m[1] = 0.f; m[2] = 0.f; m[3] = 0.f;
+        }
+    } else {
+        for (int j = 0; j < d_v; j++) m[j] = lane < d_k ? M_init[m_off + (long)lane * d_v + j] : 0.f;
+    }
     int e0 = bank_off[sg];
     int cnt = bank_len[sg];
     int cbase = ckpt_off[sg];
@@ -2699,7 +2896,10 @@ extern "C" __global__ void fm_routed_fwd(const float* q, const float* k, const f
         if (M_ckpt != nullptr && (r % ckpt_stride == 0)) {
             int ci = r / ckpt_stride;
             long coff = (long)(cbase + ci) * d_k * d_v;
-            if (lane < d_k) for (int j = 0; j < d_v; j++) M_ckpt[coff + (long)lane * d_v + j] = m[j];
+            if (lane < d_k) {
+                if (d_v == 4) *reinterpret_cast<float4*>(M_ckpt + coff + (long)lane * 4) = make_float4(m[0], m[1], m[2], m[3]);
+                else for (int j = 0; j < d_v; j++) M_ckpt[coff + (long)lane * d_v + j] = m[j];
+            }
         }
         int ev = bank_evt[e0 + r];
         int t = ev >> 2;
@@ -2751,7 +2951,10 @@ extern "C" __global__ void fm_routed_fwd(const float* q, const float* k, const f
             }
         }
     }
-    if (lane < d_k) for (int j = 0; j < d_v; j++) M_final[m_off + (long)lane * d_v + j] = m[j];
+    if (lane < d_k) {
+        if (d_v == 4) *reinterpret_cast<float4*>(M_final + m_off + (long)lane * 4) = make_float4(m[0], m[1], m[2], m[3]);
+        else for (int j = 0; j < d_v; j++) M_final[m_off + (long)lane * d_v + j] = m[j];
+    }
 }
 
 extern "C" __global__ void fm_routed_combine_fwd(const float* yp_buf, const float* topk_w, float* y, int N, int d_v, int topk) {
@@ -2826,10 +3029,20 @@ extern "C" __global__ void fm_routed_bwd(const float* q, const float* k, const f
         int r1 = (r0 + ckpt_stride < cnt) ? (r0 + ckpt_stride) : cnt;
         long coff = (long)(cbase + ci) * d_k * d_v;
         float m[16];
-        for (int j = 0; j < d_v; j++) m[j] = lane < d_k ? M_ckpt[coff + (long)lane * d_v + j] : 0.f;
+        if (d_v == 4) {
+            if (lane < d_k) {
+                float4 mv = *reinterpret_cast<const float4*>(M_ckpt + coff + (long)lane * 4);
+                m[0] = mv.x; m[1] = mv.y; m[2] = mv.z; m[3] = mv.w;
+            } else {
+                m[0] = 0.f; m[1] = 0.f; m[2] = 0.f; m[3] = 0.f;
+            }
+        } else {
+            for (int j = 0; j < d_v; j++) m[j] = lane < d_k ? M_ckpt[coff + (long)lane * d_v + j] : 0.f;
+        }
         for (int r = r0; r < r1; r++) {
-            int sh_off = ((r - r0) * d_k + lane) * d_v;
-            if (lane < d_k) for (int j = 0; j < d_v; j++) m_sh[sh_off + j] = m[j];
+            // Bank-conflict-free shared layout [ckpt_stride, d_v, d_k]: consecutive lanes hit consecutive banks.
+            int sh_row = (r - r0) * d_v * d_k + lane;
+            if (lane < d_k) for (int j = 0; j < d_v; j++) m_sh[sh_row + j * d_k] = m[j];
             int ev = bank_evt[e0 + r];
             int t = ev >> 2;
             int slot = ev & 3;
@@ -2853,9 +3066,9 @@ extern "C" __global__ void fm_routed_bwd(const float* q, const float* k, const f
             }
         }
         for (int r = r1 - 1; r >= r0; r--) {
-            int sh_off = ((r - r0) * d_k + lane) * d_v;
+            int sh_row = (r - r0) * d_v * d_k + lane;
             float mprev[16];
-            for (int j = 0; j < d_v; j++) mprev[j] = lane < d_k ? m_sh[sh_off + j] : 0.f;
+            for (int j = 0; j < d_v; j++) mprev[j] = lane < d_k ? m_sh[sh_row + j * d_k] : 0.f;
             int ev = bank_evt[e0 + r];
             int t = ev >> 2;
             int slot = ev & 3;

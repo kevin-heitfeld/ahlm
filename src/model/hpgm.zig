@@ -567,7 +567,7 @@ pub const Model = struct {
         try dev.zero(f32, self.dv);
         try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.v.ptr, t(P, lay.g_h).ptr, self.rv.ptr, self.dxin.ptr, self.dv.ptr, t(G, lay.g_h).ptr, ci(N), ci(d) });
         try dev.launch(k.hpgm_shift_rows_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.dv.ptr, self.dh.ptr, ci(B), ci(T), ci(d), ci(1) });
-        try dev.launch(k.hpgm_add_inplace, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.du.ptr, self.dv.ptr, ci(N * d) });
+        try dev.launch(k.hpgm_add_inplace, grid1(((N * d) >> 2) + ((N * d) & 3), 256), .{ 256, 1, 1 }, 0, .{ self.du.ptr, self.dv.ptr, ci(N * d) });
         try dev.gemm(false, true, N, dz, d, 1, self.dv, t(P, lay.w_zh), 1, self.dzb);
         try dev.gemm(true, false, dz, d, N, 1, self.zbar, self.dv, 0, t(G, lay.w_zh));
         try dev.launch(k.hpgm_pos_bwd, pos_blocks, .{ 128, 1, 1 }, 0, .{ self.dv.ptr, self.cnt.ptr, t(G, lay.e_hpos).ptr, ci(N), ci(d) });
@@ -638,11 +638,10 @@ pub const Model = struct {
         try dev.zero(f32, self.dv);
         try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.post.output().ptr, t(P, lay.g_xi).ptr, self.rxi.ptr, self.dxin.ptr, self.dv.ptr, t(G, lay.g_xi).ptr, ci(N), ci(d) });
         try self.post.backward(dev, k, P, G, self.ws, self.dv);
-        try dev.launch(k.hpgm_add_inplace, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.dh.ptr, self.dv.ptr, ci(N * d) });
+        try dev.launch(k.hpgm_add_inplace, grid1(((N * d) >> 2) + ((N * d) & 3), 256), .{ 256, 1, 1 }, 0, .{ self.dh.ptr, self.dv.ptr, ci(N * d) });
         // encoder and embedding
         try self.enc.backward(dev, k, P, G, self.ws, self.dh);
-        const emb_blocks = [3]u32{ 257, @intCast((d + 127) / 128), 1 };
-        try dev.launch(k.embed_bwd, emb_blocks, .{ 128, 1, 1 }, 0, .{ self.inputs.ptr, self.dh.ptr, t(G, lay.emb).ptr, ci(N), ci(d) });
+        try dev.launch(k.embed_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, self.dh.ptr, t(G, lay.emb).ptr, ci(N), ci(d) });
         _ = h;
     }
 

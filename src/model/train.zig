@@ -809,30 +809,31 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                 var b_hdr_cnt: usize = 0;
                 var b_body_sum: f64 = 0;
                 var b_body_cnt: usize = 0;
+                const s_eval = 2 * B;
                 const hp_m: usize = model.c.mem.projHeads();
-                const beta_host = try gpa.alloc(f32, B * N * hp_m);
+                const beta_host = try gpa.alloc(f32, s_eval * N * hp_m);
                 defer gpa.free(beta_host);
-                const cstart_host = if (comptime @TypeOf(model.*) == bdet.Model) try gpa.alloc(i32, B * N) else &[_]i32{};
+                const cstart_host = if (comptime @TypeOf(model.*) == bdet.Model) try gpa.alloc(i32, s_eval * N) else &[_]i32{};
                 defer if (comptime @TypeOf(model.*) == bdet.Model) gpa.free(cstart_host);
                 var idx: usize = 0;
                 while (idx < ctx_list.items.len) {
-                    const n = @min(B, ctx_list.items.len - idx);
+                    const n = @min(s_eval, ctx_list.items.len - idx);
                     // 1. Write intro(w) -> commitMem (fp16) -> read later(w)
                     try model.resetMem();
-                    for (0..B) |b| {
-                        const d = ctx_list.items[idx + @min(b, n - 1)];
+                    for (0..n) |b| {
+                        const d = ctx_list.items[idx + b];
                         WsMiniStream.writeDoc(data.bytes[d * T ..][0..N], b, N, inputs, targets);
                     }
-                    model.setShape(B, N);
-                    model.setMemMode(B, N, true);
-                    try model.setBatch(inputs[0 .. B * N], targets[0 .. B * N]);
+                    model.setShape(n, N);
+                    model.setMemMode(n, N, true);
+                    try model.setBatch(inputs[0 .. n * N], targets[0 .. n * N]);
                     try model.forward(false);
                     // Measure header vs body write-gate selectivity on intro(w)
                     if (comptime @TypeOf(model.*) == bdet.Model) {
                         const Tc = model.Tc;
-                        const nb_len = B * Tc * hp_m;
+                        const nb_len = n * Tc * hp_m;
                         try model.dev.download(f32, beta_host[0..nb_len], model.fm.beta.slice(0, nb_len));
-                        try model.dev.download(i32, cstart_host[0 .. B * N], model.cstart.slice(0, B * N));
+                        try model.dev.download(i32, cstart_host[0 .. n * N], model.cstart.slice(0, n * N));
                         for (0..n) |b| {
                             const base = ctx_list.items[idx + b] * T;
                             const cnt: usize = @intCast(model.host_counts[b]);
@@ -855,7 +856,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                             }
                         }
                     } else {
-                        const nb_len = B * N * hp_m;
+                        const nb_len = n * N * hp_m;
                         try model.dev.download(f32, beta_host[0..nb_len], model.fm.beta.slice(0, nb_len));
                         for (0..n) |b| {
                             const base = ctx_list.items[idx + b] * T;
@@ -877,15 +878,15 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                             }
                         }
                     }
-                    try model.commitMem(B);
-                    for (0..B) |b| {
-                        const d = ctx_list.items[idx + @min(b, n - 1)];
+                    try model.commitMem(n);
+                    for (0..n) |b| {
+                        const d = ctx_list.items[idx + b];
                         WsMiniStream.writeDoc(data.bytes[d * T + N ..][0..N], b, N, inputs, targets);
                     }
-                    model.setMemMode(B, N, false);
-                    try model.setBatch(inputs[0 .. B * N], targets[0 .. B * N]);
+                    model.setMemMode(n, N, false);
+                    try model.setBatch(inputs[0 .. n * N], targets[0 .. n * N]);
                     try model.forward(false);
-                    try model.getLosses(losses[0 .. B * N]);
+                    try model.getLosses(losses[0 .. n * N]);
                     for (0..n) |b| {
                         const base = ctx_list.items[idx + b] * T + N;
                         for (losses[b * N ..][0..N], 0..) |x, t| mem_cls[cl.cls[base + t]] += x;
@@ -893,7 +894,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                     // 2. Same later(w) with M = 0 read-only (exact single-doc baseline)
                     try model.resetMem();
                     try model.forward(false);
-                    try model.getLosses(losses[0 .. B * N]);
+                    try model.getLosses(losses[0 .. n * N]);
                     for (0..n) |b| {
                         const base = ctx_list.items[idx + b] * T + N;
                         for (losses[b * N ..][0..N], 0..) |x, t| zero_cls[cl.cls[base + t]] += x;
@@ -928,7 +929,8 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                 if (b_hdr_cnt > 0) res.beta_hdr = b_hdr_sum / @as(f64, @floatFromInt(b_hdr_cnt));
                 if (b_body_cnt > 0) res.beta_body = b_body_sum / @as(f64, @floatFromInt(b_body_cnt));
                 // Multi-world K=4, K=16, and K=64 val probes: write K intros into M (quantized between docs),
-                // then score all K corresponding later(w) documents read-only from that shared M.
+                // then replicate committed M across available streams to score later(w) documents in parallel.
+                const st_elems = model.c.mem.stateElems();
                 for ([_]struct { k: usize, out: *f64 }{ .{ .k = 4, .out = &res.delta_mem_k4 }, .{ .k = 16, .out = &res.delta_mem_k16 }, .{ .k = 64, .out = &res.delta_mem_k64 } }) |probe| {
                     const K = probe.k;
                     const n_groups = ctx_list.items.len / K;
@@ -937,36 +939,62 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                     var mk_cnt: [max_classes]usize = @splat(0);
                     var g: usize = 0;
                     while (g < n_groups) {
-                        const ng = @min(B, n_groups - g);
+                        const ng = @min(s_eval, n_groups - g);
                         try model.resetMem();
-                        model.setShape(B, N);
+                        model.setShape(ng, N);
                         for (0..K) |j| {
-                            for (0..B) |b| {
-                                const d = ctx_list.items[(g + @min(b, ng - 1)) * K + j];
+                            for (0..ng) |b| {
+                                const d = ctx_list.items[(g + b) * K + j];
                                 WsMiniStream.writeDoc(data.bytes[d * T ..][0..N], b, N, inputs, targets);
                             }
-                            model.setMemMode(B, N, true);
-                            try model.setBatch(inputs[0 .. B * N], targets[0 .. B * N]);
+                            model.setMemMode(ng, N, true);
+                            try model.setBatch(inputs[0 .. ng * N], targets[0 .. ng * N]);
                             try model.forward(false);
-                            try model.commitMem(B);
+                            try model.commitMem(ng);
                         }
-                        for (0..K) |j| {
-                            for (0..B) |b| {
-                                const d = ctx_list.items[(g + @min(b, ng - 1)) * K + j];
-                                WsMiniStream.writeDoc(data.bytes[d * T + N ..][0..N], b, N, inputs, targets);
-                            }
-                            model.setMemMode(B, N, false);
-                            try model.setBatch(inputs[0 .. B * N], targets[0 .. B * N]);
-                            try model.forward(false);
-                            try model.getLosses(losses[0 .. B * N]);
-                            for (0..ng) |b| {
-                                const base = ctx_list.items[(g + b) * K + j] * T + N;
-                                for (losses[b * N ..][0..N], 0..) |x, t| {
-                                    const ci_ = cl.cls[base + t];
-                                    mk_cls[ci_] += x;
-                                    mk_cnt[ci_] += 1;
+                        const reps = @min(s_eval / ng, K);
+                        if (reps > 1) {
+                            // Replicate each group's committed M in reverse order so dst >= src (zero overlap).
+                            var bi: usize = ng;
+                            while (bi > 0) {
+                                bi -= 1;
+                                const src_m = model.fm.m_init.slice(bi * st_elems, st_elems);
+                                var ri: usize = reps;
+                                while (ri > 0) {
+                                    ri -= 1;
+                                    const dst_idx = bi * reps + ri;
+                                    if (dst_idx != bi) try model.dev.copy(f32, model.fm.m_init.slice(dst_idx * st_elems, st_elems), src_m);
                                 }
                             }
+                        }
+                        const s_read = ng * reps;
+                        model.setShape(s_read, N);
+                        model.setMemMode(s_read, N, false);
+                        var j: usize = 0;
+                        while (j < K) {
+                            const nr = @min(reps, K - j);
+                            for (0..ng) |b| {
+                                for (0..reps) |r| {
+                                    const jj = j + @min(r, nr - 1);
+                                    const d = ctx_list.items[(g + b) * K + jj];
+                                    WsMiniStream.writeDoc(data.bytes[d * T + N ..][0..N], b * reps + r, N, inputs, targets);
+                                }
+                            }
+                            try model.setBatch(inputs[0 .. s_read * N], targets[0 .. s_read * N]);
+                            try model.forward(false);
+                            try model.getLosses(losses[0 .. s_read * N]);
+                            for (0..ng) |b| {
+                                for (0..nr) |r| {
+                                    const slot = b * reps + r;
+                                    const base = ctx_list.items[(g + b) * K + j + r] * T + N;
+                                    for (losses[slot * N ..][0..N], 0..) |x, t| {
+                                        const ci_ = cl.cls[base + t];
+                                        mk_cls[ci_] += x;
+                                        mk_cnt[ci_] += 1;
+                                    }
+                                }
+                            }
+                            j += nr;
                         }
                         g += ng;
                     }
@@ -1273,6 +1301,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     const prof_first: usize = 5;
 
     var cur_mem_reset: usize = memResetAt(o, start);
+    const val_nll = try gpa.alloc(f32, val.bytes.len);
+    defer gpa.free(val_nll);
+    var final_ev: ?EvalResult = null;
 
     for (start..o.steps) |step| {
         if (o.profile_steps > 0 and step == prof_first) dev.prof = &profiler;
@@ -1479,7 +1510,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     model.setMemMode(B, T, false);
                 }
             }
-            const ev = try evaluate(gpa, &model, val, T, near, cls_ptr, null);
+            const ev = try evaluate(gpa, &model, val, T, near, cls_ptr, if (step + 1 == o.steps) val_nll else null);
+            if (step + 1 == o.steps) final_ev = ev;
             if (comptime has_mem) {
                 if (mem_on) try dev.copy(f32, model.fm.m_init, mem_saved.?);
             }
@@ -1567,16 +1599,16 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     const train_secs = secs_before + seconds(io, t_start);
 
     // ---- final evaluation and outputs ----
-    if (comptime has_mem) {
-        if (mem_on) {
-            try model.resetMem();
-            model.setShape(B, T);
-            model.setMemMode(B, T, false);
+    const ev = if (final_ev) |fev| fev else blk_fev: {
+        if (comptime has_mem) {
+            if (mem_on) {
+                try model.resetMem();
+                model.setShape(B, T);
+                model.setMemMode(B, T, false);
+            }
         }
-    }
-    const val_nll = try gpa.alloc(f32, val.bytes.len);
-    defer gpa.free(val_nll);
-    const ev = try evaluate(gpa, &model, val, T, near, cls_ptr, val_nll);
+        break :blk_fev try evaluate(gpa, &model, val, T, near, cls_ptr, val_nll);
+    };
     if (classes) |cl| {
         try log.writeAll("val bits/byte by class (model / exact, share of bytes):");
         for (0..cl.n) |ci_| {

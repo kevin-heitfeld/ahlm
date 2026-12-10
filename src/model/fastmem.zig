@@ -664,7 +664,7 @@ pub const FastMem = struct {
         const readout_eps: f32 = if (c.soft_norm) 1.0 else eps;
         try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.y.ptr, t(P, self.mp.go).ptr, self.yn.ptr, self.ry.ptr, ci(N), ci(dv), readout_eps });
         try dev.gemm(false, false, N, d, dv, 1, self.yn, t(P, self.mp.wo), 0, x_out);
-        try dev.launch(k.hpgm_add_inplace, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ x_out.ptr, x_in.ptr, ci(N * d) });
+        try dev.launch(k.hpgm_add_inplace, grid1(((N * d) >> 2) + ((N * d) & 3), 256), .{ 256, 1, 1 }, 0, .{ x_out.ptr, x_in.ptr, ci(N * d) });
     }
 
     /// Compute scalar load-balancing auxiliary loss (nats) for routed mode (downloads G floats).

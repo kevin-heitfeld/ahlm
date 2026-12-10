@@ -596,6 +596,85 @@ pub const Device = struct {
         return .{ pa, pb };
     }
 
+    fn resolveOneFp16(self: *Device, src: Buffer(f32), n: usize, scale: f32) Error!api.CUdeviceptr {
+        if (self.shadowPtr(src, n, scale)) |p| return p;
+        if (tagMatches(self.fp16_tag_a, src, n, scale)) return self.fp16_a.ptr;
+        if (tagMatches(self.fp16_tag_b, src, n, scale)) return self.fp16_b.ptr;
+        return self.castToFp16Slot(&self.fp16_a, &self.fp16_tag_a, src, n, scale);
+    }
+
+    /// Row-major GEMM with FP16-input / FP32-accum tensor cores where A and/or B are already
+    /// in FP16 (`Buffer(u16)`), avoiding `f32_to_f16` casts. Any `Buffer(f32)` input is resolved
+    /// via `shadow_f16` or the 2-slot FP16 cast cache using `scale_a` / `scale_b`.
+    pub fn gemmF16In(
+        self: *Device,
+        ta: bool,
+        tb: bool,
+        M: usize,
+        N: usize,
+        K: usize,
+        alpha: f32,
+        A: anytype,
+        scale_a: f32,
+        B: anytype,
+        scale_b: f32,
+        beta: f32,
+        C: Buffer(f32),
+    ) Error!void {
+        const lda: c_int = @intCast(if (ta) M else K);
+        const ldb: c_int = @intCast(if (tb) K else N);
+        const op_a = if (ta) api.CUBLAS_OP_T else api.CUBLAS_OP_N;
+        const op_b = if (tb) api.CUBLAS_OP_T else api.CUBLAS_OP_N;
+        const ev = try self.profBegin();
+        defer self.profEnd(ev, if (ta) "gemm_tn (weight grad)" else if (tb) "gemm_nt (input grad)" else "gemm_nn (forward)") catch {};
+        const a_is_f16 = @TypeOf(A) == Buffer(u16);
+        const b_is_f16 = @TypeOf(B) == Buffer(u16);
+        var pa: api.CUdeviceptr = 0;
+        var pb: api.CUdeviceptr = 0;
+        if (a_is_f16 and b_is_f16) {
+            pa = A.ptr;
+            pb = B.ptr;
+        } else if (a_is_f16) {
+            pa = A.ptr;
+            pb = try self.resolveOneFp16(B, K * N, scale_b);
+        } else if (b_is_f16) {
+            pa = try self.resolveOneFp16(A, M * K, scale_a);
+            pb = B.ptr;
+        } else {
+            const pair = try self.resolveFp16Pair(A, M * K, scale_a, B, K * N, scale_b);
+            pa = pair[0];
+            pb = pair[1];
+        }
+        const alpha_eff: f32 = alpha / (scale_a * scale_b);
+        invalidateRange(&self.fp16_tag_a, C.ptr, M * N * @sizeOf(f32));
+        invalidateRange(&self.fp16_tag_b, C.ptr, M * N * @sizeOf(f32));
+        try self.checkBlas(self.blas.cublasGemmStridedBatchedEx(
+            self.blas_handle,
+            op_b,
+            op_a,
+            @intCast(N),
+            @intCast(M),
+            @intCast(K),
+            &alpha_eff,
+            pb,
+            api.CUDA_R_16F,
+            ldb,
+            0,
+            pa,
+            api.CUDA_R_16F,
+            lda,
+            0,
+            &beta,
+            C.ptr,
+            api.CUDA_R_32F,
+            @intCast(N),
+            0,
+            1,
+            api.CUBLAS_COMPUTE_32F,
+            api.CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        ));
+    }
+
     fn invalidateRange(tag: *Fp16CacheTag, ptr: api.CUdeviceptr, bytes: usize) void {
         if (tag.src == 0) return;
         const a0 = tag.src;
