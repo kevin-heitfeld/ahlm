@@ -2819,7 +2819,29 @@ to bind `#tag` with delimiter-stripped motifs.
   (`2.2×` prior record) — *before* even crossing the `wl1 ≥ 0.015` header-selectivity threshold.
 - **2× banks (`G = 128, d_v = 4`) nearly doubled half-life at `S = 16 KiB`:**
   `ws0-fm-flat-sn-dv4-16k` retained **74.7 %** of `η(1)` at `d = 64` even below the selectivity threshold.
-- **Next (Phase 6):** combine **`B-det 2/3/2` chunking + `soft-norm` + `wl1 = 0.015` header selectivity + `G = 128` 2× banks** (`64k` steps = same wall time and 19% fewer FLOPs than Flat `48k`), plus a clean `S = 64 KiB` (`G = 256, dk = 32, dv = 4`) Gate G6 capacity curve point and a Flat `G = 128, wl1 = 0.020` control.
+
+**Phase 6 — `B-det 2/3/2` + `soft-norm` + `wl1 = 0.015–0.020`, `2×` banks, and `64 KiB` (`bb = −3.5`, curriculum `2→4→8→16→64→256`, 2026-12-10):**
+
+| Run (`B-det`: 64k steps; `Flat`: 48k steps; `0` test train FLOPs) | Arch (`S`, `wl1`) | `β̄` (`β_hdr / β_body`) | Val BPB (G4) | `int` `η(1)` | `int` `η(16)` | `int` `η(64)` | `int` `end` | `int` `F` (`loss%`) | `int` `η̄` | `blk` `end` / `η̄` | `spc` `end` / `η̄` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`ws0-fm-bdet2-sn-wl15-16k`** (`G=64, dv=8`) | **B-det (`16K`, `0.015`)** | `0.0093` (`0.0005/0.0196`) | `1.63919` (`0.785`) | `0.099` | `0.088` | `0.073` | **0.065** | **-0.0000 (`0.0%`)** | `0.066` | **0.064** / `0.068` | **0.054** / `0.064` |
+| `ws0-fm-bdet2-sn-dv4-wl15-16k` (`G=128, dv=4`) | B-det (`16K`, `0.015`) | `0.0000` (dead gate) | `1.63387` (`0.761`) | `0.000` | `0.000` | `0.000` | `0.000` | `+0.0000` | `0.000` | `0.000` / `0.000` | `0.000` / `0.000` |
+| `ws0-fm-bdet2-sn-64k` (`G=256, dk=32, dv=4`) | B-det (`64K`, `0.015`) | `0.0012` (throttled) | `1.63952` (`0.775`) | `0.007` | `0.006` | `0.005` | `0.003` | `+0.0000` | `0.003` | `0.001` / `0.004` | `-0.003` / `0.004` |
+| `ws0-fm-flat-sn-dv4-wl20-16k` (`G=128, dv=4`) | Flat (`16K`, `0.020`) | `0.0037` (**`16.1×` hdr**) | `1.58809` (`1.208`) | `0.038` | `0.036` | `0.029` | `0.010` | `+0.0000` (`6.7%`) | `0.017` | `0.015` / `0.024` | `-0.005` / `0.020` |
+
+- **Zero forgetting across 544 documents (~1.1 MB) inside `16 KiB`:**
+  `ws0-fm-bdet2-sn-wl15-16k` (`8.77 MF/B`, **41% fewer FLOPs/byte than Flat**) set all-time records
+  on `end` across every schedule: `interleaved end = 0.065` (`tau = 0.065`, `F = -0.0000`, **`0.0%` lost**,
+  `16×` Phase 2c Flat), `blocked end = 0.064`, and `spaced end = 0.054` (`F = +0.0000`, `0.2%` lost),
+  retaining **73.7 %** at `d = 64` and **65.7 %** to end of stream with `0.0000` ctx damage.
+- **Step-0 dead-gate trap on high-bank / `d_v = 4` geometries:**
+  Applying `write_l1 = 0.015–0.020` from step 0 killed `bdet2-sn-dv4` (`β̄ → 0.0000`) and choked
+  `bdet2-sn-64k` (`0.0012`) before the read/write circuit formed, and damped `flat-sn-dv4-wl20`'s
+  `η(1)` to `0.038` despite achieving `16.1×` header selectivity (`0.0208 / 0.0013`) and `76.3%`
+  retention at `d = 64`.
+- **Next (Phase 7) — `--mem-wl1-warmup 0.25`:** keep `write_l1 = 0` for the first 25% of training
+  (`reset = 2, 4`) so every geometry builds a full-strength read/write circuit first, then linearly
+  ramp `write_l1` from `0 → target` over `25% → 65%` to prune redundant writes without dead-gate collapse.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 

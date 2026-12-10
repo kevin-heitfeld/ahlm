@@ -133,6 +133,7 @@ const usage =
     \\         --mem-decay (enable learned decay gamma in (0.5, 1)) --mem-bal X (0.01)
     \\         --mem-bal-ema X (EMA decay for routed bank usage, default 0.01)
     \\         --mem-write-l1 X (L1 sparsity penalty on write gate beta, default 0)
+    \\         --mem-wl1-warmup F (hold write_l1=0 for first F of training, ramp over +0.40, def 0)
     \\         --mem-soft-norm (readout soft-RMSNorm eps=1.0: fixes M=0 jump & write_l1 scale-cheating)
     \\         --mem-layer N (insert after layer N, 0 = L/2) --mem-bb X (write-gate bias init, -2.0)
     \\         --mem-reset N (WorldStream mini-stream reset docs, default 96; 2 = Rung-1 pairs)
@@ -276,6 +277,7 @@ const Args = struct {
     mem_bal: f32 = 0.01,
     mem_bal_ema: f32 = 0.01,
     mem_write_l1: f32 = 0.0,
+    mem_wl1_warmup: f32 = 0.0,
     mem_soft_norm: bool = false,
     mem_layer: u32 = 0,
     mem_bb: f32 = -2.0,
@@ -559,6 +561,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.mem_bal_ema = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--mem-write-l1")) {
             a.mem_write_l1 = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-wl1-warmup")) {
+            a.mem_wl1_warmup = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--mem-layer")) {
             a.mem_layer = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--mem-bb")) {
@@ -807,6 +811,7 @@ pub fn main(init: std.process.Init) !u8 {
             .ckpt_every = args.ckpt_every,
             .mem_reset_docs = args.mem_reset,
             .mem_reset_sched = mem_sched,
+            .mem_wl1_warmup = args.mem_wl1_warmup,
             .hpgm = .{
                 .kl_warmup = args.kl_warmup,
                 .free_bits = args.free_bits,

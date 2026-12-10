@@ -143,6 +143,8 @@ pub const Options = struct {
     mem_reset_docs: usize = 96,
     /// Optional FastMem curriculum schedule of reset horizons (e.g. 2,4,8,16,32,96 across training).
     mem_reset_sched: []const usize = &.{},
+    /// Fraction of training steps to hold write_l1 at 0 before linearly ramping to target over +40% of training.
+    mem_wl1_warmup: f32 = 0.0,
     hpgm: HpgmTraining = .{},
 };
 
@@ -150,6 +152,24 @@ fn memResetAt(o: Options, step: usize) usize {
     if (o.mem_reset_sched.len == 0) return o.mem_reset_docs;
     const idx = @min(o.mem_reset_sched.len - 1, (step * o.mem_reset_sched.len) / @max(1, o.steps));
     return o.mem_reset_sched[idx];
+}
+
+pub fn memWl1At(target: f32, warmup_frac: f32, step: usize, steps: usize) f32 {
+    if (target <= 0 or warmup_frac <= 0) return target;
+    const prog: f32 = @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(@max(1, steps)));
+    if (prog < warmup_frac) return 0;
+    const ramp_end: f32 = @min(1.0, warmup_frac + 0.40);
+    const span = @max(1e-6, ramp_end - warmup_frac);
+    return target * @min(1.0, (prog - warmup_frac) / span);
+}
+
+test "memWl1At holds 0 during warmup then ramps linearly over +0.40" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0.015), memWl1At(0.015, 0.0, 0, 1000), 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), memWl1At(0.015, 0.25, 0, 1000), 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), memWl1At(0.015, 0.25, 249, 1000), 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0075), memWl1At(0.015, 0.25, 450, 1000), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.015), memWl1At(0.015, 0.25, 650, 1000), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.015), memWl1At(0.015, 0.25, 999, 1000), 1e-6);
 }
 
 /// Header of runs/<name>/ckpt.bin, followed by the parameters and the AdamW moments m and v
@@ -1226,6 +1246,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                         try log.writeAll(", sched");
                         for (o.mem_reset_sched, 0..) |rv, si| try log.print("{s}{d}", .{ if (si == 0) " " else "->", rv });
                     }
+                    if (o.mem_wl1_warmup > 0 and c.mem.write_l1 > 0) {
+                        try log.print(", wl1 warmup {d:.0}%->{d:.0}%", .{ 100.0 * o.mem_wl1_warmup, 100.0 * @min(1.0, o.mem_wl1_warmup + 0.40) });
+                    }
                     try log.writeAll(", 25% in-context windows)\n");
                     mem_stream = ms;
                 } else ms.deinit(gpa);
@@ -1267,6 +1290,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     try log.flush();
                 }
             };
+            if (mem_on) model.fm.c.write_l1 = memWl1At(c.mem.write_l1, o.mem_wl1_warmup, step, o.steps);
         }
         const sched = o.hpgm.at(step, o.steps);
         if (comptime is_hpgm) {
@@ -1716,6 +1740,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     try j.fieldInt("seed", o.seed);
     try j.fieldBool("tf32", dev.tf32); // as used: off below sm_80 even if requested
     try j.fieldBool("fp16_tc", dev.fp16_tc);
+    if (o.mem_wl1_warmup > 0) try j.fieldFloat("mem_wl1_warmup", o.mem_wl1_warmup);
     try j.fieldStr("device", dev.deviceName());
     if (comptime M == hpgm.Model) {
         try j.fieldFloat("kl_warmup", o.hpgm.kl_warmup);
