@@ -433,8 +433,8 @@ fn logWsDeltas(log: *Io.Writer, cl: *const Classes, ev: *const EvalResult) !void
         const eta64 = if (@abs(denom) > 1e-9 and std.math.isFinite(ev.delta_mem_k64)) (ev.delta_mem_zero - ev.delta_mem_k64) / denom else std.math.nan(f64);
         const denom_f = ev.delta_mem_zero_first - cl.wsDelta(ev, .ctx, .body_first);
         const eta0_f = if (@abs(denom_f) > 1e-9) (ev.delta_mem_zero_first - ev.delta_mem_first) / denom_f else std.math.nan(f64);
-        try log.print("FastMem val probe (K=1/4/16/64 worlds): Δmem {d:.4}/{d:.4}/{d:.4}/{d:.4} vs M=0 {d:.4} (η {d:.3}/{d:.3}/{d:.3}/{d:.3}; K=1 first {d:.4} vs {d:.4}, η_first {d:.3})\n", .{
-            ev.delta_mem, ev.delta_mem_k4, ev.delta_mem_k16, ev.delta_mem_k64, ev.delta_mem_zero, eta0, eta4, eta16, eta64, ev.delta_mem_first, ev.delta_mem_zero_first, eta0_f,
+        try log.print("FastMem val probe (K=1/4/16/64 worlds): Δmem {d:.4}/{d:.4}/{d:.4}/{d:.4} vs M=0 {d:.4} (η {d:.3}/{d:.3}/{d:.3}/{d:.3}; K=1 first {d:.4} vs {d:.4}, η_first {d:.3}; β_hdr/body {d:.4}/{d:.4})\n", .{
+            ev.delta_mem, ev.delta_mem_k4, ev.delta_mem_k16, ev.delta_mem_k64, ev.delta_mem_zero, eta0, eta4, eta16, eta64, ev.delta_mem_first, ev.delta_mem_zero_first, eta0_f, ev.beta_hdr, ev.beta_body,
         });
     }
 }
@@ -688,6 +688,8 @@ const EvalResult = struct {
     delta_mem_zero: f64 = std.math.nan(f64),
     delta_mem_first: f64 = std.math.nan(f64),
     delta_mem_zero_first: f64 = std.math.nan(f64),
+    beta_hdr: f64 = std.math.nan(f64),
+    beta_body: f64 = std.math.nan(f64),
 };
 
 /// The auxiliary prediction module of a model, if it has active heads.
@@ -783,6 +785,15 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
             if (ctx_list.items.len > 0) {
                 var mem_cls: [max_classes]f64 = @splat(0);
                 var zero_cls: [max_classes]f64 = @splat(0);
+                var b_hdr_sum: f64 = 0;
+                var b_hdr_cnt: usize = 0;
+                var b_body_sum: f64 = 0;
+                var b_body_cnt: usize = 0;
+                const hp_m: usize = model.c.mem.projHeads();
+                const beta_host = try gpa.alloc(f32, B * N * hp_m);
+                defer gpa.free(beta_host);
+                const cstart_host = if (comptime @TypeOf(model.*) == bdet.Model) try gpa.alloc(i32, B * N) else &[_]i32{};
+                defer if (comptime @TypeOf(model.*) == bdet.Model) gpa.free(cstart_host);
                 var idx: usize = 0;
                 while (idx < ctx_list.items.len) {
                     const n = @min(B, ctx_list.items.len - idx);
@@ -796,6 +807,56 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                     model.setMemMode(B, N, true);
                     try model.setBatch(inputs[0 .. B * N], targets[0 .. B * N]);
                     try model.forward(false);
+                    // Measure header vs body write-gate selectivity on intro(w)
+                    if (comptime @TypeOf(model.*) == bdet.Model) {
+                        const Tc = model.Tc;
+                        const nb_len = B * Tc * hp_m;
+                        try model.dev.download(f32, beta_host[0..nb_len], model.fm.beta.slice(0, nb_len));
+                        try model.dev.download(i32, cstart_host[0 .. B * N], model.cstart.slice(0, B * N));
+                        for (0..n) |b| {
+                            const base = ctx_list.items[idx + b] * T;
+                            const cnt: usize = @intCast(model.host_counts[b]);
+                            for (0..cnt) |j| {
+                                const pos: usize = @intCast(cstart_host[b * N + j]);
+                                const wc = cl.cls[base + pos] % ws.n_classes;
+                                const is_hdr = wc == @intFromEnum(ws.Class.header_world) or wc == @intFromEnum(ws.Class.header_known);
+                                const is_body = wc == @intFromEnum(ws.Class.body_shared) or wc == @intFromEnum(ws.Class.body_first) or wc == @intFromEnum(ws.Class.body_recur);
+                                if (!is_hdr and !is_body) continue;
+                                var bs: f64 = 0;
+                                for (0..hp_m) |h| bs += beta_host[(b * Tc + j) * hp_m + h];
+                                bs /= @floatFromInt(hp_m);
+                                if (is_hdr) {
+                                    b_hdr_sum += bs;
+                                    b_hdr_cnt += 1;
+                                } else {
+                                    b_body_sum += bs;
+                                    b_body_cnt += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        const nb_len = B * N * hp_m;
+                        try model.dev.download(f32, beta_host[0..nb_len], model.fm.beta.slice(0, nb_len));
+                        for (0..n) |b| {
+                            const base = ctx_list.items[idx + b] * T;
+                            for (0..N) |t| {
+                                const wc = cl.cls[base + t] % ws.n_classes;
+                                const is_hdr = wc == @intFromEnum(ws.Class.header_world) or wc == @intFromEnum(ws.Class.header_known);
+                                const is_body = wc == @intFromEnum(ws.Class.body_shared) or wc == @intFromEnum(ws.Class.body_first) or wc == @intFromEnum(ws.Class.body_recur);
+                                if (!is_hdr and !is_body) continue;
+                                var bs: f64 = 0;
+                                for (0..hp_m) |h| bs += beta_host[(b * N + t) * hp_m + h];
+                                bs /= @floatFromInt(hp_m);
+                                if (is_hdr) {
+                                    b_hdr_sum += bs;
+                                    b_hdr_cnt += 1;
+                                } else {
+                                    b_body_sum += bs;
+                                    b_body_cnt += 1;
+                                }
+                            }
+                        }
+                    }
                     try model.commitMem(B);
                     for (0..B) |b| {
                         const d = ctx_list.items[idx + @min(b, n - 1)];
@@ -844,6 +905,8 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                     res.delta_mem = d_mem / n_all;
                     res.delta_mem_zero = d_zero / n_all;
                 }
+                if (b_hdr_cnt > 0) res.beta_hdr = b_hdr_sum / @as(f64, @floatFromInt(b_hdr_cnt));
+                if (b_body_cnt > 0) res.beta_body = b_body_sum / @as(f64, @floatFromInt(b_body_cnt));
                 // Multi-world K=4, K=16, and K=64 val probes: write K intros into M (quantized between docs),
                 // then score all K corresponding later(w) documents read-only from that shared M.
                 for ([_]struct { k: usize, out: *f64 }{ .{ .k = 4, .out = &res.delta_mem_k4 }, .{ .k = 16, .out = &res.delta_mem_k16 }, .{ .k = 64, .out = &res.delta_mem_k64 } }) |probe| {
@@ -926,7 +989,7 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
         defer gpa.free(ctx_str);
         try log.print("model: flat, d={d} L={d} H={d} ff={d} context={s}, {d} params, {d:.2} MFLOP/byte fwd", .{ c.d_model, c.n_layers, c.n_heads, c.d_ff, ctx_str, n_params, forwardFlopsPerByte(c) * 1e-6 });
         if (c.mem.enabled()) {
-            try log.print(", FastMem({s} L={d} H={d} dk={d} dv={d} topk={d} bb={d:.1} wl1={d:.3} {d}b S={d} B{s})", .{
+            try log.print(", FastMem({s} L={d} H={d} dk={d} dv={d} topk={d} bb={d:.1} wl1={d:.3} {d}b S={d} B{s}{s})", .{
                 if (c.mem.isRouted()) "routed" else "dense",
                 c.mem.insertAfter(c.n_layers),
                 c.mem.heads,
@@ -937,6 +1000,7 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
                 c.mem.write_l1,
                 c.mem.effectiveStateBits(),
                 c.mem.storedBytes(),
+                if (c.mem.soft_norm) " sn" else "",
                 if (c.mem.decay) " decay" else "",
             });
         }
@@ -952,7 +1016,7 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
             c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.main_layers, c.dec_layers, c.enc_window, c.dec_window, c.n_max, c.target_ratio, c.ratio_weight, n_params,
         });
         if (c.mem.enabled()) {
-            try log.print(", FastMem({s} main-L={d} H={d} dk={d} dv={d} topk={d} bb={d:.1} wl1={d:.3} {d}b S={d} B{s})", .{
+            try log.print(", FastMem({s} main-L={d} H={d} dk={d} dv={d} topk={d} bb={d:.1} wl1={d:.3} {d}b S={d} B{s}{s})", .{
                 if (c.mem.isRouted()) "routed" else "dense",
                 c.mem.insertAfter(c.main_layers),
                 c.mem.heads,
@@ -963,6 +1027,7 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
                 c.mem.write_l1,
                 c.mem.effectiveStateBits(),
                 c.mem.storedBytes(),
+                if (c.mem.soft_norm) " sn" else "",
                 if (c.mem.decay) " decay" else "",
             });
         }
@@ -1438,6 +1503,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     const eta16 = if (@abs(denom) > 1e-9 and std.math.isFinite(last_ev.delta_mem_k16)) (last_ev.delta_mem_zero - last_ev.delta_mem_k16) / denom else std.math.nan(f64);
                     const eta64 = if (@abs(denom) > 1e-9 and std.math.isFinite(last_ev.delta_mem_k64)) (last_ev.delta_mem_zero - last_ev.delta_mem_k64) / denom else std.math.nan(f64);
                     try log.print("  Δmem {d:.4}/{d:.4} η(1/4/16/64) {d:.3}/{d:.3}/{d:.3}/{d:.3}", .{ last_ev.delta_mem, last_ev.delta_mem_zero, eta0, eta4, eta16, eta64 });
+                    if (std.math.isFinite(last_ev.beta_hdr) and std.math.isFinite(last_ev.beta_body)) {
+                        try log.print("  β_h/b {d:.4}/{d:.4}", .{ last_ev.beta_hdr, last_ev.beta_body });
+                    }
                 }
             };
             if (auxOf(&model)) |ax| {
@@ -1571,6 +1639,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try j.fieldFloat("balance_weight", c.mem.balance_weight);
             try j.fieldFloat("bal_ema", c.mem.bal_ema);
             try j.fieldFloat("write_l1", c.mem.write_l1);
+            try j.fieldBool("soft_norm", c.mem.soft_norm);
             try j.fieldInt("layer", c.mem.layer);
             try j.fieldFloat("beta_bias_init", c.mem.beta_bias_init);
             try j.fieldFloat("gamma_bias_init", c.mem.gamma_bias_init);
@@ -1609,6 +1678,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try j.fieldFloat("balance_weight", c.mem.balance_weight);
             try j.fieldFloat("bal_ema", c.mem.bal_ema);
             try j.fieldFloat("write_l1", c.mem.write_l1);
+            try j.fieldBool("soft_norm", c.mem.soft_norm);
             try j.fieldInt("layer", c.mem.layer);
             try j.fieldFloat("beta_bias_init", c.mem.beta_bias_init);
             try j.fieldFloat("gamma_bias_init", c.mem.gamma_bias_init);
@@ -1753,6 +1823,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     try j.fieldFloat("delta_mem_k64", ev.delta_mem_k64);
                     try j.fieldFloat("eta_mem_k64", eta64);
                 }
+                if (std.math.isFinite(ev.beta_hdr)) try j.fieldFloat("beta_hdr", ev.beta_hdr);
+                if (std.math.isFinite(ev.beta_body)) try j.fieldFloat("beta_body", ev.beta_body);
             }
             try j.endObject();
         }

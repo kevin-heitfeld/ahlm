@@ -2774,11 +2774,33 @@ to bind `#tag` with delimiter-stripped motifs.
   544-doc stream (`7×` Phase 2c's `end`), and `S = 64 KiB` matched `16 KiB` — proving `wl1 = 0.05`
   exceeded the `~0.02 nats/B` memory gain and throttled `β̄` to `0.001–0.002` from step 0 (crushing
   `η(1)` from `0.52` to `0.04`).
-- **Next — `B-det + FastMem` (combining Track 1 hierarchy with Track 2 persistent memory) + gentle
-  `wl1` (`0.002–0.005`):** inserting `FastMem` inside `B-det`'s chunk-level `main` stack operates at
-  ~512 chunks/doc instead of 2,048 bytes/doc — naturally cutting memory writes 4× per doc (4× longer
-  half-life without crushing `β`), feeding syllable/motif-pooled keys/values, and speeding up the
-  recurrence ~4×.
+
+**Phase 4 — `B-det + FastMem` (combining Track 1 chunking with Track 2 persistent memory) & gentle `wl1 = 0.003` (`S = 16,384 B` fp16, `bb = −4.5`, curriculum `2→4→8→16→64→256`, 48k steps, 2026-12-10):**
+
+| Run (`0` test train FLOPs, `0.0000` Δctx dmg) | Arch (`MF/B`, `B/chunk`) | `wl1` | `β̄` | Val BPB (G4) | `int` `η(1)` | `int` `η(16)` | `int` `η(64)` | `η(64)/η(1)` | `int` `end` | `int` `F` | `drift_end` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ws0-fm-flat-wl3-16k` (`G=64, dk=16, dv=8`) | Flat (`14.87`, —) | `0.003` | `0.0806` | `1.58472` (`1.185`) | `0.282` | `0.101` | `0.026` | `9.2%` | `-0.001` | `+0.0003` | `-0.0038` |
+| `ws0-fm-bdet-16k` (`G=64, dk=16, dv=8`) | B-det (`5.98`, `2.92`) | `0` | `0.1478` | `1.64629` (`0.778`) | `0.155` | `0.110` | `0.043` | **27.7%** | `0.001` | `+0.0005` | `-0.0038` |
+| `ws0-fm-bdet-wl3-16k` (`G=64, dk=16, dv=8`) | B-det (`5.54`, `3.41`) | `0.003` | `0.0381` | `1.67042` (`1.334`) | `0.083` | `0.062` | `0.034` | **41.0%** | `0.007` | **+0.0000** | `-0.0119` |
+| `ws0-fm-bdet-dv4-wl3-16k` (`G=128, dk=16, dv=4`) | B-det (`5.29`, `3.83`) | `0.003` | `0.0058` | `1.67457` (`1.141`) | `0.013` | `0.010` | `0.007` | `53.8%` | `0.005` | `-0.0001` | `-0.0033` |
+
+- **Chunk-rate FastMem (`B-det`) multiplies retention half-life by 3–4.5× at 2.7× fewer FLOPs/byte:**
+  `ws0-fm-bdet-16k` (`wl1 = 0`) ran `2×` faster (`1,717 s` vs `3,398 s`) at `5.98 MF/B` (vs Flat
+  `14.87 MF/B`), retained `27.7 %` of `η(1)` at `d = 64` (vs Flat `wl1 = 0`'s `12.7 %`), and beat
+  `ws0-fm-flat-wl3-16k` at `d = 16` (`0.110` vs `0.101`) and `d = 64` (`0.043` vs `0.026`). Adding
+  `wl1 = 0.003` raised `η(64)/η(1)` to `41.0 %` (`F = +0.0000`, spaced `end = 0.023`). Base `val_bpb`
+  is higher (`1.646` vs `1.585`) because `enc=1, dec=1` compresses multi-byte motif spellings through a
+  single local layer.
+- **Root cause of the Phase 3–4 `write_l1` collapse — readout `RMSNorm(y)` scale-cheating + FP16 cliff:**
+  During steps `1k–24k` (`reset = 2, 4, 8`, no inter-segment `fp16` quantization), `ws0-fm-flat-wl3-16k`
+  drove `β̄` to `0.0001` while scale-invariant readout `RMSNorm(y)` amplified `1e-5`-scale `y = M^T q`
+  back to unit norm (also causing the `M = 0` vs `M != 0` discontinuity and `-0.0119` control drift).
+  The moment `reset = 16` triggered `fm_quant_f16` at step `24k`, those `1e-5` entries underflowed in
+  FP16 (`|g|` spiked to `0.943`), forcing `β̄` to jump `350×` (`0.0001 → 0.0806`) and collapsing `η(1)`.
+- **Next (Phase 5) — `--mem-soft-norm` (`y * go / sqrt(mean(y^2) + 1.0)`) + `β̄_hdr/body` diagnostics + `B-det (enc=2, main=3, dec=2)`:**
+  Replacing readout `eps = 1e-5` with `eps = 1.0` removes the `M = 0` discontinuity, closes the
+  `write_l1` scale-cheating loophole (forcing genuine selective writing: high `β` on headers, `β ≈ 0`
+  on bodies), and keeps `M` at natural `O(0.1–1.0)` scale across FP16 commits.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 

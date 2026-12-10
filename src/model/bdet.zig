@@ -490,8 +490,8 @@ test "B-det + FastMem: routed & dense gradients match finite differences with pa
     try dev.setTf32(false);
 
     const configs = [_]fastmem.MemConfig{
-        .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .decay = false, .balance_weight = 0.05, .bal_ema = 1.0, .write_l1 = 0.02, .layer = 1, .beta_bias_init = -0.3 },
-        .{ .heads = 2, .d_k = 8, .d_v = 4, .topk = 0, .decay = true, .write_l1 = 0.02, .layer = 2, .beta_bias_init = -0.3, .gamma_bias_init = 0.5 },
+        .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .decay = false, .balance_weight = 0.05, .bal_ema = 1.0, .write_l1 = 0.02, .soft_norm = true, .layer = 1, .beta_bias_init = -0.3 },
+        .{ .heads = 2, .d_k = 8, .d_v = 4, .topk = 0, .decay = true, .write_l1 = 0.02, .soft_norm = true, .layer = 2, .beta_bias_init = -0.3, .gamma_bias_init = 0.5 },
     };
 
     for (configs) |mem_cfg| {

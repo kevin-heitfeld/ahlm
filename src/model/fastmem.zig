@@ -55,6 +55,9 @@ pub const MemConfig = struct {
     bal_ema: f32 = 0.01,
     /// L1 sparsity penalty on write gate beta: `write_l1 * mean(beta)` (nats) during writes.
     write_l1: f32 = 0.0,
+    /// Soft readout norm: use eps = 1.0 in readout RMSNorm (`y * go / sqrt(mean(y^2) + 1)`),
+    /// eliminating the M=0 discontinuity, control drift, and write_l1 scale-cheating loophole.
+    soft_norm: bool = false,
     /// Insertion depth: 0 = auto (n_layers / 2); 1..n_layers-1 = after that Transformer layer.
     layer: u32 = 0,
     /// Initial write-gate bias (sigmoid(-2) ~ 0.12; -4.5 ~ 0.011 preserves intro headers).
@@ -146,6 +149,7 @@ pub const SummaryMem = struct {
     balance_weight: f32 = 0.01,
     bal_ema: f32 = 0.01,
     write_l1: f32 = 0.0,
+    soft_norm: bool = false,
     layer: u32 = 0,
     beta_bias_init: f32 = -2.0,
     gamma_bias_init: f32 = 4.0,
@@ -162,6 +166,7 @@ pub const SummaryMem = struct {
             .balance_weight = c.balance_weight,
             .bal_ema = c.bal_ema,
             .write_l1 = c.write_l1,
+            .soft_norm = c.soft_norm,
             .layer = c.layer,
             .beta_bias_init = c.beta_bias_init,
             .gamma_bias_init = c.gamma_bias_init,
@@ -181,6 +186,7 @@ pub const SummaryMem = struct {
             .balance_weight = s.balance_weight,
             .bal_ema = s.bal_ema,
             .write_l1 = s.write_l1,
+            .soft_norm = s.soft_norm,
             .layer = s.layer,
             .beta_bias_init = s.beta_bias_init,
             .gamma_bias_init = s.gamma_bias_init,
@@ -613,8 +619,9 @@ pub const FastMem = struct {
             });
         }
 
-        // 3. Readout RMSNorm + residual projection
-        try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.y.ptr, t(P, self.mp.go).ptr, self.yn.ptr, self.ry.ptr, ci(N), ci(dv), eps });
+        // 3. Readout RMSNorm (or soft-norm with eps = 1.0) + residual projection
+        const readout_eps: f32 = if (c.soft_norm) 1.0 else eps;
+        try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.y.ptr, t(P, self.mp.go).ptr, self.yn.ptr, self.ry.ptr, ci(N), ci(dv), readout_eps });
         try dev.gemm(false, false, N, d, dv, 1, self.yn, t(P, self.mp.wo), 0, x_out);
         try dev.launch(k.hpgm_add_inplace, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ x_out.ptr, x_in.ptr, ci(N * d) });
     }
@@ -1015,7 +1022,8 @@ pub fn refRun(
     defer gpa.free(yn);
     const ry = try gpa.alloc(f64, N);
     defer gpa.free(ry);
-    refRmsFwd(y, sliceF64(params, mp.go), yn, ry, N, dv, eps);
+    const readout_eps: f64 = if (c.soft_norm) 1.0 else eps;
+    refRmsFwd(y, sliceF64(params, mp.go), yn, ry, N, dv, readout_eps);
 
     const x_out = try gpa.alloc(f64, N * d);
     errdefer gpa.free(x_out);
@@ -1450,6 +1458,8 @@ test "FastMem GPU forward and backward match f64 CPU reference (spanning checkpo
     try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .balance_weight = 0.02, .bal_ema = 1.0, .write_l1 = 0.05 }, 140, true, 203);
     try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = true, .balance_weight = 0.02, .bal_ema = 1.0 }, 140, true, 204);
     try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .bal_ema = 1.0 }, 40, false, 205);
+    try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .balance_weight = 0.02, .bal_ema = 1.0, .write_l1 = 0.01, .soft_norm = true }, 140, true, 206);
+    try checkGpuVsRef(&dev, &k, .{ .heads = 4, .d_k = 16, .d_v = 8, .topk = 0, .decay = false, .write_l1 = 0.01, .soft_norm = true }, 64, true, 207);
 
     // Verify per-bank int8 quantization kernel (fm_quant_i8) bounds and zero-bank invariance.
     {

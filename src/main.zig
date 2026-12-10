@@ -133,6 +133,7 @@ const usage =
     \\         --mem-decay (enable learned decay gamma in (0.5, 1)) --mem-bal X (0.01)
     \\         --mem-bal-ema X (EMA decay for routed bank usage, default 0.01)
     \\         --mem-write-l1 X (L1 sparsity penalty on write gate beta, default 0)
+    \\         --mem-soft-norm (readout soft-RMSNorm eps=1.0: fixes M=0 jump & write_l1 scale-cheating)
     \\         --mem-layer N (insert after layer N, 0 = L/2) --mem-bb X (write-gate bias init, -2.0)
     \\         --mem-reset N (WorldStream mini-stream reset docs, default 96; 2 = Rung-1 pairs)
     \\         --mem-reset-sched LIST (curriculum of reset horizons, e.g. 2,4,8,16,32,96)
@@ -275,6 +276,7 @@ const Args = struct {
     mem_bal: f32 = 0.01,
     mem_bal_ema: f32 = 0.01,
     mem_write_l1: f32 = 0.0,
+    mem_soft_norm: bool = false,
     mem_layer: u32 = 0,
     mem_bb: f32 = -2.0,
     mem_reset: usize = 96,
@@ -352,6 +354,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--mem-decay")) {
             a.mem_decay = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--mem-soft-norm")) {
+            a.mem_soft_norm = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -729,6 +735,7 @@ pub fn main(init: std.process.Init) !u8 {
             .balance_weight = args.mem_bal,
             .bal_ema = args.mem_bal_ema,
             .write_l1 = args.mem_write_l1,
+            .soft_norm = args.mem_soft_norm,
             .layer = args.mem_layer,
             .beta_bias_init = args.mem_bb,
         };
