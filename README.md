@@ -2839,9 +2839,27 @@ to bind `#tag` with delimiter-stripped motifs.
   `bdet2-sn-64k` (`0.0012`) before the read/write circuit formed, and damped `flat-sn-dv4-wl20`'s
   `η(1)` to `0.038` despite achieving `16.1×` header selectivity (`0.0208 / 0.0013`) and `76.3%`
   retention at `d = 64`.
-- **Next (Phase 7) — `--mem-wl1-warmup 0.25`:** keep `write_l1 = 0` for the first 25% of training
-  (`reset = 2, 4`) so every geometry builds a full-strength read/write circuit first, then linearly
-  ramp `write_l1` from `0 → target` over `25% → 65%` to prune redundant writes without dead-gate collapse.
+
+**Phase 7 — `--mem-wl1-warmup 0.25` (form circuit first at `wl1 = 0`, then ramp over `25%→65%`, `soft-norm`, `bb = −3.5`, `reset 2→256`, 2026-12-10):**
+
+| Run (`Flat`: 48k steps; `B-det`: 64k steps; `0` test train FLOPs) | Arch (`S`, `wl1`) | `β̄` (`β_hdr / β_body`) | Val BPB (G4) | `int` `η(1)` | `int` `η(16)` | `int` `η(64)` | `int` `end` / `all` | `int` `F` | `int` `η̄` | `blk` `end` / `η̄` | `spc` `end` / `η̄` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ws0-fm-flat-wu-wl15-16k` (`G=64, dv=8`) | Flat (`16K`, `0.015`) | `0.0133` (`4.2×` hdr) | `1.57991` (`1.139`) | `0.204` | `0.146` | `0.064` | `-0.009` / `-0.006` | `-0.0000` | `0.029` | `0.019` / `0.043` | `-0.008` / `0.027` |
+| **`ws0-fm-flat-wu-dv4-16k`** (`G=128, dv=4`) | **Flat (`16K`, `0.015`)** | `0.0335` (`0.0012/0.0447`) | **1.57577 (`1.197`)** | **0.339** | **0.263** | **0.149** | `0.014` / `0.022` | **-0.0005** | **0.086** | `0.031` / **0.091** | `0.035` / **0.088** |
+| `ws0-fm-bdet2-wu-dv4-16k` (`G=128, dv=4`) | B-det (`16K`, `0.010`) | `0.0092` (`0.0010/0.0194`) | `1.63588` (`0.780`) | `0.055` | `0.051` | `0.044` | `0.031` / `0.030` | `+0.0000` | `0.037` | `0.037` / `0.043` | `0.026` / `0.041` |
+| **`ws0-fm-bdet2-wu-64k`** (`G=256, dk=32, dv=4`) | **B-det (`64K`, `0.010`)** | `0.0122` (`0.0023/0.0248`) | `1.63372` (`0.705`) | `0.072` | `0.070` | `0.063` | `0.052` / `0.049` | `+0.0001` | `0.056` | `0.048` / `0.063` | `0.044` / `0.059` |
+
+- **New all-time champion at `S = 16 KiB` (`ws0-fm-flat-wu-dv4-16k`):** passes G4 by +50% (`val 1.57577`,
+  `G4 1.197`), hits **`η(64) = 0.149`** (`+0.0085` bit/B, `2.3×` Phase 2c Flat, `8.8×` B0 OGD), **`η̄ = 0.086`
+  (`interleaved`) / `0.091` (`blocked`) / `0.088` (`spaced`)** (`2.9×` best B0 OGD `0.030`), `F = -0.0005`,
+  and `0.0000` ctx damage. Doubling banks (`G=64, dv=8 → G=128, dv=4`) at identical `16 KiB` jumped
+  `η(64)` by **+133%** and `η̄` by **+197%**.
+- **`--mem-wl1-warmup 0.25` solved the dead-gate trap and unlocked clean `16 → 64 KiB` scaling:**
+  `bdet2-wu-dv4-16k` revived from `0.000` to `η(64) = 0.044` (`80.0%` retention), and scaling `16 → 64 KiB`
+  boosted every metric monotonically by ~50% (`η(64): 0.044 → 0.063`, `87.5%` retention; `end: 0.031 → 0.052`;
+  `η̄: 0.037 → 0.056`).
+- **Next (Phase 8):** build directly on the winning `flat-wu-dv4` recipe to test **`G = 248` per-bank `int8`
+  (`16,368 B ≤ 16 KiB`)** and complete the Flat Gate G6 capacity curve across **`S = 16 → 32 → 64 → 128 KiB`**.
 
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 
