@@ -108,12 +108,18 @@ pub const Kernels = struct {
     fm_routed_bwd: Kernel,
     fm_routed_reduce_bwd: Kernel,
     fm_ema_update: Kernel,
+    // N5 Consolidation (online.zig, stack.zig)
+    kl_distill: Kernel,
+    attn_decode_step: Kernel,
+    anchor_grad: Kernel,
+    scale_buf: Kernel,
+    fm_scale_banks: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);
         var k: Kernels = undefined;
         inline for (@typeInfo(Kernels).@"struct".field_names) |name| {
-            if (comptime std.mem.startsWith(u8, name, "attn_") and !std.mem.eql(u8, name, "attn_bwd_pre")) continue;
+            if (comptime std.mem.startsWith(u8, name, "attn_") and !std.mem.eql(u8, name, "attn_bwd_pre") and !std.mem.eql(u8, name, "attn_decode_step")) continue;
             @field(k, name) = try m.get(dev, name);
         }
         if (head_dim == 32) {

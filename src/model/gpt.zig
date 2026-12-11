@@ -346,6 +346,57 @@ pub const Model = struct {
     pub fn takeGradNormSum(self: *Model) !f64 {
         return self.opt.takeGradNormSum();
     }
+
+    pub fn initKvCache(self: *const Model, B_max: usize, T_max: usize) !stackmod.KvCache {
+        return stackmod.KvCache.init(self.gpa, self.dev, self.c.n_layers, B_max, T_max, self.c.d_model);
+    }
+
+    /// Single-token KV-cached decode step at position `pos` for `B_cur` sequences.
+    /// Leaves raw logits [B_cur, vocab_out] at the start of `self.logits`.
+    /// When `use_mem` is true and FastMem is enabled, reads from `self.fm.m_init` (first `B_cur`
+    /// streams) without writing (`do_write = false`).
+    pub fn forwardDecodeStep(self: *Model, kv: *const stackmod.KvCache, B_cur: usize, pos: usize, tokens: []const i32, use_mem: bool) !void {
+        const dev = self.dev;
+        const k = &self.k;
+        const c = self.c;
+        const d: usize = c.d_model;
+        const P = self.params;
+        std.debug.assert(tokens.len == B_cur and B_cur <= self.max_n);
+        if (self.opt.params_f16.ptr != 0) dev.bindParamsShadow(P, self.opt.params_f16);
+        try dev.upload(i32, self.inputs.slice(0, B_cur), tokens);
+        try dev.launch(k.embed_fwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, t(P, self.lay.emb).ptr, self.stack.input().ptr, ci(B_cur), ci(d) });
+        try self.stack.forwardStep(dev, k, P, kv, 0, B_cur, pos);
+        const top_out = if (self.stack_hi) |*sh| blk: {
+            if (use_mem) {
+                try self.fm.forward(dev, k, P, self.stack.output(), sh.input(), B_cur, 1, c.eps, false, false);
+            } else {
+                try dev.copy(f32, sh.input().slice(0, B_cur * d), self.stack.output().slice(0, B_cur * d));
+            }
+            try sh.forwardStep(dev, k, P, kv, self.stack.layers.len, B_cur, pos);
+            break :blk sh.output();
+        } else self.stack.output();
+        try dev.launch(k.rmsnorm_fwd, grid1(B_cur * 32, 256), .{ 256, 1, 1 }, 0, .{ top_out.ptr, t(P, self.lay.gf).ptr, self.hf.ptr, self.rf.ptr, ci(B_cur), ci(d), c.eps });
+        try dev.gemm(false, false, B_cur, c.vocab_out, d, 1, self.hf, t(P, self.lay.wout), 0, self.logits);
+    }
+
+    /// Zero gradients on FastMem parameters so consolidation never drifts memory projections.
+    pub fn zeroMemGrads(self: *Model) !void {
+        if (!self.c.mem.enabled()) return;
+        const off = self.lay.mem.gn.off;
+        const len = self.lay.aux_off - off;
+        if (len > 0) try self.dev.zero(f32, self.grads.slice(off, len));
+    }
+
+    /// Zero gradients on all layers at or below FastMem (plus FastMem itself), leaving only
+    /// layers strictly above FastMem (`stack_hi`, `gf`, `wout`) trainable.
+    pub fn zeroLowerGrads(self: *Model) !void {
+        if (self.c.mem.enabled()) {
+            const mid = self.c.mem.insertAfter(self.c.n_layers);
+            const upper_off = self.lay.layers[mid].g1.off;
+            if (upper_off > 0) try self.dev.zero(f32, self.grads.slice(0, upper_off));
+            try self.zeroMemGrads();
+        }
+    }
 };
 
 // ------------------------------------------------------------------ tests
@@ -596,4 +647,209 @@ test "FP16 direct activation pipeline matches f32 GPU forward and backward (D=32
             }
         }
     }
+}
+
+test "N5 KV-cache forwardDecodeStep matches full forward with and without FastMem" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const cfgs = [_]Config{
+        .{ .d_model = 128, .n_layers = 3, .n_heads = 4, .d_ff = 256, .seq_len = 24, .context = 8 },
+        .{ .d_model = 128, .n_layers = 3, .n_heads = 2, .d_ff = 256, .seq_len = 24, .context = null },
+        .{
+            .d_model = 128,
+            .n_layers = 3,
+            .n_heads = 4,
+            .d_ff = 256,
+            .seq_len = 24,
+            .context = null,
+            .mem = .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .soft_norm = true, .layer = 2 },
+        },
+    };
+    for (cfgs) |c| {
+        const B: usize = 2;
+        const T: usize = c.seq_len;
+        const V: usize = c.vocab_out;
+        var model = try Model.init(gpa, &dev, c, B);
+        defer model.deinit();
+        const p = try gpa.alloc(f32, model.paramTotal());
+        defer gpa.free(p);
+        model.initParams(p, 42);
+        try model.setParams(p);
+
+        var rng = Rng.init(99);
+        const u_in = try gpa.alloc(u32, B * T);
+        defer gpa.free(u_in);
+        const u_tg = try gpa.alloc(u32, B * T);
+        defer gpa.free(u_tg);
+        ref.testBatch(&rng, u_in, u_tg, B, T);
+        const in32 = try gpa.alloc(i32, B * T);
+        defer gpa.free(in32);
+        const tg32 = try gpa.alloc(i32, B * T);
+        defer gpa.free(tg32);
+        for (in32, u_in) |*a, b| a.* = @intCast(b);
+        for (tg32, u_tg) |*a, b| a.* = @intCast(b);
+
+        if (c.mem.enabled()) {
+            const se = c.mem.stateElems();
+            const m_host = try gpa.alloc(f32, B * se);
+            defer gpa.free(m_host);
+            for (m_host) |*x| x.* = @floatCast((rng.uniform() - 0.5) * 0.6);
+            try dev.upload(f32, model.fm.m_init.slice(0, B * se), m_host);
+            model.setMemMode(B, T, false);
+        }
+
+        try model.setBatch(in32, tg32);
+        try model.forward(false);
+        const full_logits = try gpa.alloc(f32, B * T * V);
+        defer gpa.free(full_logits);
+        try dev.download(f32, full_logits, model.logits);
+
+        var kv = try model.initKvCache(B, T);
+        defer kv.deinit();
+        const step_toks = try gpa.alloc(i32, B);
+        defer gpa.free(step_toks);
+        const step_logits = try gpa.alloc(f32, B * V);
+        defer gpa.free(step_logits);
+        for (0..T) |pos| {
+            for (0..B) |b| step_toks[b] = in32[b * T + pos];
+            try model.forwardDecodeStep(&kv, B, pos, step_toks, c.mem.enabled());
+            try dev.download(f32, step_logits, model.logits.slice(0, B * V));
+            for (0..B) |b| {
+                const ref_row = full_logits[(b * T + pos) * V ..][0..V];
+                const got_row = step_logits[b * V ..][0..V];
+                for (ref_row, got_row) |r, g| try testing.expectApproxEqAbs(r, g, 1e-4);
+            }
+        }
+    }
+}
+
+test "N5 kl_distill, anchor_grad, and fm_scale_banks match exact CPU reference" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    const k = try ops.Kernels.load(&dev, 32);
+
+    const N: usize = 6;
+    const V: usize = 256;
+    var rng = Rng.init(31415);
+    const zs_h = try gpa.alloc(f32, N * V);
+    defer gpa.free(zs_h);
+    const zt_h = try gpa.alloc(f32, N * V);
+    defer gpa.free(zt_h);
+    for (zs_h, zt_h) |*s, *t_| {
+        s.* = @floatCast((rng.uniform() - 0.5) * 3.0);
+        t_.* = @floatCast((rng.uniform() - 0.5) * 3.0);
+    }
+    const tg_h = [_]i32{ -1, 17, 255, -1, 0, 128 };
+    const zs_d = try dev.alloc(f32, N * V);
+    defer dev.free(zs_d);
+    const zt_d = try dev.alloc(f32, N * V);
+    defer dev.free(zt_d);
+    const tg_d = try dev.alloc(i32, N);
+    defer dev.free(tg_d);
+    const loss_d = try dev.alloc(f32, N);
+    defer dev.free(loss_d);
+    try dev.upload(f32, zt_d, zt_h);
+    try dev.upload(i32, tg_d, &tg_h);
+
+    const cases = [_]struct { alpha: f32, inv_temp: f32 }{
+        .{ .alpha = 0.0, .inv_temp = 1.0 },
+        .{ .alpha = 0.3, .inv_temp = 1.0 },
+        .{ .alpha = 0.25, .inv_temp = 0.5 },
+    };
+    const gscale: f32 = 0.25;
+    const loss_gpu = try gpa.alloc(f32, N);
+    defer gpa.free(loss_gpu);
+    const grad_gpu = try gpa.alloc(f32, N * V);
+    defer gpa.free(grad_gpu);
+
+    for (cases) |cs| {
+        try dev.upload(f32, zs_d, zs_h);
+        try dev.launch(k.kl_distill, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
+            zs_d.ptr, zt_d.ptr, tg_d.ptr, loss_d.ptr, ci(N), ci(V), cs.alpha, cs.inv_temp, gscale,
+        });
+        try dev.download(f32, loss_gpu, loss_d);
+        try dev.download(f32, grad_gpu, zs_d);
+
+        const temp: f64 = 1.0 / @as(f64, cs.inv_temp);
+        for (0..N) |n| {
+            if (tg_h[n] < 0) {
+                try testing.expectEqual(@as(f32, 0), loss_gpu[n]);
+                for (0..V) |v| try testing.expectEqual(@as(f32, 0), grad_gpu[n * V + v]);
+                continue;
+            }
+            var mt: f64 = -std.math.inf(f64);
+            var ms: f64 = -std.math.inf(f64);
+            var ms1: f64 = -std.math.inf(f64);
+            for (0..V) |v| {
+                mt = @max(mt, @as(f64, zt_h[n * V + v]) * cs.inv_temp);
+                ms = @max(ms, @as(f64, zs_h[n * V + v]) * cs.inv_temp);
+                ms1 = @max(ms1, @as(f64, zs_h[n * V + v]));
+            }
+            var st: f64 = 0;
+            var ss: f64 = 0;
+            var ss1: f64 = 0;
+            for (0..V) |v| {
+                st += @exp(@as(f64, zt_h[n * V + v]) * cs.inv_temp - mt);
+                ss += @exp(@as(f64, zs_h[n * V + v]) * cs.inv_temp - ms);
+                ss1 += @exp(@as(f64, zs_h[n * V + v]) - ms1);
+            }
+            const lse_t = mt + @log(st);
+            const lse_s = ms + @log(ss);
+            const lse_s1 = ms1 + @log(ss1);
+            var kl: f64 = 0;
+            for (0..V) |v| {
+                const lpt = @as(f64, zt_h[n * V + v]) * cs.inv_temp - lse_t;
+                const lps = @as(f64, zs_h[n * V + v]) * cs.inv_temp - lse_s;
+                kl += @exp(lpt) * (lpt - lps);
+            }
+            const l_ce = lse_s1 - @as(f64, zs_h[n * V + @as(usize, @intCast(tg_h[n]))]);
+            const l_ref = (1.0 - cs.alpha) * temp * temp * kl + cs.alpha * l_ce;
+            try testing.expectApproxEqAbs(l_ref, loss_gpu[n], 1e-4);
+            for (0..V) |v| {
+                const pt = @exp(@as(f64, zt_h[n * V + v]) * cs.inv_temp - lse_t);
+                const ps = @exp(@as(f64, zs_h[n * V + v]) * cs.inv_temp - lse_s);
+                const ps1 = @exp(@as(f64, zs_h[n * V + v]) - lse_s1);
+                const g_kl = temp * (ps - pt);
+                const g_ce = ps1 - (if (@as(i32, @intCast(v)) == tg_h[n]) @as(f64, 1.0) else 0.0);
+                const g_ref = gscale * ((1.0 - cs.alpha) * g_kl + cs.alpha * g_ce);
+                try testing.expectApproxEqAbs(g_ref, grad_gpu[n * V + v], 1e-5);
+            }
+        }
+    }
+
+    // fm_scale_banks & anchor_grad
+    const m_h = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const sc_h = [_]f32{ 0.5, 0.25 };
+    const m_d = try dev.alloc(f32, 8);
+    defer dev.free(m_d);
+    const sc_d = try dev.alloc(f32, 2);
+    defer dev.free(sc_d);
+    try dev.upload(f32, m_d, &m_h);
+    try dev.upload(f32, sc_d, &sc_h);
+    try dev.launch(k.fm_scale_banks, grid1(8, 64), .{ 64, 1, 1 }, 0, .{ m_d.ptr, sc_d.ptr, ci(2), ci(4) });
+    var m_out: [8]f32 = undefined;
+    try dev.download(f32, &m_out, m_d);
+    for (0..4) |i| try testing.expectApproxEqAbs(m_h[i] * 0.5, m_out[i], 1e-6);
+    for (4..8) |i| try testing.expectApproxEqAbs(m_h[i] * 0.25, m_out[i], 1e-6);
+
+    const p_h = [_]f32{ 3.0, -1.0, 2.0, 0.5 };
+    const p0_h = [_]f32{ 1.0, 1.0, 2.0, -0.5 };
+    const g_h = [_]f32{ 0.1, 0.2, 0.3, 0.4 };
+    const p_d = try dev.alloc(f32, 4);
+    defer dev.free(p_d);
+    const p0_d = try dev.alloc(f32, 4);
+    defer dev.free(p0_d);
+    const g_d = try dev.alloc(f32, 4);
+    defer dev.free(g_d);
+    try dev.upload(f32, p_d, &p_h);
+    try dev.upload(f32, p0_d, &p0_h);
+    try dev.upload(f32, g_d, &g_h);
+    try dev.launch(k.anchor_grad, grid1(4, 64), .{ 64, 1, 1 }, 0, .{ p_d.ptr, p0_d.ptr, g_d.ptr, @as(i64, 4), @as(f32, 0.1) });
+    var g_out: [4]f32 = undefined;
+    try dev.download(f32, &g_out, g_d);
+    for (0..4) |i| try testing.expectApproxEqAbs(g_h[i] + 0.1 * (p_h[i] - p0_h[i]), g_out[i], 1e-6);
 }

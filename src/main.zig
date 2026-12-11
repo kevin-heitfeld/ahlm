@@ -46,7 +46,7 @@ const usage =
     \\  presets  list the source presets with their main parameters
     \\  train    train a byte Transformer baseline on a benchmark package (GPU)
     \\  online   online learning on a WorldStream evaluation stream (GPU): --run META (flat or B-det run
-    \\           trained on the package)  --schedule S (interleaved)  --method frozen|ogd|replay|retrieve|fastmem
+    \\           trained on the package)  --schedule S (interleaved)  --method frozen|ogd|replay|retrieve|fastmem|consolidate
     \\           --lr X (1e-4)  --wd X (0)  --steps-per-doc N (1)  --warmup-docs N (linear lr
     \\           warm-up over the first N updates, 0)  --replay-docs N (64; replay: reservoir,
     \\           retrieve: buffer of raw documents)  --replay-batch N (1)
@@ -56,6 +56,13 @@ const usage =
     \\           previous stream document, the same world's previous document, or per document
     \\           the same world with probability --ctx-prob, 0.5)  --data DIR (stream package,
     \\           default the meta run's; another data seed gives tuning worlds)
+    \\           N5 consolidation (--method consolidate, CLS generative replay + KL distillation):
+    \\           --consolidate-every C (8)  --consolidate-steps K (4)  --replay-seqs R (8)
+    \\           --replay-len L (512)  --replay-temp T (1.0)  --replay-mode gen|gen-cur (gen)
+    \\           --distill-alpha A (0.0: pure KL, 1.0: pure CE)  --distill-temp T (1.0)
+    \\           --consolidate-scope all|upper (all; FastMem always frozen)
+    \\           --release-mode none|uniform|selective (none)  --release-decay G (0.5)
+    \\           --consolidate-min-docs M (1)  --anchor-wd L (0.0)  --replay-no-sep
     \\           --out NAME (default META-S-METHOD)
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
@@ -283,6 +290,21 @@ const Args = struct {
     mem_bb: f32 = -2.0,
     mem_reset: usize = 96,
     mem_reset_sched: ?[]const u8 = null,
+    // N5 consolidation
+    consolidate_every: usize = 8,
+    consolidate_steps: u32 = 4,
+    replay_seqs: usize = 8,
+    replay_len: usize = 512,
+    replay_temp: f32 = 1.0,
+    replay_mode: []const u8 = "gen",
+    distill_alpha: f32 = 0.0,
+    distill_temp: f32 = 1.0,
+    consolidate_scope: []const u8 = "all",
+    release_mode: []const u8 = "none",
+    release_decay: f32 = 0.5,
+    consolidate_min_docs: u32 = 1,
+    anchor_wd: f32 = 0.0,
+    replay_no_sep: bool = false,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -360,6 +382,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--mem-soft-norm")) {
             a.mem_soft_norm = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--replay-no-sep")) {
+            a.replay_no_sep = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -571,6 +597,32 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.mem_reset = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--mem-reset-sched")) {
             a.mem_reset_sched = val;
+        } else if (std.mem.eql(u8, opt, "--consolidate-every")) {
+            a.consolidate_every = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--consolidate-steps")) {
+            a.consolidate_steps = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--replay-seqs")) {
+            a.replay_seqs = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--replay-len")) {
+            a.replay_len = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--replay-temp")) {
+            a.replay_temp = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--replay-mode")) {
+            a.replay_mode = val;
+        } else if (std.mem.eql(u8, opt, "--distill-alpha")) {
+            a.distill_alpha = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--distill-temp")) {
+            a.distill_temp = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--consolidate-scope")) {
+            a.consolidate_scope = val;
+        } else if (std.mem.eql(u8, opt, "--release-mode")) {
+            a.release_mode = val;
+        } else if (std.mem.eql(u8, opt, "--release-decay")) {
+            a.release_decay = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--consolidate-min-docs")) {
+            a.consolidate_min_docs = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--anchor-wd")) {
+            a.anchor_wd = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--ends-from")) {
             a.ends_from = val;
         } else if (std.mem.eql(u8, opt, "--params")) {
@@ -886,7 +938,23 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     } else if (std.mem.eql(u8, args.command, "online")) {
         const method = std.meta.stringToEnum(online.Method, args.method) orelse {
-            std.log.err("--method: frozen, ogd, replay, retrieve or fastmem, got '{s}'", .{args.method});
+            std.log.err("--method: frozen, ogd, replay, retrieve, fastmem or consolidate, got '{s}'", .{args.method});
+            return 2;
+        };
+        const replay_mode: online.ReplayMode = if (std.mem.eql(u8, args.replay_mode, "gen"))
+            .gen
+        else if (std.mem.eql(u8, args.replay_mode, "gen-cur") or std.mem.eql(u8, args.replay_mode, "gen_cur"))
+            .gen_cur
+        else {
+            std.log.err("--replay-mode: gen or gen-cur, got '{s}'", .{args.replay_mode});
+            return 2;
+        };
+        const consolidate_scope = std.meta.stringToEnum(online.ConsolidateScope, args.consolidate_scope) orelse {
+            std.log.err("--consolidate-scope: all or upper, got '{s}'", .{args.consolidate_scope});
+            return 2;
+        };
+        const release_mode = std.meta.stringToEnum(online.ReleaseMode, args.release_mode) orelse {
+            std.log.err("--release-mode: none, uniform or selective, got '{s}'", .{args.release_mode});
             return 2;
         };
         const train_context: online.TrainContext = if (std.mem.eql(u8, args.train_context, "previous"))
@@ -928,6 +996,20 @@ pub fn main(init: std.process.Init) !u8 {
             .data_dir = if (args.data_given) args.data else null,
             .seed = args.seed,
             .tf32 = args.tf32,
+            .consolidate_every = args.consolidate_every,
+            .consolidate_steps = args.consolidate_steps,
+            .replay_seqs = args.replay_seqs,
+            .replay_len = args.replay_len,
+            .replay_temp = args.replay_temp,
+            .replay_mode = replay_mode,
+            .distill_alpha = args.distill_alpha,
+            .distill_temp = args.distill_temp,
+            .consolidate_scope = consolidate_scope,
+            .release_mode = release_mode,
+            .release_decay = args.release_decay,
+            .consolidate_min_docs = args.consolidate_min_docs,
+            .anchor_wd = args.anchor_wd,
+            .replay_no_sep = args.replay_no_sep,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "ends")) {

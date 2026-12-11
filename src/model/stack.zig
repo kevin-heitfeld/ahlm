@@ -81,6 +81,47 @@ fn loPtr(dm: Dims) u64 {
     return if (dm.lo) |b| b.ptr else 0;
 }
 
+/// Per-layer KV cache for fast O(L) autoregressive decoding on a flat Transformer (`gpt.Model`).
+pub const KvCache = struct {
+    gpa: std.mem.Allocator,
+    dev: *Device,
+    B_max: usize,
+    T_max: usize,
+    d: usize,
+    k: []Buf,
+    v: []Buf,
+
+    pub fn init(gpa: std.mem.Allocator, dev: *Device, n_layers: usize, B_max: usize, T_max: usize, d: usize) !KvCache {
+        const ks = try gpa.alloc(Buf, n_layers);
+        errdefer gpa.free(ks);
+        const vs = try gpa.alloc(Buf, n_layers);
+        errdefer gpa.free(vs);
+        var allocated: usize = 0;
+        errdefer {
+            for (0..allocated) |l| {
+                dev.free(ks[l]);
+                dev.free(vs[l]);
+            }
+        }
+        const elems = B_max * T_max * d;
+        for (0..n_layers) |l| {
+            ks[l] = try dev.alloc(f32, elems);
+            vs[l] = try dev.alloc(f32, elems);
+            allocated = l + 1;
+        }
+        return .{ .gpa = gpa, .dev = dev, .B_max = B_max, .T_max = T_max, .d = d, .k = ks, .v = vs };
+    }
+
+    pub fn deinit(self: *KvCache) void {
+        for (self.k, self.v) |kb, vb| {
+            self.dev.free(kb);
+            self.dev.free(vb);
+        }
+        self.gpa.free(self.k);
+        self.gpa.free(self.v);
+    }
+};
+
 pub const Stack = struct {
     dims: Dims,
     layers: []const LayerParams,
@@ -179,6 +220,61 @@ pub const Stack = struct {
                 try dev.launch(k.attn_fwd_f16, att_grid, .{ 128, 1, 1 }, 0, .{ a.qkv.ptr, a.o.ptr, a.lse.ptr, ci(dm.T), ci(H), self.windows[l], loPtr(dm) })
             else
                 try dev.launch(k.attn_fwd, att_grid, .{ 64, 1, 1 }, 0, .{ a.qkv.ptr, a.o.ptr, a.lse.ptr, ci(dm.T), ci(H), self.windows[l], loPtr(dm) });
+            try dev.gemm(false, false, N, d, d, 1, a.o, t(P, lp.wo), 0, a.x_mid);
+            const x_out = self.xs[l + 1];
+            if (f16_acts) {
+                try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                try dev.gemmF16In(false, false, N, ff, d, 1, a.h2_f16, 1.0, t(P, lp.w1), 1.0, 0, a.a);
+                try dev.launch(k.gelu_fwd_f16, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u_f16.ptr, @as(i64, @intCast(nff)) });
+                try dev.gemmF16In(false, false, N, d, ff, 1, a.u_f16, 1.0, t(P, lp.w2), 1.0, 0, x_out);
+            } else {
+                try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                try dev.gemm(false, false, N, ff, d, 1, a.h2, t(P, lp.w1), 0, a.a);
+                try dev.launch(k.gelu_fwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u.ptr, @as(i64, @intCast(nff)) });
+                try dev.gemm(false, false, N, d, ff, 1, a.u, t(P, lp.w2), 0, x_out);
+            }
+            if (l + 1 == self.layers.len) {
+                try dev.launch(k.hpgm_add_inplace, add_grid, .{ 256, 1, 1 }, 0, .{ x_out.ptr, a.x_mid.ptr, ci(N * d) });
+            }
+        }
+    }
+
+    /// Single-position KV-cached forward step for `B_cur` sequences at position `pos`.
+    /// Input must be in `xs[0][0..B_cur*d]`; output is written to `xs[L][0..B_cur*d]`.
+    pub fn forwardStep(self: *Stack, dev: *Device, k: *const ops.Kernels, P: Buf, kv: *const KvCache, layer_off: usize, B_cur: usize, pos: usize) !void {
+        const dm = self.dims;
+        const N = B_cur;
+        const d = dm.d;
+        const ff = dm.ff;
+        const H = dm.H;
+        const D = dm.D();
+        std.debug.assert(B_cur <= kv.B_max and pos < kv.T_max and d == kv.d);
+        const nff = N * ff;
+        const gelu_grid = grid1((nff >> 2) + (nff & 3), 256);
+        const add_grid = grid1(((N * d) >> 2) + ((N * d) & 3), 256);
+        for (self.layers, self.acts, 0..) |lp, a, l| {
+            const x = self.xs[l];
+            const f16_acts = dev.fp16_tc and a.h1_f16.ptr != 0;
+            if (f16_acts) {
+                if (l == 0) {
+                    try dev.launch(k.rmsnorm_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, t(P, lp.g1).ptr, a.h1_f16.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                } else {
+                    try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.acts[l - 1].x_mid.ptr, x.ptr, t(P, lp.g1).ptr, x.ptr, a.h1_f16.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                }
+                try dev.gemmF16In(false, false, N, 3 * d, d, 1, a.h1_f16, 1.0, t(P, lp.wqkv), 1.0, 0, a.qkv);
+            } else {
+                if (l == 0) {
+                    try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, t(P, lp.g1).ptr, a.h1.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                } else {
+                    try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.acts[l - 1].x_mid.ptr, x.ptr, t(P, lp.g1).ptr, x.ptr, a.h1.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                }
+                try dev.gemm(false, false, N, 3 * d, d, 1, a.h1, t(P, lp.wqkv), 0, a.qkv);
+            }
+            const kl = kv.k[layer_off + l];
+            const vl = kv.v[layer_off + l];
+            try dev.launch(k.attn_decode_step, .{ @intCast(H), @intCast(B_cur), 1 }, .{ 32, 1, 1 }, 0, .{
+                a.qkv.ptr, kl.ptr, vl.ptr, a.o.ptr, ci(B_cur), ci(kv.T_max), ci(pos), ci(H), ci(D), dm.rope_base, self.windows[l],
+            });
             try dev.gemm(false, false, N, d, d, 1, a.o, t(P, lp.wo), 0, a.x_mid);
             const x_out = self.xs[l + 1];
             if (f16_acts) {

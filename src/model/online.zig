@@ -41,6 +41,7 @@ const cfgmod = @import("config.zig");
 const gpt = @import("gpt.zig");
 const bdet = @import("bdet.zig");
 const bdet_cfg = @import("bdet_config.zig");
+const stackmod = @import("stack.zig");
 const ops = @import("ops.zig");
 const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
@@ -49,9 +50,131 @@ const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
 const Rng = @import("../core/rng.zig").Rng;
 const ws = @import("../synth/worldstream.zig");
+const doclex = @import("../synth/doclex.zig");
 const Config = cfgmod.Config;
 
-pub const Method = enum { frozen, ogd, replay, retrieve, fastmem };
+pub const Method = enum { frozen, ogd, replay, retrieve, fastmem, consolidate };
+
+/// Which slow parameters N5 consolidation updates (FastMem parameters are always frozen).
+pub const ConsolidateScope = enum {
+    /// All slow Transformer weights (emb, all blocks, gf, wout); FastMem projections stay frozen.
+    all,
+    /// Only layers strictly above FastMem (stack_hi/main_hi, dec, gf, wout): zero shift into FastMem.
+    upper,
+};
+
+/// How FastMem state M is released after a consolidation cycle (plan Section 5.3 step 3).
+pub const ReleaseMode = enum {
+    /// Keep M untouched (isolates slow-weight consolidation on top of M).
+    none,
+    /// Scale entire M by `release_decay` (0.0 = full clear after consolidation).
+    uniform,
+    /// Per-bank selective release: scale bank h by `1 - (1 - release_decay) * r_h`, where
+    /// `r_h = clamp(1 - KL_after_h / KL_before_h, 0, 1)` measures slow-weight absorption.
+    selective,
+};
+
+/// Source of consolidation replay sequences.
+pub const ReplayMode = enum {
+    /// Pure generative replay from f(·; θ, M) prompted with seen world tags (zero raw docs stored).
+    gen,
+    /// Generative replay plus the current stream document in slot 0 (still zero extra persistent raw docs).
+    gen_cur,
+};
+
+const SeenWorld = struct {
+    tag: u32,
+    count: u32,
+    last_doc: u32,
+};
+
+fn isHeaderSep(b: u8) bool {
+    return b == doclex.sep_variant or b == doclex.sep_slot or b == doclex.sep_motif or b == doclex.header_end;
+}
+
+fn sampleLogits(logits: []const f32, temp: f32, no_sep: bool, rng: *Rng) u8 {
+    if (temp <= 1e-4) {
+        var best: usize = 0;
+        var best_v: f32 = -std.math.inf(f32);
+        for (logits, 0..) |x, i| {
+            if (no_sep and isHeaderSep(@intCast(i))) continue;
+            if (x > best_v) {
+                best_v = x;
+                best = i;
+            }
+        }
+        return @intCast(best);
+    }
+    const inv_t: f64 = 1.0 / @as(f64, temp);
+    var m: f64 = -std.math.inf(f64);
+    for (logits, 0..) |x, i| {
+        if (no_sep and isHeaderSep(@intCast(i))) continue;
+        m = @max(m, @as(f64, x) * inv_t);
+    }
+    var probs: [256]f64 = @splat(0);
+    var s: f64 = 0;
+    for (logits, 0..) |x, i| {
+        if (no_sep and isHeaderSep(@intCast(i))) continue;
+        const p = @exp(@as(f64, x) * inv_t - m);
+        probs[i] = p;
+        s += p;
+    }
+    var u = rng.uniform() * s;
+    for (probs, 0..) |p, i| {
+        u -= p;
+        if (u <= 0) return @intCast(i);
+    }
+    return 'a';
+}
+
+/// Select `out.len` world tags for a consolidation cycle: half from the most recently seen eligible
+/// worlds (hot in FastMem) and half uniformly from all eligible seen worlds (generative self-replay
+/// protecting previously consolidated worlds in slow weights). Returns number of selected tags (0 if none).
+fn selectReplayTags(seen: []const SeenWorld, min_docs: u32, rng: *Rng, out: []u32, scratch: []usize) usize {
+    var n_elig: usize = 0;
+    for (seen, 0..) |w, idx| {
+        if (w.count >= min_docs) {
+            scratch[n_elig] = idx;
+            n_elig += 1;
+        }
+    }
+    if (n_elig == 0 or out.len == 0) return 0;
+    // Sort eligible indices by last_doc descending (most recent first).
+    const elig = scratch[0..n_elig];
+    const Ctx = struct {
+        s: []const SeenWorld,
+        fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            if (ctx.s[a].last_doc != ctx.s[b].last_doc) return ctx.s[a].last_doc > ctx.s[b].last_doc;
+            return ctx.s[a].tag < ctx.s[b].tag;
+        }
+    };
+    std.sort.pdq(usize, elig, Ctx{ .s = seen }, Ctx.lessThan);
+    const n_recent = @min(out.len / 2, n_elig);
+    for (0..n_recent) |k| out[k] = seen[elig[k]].tag;
+    for (n_recent..out.len) |k| {
+        out[k] = seen[elig[rng.below(n_elig)]].tag;
+    }
+    return out.len;
+}
+
+test "online selectReplayTags: stratified recent + uniform self-replay and min_docs filter" {
+    const worlds = [_]SeenWorld{
+        .{ .tag = 10, .count = 2, .last_doc = 5 },
+        .{ .tag = 20, .count = 1, .last_doc = 9 },
+        .{ .tag = 30, .count = 4, .last_doc = 20 },
+        .{ .tag = 40, .count = 3, .last_doc = 15 },
+    };
+    var scratch: [8]usize = undefined;
+    var out: [4]u32 = undefined;
+    var rng = Rng.init(7);
+    const n = selectReplayTags(&worlds, 2, &rng, &out, &scratch);
+    try std.testing.expectEqual(@as(usize, 4), n);
+    // First 2 slots are the 2 most recent worlds with count >= 2: tag 30 (doc 20) and tag 40 (doc 15).
+    try std.testing.expectEqual(@as(u32, 30), out[0]);
+    try std.testing.expectEqual(@as(u32, 40), out[1]);
+    // Never selects tag 20 (count == 1 < min_docs).
+    for (out) |tag| try std.testing.expect(tag != 20);
+}
 
 /// What `retrieve` keeps (`--retrieve-policy`).
 pub const RetrievePolicy = enum {
@@ -197,6 +320,21 @@ pub const Options = struct {
     data_dir: ?[]const u8 = null,
     seed: u64 = 1,
     tf32: bool = true,
+    // N5 Consolidation options (`--method consolidate`)
+    consolidate_every: usize = 8,
+    consolidate_steps: u32 = 4,
+    replay_seqs: usize = 8,
+    replay_len: usize = 512,
+    replay_temp: f32 = 1.0,
+    replay_mode: ReplayMode = .gen,
+    distill_alpha: f32 = 0.0,
+    distill_temp: f32 = 1.0,
+    consolidate_scope: ConsolidateScope = .all,
+    release_mode: ReleaseMode = .none,
+    release_decay: f32 = 0.5,
+    consolidate_min_docs: u32 = 1,
+    anchor_wd: f32 = 0.0,
+    replay_no_sep: bool = false,
 };
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -332,10 +470,13 @@ fn Driver(comptime M: type) type {
         probe: []const u8,
         probe_nll: []const f32,
         probe_cls: []const u8,
-        /// Model version: incremented by every update (probe cache key).
+        /// Model version: incremented by every state/weight update (probe cache key).
         version: u64 = 0,
+        /// Slow-weight version: incremented only when θ changes (ctx probes only depend on θ).
+        theta_version: u64 = 0,
         bytes_trained: u64 = 0,
         bytes_scored: u64 = 0,
+        gen_bytes: u64 = 0,
 
         /// Fill batch slot b with a window of two documents; `train_first` / `train_second` select
         /// which halves have targets (the other positions are masked).
@@ -362,10 +503,10 @@ fn Driver(comptime M: type) type {
             return self.stream[i * self.N ..][0..self.N];
         }
 
-        /// Tally the losses of batch slot b, half `h` (0 or 1), against exact bits and classes.
-        fn tally(self: *const Self, b: usize, h: usize, nll: []const f32, cls: []const u8) Tally {
+        /// Tally `N` losses starting at `loss_off` against exact bits and classes.
+        fn tallyAt(self: *const Self, loss_off: usize, nll: []const f32, cls: []const u8) Tally {
             var r: Tally = .{};
-            const l = self.losses[b * self.T + h * self.N ..][0..self.N];
+            const l = self.losses[loss_off..][0..self.N];
             for (l, nll[0..self.N], cls[0..self.N]) |x, e, c| {
                 const i = bodyIndex(c) orelse continue;
                 r.model[i] += x / std.math.ln2;
@@ -375,15 +516,101 @@ fn Driver(comptime M: type) type {
             return r;
         }
 
-        /// Fill single-document slot 0 (length N) for fastmem stream/probe evaluation.
-        fn setSingleDoc(self: *Self, doc: []const u8) void {
+        /// Tally the losses of batch slot b, half `h` (0 or 1), against exact bits and classes.
+        fn tally(self: *const Self, b: usize, h: usize, nll: []const f32, cls: []const u8) Tally {
+            return self.tallyAt(b * self.T + h * self.N, nll, cls);
+        }
+
+        /// Fill single-document slot `b` (stride `N`) for fastmem/consolidate evaluation.
+        fn setSingleDocSlot(self: *Self, b: usize, doc: []const u8) void {
             const N = self.N;
-            const in = self.inputs[0..N];
-            const tg = self.targets[0..N];
+            const in = self.inputs[b * N ..][0..N];
+            const tg = self.targets[b * N ..][0..N];
             in[0] = @intCast(cfgmod.bos);
             for (0..N) |t| {
                 tg[t] = doc[t];
                 if (t + 1 < N) in[t + 1] = doc[t];
+            }
+        }
+
+        /// Fill single-document slot 0 (length N) for fastmem stream/probe evaluation.
+        fn setSingleDoc(self: *Self, doc: []const u8) void {
+            self.setSingleDocSlot(0, doc);
+        }
+
+        /// Replicate a single FastMem state `ms` across `n_streams` slots in `model.fm.m_init`.
+        fn replicateMem(self: *Self, ms: ops.Buf, n_streams: usize) !void {
+            const se = ms.len;
+            for (0..n_streams) |s| {
+                try self.model.dev.copy(f32, self.model.fm.m_init.slice(s * se, se), ms);
+            }
+        }
+
+        /// Autoregressively generate `tags.len` replay sequences of length `L` from `f(·; θ, M)`
+        /// prompted with each world's 8-byte tag `#NNNNNN\n` (`do_write = false`).
+        /// Uses O(L) KV-cached decode on `gpt.Model` and `setShape` fallback on `bdet.Model`.
+        fn generateReplay(
+            self: *Self,
+            tags: []const u32,
+            L: usize,
+            temp: f32,
+            no_sep: bool,
+            ms: ops.Buf,
+            kv: ?*stackmod.KvCache,
+            rng: *Rng,
+            out_bytes: []u8,
+            step_logits: []f32,
+        ) !void {
+            const R = tags.len;
+            const V: usize = 256;
+            for (tags, 0..) |tag, r| ws.writeTag(tag, out_bytes[r * L ..][0..ws.tag_len], null);
+            const max_b_model: usize = if (comptime M == bdet.Model) self.model.max_b else self.model.fm.max_streams;
+            const b_cap = @min(@min(self.model.fm.max_streams, max_b_model), @min(self.model.max_n / L, step_logits.len / V));
+            const b_gen_max = @max(@as(usize, 1), if (kv) |k_| @min(b_cap, k_.B_max) else b_cap);
+
+            var start: usize = 0;
+            while (start < R) {
+                const bc = @min(b_gen_max, R - start);
+                try self.replicateMem(ms, bc);
+                if (comptime M == gpt.Model) {
+                    const kvp = kv.?;
+                    var step_toks: [32]i32 = undefined;
+                    std.debug.assert(bc <= step_toks.len);
+                    for (0..L) |pos| {
+                        for (0..bc) |b| {
+                            step_toks[b] = if (pos == 0) @intCast(cfgmod.bos) else out_bytes[(start + b) * L + pos - 1];
+                        }
+                        try self.model.forwardDecodeStep(kvp, bc, pos, step_toks[0..bc], true);
+                        if (pos >= ws.tag_len) {
+                            try self.model.dev.download(f32, step_logits[0 .. bc * V], self.model.logits.slice(0, bc * V));
+                            for (0..bc) |b| {
+                                out_bytes[(start + b) * L + pos] = sampleLogits(step_logits[b * V ..][0..V], temp, no_sep, rng);
+                            }
+                        }
+                    }
+                    self.gen_bytes += bc * L;
+                } else {
+                    for (ws.tag_len..L) |pos| {
+                        const seq = pos + 1;
+                        self.model.setShape(bc, seq);
+                        self.model.setMemMode(bc, seq, false);
+                        for (0..bc) |b| {
+                            const in = self.inputs[b * seq ..][0..seq];
+                            const tg = self.targets[b * seq ..][0..seq];
+                            in[0] = @intCast(cfgmod.bos);
+                            for (0..pos) |p| in[p + 1] = out_bytes[(start + b) * L + p];
+                            @memset(tg, -1);
+                        }
+                        try self.model.setBatch(self.inputs[0 .. bc * seq], self.targets[0 .. bc * seq]);
+                        try self.model.forward(false);
+                        for (0..bc) |b| {
+                            try self.model.dev.download(f32, step_logits[0..V], self.model.logits.slice((b * seq + pos) * V, V));
+                            out_bytes[(start + b) * L + pos] = sampleLogits(step_logits[0..V], temp, no_sep, rng);
+                        }
+                        self.gen_bytes += bc * seq;
+                    }
+                }
+                start += bc;
             }
         }
 
@@ -392,28 +619,69 @@ fn Driver(comptime M: type) type {
         fn scoreProbes(self: *Self, ids: []const usize, results: []Tally, prefix: ?[]const ?usize, fm_state: ?ops.Buf, probes_info: []const ProbeInfo) !void {
             const W = 2 * self.N;
             if (fm_state) |ms| {
-                for (ids, results) |p, *out| {
-                    const is_ctx = probes_info[p].variant == .ctx or probes_info[p].variant == .ctx_control;
-                    if (is_ctx) {
-                        try self.model.resetMem();
-                        self.model.setShape(1, self.T);
-                        self.model.setMemMode(1, self.T, false);
-                        self.setSlot(0, self.probe[p * W ..][0..self.N], self.probe[p * W + self.N ..][0..self.N], false, true);
-                        try self.model.setBatch(self.inputs[0..self.T], self.targets[0..self.T]);
-                        try self.model.forward(false);
-                        try self.model.getLosses(self.losses[0..self.T]);
-                        out.* = self.tally(0, 1, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
-                    } else {
-                        try self.model.dev.copy(f32, self.model.fm.m_init.slice(0, ms.len), ms);
-                        self.model.setShape(1, self.N);
-                        self.model.setMemMode(1, self.N, false);
-                        self.setSingleDoc(self.probe[p * W + self.N ..][0..self.N]);
-                        try self.model.setBatch(self.inputs[0..self.N], self.targets[0..self.N]);
-                        try self.model.forward(false);
-                        try self.model.getLosses(self.losses[0..self.N]);
-                        out.* = self.tally(0, 0, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
+                const max_b_model: usize = if (comptime M == bdet.Model) self.model.max_b else self.model.fm.max_streams;
+                const b_ctx_max: usize = @min(@as(usize, 16), @min(@min(self.B, max_b_model), self.model.max_n / self.T));
+                const b_mem_max: usize = @min(@as(usize, 16), @min(@min(self.model.fm.max_streams, max_b_model), self.model.max_n / self.N));
+                var batch_idx: [16]usize = undefined;
+
+                // Pass 1: batched ctx / ctx_control probes (M = 0, length T = 2*N)
+                var pos: usize = 0;
+                while (pos < ids.len) {
+                    var n: usize = 0;
+                    while (pos < ids.len and n < b_ctx_max) : (pos += 1) {
+                        const p = ids[pos];
+                        if (probes_info[p].variant == .ctx or probes_info[p].variant == .ctx_control) {
+                            batch_idx[n] = pos;
+                            n += 1;
+                        }
                     }
-                    self.bytes_scored += self.N;
+                    if (n == 0) break;
+                    try self.model.resetMem();
+                    self.model.setShape(n, self.T);
+                    self.model.setMemMode(n, self.T, false);
+                    for (0..n) |b| {
+                        const p = ids[batch_idx[b]];
+                        self.setSlot(b, self.probe[p * W ..][0..self.N], self.probe[p * W + self.N ..][0..self.N], false, true);
+                    }
+                    try self.model.setBatch(self.inputs[0 .. n * self.T], self.targets[0 .. n * self.T]);
+                    try self.model.forward(false);
+                    try self.model.getLosses(self.losses[0 .. n * self.T]);
+                    for (0..n) |b| {
+                        const orig = batch_idx[b];
+                        const p = ids[orig];
+                        results[orig] = self.tally(b, 1, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
+                    }
+                    self.bytes_scored += n * self.N;
+                }
+
+                // Pass 2: batched after / never probes (replicated M = ms, length N)
+                pos = 0;
+                while (pos < ids.len) {
+                    var n: usize = 0;
+                    while (pos < ids.len and n < b_mem_max) : (pos += 1) {
+                        const p = ids[pos];
+                        if (probes_info[p].variant != .ctx and probes_info[p].variant != .ctx_control) {
+                            batch_idx[n] = pos;
+                            n += 1;
+                        }
+                    }
+                    if (n == 0) break;
+                    try self.replicateMem(ms, n);
+                    self.model.setShape(n, self.N);
+                    self.model.setMemMode(n, self.N, false);
+                    for (0..n) |b| {
+                        const p = ids[batch_idx[b]];
+                        self.setSingleDocSlot(b, self.probe[p * W + self.N ..][0..self.N]);
+                    }
+                    try self.model.setBatch(self.inputs[0 .. n * self.N], self.targets[0 .. n * self.N]);
+                    try self.model.forward(false);
+                    try self.model.getLosses(self.losses[0 .. n * self.N]);
+                    for (0..n) |b| {
+                        const orig = batch_idx[b];
+                        const p = ids[orig];
+                        results[orig] = self.tallyAt(b * self.N, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
+                    }
+                    self.bytes_scored += n * self.N;
                 }
                 return;
             }
@@ -507,13 +775,20 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
 }
 
 fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, gpa: std.mem.Allocator, io: Io, o: Options, data: []const u8, log: *Io.Writer) !void {
-    if (o.method == .fastmem and !c.mem.enabled()) {
-        std.log.err("online --method fastmem requires a meta run trained with --mem-heads > 0", .{});
+    const uses_mem = o.method == .fastmem or o.method == .consolidate;
+    if (uses_mem and !c.mem.enabled()) {
+        std.log.err("online --method {s} requires a meta run trained with --mem-heads > 0", .{@tagName(o.method)});
         return error.InvalidConfig;
     }
     const T: usize = c.seq_len;
     if (T % 2 != 0) return error.BadDataFile;
     const N = T / 2;
+    if (o.method == .consolidate) {
+        if (o.replay_len <= ws.tag_len or o.replay_len > N or o.replay_seqs == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1) {
+            std.log.err("invalid consolidation parameters", .{});
+            return error.InvalidConfig;
+        }
+    }
     const sch = o.schedule;
 
     // ---- stream, probes, events ----
@@ -564,7 +839,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     };
 
     // ---- device and model ----
-    const B: usize = if (o.method == .replay) 1 + o.replay_batch else 1;
+    const B: usize = if (o.method == .replay) 1 + o.replay_batch else if (o.method == .consolidate) 2 else 1;
     var dev = try gpu.Device.init(gpa, io);
     defer dev.deinit();
     if (!o.tf32) try dev.setTf32(false);
@@ -602,13 +877,66 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     };
     var hp: ops.AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
     var updates: u64 = 0;
-    const learn = o.method != .frozen and o.method != .retrieve and o.method != .fastmem;
+    const learn = o.method == .ogd or o.method == .replay;
     var m_stream: ?ops.Buf = null;
     defer if (m_stream) |ms| dev.free(ms);
-    if (o.method == .fastmem) {
+    if (uses_mem) {
         m_stream = try dev.alloc(f32, c.mem.stateElems());
         try dev.zero(f32, m_stream.?);
     }
+
+    // ---- N5 consolidation buffers & diagnostics ----
+    const R_rep: usize = if (o.method == .consolidate) o.replay_seqs else 0;
+    const L_rep: usize = if (o.method == .consolidate) o.replay_len else 0;
+    const max_b_model: usize = if (comptime M == bdet.Model) model.max_b else model.fm.max_streams;
+    const b_step_max: usize = if (o.method == .consolidate) @max(@as(usize, 1), @min(@min(R_rep, max_b_model), @min(model.fm.max_streams, model.max_n / L_rep))) else 1;
+    var kv_cache: ?stackmod.KvCache = null;
+    defer if (kv_cache) |*kv| kv.deinit();
+    if (comptime M == gpt.Model) {
+        if (o.method == .consolidate) {
+            kv_cache = try model.initKvCache(b_step_max, L_rep);
+        }
+    }
+    var params_0: ?ops.Buf = null;
+    defer if (params_0) |p0| dev.free(p0);
+    if (o.method == .consolidate and o.anchor_wd > 0) {
+        params_0 = try dev.alloc(f32, model.paramTotal());
+        try dev.upload(f32, params_0.?, params);
+    }
+    var teacher_logits_all: ?ops.Buf = null;
+    defer if (teacher_logits_all) |tl| dev.free(tl);
+    if (o.method == .consolidate) {
+        teacher_logits_all = try dev.alloc(f32, R_rep * L_rep * 256);
+    }
+    const bank_scales_d: ?ops.Buf = if (o.method == .consolidate and o.release_mode == .selective and c.mem.isRouted()) try dev.alloc(f32, c.mem.heads) else null;
+    defer if (bank_scales_d) |bs| dev.free(bs);
+
+    var seen_worlds: std.ArrayList(SeenWorld) = .empty;
+    var seen_world_idx = std.AutoHashMap(u32, usize).init(arena);
+    const rep_tags = try arena.alloc(u32, R_rep);
+    const rep_scratch = try arena.alloc(usize, S + 1);
+    const rep_bytes = try arena.alloc(u8, R_rep * L_rep);
+    const step_logits_h = try arena.alloc(f32, @max(@as(usize, 1), b_step_max) * 256);
+    const kl_before_h = try arena.alloc(f32, R_rep * L_rep);
+    const kl_after_h = try arena.alloc(f32, R_rep * L_rep);
+    const sel_active = o.method == .consolidate and o.release_mode == .selective and c.mem.isRouted();
+    const topk_u: usize = if (sel_active) c.mem.topk else 0;
+    const tok_banks_h = try arena.alloc(i32, if (sel_active) R_rep * L_rep * topk_u else 0);
+    const tok_weights_h = try arena.alloc(f32, if (sel_active) R_rep * L_rep * topk_u else 0);
+    const tmp_cid_h = try arena.alloc(i32, if (sel_active and comptime M == bdet.Model) b_step_max * L_rep else 0);
+    const tmp_idx_h = try arena.alloc(i32, if (sel_active and comptime M == bdet.Model) b_step_max * L_rep * topk_u else 0);
+    const tmp_w_h = try arena.alloc(f32, if (sel_active and comptime M == bdet.Model) b_step_max * L_rep * topk_u else 0);
+    var con_cycles: u64 = 0;
+    var con_gen_seqs: u64 = 0;
+    var con_sep_bytes: u64 = 0;
+    var con_body_bytes: u64 = 0;
+    var con_teacher_bytes: u64 = 0;
+    var con_kl_before_sum: f64 = 0;
+    var con_kl_after_sum: f64 = 0;
+    var con_kl_tokens: u64 = 0;
+    var con_bank_keep_sum: f64 = 0;
+    var con_bank_keep_n: u64 = 0;
+
     // a separate prequential forward when the training window differs from [i-1, i]
     const own_preq = learn and o.train_context != .previous;
     var last_of = std.AutoHashMap(u64, usize).init(arena);
@@ -628,7 +956,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.train_context == .mixed) try log.print(", training context mixed (same world with p = {d:.2})", .{o.ctx_prob});
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
-    if (o.method == .fastmem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b{s}, {d} B stored)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), if (c.mem.soft_norm) " sn" else "", c.mem.storedBytes() });
+    if (uses_mem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b{s}, {d} B state)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), if (c.mem.soft_norm) " sn" else "", c.mem.storedBytes() });
+    if (o.method == .consolidate) try log.print(", consolidate every={d} steps={d} seqs={d}x{d} mode={s}{s} scope={s} alpha={d:.2} temp={d:.2} release={s}({d:.2}) min_docs={d} anchor={e:.1}", .{
+        o.consolidate_every, o.consolidate_steps, o.replay_seqs, o.replay_len, @tagName(o.replay_mode), if (o.replay_no_sep) "+nosep" else "", @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd,
+    });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), model.paramCount(), fwd * 1e-6 });
     try log.flush();
@@ -639,6 +970,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     var cache = try arena.alloc(Tally, P);
     const cache_version = try arena.alloc(u64, P);
     @memset(cache_version, std.math.maxInt(u64));
+    const cache_theta_version = try arena.alloc(u64, P);
+    @memset(cache_theta_version, std.math.maxInt(u64));
     var recs: std.ArrayList(Rec) = .empty;
     const Range = struct { a: usize = 0, b: usize = 0 };
     const ev_range = try arena.alloc(Range, events.len);
@@ -668,6 +1001,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         eval_flops_bytes += P * T;
         @memcpy(cache, base);
         @memset(cache_version, drv.version);
+        @memset(cache_theta_version, drv.theta_version);
         var b: [4]Tally = @splat(.{});
         for (probes, base) |p, t| b[@intFromEnum(p.variant)].add(t);
         try log.print("start     {d} probes  Δctx {d:.4}  Δafter {d:.4}  Δnever {d:.4}  Δctx_control {d:.4}\n", .{ P, b[0].delta(), b[1].delta(), b[2].delta(), b[3].delta() });
@@ -675,7 +1009,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     }
 
     for (0..S) |i| {
-        if (o.method == .fastmem) {
+        if (uses_mem) {
             // Strictly causal prequential scoring + persistent fast-memory write on document i (length N).
             const ms = m_stream.?;
             try dev.copy(f32, model.fm.m_init.slice(0, ms.len), ms);
@@ -685,10 +1019,299 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try model.setBatch(inputs[0..N], targets[0..N]);
             try model.forward(false);
             try model.getLosses(losses[0..N]);
-            preq[i] = drv.tally(0, 0, stream_nll[i * N ..], stream_cls[i * N ..]);
+            preq[i] = drv.tallyAt(0, stream_nll[i * N ..], stream_cls[i * N ..]);
             try model.commitMem(1);
             try dev.copy(f32, ms, model.fm.m_init.slice(0, ms.len));
             drv.version += 1;
+
+            if (o.method == .consolidate) {
+                const tag = try ws.parseTag(drv.streamDoc(i));
+                if (seen_world_idx.get(tag)) |idx| {
+                    seen_worlds.items[idx].count += 1;
+                    seen_worlds.items[idx].last_doc = @intCast(i);
+                } else {
+                    try seen_world_idx.put(tag, seen_worlds.items.len);
+                    try seen_worlds.append(arena, .{ .tag = tag, .count = 1, .last_doc = @intCast(i) });
+                }
+
+                if ((i + 1) % o.consolidate_every == 0) {
+                    const n_sel = selectReplayTags(seen_worlds.items, o.consolidate_min_docs, &rng, rep_tags, rep_scratch);
+                    if (n_sel > 0) {
+                        con_cycles += 1;
+                        // 1. Generative replay from f(·; θ_snap, M) prompted with selected tags.
+                        try drv.generateReplay(rep_tags[0..n_sel], L_rep, o.replay_temp, o.replay_no_sep, ms, if (kv_cache != null) &kv_cache.? else null, &rng, rep_bytes[0 .. n_sel * L_rep], step_logits_h);
+                        con_gen_seqs += n_sel;
+                        for (0..n_sel) |r| {
+                            for (rep_bytes[r * L_rep + ws.tag_len .. (r + 1) * L_rep]) |ch| {
+                                con_body_bytes += 1;
+                                if (isHeaderSep(ch)) con_sep_bytes += 1;
+                            }
+                        }
+                        if (o.replay_mode == .gen_cur) {
+                            @memcpy(rep_bytes[0..L_rep], drv.streamDoc(i)[0..L_rep]);
+                        }
+
+                        // 2. Teacher forward pass (θ_snap, M active, do_write = false) -> teacher_logits_all
+                        const tl_all = teacher_logits_all.?;
+                        const n_mbs = (n_sel + b_step_max - 1) / b_step_max;
+                        for (0..n_mbs) |mb| {
+                            const s0 = mb * b_step_max;
+                            const bn = @min(b_step_max, n_sel - s0);
+                            try drv.replicateMem(ms, bn);
+                            model.setShape(bn, L_rep);
+                            model.setMemMode(bn, L_rep, false);
+                            for (0..bn) |b| {
+                                const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                const in_b = inputs[b * L_rep ..][0..L_rep];
+                                const tg_b = targets[b * L_rep ..][0..L_rep];
+                                in_b[0] = @intCast(cfgmod.bos);
+                                for (0..L_rep) |t| {
+                                    tg_b[t] = if (t < ws.tag_len) -1 else seq_b[t];
+                                    if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                }
+                            }
+                            try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
+                            try model.forward(false);
+                            con_teacher_bytes += bn * L_rep;
+                            try dev.copy(f32, tl_all.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
+                            if (sel_active) {
+                                if (comptime M == gpt.Model) {
+                                    try dev.download(i32, tok_banks_h[s0 * L_rep * topk_u ..][0 .. bn * L_rep * topk_u], model.fm.topk_idx.slice(0, bn * L_rep * topk_u));
+                                    try dev.download(f32, tok_weights_h[s0 * L_rep * topk_u ..][0 .. bn * L_rep * topk_u], model.fm.topk_w.slice(0, bn * L_rep * topk_u));
+                                } else {
+                                    const Tc = model.Tc;
+                                    try dev.download(i32, tmp_cid_h[0 .. bn * L_rep], model.cid.slice(0, bn * L_rep));
+                                    try dev.download(i32, tmp_idx_h[0 .. bn * Tc * topk_u], model.fm.topk_idx.slice(0, bn * Tc * topk_u));
+                                    try dev.download(f32, tmp_w_h[0 .. bn * Tc * topk_u], model.fm.topk_w.slice(0, bn * Tc * topk_u));
+                                    for (0..bn) |b| for (0..L_rep) |t| {
+                                        const c_id: usize = @intCast(tmp_cid_h[b * L_rep + t]);
+                                        const dst_tok = (s0 + b) * L_rep + t;
+                                        const src_tok = b * Tc + c_id;
+                                        for (0..topk_u) |a| {
+                                            tok_banks_h[dst_tok * topk_u + a] = tmp_idx_h[src_tok * topk_u + a];
+                                            tok_weights_h[dst_tok * topk_u + a] = tmp_w_h[src_tok * topk_u + a];
+                                        }
+                                    };
+                                }
+                            }
+                        }
+
+                        // Pre-consolidation KL diagnostic (M = 0)
+                        const inv_temp: f32 = 1.0 / o.distill_temp;
+                        try model.resetMem();
+                        for (0..n_mbs) |mb| {
+                            const s0 = mb * b_step_max;
+                            const bn = @min(b_step_max, n_sel - s0);
+                            model.setShape(bn, L_rep);
+                            model.setMemMode(bn, L_rep, false);
+                            for (0..bn) |b| {
+                                const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                const in_b = inputs[b * L_rep ..][0..L_rep];
+                                const tg_b = targets[b * L_rep ..][0..L_rep];
+                                in_b[0] = @intCast(cfgmod.bos);
+                                for (0..L_rep) |t| {
+                                    tg_b[t] = if (t < ws.tag_len) -1 else seq_b[t];
+                                    if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                }
+                            }
+                            try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
+                            try model.forward(false);
+                            const n_tok = bn * L_rep;
+                            try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
+                                model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
+                                ops.ci(n_tok),    ops.ci(256),                                     @as(f32, 0.0),     @as(f32, 1.0),
+                                @as(f32, 0.0),
+                            });
+                            try model.getLosses(kl_before_h[s0 * L_rep ..][0..n_tok]);
+                        }
+                        for (0..n_sel) |r| for (ws.tag_len..L_rep) |t| {
+                            con_kl_before_sum += kl_before_h[r * L_rep + t];
+                            con_kl_tokens += 1;
+                        };
+
+                        // 3. Slow-weight distillation steps (M = 0, FastMem params frozen)
+                        var last_gn: f32 = 0;
+                        for (0..o.consolidate_steps) |step| {
+                            const mb = step % n_mbs;
+                            const s0 = mb * b_step_max;
+                            const bn = @min(b_step_max, n_sel - s0);
+                            const n_tok = bn * L_rep;
+                            const n_act = bn * (L_rep - ws.tag_len);
+                            try model.resetMem();
+                            model.setShape(bn, L_rep);
+                            model.setMemMode(bn, L_rep, false);
+                            for (0..bn) |b| {
+                                const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                const in_b = inputs[b * L_rep ..][0..L_rep];
+                                const tg_b = targets[b * L_rep ..][0..L_rep];
+                                in_b[0] = @intCast(cfgmod.bos);
+                                for (0..L_rep) |t| {
+                                    tg_b[t] = if (t < ws.tag_len) -1 else seq_b[t];
+                                    if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                }
+                            }
+                            try model.setBatch(inputs[0..n_tok], targets[0..n_tok]);
+                            try model.forward(false);
+                            const gscale: f32 = 1.0 / @as(f32, @floatFromInt(n_act));
+                            try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
+                                model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
+                                ops.ci(n_tok),    ops.ci(256),                                     o.distill_alpha,   inv_temp,
+                                gscale,
+                            });
+                            try model.backward();
+                            if (params_0) |p0| {
+                                const n_tot = model.paramTotal();
+                                try dev.launch(model.k.anchor_grad, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
+                                    model.params.ptr, p0.ptr, model.grads.ptr, @as(i64, @intCast(n_tot)), o.anchor_wd,
+                                });
+                            }
+                            if (o.consolidate_scope == .upper) {
+                                try model.zeroLowerGrads();
+                            } else {
+                                try model.zeroMemGrads();
+                            }
+                            updates += 1;
+                            hp.lr = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;
+                            last_gn = try model.optimizerStep(hp);
+                            drv.version += 1;
+                            drv.theta_version += 1;
+                            drv.bytes_trained += n_act;
+                        }
+
+                        // Post-consolidation KL diagnostic (M = 0)
+                        try model.resetMem();
+                        for (0..n_mbs) |mb| {
+                            const s0 = mb * b_step_max;
+                            const bn = @min(b_step_max, n_sel - s0);
+                            const n_tok = bn * L_rep;
+                            model.setShape(bn, L_rep);
+                            model.setMemMode(bn, L_rep, false);
+                            for (0..bn) |b| {
+                                const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                const in_b = inputs[b * L_rep ..][0..L_rep];
+                                const tg_b = targets[b * L_rep ..][0..L_rep];
+                                in_b[0] = @intCast(cfgmod.bos);
+                                for (0..L_rep) |t| {
+                                    tg_b[t] = if (t < ws.tag_len) -1 else seq_b[t];
+                                    if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                }
+                            }
+                            try model.setBatch(inputs[0..n_tok], targets[0..n_tok]);
+                            try model.forward(false);
+                            try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
+                                model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
+                                ops.ci(n_tok),    ops.ci(256),                                     @as(f32, 0.0),     @as(f32, 1.0),
+                                @as(f32, 0.0),
+                            });
+                            try model.getLosses(kl_after_h[s0 * L_rep ..][0..n_tok]);
+                        }
+                        var cyc_kb: f64 = 0;
+                        var cyc_ka: f64 = 0;
+                        var cyc_sep: usize = 0;
+                        const cyc_ntok = n_sel * (L_rep - ws.tag_len);
+                        for (0..n_sel) |r| for (ws.tag_len..L_rep) |t| {
+                            cyc_kb += kl_before_h[r * L_rep + t];
+                            cyc_ka += kl_after_h[r * L_rep + t];
+                            con_kl_after_sum += kl_after_h[r * L_rep + t];
+                            if (isHeaderSep(rep_bytes[r * L_rep + t])) cyc_sep += 1;
+                        };
+                        if (con_cycles <= 5 or con_cycles % 16 == 0) {
+                            var prev_txt: [40]u8 = undefined;
+                            const plen = @min(prev_txt.len, L_rep);
+                            for (0..plen) |pi| {
+                                const ch = rep_bytes[pi];
+                                prev_txt[pi] = if (ch >= 32 and ch < 127) ch else if (ch == '\n') '|' else '?';
+                            }
+                            try log.print("  consolidate #{d} (doc {d}): kl {d:.4} -> {d:.4}, |g| {d:.3}, sep {d:.3}, sample=\"{s}\"\n", .{
+                                con_cycles, i + 1, cyc_kb / @as(f64, @floatFromInt(cyc_ntok)), cyc_ka / @as(f64, @floatFromInt(cyc_ntok)), last_gn, @as(f64, @floatFromInt(cyc_sep)) / @as(f64, @floatFromInt(cyc_ntok)), prev_txt[0..plen],
+                            });
+                            try log.flush();
+                        }
+
+                        // 4. Release FastMem state M (none / uniform / per-bank selective)
+                        switch (o.release_mode) {
+                            .none => {
+                                con_bank_keep_sum += 1.0;
+                                con_bank_keep_n += 1;
+                            },
+                            .uniform => {
+                                if (o.release_decay == 0.0) {
+                                    try dev.zero(f32, ms);
+                                } else if (o.release_decay < 1.0) {
+                                    try dev.launch(model.k.scale_buf, ops.grid1(ms.len, 256), .{ 256, 1, 1 }, 0, .{
+                                        ms.ptr, @as(i64, @intCast(ms.len)), o.release_decay,
+                                    });
+                                    switch (c.mem.effectiveStateBits()) {
+                                        8 => try dev.launch(model.k.fm_quant_i8, ops.grid1(@as(usize, c.mem.heads) * 32, 256), .{ 256, 1, 1 }, 0, .{
+                                            ms.ptr, ops.ci(c.mem.heads), ops.ci(@as(usize, c.mem.d_k) * c.mem.d_v),
+                                        }),
+                                        16 => try dev.launch(model.k.fm_quant_f16, ops.grid1(ms.len, 256), .{ 256, 1, 1 }, 0, .{ ms.ptr, ops.ci(ms.len) }),
+                                        else => {},
+                                    }
+                                }
+                                drv.version += 1;
+                                con_bank_keep_sum += o.release_decay;
+                                con_bank_keep_n += 1;
+                            },
+                            .selective => {
+                                if (sel_active) {
+                                    const G_b: usize = c.mem.heads;
+                                    var kb: [256]f64 = @splat(0);
+                                    var ka: [256]f64 = @splat(0);
+                                    var wh: [256]f64 = @splat(0);
+                                    for (0..n_sel) |r| for (ws.tag_len..L_rep) |t| {
+                                        const tok = r * L_rep + t;
+                                        const bef: f64 = kl_before_h[tok];
+                                        const aft: f64 = kl_after_h[tok];
+                                        for (0..topk_u) |a| {
+                                            const g_id: usize = @intCast(tok_banks_h[tok * topk_u + a]);
+                                            const w_a: f64 = tok_weights_h[tok * topk_u + a];
+                                            kb[g_id] += w_a * bef;
+                                            ka[g_id] += w_a * aft;
+                                            wh[g_id] += w_a;
+                                        }
+                                    };
+                                    var scales_h: [256]f32 = @splat(1.0);
+                                    var mean_keep: f64 = 0;
+                                    for (0..G_b) |g_id| {
+                                        var keep: f64 = 1.0;
+                                        if (wh[g_id] > 0 and kb[g_id] > 1e-6) {
+                                            const ratio = std.math.clamp(1.0 - ka[g_id] / kb[g_id], 0.0, 1.0);
+                                            keep = 1.0 - (1.0 - @as(f64, o.release_decay)) * ratio;
+                                        }
+                                        scales_h[g_id] = @floatCast(keep);
+                                        mean_keep += keep;
+                                    }
+                                    try dev.upload(f32, bank_scales_d.?, scales_h[0..G_b]);
+                                    const bank_elems: usize = @as(usize, c.mem.d_k) * c.mem.d_v;
+                                    try dev.launch(model.k.fm_scale_banks, ops.grid1(ms.len, 256), .{ 256, 1, 1 }, 0, .{
+                                        ms.ptr, bank_scales_d.?.ptr, ops.ci(G_b), ops.ci(bank_elems),
+                                    });
+                                    switch (c.mem.effectiveStateBits()) {
+                                        8 => try dev.launch(model.k.fm_quant_i8, ops.grid1(G_b * 32, 256), .{ 256, 1, 1 }, 0, .{ ms.ptr, ops.ci(G_b), ops.ci(bank_elems) }),
+                                        16 => try dev.launch(model.k.fm_quant_f16, ops.grid1(ms.len, 256), .{ 256, 1, 1 }, 0, .{ ms.ptr, ops.ci(ms.len) }),
+                                        else => {},
+                                    }
+                                    drv.version += 1;
+                                    con_bank_keep_sum += mean_keep / @as(f64, @floatFromInt(G_b));
+                                    con_bank_keep_n += 1;
+                                } else {
+                                    if (o.release_decay == 0.0) {
+                                        try dev.zero(f32, ms);
+                                    } else {
+                                        try dev.launch(model.k.scale_buf, ops.grid1(ms.len, 256), .{ 256, 1, 1 }, 0, .{
+                                            ms.ptr, @as(i64, @intCast(ms.len)), o.release_decay,
+                                        });
+                                    }
+                                    drv.version += 1;
+                                    con_bank_keep_sum += o.release_decay;
+                                    con_bank_keep_n += 1;
+                                }
+                            },
+                        }
+                    }
+                }
+            }
         } else {
             // prequential window [i-1, i] (document 0: [0, 1], first half)
             const retrieved: ?usize = if (o.method == .retrieve) fifo.oldest(try ws.parseTag(drv.streamDoc(i))) else null;
@@ -790,9 +1413,13 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                     fifo.oldest(try ws.parseTag(probe[j * T + N ..][0..N]))
                 else
                     null;
-                // fastmem: ctx / ctx_control probes use M=0 and static weights, so cache_version 0 stays valid
-                const static_ctx = o.method == .fastmem and (probes[j].variant == .ctx or probes[j].variant == .ctx_control);
-                if (!static_ctx and (cache_version[j] != drv.version or !std.meta.eql(cache_pre[j], pre))) {
+                // fastmem / consolidate: ctx / ctx_control probes use M=0, so they only invalidate when θ changes
+                const is_ctx_probe = uses_mem and (probes[j].variant == .ctx or probes[j].variant == .ctx_control);
+                const stale = if (is_ctx_probe)
+                    cache_theta_version[j] != drv.theta_version
+                else
+                    (cache_version[j] != drv.version or !std.meta.eql(cache_pre[j], pre));
+                if (stale) {
                     try pending.append(arena, j);
                     try pre_ids.append(arena, pre);
                     cache_pre[j] = pre;
@@ -803,6 +1430,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             for (pending.items, 0..) |j, x| {
                 cache[j] = tmp[x];
                 cache_version[j] = drv.version;
+                cache_theta_version[j] = drv.theta_version;
             }
             ev_range[ev_i].a = recs.items.len;
             for (ids.items) |j| try recs.append(arena, .{ .event = ev_i, .probe = j, .t = cache[j] });
@@ -1020,6 +1648,68 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     }
     var preq_all: [2]Tally = @splat(.{});
     for (docs, preq) |d, t| preq_all[@intFromBool(d.k > 0)].add(t);
+    var plast_early_all: Tally = .{};
+    var plast_late_all: Tally = .{};
+    for (1..max_k) |k| {
+        plast_early_all.add(plast[0][k]);
+        plast_late_all.add(plast[1][k]);
+    }
+    const plasticity_pi = plast_late_all.delta() - plast_early_all.delta();
+
+    // N5 slow-only end-of-stream diagnostic: re-score final-checkpoint non-ctx probes with M = 0
+    // to directly measure how much world knowledge transferred from FastMem M into slow weights θ.
+    var slow_eta_end: f64 = nan;
+    var slow_eta_all_end: f64 = nan;
+    var slow_mean_f: f64 = nan;
+    var slow_drift_end: f64 = nan;
+    if (o.method == .consolidate) {
+        const m_zero = try dev.allocZero(f32, c.mem.stateElems());
+        defer dev.free(m_zero);
+        var slow_ids: std.ArrayList(usize) = .empty;
+        for (fin_rs) |r| {
+            const pv = probes[r.probe].variant;
+            if (pv == .after or pv == .never) try slow_ids.append(arena, r.probe);
+        }
+        const slow_res = try arena.alloc(Tally, slow_ids.items.len);
+        try drv.scoreProbes(slow_ids.items, slow_res, null, m_zero, probes);
+        var slow_recs: std.ArrayList(Rec) = .empty;
+        for (slow_ids.items, slow_res) |pid, t| try slow_recs.append(arena, .{ .event = final_ev, .probe = pid, .t = t });
+        const sn_end = sumOf(slow_recs.items, probes, null, .never);
+        slow_drift_end = sn_end.delta() - n_0.delta();
+        var sr_end: Tally = .{};
+        var sr_all_end: Tally = .{};
+        var sr_nend: Tally = .{};
+        var sf_sum: f64 = 0;
+        var sf_n: usize = 0;
+        var it = last_doc.iterator();
+        while (it.next()) |kv| {
+            const w = kv.key_ptr.*;
+            const z = sumOf(slow_recs.items, probes, w, .after);
+            sr_all_end.add(z);
+            var tau_ev: ?usize = null;
+            for (events, 0..) |e, x| if (e.kind == .checkpoint and e.after_doc >= kv.value_ptr.*) {
+                tau_ev = x;
+                break;
+            };
+            const te = tau_ev orelse continue;
+            if (te == final_ev) continue;
+            const tau_rs = recs.items[ev_range[te].a..ev_range[te].b];
+            const a = sumOf(tau_rs, probes, w, .after);
+            const n_tau = sumOf(tau_rs, probes, null, .never);
+            sf_sum += (z.delta() - a.delta()) - (sn_end.delta() - n_tau.delta());
+            sf_n += 1;
+            sr_end.add(z);
+            sr_nend.add(sn_end);
+        }
+        slow_eta_end = etaPaired(r_a0, sr_end, r_n0, sr_nend, r_a0, r_c0);
+        slow_eta_all_end = etaPaired(all_r_a0, sr_all_end, n_0, sn_end, all_r_a0, all_r_c0);
+        if (sf_n > 0) slow_mean_f = sf_sum / @as(f64, @floatFromInt(sf_n));
+    }
+
+    const gen_sep_frac: f64 = if (con_body_bytes > 0) @as(f64, @floatFromInt(con_sep_bytes)) / @as(f64, @floatFromInt(con_body_bytes)) else 0;
+    const kl_before_mean: f64 = if (con_kl_tokens > 0) con_kl_before_sum / @as(f64, @floatFromInt(con_kl_tokens)) else nan;
+    const kl_after_mean: f64 = if (con_kl_tokens > 0) con_kl_after_sum / @as(f64, @floatFromInt(con_kl_tokens)) else nan;
+    const mean_bank_keep: f64 = if (con_bank_keep_n > 0) con_bank_keep_sum / @as(f64, @floatFromInt(con_bank_keep_n)) else 1.0;
 
     {
         var f = try dir.createFile(io, "summary.json", .{});
@@ -1053,15 +1743,52 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         try j.fieldFloat("forward_flops_per_byte", fwd);
         try j.fieldInt("bytes_trained", drv.bytes_trained);
         try j.fieldFloat("train_flops", 3 * fwd * @as(f64, @floatFromInt(drv.bytes_trained)));
+        if (o.method == .consolidate) {
+            try j.fieldInt("consolidation_gen_bytes", drv.gen_bytes);
+            try j.fieldFloat("consolidation_gen_flops", fwd * @as(f64, @floatFromInt(drv.gen_bytes)));
+            try j.fieldFloat("consolidation_teacher_flops", fwd * @as(f64, @floatFromInt(con_teacher_bytes)));
+        }
         try j.fieldFloat("prequential_flops", fwd * @as(f64, @floatFromInt(S * T)));
         try j.fieldFloat("probe_eval_flops", fwd * @as(f64, @floatFromInt(eval_flops_bytes)));
-        // replay buffer, fast memory persistent state, plus one document per world for same-world training context
-        const stored = (if (o.method == .fastmem) c.mem.storedBytes() else 0) +
+        // replay buffer, fast memory persistent state (+ tag tracker for consolidate), plus same-world buffer
+        const stored = (if (uses_mem) c.mem.storedBytes() else 0) +
+            (if (o.method == .consolidate) seen_worlds.items.len * @sizeOf(SeenWorld) else 0) +
             (if (o.method == .replay or o.method == .retrieve) o.replay_docs * N else 0) +
             (if (own_preq) last_of.count() * N else 0);
         try j.fieldInt("stored_bytes", stored);
         try j.fieldFloat("seconds", secs);
         try j.endObject();
+
+        if (o.method == .consolidate) {
+            try j.key("consolidation");
+            try j.beginObject();
+            try j.fieldInt("every", o.consolidate_every);
+            try j.fieldInt("steps", o.consolidate_steps);
+            try j.fieldInt("replay_seqs", o.replay_seqs);
+            try j.fieldInt("replay_len", o.replay_len);
+            try j.fieldFloat("replay_temp", o.replay_temp);
+            try j.fieldStr("replay_mode", @tagName(o.replay_mode));
+            try j.fieldFloat("distill_alpha", o.distill_alpha);
+            try j.fieldFloat("distill_temp", o.distill_temp);
+            try j.fieldStr("scope", @tagName(o.consolidate_scope));
+            try j.fieldStr("release_mode", @tagName(o.release_mode));
+            try j.fieldFloat("release_decay", o.release_decay);
+            try j.fieldInt("min_docs", o.consolidate_min_docs);
+            try j.fieldFloat("anchor_wd", o.anchor_wd);
+            try j.fieldBool("replay_no_sep", o.replay_no_sep);
+            try j.fieldInt("cycles", con_cycles);
+            try j.fieldInt("gen_seqs", con_gen_seqs);
+            try j.fieldInt("seen_worlds", seen_worlds.items.len);
+            try j.fieldFloat("gen_sep_frac", gen_sep_frac);
+            try j.fieldFloat("kl_before_mean", kl_before_mean);
+            try j.fieldFloat("kl_after_mean", kl_after_mean);
+            try j.fieldFloat("mean_bank_keep", mean_bank_keep);
+            try j.fieldFloat("slow_only_eta_recurring_at_end", slow_eta_end);
+            try j.fieldFloat("slow_only_eta_recurring_all_at_end", slow_eta_all_end);
+            try j.fieldFloat("slow_only_mean_F", slow_mean_f);
+            try j.fieldFloat("slow_only_never_drift_end", slow_drift_end);
+            try j.endObject();
+        }
 
         try j.key("eta");
         try j.beginArray();
@@ -1123,6 +1850,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         try j.fieldFloat("delta_intro_docs", preq_all[0].delta());
         try j.fieldFloat("delta_later_docs", preq_all[1].delta());
         try j.fieldFloat("delta_later_docs_body_first", preq_all[1].deltaClass(1));
+        try j.fieldFloat("plasticity_pi", plasticity_pi);
         for (0..2) |g| {
             try j.key(if (g == 0) "delta_by_k_early_worlds" else "delta_by_k_late_worlds");
             var vals: [max_k]f64 = undefined;
@@ -1151,7 +1879,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     try log.print("\nrecurring worlds ({d} for F, {d} all): retention η at τ {d:.3}, at end {d:.3} (all {d:.3}, η̄ {d:.3}; share lost {d:.2}); forgetting F {d:.4} (drift-corrected), {d:.4} raw\n", .{
         f_n, all_r_n, eta_rec_tau, eta_rec_end, eta_rec_all_end, eta_bar, forget_share, mean_f, mean_f_raw,
     });
-    try log.print("end of stream: Δctx change {d:.4} (use of the context), controls' Δnever change {d:.4} (drift)\n", .{ ctx_damage_end, drift_end });
+    if (o.method == .consolidate) {
+        try log.print("consolidation ({d} cycles, {d} gen seqs, sep {d:.3}): KL {d:.4} -> {d:.4}, mean bank keep {d:.3}; slow-only (M=0): η_end {d:.3} (all {d:.3}), F {d:.4}, drift {d:.4}\n", .{
+            con_cycles, con_gen_seqs, gen_sep_frac, kl_before_mean, kl_after_mean, mean_bank_keep, slow_eta_end, slow_eta_all_end, slow_mean_f, slow_drift_end,
+        });
+    }
+    try log.print("end of stream: Δctx change {d:.4} (use of the context), controls' Δnever change {d:.4} (drift), plasticity Π {d:.4}\n", .{ ctx_damage_end, drift_end, plasticity_pi });
     try log.print("prequential Δ: introductions {d:.4}, later documents {d:.4}; wrote {s}/summary.json\n", .{ preq_all[0].delta(), preq_all[1].delta(), run_dir });
 }
 

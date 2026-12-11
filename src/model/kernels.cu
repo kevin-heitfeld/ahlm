@@ -3231,3 +3231,162 @@ extern "C" __global__ void sum_f32(const float* x, long long n, float* out) {
         if (threadIdx.x == 0) atomicAdd(out, s);
     }
 }
+
+// ================================================================ N5 Consolidation (KL distillation, KV-cache decode, release)
+
+// Soft-target KL distillation blended with optional hard CE:
+//   L = (1 - alpha) * (1 / inv_temp^2) * KL(softmax(z_T * inv_temp) || softmax(z_S * inv_temp))
+//     + alpha * CE(z_S, tgt)
+// Targets < 0 are masked (zero loss, zero grad). If grad_scale != 0, student_logits is overwritten
+// in place with grad_scale * dL/d(student_logits). One warp per row (V <= 1024).
+extern "C" __global__ void kl_distill(float* student_logits, const float* teacher_logits, const int* targets,
+                                      float* loss, int N, int V, float alpha, float inv_temp, float grad_scale) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    float* zs = student_logits + (long)warp * V;
+    const float* zt = teacher_logits + (long)warp * V;
+    int tgt = targets[warp];
+    if (tgt < 0) {
+        if (lane == 0) loss[warp] = 0.f;
+        if (grad_scale != 0.f) {
+            __syncwarp();
+            for (int i = lane; i < V; i += 32) zs[i] = 0.f;
+        }
+        return;
+    }
+    float mt = NEG_INF, ms = NEG_INF, ms1 = NEG_INF;
+    for (int i = lane; i < V; i += 32) {
+        float tv = zt[i] * inv_temp;
+        float sv_raw = zs[i];
+        float sv = sv_raw * inv_temp;
+        mt = fmaxf(mt, tv);
+        ms = fmaxf(ms, sv);
+        ms1 = fmaxf(ms1, sv_raw);
+    }
+    mt = warp_max(mt);
+    ms = warp_max(ms);
+    ms1 = warp_max(ms1);
+    float st = 0.f, ss = 0.f, ss1 = 0.f;
+    for (int i = lane; i < V; i += 32) {
+        st += __expf(zt[i] * inv_temp - mt);
+        ss += __expf(zs[i] * inv_temp - ms);
+        if (alpha > 0.f) ss1 += __expf(zs[i] - ms1);
+    }
+    st = warp_sum(st);
+    ss = warp_sum(ss);
+    float lse_t = mt + logf(st);
+    float lse_s = ms + logf(ss);
+    float lse_s1 = alpha > 0.f ? (ms1 + logf(warp_sum(ss1))) : lse_s;
+    float temp = 1.f / inv_temp;
+    float kl = 0.f;
+    for (int i = lane; i < V; i += 32) {
+        float lpt = zt[i] * inv_temp - lse_t;
+        float lps = zs[i] * inv_temp - lse_s;
+        float pt = __expf(lpt);
+        kl += pt * (lpt - lps);
+    }
+    kl = warp_sum(kl);
+    float z_tgt = (alpha > 0.f && lane == 0) ? zs[tgt] : 0.f;
+    if (lane == 0) {
+        float l_kl = temp * temp * kl;
+        float l_ce = alpha > 0.f ? (lse_s1 - z_tgt) : 0.f;
+        loss[warp] = (1.f - alpha) * l_kl + alpha * l_ce;
+    }
+    if (grad_scale != 0.f) {
+        __syncwarp();
+        for (int i = lane; i < V; i += 32) {
+            float pt = __expf(zt[i] * inv_temp - lse_t);
+            float ps = __expf(zs[i] * inv_temp - lse_s);
+            float g_kl = temp * (ps - pt);
+            float g_ce = 0.f;
+            if (alpha > 0.f) {
+                float ps1 = (inv_temp == 1.f) ? ps : __expf(zs[i] - lse_s1);
+                g_ce = ps1 - (i == tgt ? 1.f : 0.f);
+            }
+            zs[i] = grad_scale * ((1.f - alpha) * g_kl + alpha * g_ce);
+        }
+    }
+}
+
+// Single-token KV-cached RoPE + causal windowed attention for fast autoregressive decode.
+// grid (H, B, 1), block (32, 1, 1). Supports even D <= 64 (D = 32 or 64).
+// qkv: [B, 3*d], k_cache/v_cache: [B, T_max, d], o: [B, d].
+extern "C" __global__ void attn_decode_step(const float* qkv, float* k_cache, float* v_cache, float* o,
+                                            int B, int T_max, int pos, int H, int D, float rope_base, int window) {
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    int lane = threadIdx.x;
+    if (h >= H || b >= B) return;
+    int d = H * D;
+    int half = D >> 1;
+    __shared__ float q_sh[64];
+    const float* qb = qkv + (long)b * 3 * d + h * D;
+    const float* kb = qb + d;
+    const float* vb = kb + d;
+    long cache_base = ((long)b * T_max + pos) * d + h * D;
+    float* kdst = k_cache + cache_base;
+    float* vdst = v_cache + cache_base;
+    if (lane < half) {
+        float freq = __expf((-2.0f * (float)lane / (float)D) * __logf(rope_base));
+        float s, c;
+        __sincosf((float)pos * freq, &s, &c);
+        float aq = qb[lane], bq = qb[lane + half];
+        q_sh[lane] = aq * c - bq * s;
+        q_sh[lane + half] = aq * s + bq * c;
+        float ak = kb[lane], bk = kb[lane + half];
+        kdst[lane] = ak * c - bk * s;
+        kdst[lane + half] = ak * s + bk * c;
+    }
+    for (int i = lane; i < D; i += 32) vdst[i] = vb[i];
+    __syncwarp();
+
+    float scale = rsqrtf((float)D);
+    float m = NEG_INF;
+    float l = 0.f;
+    float acc0 = 0.f, acc1 = 0.f;
+    int lo = pos - window;
+    if (lo < 0) lo = 0;
+    const float* kc_b = k_cache + (long)b * T_max * d + h * D;
+    const float* vc_b = v_cache + (long)b * T_max * d + h * D;
+    for (int j = lo; j <= pos; j++) {
+        const float* kj = kc_b + (long)j * d;
+        const float* vj = vc_b + (long)j * d;
+        float dot = 0.f;
+        if (lane < D) dot += q_sh[lane] * kj[lane];
+        if (lane + 32 < D) dot += q_sh[lane + 32] * kj[lane + 32];
+        float s = warp_sum(dot) * scale;
+        float mn = fmaxf(m, s);
+        float c_old = __expf(m - mn);
+        float p = __expf(s - mn);
+        l = l * c_old + p;
+        m = mn;
+        if (lane < D) acc0 = acc0 * c_old + p * vj[lane];
+        if (lane + 32 < D) acc1 = acc1 * c_old + p * vj[lane + 32];
+    }
+    float inv_l = 1.f / l;
+    float* ob = o + (long)b * d + h * D;
+    if (lane < D) ob[lane] = acc0 * inv_l;
+    if (lane + 32 < D) ob[lane + 32] = acc1 * inv_l;
+}
+
+// L2 anchor penalty gradient toward initial parameters p0: g[i] += lambda * (p[i] - p0[i]).
+extern "C" __global__ void anchor_grad(const float* p, const float* p0, float* g, long long n, float lambda) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) g[i] += lambda * (p[i] - p0[i]);
+}
+
+// In-place uniform scaling: x[i] *= s.
+extern "C" __global__ void scale_buf(float* x, long long n, float s) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= s;
+}
+
+// Per-bank FastMem state scaling for selective release: m[g * bank_elems + e] *= bank_scales[g].
+extern "C" __global__ void fm_scale_banks(float* m, const float* bank_scales, int G, int bank_elems) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long tot = (long long)G * bank_elems;
+    if (i >= tot) return;
+    int g = (int)(i / bank_elems);
+    m[i] *= bank_scales[g];
+}

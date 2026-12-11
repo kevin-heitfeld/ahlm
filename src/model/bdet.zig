@@ -404,6 +404,25 @@ pub const Model = struct {
     pub fn takeGradNormSum(self: *Model) !f64 {
         return self.opt.takeGradNormSum();
     }
+
+    /// Zero gradients on FastMem parameters so consolidation never drifts memory projections.
+    pub fn zeroMemGrads(self: *Model) !void {
+        if (!self.c.mem.enabled()) return;
+        const off = self.lay.mem.gn.off;
+        const len = self.lay.aux_off - off;
+        if (len > 0) try self.dev.zero(f32, self.grads.slice(off, len));
+    }
+
+    /// Zero gradients on all layers at or below FastMem (emb, enc, router, main[0..mid], FastMem),
+    /// leaving only layers strictly above FastMem (`main_hi`, `dec`, `gf`, `wout`) trainable.
+    pub fn zeroLowerGrads(self: *Model) !void {
+        if (self.c.mem.enabled()) {
+            const mid = self.c.mem.insertAfter(self.c.main_layers);
+            const upper_off = if (mid < self.c.main_layers) self.lay.main[mid].g1.off else self.lay.dec[0].g1.off;
+            if (upper_off > 0) try self.dev.zero(f32, self.grads.slice(0, upper_off));
+            try self.zeroMemGrads();
+        }
+    }
 };
 
 // ------------------------------------------------------------------ tests
