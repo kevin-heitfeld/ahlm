@@ -2861,6 +2861,35 @@ to bind `#tag` with delimiter-stripped motifs.
 - **Next (Phase 8):** build directly on the winning `flat-wu-dv4` recipe to test **`G = 248` per-bank `int8`
   (`16,368 B ≤ 16 KiB`)** and complete the Flat Gate G6 capacity curve across **`S = 16 → 32 → 64 → 128 KiB`**.
 
+**Phase 8 — Flat FastMem capacity curve (`S = 16 KiB int8 → 32 → 64 → 128 KiB fp16`, `48k` steps, `soft-norm`, `wl1 = 0.015` with `0.25` warmup, `bb = −3.5`, `reset 2→256`, 2026-12-10/11, Colab L4):**
+
+| Run (`Flat`, `48k` steps, `0` test train FLOPs) | State (`S`, geometry) | `β̄` (`β_hdr / β_body`) | Val BPB (G4) | `val bf η` | `int` `η(1)` | `int` `η(16)` | `int` `η(64)` | `int` `end` / `all` | `int` `F` | `int` `η̄` | `blk` `end` / `η̄` | `spc` `end` / `η̄` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ws0-fm-flat-wu-i8-16k` | `16 KiB` (`8b`, `G=248, dk=16, dv=4`) | `0.0242` (`0.0579/0.0236`, `2.4×`) | **1.57124** (`1.171`) | `+0.090` | `0.090` | `0.069` | `0.043` | `+0.010` / `+0.012` | `-0.0000` | `0.028` | `+0.028` / `0.032` | `+0.015` / `0.031` |
+| `ws0-fm-flat-wu-32k` | `32 KiB` (`16b`, `G=256, dk=16, dv=4`) | `0.0054` (`0.0270/0.0003`, **`85×`**) | `1.57515` (`1.172`) | `+0.017` | `0.036` | `0.032` | `0.028` | `+0.014` / `+0.015` | `+0.0001` | `0.021` | `+0.010` / `0.023` | `-0.010` / `0.020` |
+| `ws0-fm-flat-wu-64k` | `64 KiB` (`16b`, `G=256, dk=32, dv=4`) | `0.0597` (`0.1223/0.0453`, `2.7×`) | `1.57974` (`1.208`) | `+0.077` | `0.177` | `0.117` | `0.062` | `+0.030` / `+0.027` | `-0.0000` | `0.045` | `+0.059` / `0.063` | `+0.032` / `0.044` |
+| **`ws0-fm-flat-wu-128k`** | **`128 KiB` (`16b`, `G=256, dk=32, dv=8`)** | `0.0542` (`0.0544/0.0674`, `0.8×`) | `1.57525` (`1.015`) | **`+0.388`** | **`0.486`** | **`0.398`** | **`0.274`** | `-0.010` / `-0.004` | `-0.0011` | **`0.135`** | `+0.047` / **`0.169`** | `+0.005` / **`0.134`** |
+
+- **New all-time persistent-learning record (`ws0-fm-flat-wu-128k`, `dv = 8`):** Changing *only* `dv = 4 → 8`
+  at `G = 256, dk = 32` (`64k → 128k`) multiplied every recall metric 3–5×: `val body_first η` jumped
+  **`+0.077 → +0.388`**, `interleaved η(64)` jumped **`0.062 → 0.274`** (`1.84×` Phase 7's `16 KiB` champ
+  and `~16×` B0 OGD), and `η̄` jumped to **`0.135` (`interleaved`) / `0.169` (`blocked`) / `0.134` (`spaced`)**
+  (`4.5–5.6×` B0 OGD), with `val η(1/4/16/64) = 0.666 / 0.500 / 0.283 / 0.105` and Gate G4 met (`1.015`).
+- **`dv = 8` grokking threshold vs `G = 256, dv = 4`:** Step-8k trajectories (before `wl1` warmup ends at step
+  12k) show both `dv4-16k` (`G=128, dv=4`) and `128k` (`G=256, dv=8`) crossed the retrieval grokking jump
+  (`val η(1) = 1.356` and `1.174`), whereas all three `G = 256, dv = 4` runs stayed at `0.45–0.53` before
+  `write_l1` clamped `β` down.
+- **Per-bank `int8` has zero quality loss (free 2× capacity):** At matched `G ≈ 256, dk = 16, dv = 4`,
+  `i8-16k` (`16 KiB`) beat `32k` (`32 KiB` fp16) on `val BPB` (`1.57124` vs `1.57515`), `η(64)` (`0.043` vs
+  `0.028`), and `η̄` (`0.028` vs `0.021`).
+- **Remaining gap on `128k`:** Stronger `dv = 8` write gradients kept `β_body = 0.0674` under `wl1 = 0.015`,
+  causing `+0.0058` control drift over 544 stream docs and pulling `interleaved end` to `-0.004`.
+- **Next (Phase 9, [colab/jobs-n4-phase9.sh](colab/jobs-n4-phase9.sh)):** Combine the `dv = 8` breakthrough,
+  `int8` 2× state packing, stronger post-warmup `wl1 = 0.025–0.030`, and `B-det 2/3/2` chunking (plus the
+  Pass 1–2 GPU speedups `4d61455` + `a462506` with `--fp16`): `flat-wu-dv8-i8-16k` (`G=124, dk=16, dv=8`,
+  `16,120 B`), `flat-wu-dv8-i8-64k` (`G=248, dk=32, dv=8`, `63,984 B`), `flat-wu-dv8-wl30-128k` (`wl1 = 0.030`
+  ablation), and `bdet2-wu-dv8-i8-64k` (`B-det 2/3/2`, `G=248, dk=32, dv=8`, `63,984 B`).
+
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 
 | n_shared (ρ) | header B / intro | pool bits / intro | true BPB (excl. tags) | test body BPB | `body_first` share of test bodies |
