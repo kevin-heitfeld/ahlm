@@ -10,6 +10,9 @@ finer ones, every level learns its own durations, and bytes are only the final r
 >
 > Consolidated result of M2–M4 and the long-range tests:
 > [Learned hierarchies for byte-level language models at small scale: a negative result](docs/reports/hierarchy_at_small_scale.md).
+>
+> Consolidated result of N2–N4 (WorldStream, B0 OGD / retrieval baselines, and sparse routed gated delta-rule FastMem):
+> [Persistent learning without forgetting via sparse routed fast memory (N4)](docs/reports/persistent_learning_n4.md).
 
 The design and the research plan live in [docs/planning/](docs/planning/):
 
@@ -2956,6 +2959,36 @@ to bind `#tag` with delimiter-stripped motifs.
   **`ws-doclex-s12` (`ρ = 0.25` shared motifs)** for both Flat `64 KiB` (`dv=8, int8`) and hierarchical B-det
   `2/3/2` `128 KiB` (`dv=16, int8`).
 
+**Phase 11 — 3-seed `64 KiB` `wl1 = 0.020` confirmation & `ws-doclex-s12` (`ρ = 0.25`) generalization (`--fp16`, `soft-norm`, `wl1-warmup 0.25`, `bb = −2.0`, `reset 2→256`, 2026-12-11, Colab Tesla T4):**
+
+| Run (`Flat`: 48k steps; `B-det`: 64k steps; `0` test train FLOPs) | Data / Arch (`S`, `wl1`) | `β̄` (`β_hdr / β_body`) | Val BPB (G4) | `val bf η` | `int` `η(1)` | `int` `η(16)` | `int` `η(64)` | `int` `end` / `all` | `int` `F` | `int` `η̄` | `blk` `end` / `η̄` | `spc` `end` / `η̄` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ws0-fm-flat-wu-dv8-i8-64k-wl20-s1` (`G=248, dv=8`, `8b`) | `s0` / Flat (`64K`, `0.020`) | `0.0054` (**`178×`** hdr) | `1.58496` (`1.163`) | `+0.047` | `0.111` | `0.094` | `0.073` | `+0.037` / `+0.037` | `-0.0000` | `0.055` | `+0.045` / `0.057` | `+0.015` / `0.058` |
+| `ws0-fm-flat-wu-dv8-i8-64k-wl20-s2` (`G=248, dv=8`, `8b`) | `s0` / Flat (`64K`, `0.020`) | `0.0036` (**`51×`** hdr) | `1.58453` (`1.205`) | `+0.065` | `0.062` | `0.056` | `0.046` | `+0.011` / `+0.011` | `+0.0001` | `0.029` | `+0.016` / `0.032` | `-0.002` / `0.030` |
+| `ws0-fm-flat-wu-dv8-i8-64k-wl20-s3` (`G=248, dv=8`, `8b`) | `s0` / Flat (`64K`, `0.020`) | `0.0132` (`0.0004/0.0188`) | `1.58341` (`1.182`) | `+0.124` | `0.197` | `0.181` | `0.146` | `+0.042` / `+0.052` | `+0.0002` | `0.099` | `+0.066` / `0.105` | `+0.038` / `0.095` |
+| *3-seed mean ± sd (`ws0` Flat `64K`, `wl1 = 0.020`)* | `s0` / Flat (`64K`, `0.020`) | — | `1.5843 ± 0.0008` (`1.183`) | — | `0.123 ± 0.068` | `0.110 ± 0.064` | `0.088 ± 0.052` | `+0.030` / `+0.033 ± 0.021` | `+0.0001` | `0.061 ± 0.035` | `+0.042` / `0.065 ± 0.037` | `+0.017` / `0.061 ± 0.033` |
+| `ws12-fm-flat-wu-dv8-i8-64k-wl20` (`G=248, dv=8`, `8b`) | `s12` / Flat (`64K`, `0.020`) | `0.0081` (`0.0008/0.0127`) | `1.50799` (`1.182`) | `-0.010` | `0.161` | `0.134` | `0.098` | `-0.038` / `-0.033` | `-0.0001` | `0.033` | `+0.014` / `0.045` | `-0.014` / `0.028` |
+| **`ws12-fm-bdet2-wu-dv16-i8-128k`** (`G=248, dv=16`, `8b`) | **`s12` / B-det (`128K`, `0.020`)** | `0.0149` (`0.0016/0.0269`) | **`1.53506` (`0.921`, G4 met)** | `+0.136` | **`0.223`** | **`0.216`** | **`0.205`** | **`+0.183` / `+0.196`** | **`+0.0001`** | **`0.200`** | **`+0.206` / `0.219`** | **`+0.205` / `0.208`** |
+
+- **Cross-regime breakthrough — Hierarchical `B-det 2/3/2 + FastMem` dominates `ws-doclex-s12` (`ρ = 0.25`):**
+  With 25 % shared motifs (`ws-doclex-s12`), `ws12-fm-bdet2-wu-dv16-i8-128k` (`9.0 MF/B`, `71.2 min` on T4,
+  `245.3 kB/s`) **meets Gate G4 (`0.921`) for the first time on `B-det 2/3/2`** and achieves **6× higher
+  `η̄` than Flat `64 KiB` (`0.200` vs `0.033`)**: **`η(1/4/16/64) = 0.223 / 0.221 / 0.216 / 0.205`**
+  (**91.9 % retention** across 64 distractors; `body_first` `99.7 %` retention `0.0350 → 0.0349`),
+  **all-time record end-of-stream recall across every schedule (`end_all = +0.196` `int` / `+0.206` `blk` /
+  `+0.200` `spc`)**, and **`η̄ = 0.200 / 0.219 / 0.208`** (`F = +0.0001`, `drift = -0.0036`, `0.0000` ctx
+  damage) — beating `fifo 64` (`128 KiB` raw FIFO buffer) at the same `128 KiB` byte budget while using
+  **40 % fewer inference FLOPs than Flat**.
+- **Flat `64 KiB` (`wl1 = 0.020`) reveals two distinct basins across seeds:** `s1` and `s2` converged to the
+  ultra-selective **header-only basin** (`β_hdr / β_body = 178×` and `51×`, `η̄ = 0.055 / 0.029`, near-zero
+  drift `-0.002 / -0.004`), whereas `s3` converged to the **body-indexed basin** (`η(64) = 0.146`, `η̄ = 0.099
+  / 0.105 / 0.095`, `end_all = +0.052 / +0.068 / +0.060`). Across all 3 seeds, `wl1 = 0.020` gave positive
+  `η̄` and `end_all` on every seed and schedule (`3-seed mean η̄ = 0.061 ± 0.035` `int` / `0.065 ± 0.037` `blk`
+  / `0.061 ± 0.033` `spc`, ~2× B0 OGD with `F = +0.0001`), while confirming that `ws0-fm-flat-wu-dv8-i8-64k`
+  (`η̄ = 0.205 / 0.243 / 0.218`, `val = 1.54318`) represents the high-performing body-indexed basin rather than
+  a seed-invariant mean.
+- **Consolidated N4 report:** [Persistent learning without forgetting via sparse routed fast memory (N4)](docs/reports/persistent_learning_n4.md).
+
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 
 | n_shared (ρ) | header B / intro | pool bits / intro | true BPB (excl. tags) | test body BPB | `body_first` share of test bodies |
@@ -3127,3 +3160,10 @@ Open after M3:
   `W = 256` `1.7165`, equal-FLOP `flat-full` `1.7810`) with above-chance body chunk alignment;
   see [round 4](#doclex16-round-4-effective-batch-4---grad-accum-4-and-fp16-tensor-cores-on-t4)
   and [the hierarchy report](docs/reports/hierarchy_at_small_scale.md).
+- N4 (persistent learning via sparse routed gated delta-rule `FastMem`): across Phases 2–11, `FastMem`
+  beats 3-seed B0 OGD (`η̄ = 0.030 ± 0.008`, `92.4 %` blocked forgetting) by **3–8×** (`η̄ = 0.092` at `16 KiB`,
+  up to `0.205 / 0.243 / 0.218` at `64 KiB` Flat, and `0.200 / 0.219 / 0.208` with `91.9 %` 64-doc retention
+  and `end = +0.196 / +0.206 / +0.200` on `ws-doclex-s12` with hierarchical `B-det 2/3/2` `128 KiB`) at **0 test-time
+  training FLOPs**, `0.0000` context damage, and `F ≤ 0.0003` forgetting, while Gate G6's strict `16 KiB`
+  retrieval floor (`η̄ ≥ 0.44` vs `intros 8` `0.291`) remains open; see
+  [the N4 persistent learning report](docs/reports/persistent_learning_n4.md).
