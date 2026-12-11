@@ -2926,6 +2926,36 @@ to bind `#tag` with delimiter-stripped motifs.
   champion (`seeds 2 & 3` with `--mem-bb -2.0`) plus `dv = 16, int8` (`G = 248, dk = 32, dv = 16`, `127,472 B ≤
   128 KiB`) on both Flat and B-det `2/3/2` to complete the `16 → 64 → 128 KiB` `int8` capacity curve.
 
+**Phase 10 — Multi-seed `64 KiB` check + `128 KiB` `dv = 16, int8` scaling (`--fp16`, `soft-norm`, `wl1-warmup 0.25`, `bb = −2.0`, `reset 2→256`, 2026-12-11, Colab Tesla T4):**
+
+- **T4 speedup confirmed (`4d61455` + `a462506`):** `48k`-step Flat dropped `94.4 → 77.9 min` (`138.8 → 168.4 kB/s`,
+  **`1.21×` faster**); `64k`-step B-det `2/3/2` dropped `99.3 → 74.1 min` (`176.0 → 235.8 kB/s`, **`1.34×` faster**).
+
+| Run (`Flat`: 48k steps; `B-det`: 64k steps; `0` test train FLOPs) | Arch (`S`, `wl1`) | `β̄` (`β_hdr / β_body`) | Val BPB (G4) | `val bf η` | `int` `η(1)` | `int` `η(16)` | `int` `η(64)` | `int` `end` / `all` | `int` `F` | `int` `η̄` | `blk` `end` / `η̄` | `spc` `end` / `η̄` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ws0-fm-flat-wu-dv8-i8-64k-s2` (`G=248, dv=8`, `8b`) | Flat (`64K`, `0.030`) | `0.0037` (`0.0004/0.0077`) | `1.59007` (`1.208`) | `-0.007` | `0.043` | `0.038` | `0.030` | `+0.003` / `+0.008` | `+0.0001` | `0.019` | `+0.006` / `0.014` | `-0.012` / `0.018` |
+| **`ws0-fm-flat-wu-dv8-i8-64k-s3`** (`G=248, dv=8`, `8b`) | **Flat (`64K`, `0.030`)** | `0.0129` (`0.0004/0.0175`) | `1.57450` (`1.163`) | `+0.135` | `0.229` | `0.213` | **`0.178`** | **`+0.092` / `+0.091`** | `+0.0001` | **`0.134`** | `+0.105` / **`0.146`** | `+0.072` / **`0.138`** |
+| **`ws0-fm-flat-wu-dv16-i8-128k`** (`G=248, dv=16`, `8b`) | **Flat (`128K`, `0.030`)** | `0.0346` (`0.0006/0.0474`) | `1.57108` (`1.198`) | **`+0.291`** | **`0.488`** | **`0.408`** | **`0.284`** | `+0.034` / `+0.036` | **`-0.0000`** | **`0.160`** | `+0.081` / **`0.181`** | `+0.013` / **`0.160`** |
+| **`ws0-fm-bdet2-wu-dv16-i8-128k`** (`G=248, dv=16`, `8b`) | **B-det (`128K`, `0.020`)** | `0.0169` (`0.0003/0.0271`) | `1.63956` (`0.739`) | `+0.208` | `0.148` | `0.143` | **`0.131`** | **`+0.095` / `+0.101`** | **`+0.0001`** | **`0.116`** | **`+0.106` / `0.127`** | **`+0.098` / `0.117`** |
+
+- **Perfect monotonic `16 → 64 → 128 KiB` scaling on hierarchical `B-det 2/3/2` (`9.0 MF/B`, 4/4 runs with zero collapse):**
+  Across `16 → 64 → 128 KiB`, `η(64)` climbs `0.044 → 0.096 →` **`0.131`** (**88.5 % retention** at `d = 64`),
+  `η̄` climbs `0.037 → 0.080 →` **`0.116 / 0.127 / 0.117`** (`3.9–4.2×` B0 OGD), and `end` climbs `+0.030 → +0.065 →`
+  **`+0.101 / +0.106 / +0.102`** (**all-time highest `interleaved` and `spaced` end-of-stream recall across all
+  models**) at `F = +0.0001` and `val η(K = 64) = 0.219`.
+- **Flat `128 KiB` (`dv = 16, int8`) resolves Phase 8 `128k`'s drift/saturation cleanly:** beats Phase 8 `128k`
+  on every metric (`val 1.57108` vs `1.57525`, `G4 1.198` vs `1.015`, `η(64) 0.284` vs `0.274`, `η̄ 0.160 / 0.181 /
+  0.160` vs `0.135 / 0.169 / 0.134`, `end +0.036 / +0.087 / +0.051` vs `-0.004 / +0.051 / +0.007`, `F = -0.0000`,
+  `drift = -0.0012` vs `+0.0058`).
+- **Diagnosis of Flat `64 KiB` seed variance (`wl1 = 0.030` too aggressive):** `64k-s3` grokked at step 4k
+  (`val η(1) = 1.367`) and reached `η(64) = 0.178`, `η̄ = 0.134 / 0.146 / 0.138`, and a new Flat record `end =
+  +0.091 / +0.108 / +0.097` (`+0.0002` drift), but `wl1 = 0.030` over-pruned `β_body` in steps 40k–48k
+  (`0.0349 → 0.0175`, dropping `val η(1) 0.479 → 0.247`), and crushed `64k-s2` (`β̄ → 0.0037`).
+- **Next (Phase 11, [colab/jobs-n4-phase11.sh](colab/jobs-n4-phase11.sh)):** 3-seed confirmation of the `64 KiB`
+  Flat champion at the safer **`wl1 = 0.020`** (`seeds 1, 2, 3`, `bb = -2.0`) plus cross-regime generalization on
+  **`ws-doclex-s12` (`ρ = 0.25` shared motifs)** for both Flat `64 KiB` (`dv=8, int8`) and hierarchical B-det
+  `2/3/2` `128 KiB` (`dv=16, int8`).
+
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 
 | n_shared (ρ) | header B / intro | pool bits / intro | true BPB (excl. tags) | test body BPB | `body_first` share of test bodies |
