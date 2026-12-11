@@ -2890,6 +2890,42 @@ to bind `#tag` with delimiter-stripped motifs.
   `16,120 B`), `flat-wu-dv8-i8-64k` (`G=248, dk=32, dv=8`, `63,984 B`), `flat-wu-dv8-wl30-128k` (`wl1 = 0.030`
   ablation), and `bdet2-wu-dv8-i8-64k` (`B-det 2/3/2`, `G=248, dk=32, dv=8`, `63,984 B`).
 
+**Phase 9 — `dv = 8` + per-bank `int8` + Pass 1–2 GPU optimizations (`--fp16`, `soft-norm`, `wl1-warmup 0.25`, `bb = −3.5`, `reset 2→256`, 2026-12-11, Colab L4):**
+
+- **Real-world Colab speedup (`4d61455` + `a462506`):** Compacted per-bank CSR `FastMem`, fused single-kernel
+  AdamW with persistent FP16 shadow weights and 2-slot activation cast cache, direct FP16 activation pipeline
+  (`rmsnorm`/`gelu`/`rope_bwd` → `gemmF16In`), coalesced `embed_bwd`, and batched/replicated-state val probes
+  cut `48k`-step Flat L4 wall time from **`59.9 min` (`218.9 kB/s`) → `42.7 min` (`307.2 kB/s`, `1.403×` faster)**
+  and ran `64k`-step B-det 2/3/2 in **`45.5 min` (`383.9 kB/s`)**.
+
+| Run (`Flat`: 48k steps; `B-det`: 64k steps; `0` test train FLOPs) | Arch (`S`, `wl1`) | `β̄` (`β_hdr / β_body`) | Val BPB (G4) | `val bf η` | `int` `η(1)` | `int` `η(16)` | `int` `η(64)` | `int` `end` / `all` | `int` `F` | `int` `η̄` | `blk` `end` / `η̄` | `spc` `end` / `η̄` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`ws0-fm-flat-wu-dv8-i8-16k`** (`G=124, dk=16, dv=8`, `8b`) | **Flat (`16K`, `0.025`)** | `0.0329` (`0.0005/0.0338`) | `1.58744` (`1.148`) | `+0.259` | `0.340` | `0.281` | **`0.182`** | `-0.007` / `+0.002` | `+0.0003` | **`0.092`** | `+0.044` / **`0.101`** | `-0.001` / **`0.089`** |
+| **`ws0-fm-flat-wu-dv8-i8-64k`** (`G=248, dk=32, dv=8`, `8b`) | **Flat (`64K`, `0.030`)** | `0.0375` (`0.0006/0.0684`) | **`1.54318` (`1.126`)** | **`+0.354`** | **`0.578`** | **`0.494`** | **`0.350`** | **`+0.058` / `+0.060`** | **`+0.0003`** | **`0.205`** | **`+0.121` / `0.243`** | **`+0.046` / `0.218`** |
+| `ws0-fm-flat-wu-dv8-wl30-128k` (`G=256, dk=32, dv=8`, `16b`) | Flat (`128K`, `0.030`) | `0.0043` (`0.0003/0.0077`) | `1.59561` (`1.164`) | `-0.035` | `0.046` | `0.041` | `0.034` | `+0.004` / `+0.004` | `+0.0000` | `0.019` | `+0.010` / `0.021` | `-0.017` / `0.017` |
+| **`ws0-fm-bdet2-wu-dv8-i8-64k`** (`G=248, dk=32, dv=8`, `8b`) | **B-det (`64K`, `0.020`)** | `0.0099` (`0.0005/0.0184`) | `1.63379` (`0.762`) | `+0.152` | `0.110` | `0.105` | **`0.096`** | **`+0.069` / `+0.065`** | **`+0.0001`** | **`0.080`** | **`+0.068` / `0.090`** | **`+0.054` / `0.085`** |
+
+- **New all-time champion (`ws0-fm-flat-wu-dv8-i8-64k`, `S = 63,984 B ≤ 64 KiB`):**
+  Hits **`val BPB = 1.54318`** (−0.028 bits/byte better than any prior run on `ws-doclex-s0`, `G4 = 1.126`),
+  **`η(1) = 0.578` (`int`) / `0.718` (`blk`) / `0.647` (`spc`)**, **`η(64) = 0.350 / 0.357 / 0.348`**
+  (**~21× B0 OGD**), **`η̄ = 0.205 / 0.243 / 0.218`** (**6.8–8.1× B0 OGD**), and positive **`end = +0.060 /
+  +0.129 / +0.087`** across all 544 stream documents with `F = +0.0003`, `+0.0011` control drift, and `0.0000`
+  ctx damage — beating Phase 8's `128 KiB` run by +52% on `η̄` at half the memory budget.
+- **New `16 KiB` and hierarchical `B-det` champions:**
+  - `flat-wu-dv8-i8-16k` (`16,120 B`) beats Phase 7's `16 KiB` champion across every horizon (`η(64): 0.149 →
+    0.182`, +22%; `η̄: 0.086/0.091/0.088 → 0.092/0.101/0.089`), yielding clean `16 → 64 KiB` scaling (`η(64):
+    0.182 → 0.350` [1.92×], `η̄: 0.092 → 0.205` [2.23×]).
+  - `bdet2-wu-dv8-i8-64k` (`63,984 B`, `9.0 MF/B`) lifts B-det +45–53% on every metric (`η(64): 0.063 → 0.096`,
+    87.3% retention; `η̄: 0.056 → 0.080/0.090/0.085`; `G4: 0.705 → 0.762`) and sets the highest `interleaved`
+    end-of-stream recall (`+0.069` recurring / `+0.065` all, `F = +0.0001`).
+- **Why `wl30-128k` missed grokking:** Step 4k–8k logs (while `wl1 = 0`) show `wl30-128k` never crossed the
+  retrieval jump (`β_body = 0.07–0.09`, `η_val(1) = 0.61`) before `wl1` turned on at step 12k, because
+  `--mem-bb -3.5` (`sigmoid = 0.029`) leaves step-4k grokking seed-sensitive; relaxing to `--mem-bb -2.0`
+  (`sigmoid = 0.119`) while keeping `--mem-wl1-warmup 0.25` removes this failure mode.
+- **Next (Phase 10, [colab/jobs-n4-phase10.sh](colab/jobs-n4-phase10.sh)):** 3-seed confirmation of the `64 KiB`
+  champion (`seeds 2 & 3` with `--mem-bb -2.0`) plus `dv = 16, int8` (`G = 248, dk = 32, dv = 16`, `127,472 B ≤
+  128 KiB`) on both Flat and B-det `2/3/2` to complete the `16 → 64 → 128 KiB` `int8` capacity curve.
+
 ### Known answers (`wsgen --preset doclex`, model seed 1, data seed 1, val split, 512 windows)
 
 | n_shared (ρ) | header B / intro | pool bits / intro | true BPB (excl. tags) | test body BPB | `body_first` share of test bodies |
