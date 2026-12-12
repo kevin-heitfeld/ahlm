@@ -3167,3 +3167,13 @@ Open after M3:
   training FLOPs**, `0.0000` context damage, and `F ≤ 0.0003` forgetting, while Gate G6's strict `16 KiB`
   retrieval floor (`η̄ ≥ 0.44` vs `intros 8` `0.291`) remains open; see
   [the N4 persistent learning report](docs/reports/persistent_learning_n4.md).
+- N5 (slow-weight consolidation from `FastMem` without raw documents, Gate G7): across 5 phases (85 L4 runs),
+  pure generative replay + soft-KL distillation (`--method consolidate`) genuinely transfers world knowledge
+  into `M = 0` slow weights (`slowEnd = +0.032` on `s0 64 KiB` Flat, `+0.062` with `early +0.079 > late +0.046`
+  on `s12 128 KiB` `B-det`), functional `θ_0` anchoring (`--anchor-seqs`) cuts drift `10–25×` and lifts
+  short-lag retention to `η(1) = 0.95–0.99`, and clean `gen-cur` (`--cur-per-step`, 0 stored raw docs) adds
+  `+0.020..+0.029` slow retention on `s0 16 KiB` with `4–5×` less context damage than FLOP-matched `B2-16K-2x`.
+  However, **Gate G7 is not met** (`lost = 0.84–0.90` on unconfounded `s0` runs): a full-buffer `B1` multitask
+  oracle (`1,088 KiB`, `790 T` FLOPs) caps at `η(end) = 0.145` in this `3.3M`-parameter model's slow weights,
+  far below `FastMem`'s `η(τ) = 0.35–0.90`; see
+  [the N5 consolidation report](docs/reports/persistent_learning_n5.md).
