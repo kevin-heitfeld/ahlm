@@ -387,12 +387,18 @@ pub const Model = struct {
         if (len > 0) try self.dev.zero(f32, self.grads.slice(off, len));
     }
 
+    /// Parameter offset where layers strictly above FastMem begin (0 if FastMem is disabled).
+    pub fn lowerParamEnd(self: *const Model) usize {
+        if (!self.c.mem.enabled()) return 0;
+        const mid = self.c.mem.insertAfter(self.c.n_layers);
+        return self.lay.layers[mid].g1.off;
+    }
+
     /// Zero gradients on all layers at or below FastMem (plus FastMem itself), leaving only
     /// layers strictly above FastMem (`stack_hi`, `gf`, `wout`) trainable.
     pub fn zeroLowerGrads(self: *Model) !void {
         if (self.c.mem.enabled()) {
-            const mid = self.c.mem.insertAfter(self.c.n_layers);
-            const upper_off = self.lay.layers[mid].g1.off;
+            const upper_off = self.lowerParamEnd();
             if (upper_off > 0) try self.dev.zero(f32, self.grads.slice(0, upper_off));
             try self.zeroMemGrads();
         }
