@@ -19,6 +19,7 @@ const std = @import("std");
 const cfgmod = @import("config.zig");
 const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
+const slowmoe = @import("slowmoe.zig");
 const Tensor = cfgmod.Tensor;
 const LayerParams = cfgmod.LayerParams;
 
@@ -48,6 +49,8 @@ pub const BdetConfig = struct {
     aux: auxmod.AuxConfig = .{},
     /// Optional persistent fast-memory layer inserted inside the chunk-level `main` stack (N4).
     mem: fastmem.MemConfig = .{},
+    /// Optional sparse routed residual FFN experts attached to `main_hi` layers strictly above FastMem (N7).
+    moe: slowmoe.MoeConfig = .{},
 
     pub fn headDim(c: BdetConfig) u32 {
         return c.d_model / c.n_heads;
@@ -61,9 +64,13 @@ pub const BdetConfig = struct {
         if (!ok) return error.InvalidConfig;
         try c.aux.validate();
         try c.mem.validate();
+        try c.moe.validate();
         if (c.mem.enabled()) {
             const mid = c.mem.insertAfter(c.main_layers);
             if (mid == 0 or mid > c.main_layers) return error.InvalidConfig;
+        }
+        if (c.moe.enabled()) {
+            if (!c.mem.enabled() or c.mem.insertAfter(c.main_layers) >= c.main_layers) return error.InvalidConfig;
         }
     }
 };
@@ -78,6 +85,8 @@ pub const Layout = struct {
     gf: Tensor,
     wout: Tensor,
     mem: fastmem.MemParams,
+    moe_off: usize,
+    moe: []slowmoe.MoeLayerParams,
     /// Auxiliary prediction heads [d, d] (first `aux_n`), after all model tensors.
     aux: [auxmod.max_horizons]Tensor,
     aux_n: usize,
@@ -129,6 +138,10 @@ pub const Layout = struct {
                 try ctx.l.append(ctx.a, tensor);
             }
         }.add);
+        self.moe_off = off;
+        const n_hi: usize = if (c.moe.enabled()) c.main_layers - c.mem.insertAfter(c.main_layers) else 0;
+        self.moe = try slowmoe.initLayout(gpa, &off, &list, n_hi, d, c.moe);
+        errdefer if (self.moe.len > 0) gpa.free(self.moe);
         self.aux_off = off;
         self.aux_n = c.aux.count();
         self.aux = @splat(.{ .off = off, .rows = 0, .cols = 0, .decay = false });
@@ -142,6 +155,7 @@ pub const Layout = struct {
         gpa.free(self.enc);
         gpa.free(self.main);
         gpa.free(self.dec);
+        if (self.moe.len > 0) gpa.free(self.moe);
         gpa.free(self.tensors);
     }
 
@@ -179,6 +193,7 @@ pub fn initParams(lay: *const Layout, c: BdetConfig, params: []f32, seed: u64) v
         }
     }
     lay.mem.initSpecial(c.mem, params, rs);
+    if (lay.moe.len > 0) slowmoe.scaleInitParams(lay.moe, params, rs);
 }
 
 /// Analytic forward FLOPs per byte given the mean chunk length (bytes per chunk).
@@ -192,5 +207,7 @@ pub fn forwardFlopsPerByte(c: BdetConfig, bytes_per_chunk: f64) f64 {
         @as(f64, @floatFromInt(c.dec_layers)) * (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.dec_window)) + 1, T / 2));
     const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc + 1) / 2) / bytes_per_chunk;
     const mem_f = c.mem.flopsPerByte(c.d_model) / bytes_per_chunk;
-    return local + main + mem_f + 2 * 2 * d * d + 2 * d * 256;
+    const n_hi: f64 = if (c.moe.enabled()) @floatFromInt(c.main_layers - c.mem.insertAfter(c.main_layers)) else 0;
+    const moe_f = n_hi * c.moe.flopsPerChunk(c.d_model) / bytes_per_chunk;
+    return local + main + mem_f + moe_f + 2 * 2 * d * d + 2 * d * 256;
 }

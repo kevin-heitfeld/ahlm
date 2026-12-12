@@ -3397,3 +3397,104 @@ extern "C" __global__ void fm_scale_banks(float* m, const float* bank_scales, in
     int g = (int)(i / bank_elems);
     m[i] *= bank_scales[g];
 }
+
+// ================================================================ N7 SlowMoE (Sparse Routed Slow FFN Experts)
+
+// Count valid routed tokens per expert (topk_idx[i] < 0 for padded chunks).
+extern "C" __global__ void moe_count(const int* topk_idx, int* counts, int NK) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= NK) return;
+    int e = topk_idx[i];
+    if (e >= 0) atomicAdd(&counts[e], 1);
+}
+
+// Exclusive prefix sum over expert counts (E <= 256, single thread block of 1 thread).
+extern "C" __global__ void moe_prefix_sum(const int* counts, int* offsets, int* cursor, int E) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int s = 0;
+    for (int e = 0; e < E; e++) {
+        offsets[e] = s;
+        cursor[e] = s;
+        s += counts[e];
+    }
+    offsets[E] = s;
+}
+
+// Assign each (token, slot) pair to its contiguous per-expert bucket position (-1 for padded).
+extern "C" __global__ void moe_assign_pos(const int* topk_idx, int* cursor, int* pair_pos, int NK) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= NK) return;
+    int e = topk_idx[i];
+    pair_pos[i] = (e >= 0) ? atomicAdd(&cursor[e], 1) : -1;
+}
+
+// Gather input rows h2[t] into contiguous expert buckets x_perm[pair_pos[t*K+a]].
+extern "C" __global__ void moe_gather_rows(const float* h2, const int* pair_pos, float* x_perm, int N, int K, int d) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long tot = (long long)N * K * d;
+    if (idx >= tot) return;
+    int c = (int)(idx % d);
+    long long pair = idx / d;
+    int p = pair_pos[pair];
+    if (p < 0) return;
+    long long t = pair / K;
+    x_perm[(long long)p * d + c] = h2[t * d + c];
+}
+
+// Weighted residual combine: x_out[t, c] += sum_a topk_w[t, a] * y_perm[pair_pos[t, a], c].
+extern "C" __global__ void moe_combine_fwd(const float* y_perm, const int* pair_pos, const float* topk_w,
+                                           float* x_out, int N, int K, int d) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long tot = (long long)N * d;
+    if (idx >= tot) return;
+    int c = (int)(idx % d);
+    long long t = idx / d;
+    float s = 0.f;
+    for (int a = 0; a < K; a++) {
+        int p = pair_pos[t * K + a];
+        if (p >= 0) s += topk_w[t * K + a] * y_perm[(long long)p * d + c];
+    }
+    x_out[idx] += s;
+}
+
+// Backward of moe_combine_fwd: 1 warp per (token, slot) pair.
+extern "C" __global__ void moe_combine_bwd(const float* dx_out, const float* y_perm, const int* pair_pos,
+                                           const float* topk_w, float* dy_perm, float* dtopk_w, int N, int K, int d) {
+    long long pair = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (pair >= (long long)N * K) return;
+    int p = pair_pos[pair];
+    if (p < 0) {
+        if (lane == 0) dtopk_w[pair] = 0.f;
+        return;
+    }
+    long long t = pair / K;
+    float w = topk_w[pair];
+    const float* dxr = dx_out + t * d;
+    const float* yr = y_perm + (long long)p * d;
+    float* dyr = dy_perm + (long long)p * d;
+    float dot = 0.f;
+    for (int c = lane; c < d; c += 32) {
+        float dxv = dxr[c];
+        float yv = yr[c];
+        dyr[c] = w * dxv;
+        dot += dxv * yv;
+    }
+    dot = warp_sum(dot);
+    if (lane == 0) dtopk_w[pair] = dot;
+}
+
+// Scatter-add expert input gradients dx_perm back into dh2[t, c] (zero atomics).
+extern "C" __global__ void moe_scatter_bwd(const float* dx_perm, const int* pair_pos, float* dh2, int N, int K, int d) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long tot = (long long)N * d;
+    if (idx >= tot) return;
+    int c = (int)(idx % d);
+    long long t = idx / d;
+    float s = 0.f;
+    for (int a = 0; a < K; a++) {
+        int p = pair_pos[t * K + a];
+        if (p >= 0) s += dx_perm[(long long)p * d + c];
+    }
+    dh2[idx] += s;
+}

@@ -9,6 +9,7 @@ const std = @import("std");
 const gpu = @import("../gpu/device.zig");
 const cfgmod = @import("config.zig");
 const ops = @import("ops.zig");
+const slowmoe = @import("slowmoe.zig");
 const Device = gpu.Device;
 const Buf = ops.Buf;
 const Buf16 = ops.Buf16;
@@ -43,6 +44,12 @@ pub const Dims = struct {
     eps: f32,
     /// Optional per-query lower key bound [B*T] (attention sees keys lo[t] .. t only).
     lo: ?gpu.Buffer(i32) = null,
+    /// Allocate f32 `h2` even under `fp16_tc` so an attached `SlowMoE` can read `h2` directly.
+    has_moe: bool = false,
+    /// Optional B-det chunk-count pointer and valid chunk count for attached `SlowMoE`.
+    ccount_ptr: u64 = 0,
+    n_valid: usize = 0,
+    want_grad: bool = false,
 
     pub fn N(self: Dims) usize {
         return self.B * self.T;
@@ -128,6 +135,7 @@ pub const Stack = struct {
     windows: []c_int,
     xs: []Buf,
     acts: []LayerActs,
+    moe: ?*slowmoe.SlowMoE = null,
 
     /// `window_of(l)` gives the attention window of layer l (maxInt = unlimited).
     pub fn init(gpa: std.mem.Allocator, arena: *ops.DevArena, dims: Dims, layers: []const LayerParams, windows: []const u32) !Stack {
@@ -152,7 +160,7 @@ pub const Stack = struct {
                 .o = try arena.f32s(N * dims.d),
                 .lse = try arena.f32s(N * dims.H),
                 .x_mid = try arena.f32s(N * dims.d),
-                .h2 = if (use_f16) .{} else try arena.f32s(N * dims.d),
+                .h2 = if (use_f16 and !dims.has_moe) .{} else try arena.f32s(N * dims.d),
                 .h2_f16 = if (use_f16) try arena.u16s(N * dims.d) else .{},
                 .r2 = try arena.f32s(N),
                 .a = try arena.f32s(N * dims.ff),
@@ -223,7 +231,12 @@ pub const Stack = struct {
             try dev.gemm(false, false, N, d, d, 1, a.o, t(P, lp.wo), 0, a.x_mid);
             const x_out = self.xs[l + 1];
             if (f16_acts) {
-                try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                if (self.moe != null) {
+                    try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                    try dev.launch(k.f32_to_f16_buf, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ a.h2.ptr, a.h2_f16.ptr, @as(i64, @intCast(N * d)), @as(f32, 1.0) });
+                } else {
+                    try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                }
                 try dev.gemmF16In(false, false, N, ff, d, 1, a.h2_f16, 1.0, t(P, lp.w1), 1.0, 0, a.a);
                 try dev.launch(k.gelu_fwd_f16, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u_f16.ptr, @as(i64, @intCast(nff)) });
                 try dev.gemmF16In(false, false, N, d, ff, 1, a.u_f16, 1.0, t(P, lp.w2), 1.0, 0, x_out);
@@ -232,6 +245,10 @@ pub const Stack = struct {
                 try dev.gemm(false, false, N, ff, d, 1, a.h2, t(P, lp.w1), 0, a.a);
                 try dev.launch(k.gelu_fwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u.ptr, @as(i64, @intCast(nff)) });
                 try dev.gemm(false, false, N, d, ff, 1, a.u, t(P, lp.w2), 0, x_out);
+            }
+            if (self.moe) |moe| {
+                const nv = if (dm.n_valid > 0) dm.n_valid else N;
+                try moe.forwardLayer(l, dev, k, P, a.h2, x_out, N, dm.ccount_ptr, dm.T, nv, dm.want_grad);
             }
             if (l + 1 == self.layers.len) {
                 try dev.launch(k.hpgm_add_inplace, add_grid, .{ 256, 1, 1 }, 0, .{ x_out.ptr, a.x_mid.ptr, ci(N * d) });
@@ -278,7 +295,12 @@ pub const Stack = struct {
             try dev.gemm(false, false, N, d, d, 1, a.o, t(P, lp.wo), 0, a.x_mid);
             const x_out = self.xs[l + 1];
             if (f16_acts) {
-                try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                if (self.moe != null) {
+                    try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                    try dev.launch(k.f32_to_f16_buf, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ a.h2.ptr, a.h2_f16.ptr, @as(i64, @intCast(N * d)), @as(f32, 1.0) });
+                } else {
+                    try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                }
                 try dev.gemmF16In(false, false, N, ff, d, 1, a.h2_f16, 1.0, t(P, lp.w1), 1.0, 0, a.a);
                 try dev.launch(k.gelu_fwd_f16, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u_f16.ptr, @as(i64, @intCast(nff)) });
                 try dev.gemmF16In(false, false, N, d, ff, 1, a.u_f16, 1.0, t(P, lp.w2), 1.0, 0, x_out);
@@ -287,6 +309,10 @@ pub const Stack = struct {
                 try dev.gemm(false, false, N, ff, d, 1, a.h2, t(P, lp.w1), 0, a.a);
                 try dev.launch(k.gelu_fwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u.ptr, @as(i64, @intCast(nff)) });
                 try dev.gemm(false, false, N, d, ff, 1, a.u, t(P, lp.w2), 0, x_out);
+            }
+            if (self.moe) |moe| {
+                const nv = if (dm.n_valid > 0) dm.n_valid else N;
+                try moe.forwardLayer(l, dev, k, P, a.h2, x_out, N, dm.ccount_ptr, dm.T, nv, dm.want_grad);
             }
             if (l + 1 == self.layers.len) {
                 try dev.launch(k.hpgm_add_inplace, add_grid, .{ 256, 1, 1 }, 0, .{ x_out.ptr, a.x_mid.ptr, ci(N * d) });
@@ -326,6 +352,9 @@ pub const Stack = struct {
                 try dev.launch(k.gelu_bwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, ws.du.ptr, @as(i64, @intCast(nff)) });
                 try dev.gemm(true, false, d, ff, N, 1, a.h2, ws.du, 0, t(G, lp.w1));
                 try dev.gemm(false, true, N, d, ff, 1, ws.du, t(P, lp.w1), 0, ws.dh);
+            }
+            if (self.moe) |moe| {
+                try moe.backwardLayer(l, dev, k, P, G, a.h2, dx, ws.dh, N, dm.ccount_ptr, dm.T);
             }
             try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ a.x_mid.ptr, t(P, lp.g2).ptr, a.r2.ptr, ws.dh.ptr, dx.ptr, t(G, lp.g2).ptr, ci(N), ci(d) });
             // attention

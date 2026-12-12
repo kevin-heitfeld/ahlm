@@ -45,6 +45,7 @@ const stackmod = @import("stack.zig");
 const ops = @import("ops.zig");
 const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
+const slowmoe = @import("slowmoe.zig");
 const train = @import("train.zig");
 const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
@@ -67,6 +68,9 @@ pub const ConsolidateScope = enum {
     /// Only chunk-level FFN weights (g2, w1, w2) in `main_hi` strictly above FastMem (B-det);
     /// also freezes the byte-level decoder `dec`, `gf`, and `wout`.
     main_ffn,
+    /// Only routed SlowMoE expert weights (`w1`, `w2`) in `main_hi` (B-det); freezes 100% of
+    /// the shared dense backbone (including shared FFNs, attention, FastMem, dec) and MoE routers.
+    main_moe,
 };
 
 /// How FastMem state M is released after a consolidation cycle (plan Section 5.3 step 3).
@@ -768,6 +772,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
             bytes_per_chunk: f64 = 4,
             aux: ?auxmod.SummaryAux = null,
             mem: ?fastmem.SummaryMem = null,
+            moe: ?slowmoe.SummaryMoe = null,
         },
     };
     const sum_text = try readFile(gpa, io, "runs/{s}/summary.json", .{o.meta_run});
@@ -800,6 +805,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
             .seq_len = m.seq_len,
             .aux = try auxmod.SummaryAux.config(m.aux),
             .mem = fastmem.SummaryMem.toConfig(m.mem),
+            .moe = slowmoe.SummaryMoe.toConfig(m.moe),
         };
         try c.validate();
         const bpc = if (m.bytes_per_chunk > 1.0) m.bytes_per_chunk else @as(f64, c.target_ratio);
@@ -1418,6 +1424,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 .upper => try model.zeroLowerGrads(),
                                 .upper_ffn => try model.zeroUpperNonFfnGrads(true),
                                 .main_ffn => try model.zeroUpperNonFfnGrads(false),
+                                .main_moe => try model.zeroNonMoeGrads(),
                             }
                             updates += 1;
                             hp.lr = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;

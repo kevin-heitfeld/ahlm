@@ -114,6 +114,14 @@ pub const Kernels = struct {
     anchor_grad: Kernel,
     scale_buf: Kernel,
     fm_scale_banks: Kernel,
+    // N7 SlowMoE (slowmoe.zig)
+    moe_count: Kernel,
+    moe_prefix_sum: Kernel,
+    moe_assign_pos: Kernel,
+    moe_gather_rows: Kernel,
+    moe_combine_fwd: Kernel,
+    moe_combine_bwd: Kernel,
+    moe_scatter_bwd: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);

@@ -417,6 +417,10 @@ pub const Model = struct {
         const head_len = self.lay.wout.off + self.lay.wout.len() - head_off;
         try self.dev.zero(f32, self.grads.slice(head_off, head_len));
     }
+
+    pub fn zeroNonMoeGrads(_: *Model) !void {
+        return error.InvalidConfig;
+    }
 };
 
 // ------------------------------------------------------------------ tests

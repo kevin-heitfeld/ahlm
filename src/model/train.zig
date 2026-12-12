@@ -1742,6 +1742,16 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try j.fieldInt("stored_bytes", c.mem.storedBytes());
             try j.endObject();
         }
+        if (c.moe.enabled()) {
+            try j.key("moe");
+            try j.beginObject();
+            try j.fieldInt("experts", c.moe.experts);
+            try j.fieldInt("topk", c.moe.topk);
+            try j.fieldInt("d_exp", c.moe.d_exp);
+            try j.fieldFloat("balance_weight", c.moe.balance_weight);
+            try j.fieldFloat("bal_ema", c.moe.bal_ema);
+            try j.endObject();
+        }
     }
     try j.fieldInt("params", n_params);
     if (comptime M == hpgm.Model) {

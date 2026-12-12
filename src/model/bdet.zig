@@ -12,6 +12,7 @@ const stackmod = @import("stack.zig");
 const bc = @import("bdet_config.zig");
 const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
+const slowmoe = @import("slowmoe.zig");
 const perf = @import("../core/perf.zig");
 const Device = gpu.Device;
 const Buf = ops.Buf;
@@ -45,6 +46,7 @@ pub const Model = struct {
     main_hi: ?stackmod.Stack,
     fm: fastmem.FastMem,
     fm_out: Buf,
+    moe: ?slowmoe.SlowMoE,
     dec: stackmod.Stack,
     ws: stackmod.Workspace,
     qr: Buf,
@@ -125,21 +127,26 @@ pub const Model = struct {
             const mid = c.mem.insertAfter(c.main_layers);
             self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main[0..mid], w_main[0..mid]);
             if (mid < c.main_layers) {
-                self.main_hi = try stackmod.Stack.init(gpa, a, dims, self.lay.main[mid..c.main_layers], w_main[mid..c.main_layers]);
+                var dims_hi = dims;
+                dims_hi.has_moe = c.moe.enabled();
+                self.main_hi = try stackmod.Stack.init(gpa, a, dims_hi, self.lay.main[mid..c.main_layers], w_main[mid..c.main_layers]);
                 self.fm_out = .{ .ptr = 0, .len = 0 };
             } else {
                 self.main_hi = null;
                 self.fm_out = try a.f32s(N * d);
             }
             self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, N, max_b_alloc, self.lay.mem);
+            self.moe = if (c.moe.enabled()) try slowmoe.SlowMoE.init(gpa, a, dev, c.moe, d, N, self.lay.moe) else null;
         } else {
             self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main, w_main[0..c.main_layers]);
             self.main_hi = null;
             self.fm_out = .{ .ptr = 0, .len = 0 };
             self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, N, 1, self.lay.mem);
+            self.moe = null;
         }
         errdefer self.main.deinit(gpa);
         errdefer if (self.main_hi) |*mh| mh.deinit(gpa);
+        errdefer if (self.moe) |*mo| mo.deinit();
         self.dec = try stackmod.Stack.init(gpa, a, dims, self.lay.dec, w_dec[0..c.dec_layers]);
         errdefer self.dec.deinit(gpa);
         self.ws = try stackmod.Workspace.init(a, N, d, c.d_ff, c.n_heads);
@@ -173,6 +180,7 @@ pub const Model = struct {
         self.opt.deinit();
         self.aux.deinit();
         self.enc.deinit(self.gpa);
+        if (self.moe) |*mo| mo.deinit();
         if (self.main_hi) |*mh| mh.deinit(self.gpa);
         self.main.deinit(self.gpa);
         self.dec.deinit(self.gpa);
@@ -212,6 +220,11 @@ pub const Model = struct {
 
     pub fn memBalanceLoss(self: *Model) !f64 {
         return self.fm.balanceLoss(self.dev);
+    }
+
+    pub fn moeBalanceLoss(self: *const Model) !f64 {
+        if (self.moe) |*mo| return mo.balanceLoss(self.dev);
+        return 0;
     }
 
     pub fn memMeanBeta(self: *const Model) !f64 {
@@ -311,6 +324,10 @@ pub const Model = struct {
             if (self.main_hi) |*mh| {
                 mh.dims.B = B;
                 mh.dims.T = Tc;
+                mh.dims.ccount_ptr = self.ccount.ptr;
+                mh.dims.n_valid = chunks;
+                mh.dims.want_grad = want_grad;
+                mh.moe = if (self.moe) |*mo| mo else null;
                 try mh.forward(dev, k, P);
                 break :blk mh.output();
             }
@@ -374,7 +391,10 @@ pub const Model = struct {
         try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ main_out.ptr, self.zs.ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.dzs.ptr, dmain.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         if (self.aux.nh > 0) try self.aux.backward(dev, P, G, main_out, dmain, B * Tc);
         if (c.mem.enabled()) {
-            if (self.main_hi) |*mh| try mh.backward(dev, k, P, G, self.ws, dmain);
+            if (self.main_hi) |*mh| {
+                mh.moe = if (self.moe) |*mo| mo else null;
+                try mh.backward(dev, k, P, G, self.ws, dmain);
+            }
             try self.fm.backward(dev, k, P, G, self.main.output(), dmain);
         }
         try self.main.backward(dev, k, P, G, self.ws, dmain);
@@ -409,8 +429,22 @@ pub const Model = struct {
     pub fn zeroMemGrads(self: *Model) !void {
         if (!self.c.mem.enabled()) return;
         const off = self.lay.mem.gn.off;
-        const len = self.lay.aux_off - off;
+        const len = self.lay.moe_off - off;
         if (len > 0) try self.dev.zero(f32, self.grads.slice(off, len));
+    }
+
+    /// Zero all gradients except the routed SlowMoE expert weights (`w1`, `w2`) in `main_hi`,
+    /// freezing 100% of the shared dense model (emb, enc, router, main, FastMem, shared FFNs,
+    /// attention, dec, gf, wout) AND freezing SlowMoE routers (`wr`) so routing cannot drift.
+    pub fn zeroNonMoeGrads(self: *Model) !void {
+        if (self.lay.moe.len == 0) return error.InvalidConfig;
+        if (self.lay.moe_off > 0) try self.dev.zero(f32, self.grads.slice(0, self.lay.moe_off));
+        if (self.lay.aux_off < self.lay.total) {
+            try self.dev.zero(f32, self.grads.slice(self.lay.aux_off, self.lay.total - self.lay.aux_off));
+        }
+        for (self.lay.moe) |lp| {
+            try self.dev.zero(f32, self.grads.slice(lp.wr.off, lp.wr.len()));
+        }
     }
 
     /// Parameter offset where layers strictly above FastMem begin (0 if FastMem is disabled).
@@ -725,4 +759,128 @@ test "B-det zeroUpperNonFfnGrads preserves only upper FFN slices (main_ffn and u
     try testing.expectEqual(@as(f32, 0.0), got[model.lay.gf.off]);
     try testing.expectEqual(@as(f32, 0.0), got[model.lay.wout.off]);
     try testing.expectEqual(@as(f32, 0.0), got[model.lay.mem.wo.off]);
+}
+
+test "B-det + FastMem + SlowMoE: gradients match finite differences and zeroNonMoeGrads isolates experts" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const c: bc.BdetConfig = .{
+        .d_model = 64,
+        .n_heads = 2,
+        .d_ff = 128,
+        .enc_layers = 1,
+        .main_layers = 3,
+        .dec_layers = 1,
+        .enc_window = 5,
+        .dec_window = 5,
+        .n_max = 4,
+        .target_ratio = 2.5,
+        .ratio_weight = 0.03,
+        .seq_len = 24,
+        .mem = .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .balance_weight = 0.05, .bal_ema = 1.0, .write_l1 = 0.0, .soft_norm = true, .layer = 1 },
+        .moe = .{ .experts = 6, .topk = 2, .d_exp = 32, .balance_weight = 0.05, .bal_ema = 1.0 },
+    };
+    const B: usize = 2;
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+
+    const p = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p);
+    model.initParams(p, 29);
+    var rng = Rng.init(53);
+    for (p) |*x| x.* += @floatCast((rng.uniform() - 0.5) * 0.06);
+    try model.setParams(p);
+
+    const N = B * c.seq_len;
+    const inputs = try gpa.alloc(i32, N);
+    defer gpa.free(inputs);
+    const targets = try gpa.alloc(i32, N);
+    defer gpa.free(targets);
+    for (0..B) |b| {
+        inputs[b * c.seq_len] = 256;
+        for (0..c.seq_len) |t_| {
+            const sym: i32 = @intCast((b * 41 + t_ * 17 + t_ / 3) % 256);
+            targets[b * c.seq_len + t_] = sym;
+            if (t_ + 1 < c.seq_len) inputs[b * c.seq_len + t_ + 1] = sym;
+        }
+    }
+    const losses = try gpa.alloc(f32, N);
+    defer gpa.free(losses);
+
+    model.setShape(B, c.seq_len);
+    model.setMemMode(B, c.seq_len, true);
+    try model.resetMem();
+    try model.setBatch(inputs, targets);
+    try model.forward(true);
+    try model.backward();
+    const grads = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(grads);
+    try model.getGrads(grads);
+
+    const evalLoss = struct {
+        fn f(m: *Model, params_h: []const f32, loss_h: []f32) !f64 {
+            try m.setParams(params_h);
+            try m.resetMem();
+            try m.forward(false);
+            try m.getLosses(loss_h);
+            var ce: f64 = 0;
+            for (loss_h) |x| ce += x;
+            ce /= @floatFromInt(loss_h.len);
+            const bal_fm = try m.memBalanceLoss();
+            const bal_moe = try m.moeBalanceLoss();
+            return ce + bal_fm + bal_moe;
+        }
+    }.f;
+
+    // Check finite differences on SlowMoE wr, w1, w2 and shared main_hi w1/w2 across both MoE layers
+    const lp0 = model.lay.moe[0];
+    const lp1 = model.lay.moe[1];
+    // Pick indices with non-zero analytical gradient (so active routed experts are tested)
+    const check_tensors = [_]Tensor{ lp0.wr, lp0.w1, lp0.w2, lp1.wr, lp1.w1, lp1.w2, model.lay.main[1].w1, model.lay.main[1].w2 };
+    const eps: f32 = 1e-3;
+    var checked: usize = 0;
+    for (check_tensors) |ten| {
+        var best_idx: usize = ten.off;
+        var best_abs: f32 = -1;
+        for (ten.off .. ten.off + ten.len()) |idx| {
+            if (@abs(grads[idx]) > best_abs) {
+                best_abs = @abs(grads[idx]);
+                best_idx = idx;
+            }
+        }
+        try testing.expect(best_abs > 1e-6);
+        const orig = p[best_idx];
+        p[best_idx] = orig + eps;
+        const lp_v = try evalLoss(&model, p, losses);
+        p[best_idx] = orig - eps;
+        const lm_v = try evalLoss(&model, p, losses);
+        p[best_idx] = orig;
+        const fd = (lp_v - lm_v) / (2.0 * @as(f64, eps));
+        const ana: f64 = grads[best_idx];
+        try testing.expectApproxEqAbs(fd, ana, 2e-2 * @max(@abs(fd), @abs(ana)) + 2e-4);
+        checked += 1;
+    }
+    try testing.expectEqual(@as(usize, 8), checked);
+
+    // Verify zeroNonMoeGrads preserves ONLY moe[*].{w1, w2} and zeroes routers wr + all dense/FastMem weights
+    const ones = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(ones);
+    @memset(ones, 1.0);
+    try dev.upload(f32, model.grads, ones);
+    try model.zeroNonMoeGrads();
+    try model.getGrads(grads);
+    try testing.expectEqual(@as(f32, 0.0), grads[model.lay.emb.off]);
+    try testing.expectEqual(@as(f32, 0.0), grads[model.lay.main[1].w1.off]);
+    try testing.expectEqual(@as(f32, 0.0), grads[model.lay.dec[0].w1.off]);
+    try testing.expectEqual(@as(f32, 0.0), grads[model.lay.wout.off]);
+    try testing.expectEqual(@as(f32, 0.0), grads[model.lay.mem.wo.off]);
+    try testing.expectEqual(@as(f32, 0.0), grads[lp0.wr.off]);
+    try testing.expectEqual(@as(f32, 1.0), grads[lp0.w1.off]);
+    try testing.expectEqual(@as(f32, 1.0), grads[lp0.w2.off]);
+    try testing.expectEqual(@as(f32, 0.0), grads[lp1.wr.off]);
+    try testing.expectEqual(@as(f32, 1.0), grads[lp1.w1.off]);
+    try testing.expectEqual(@as(f32, 1.0), grads[lp1.w2.off]);
 }

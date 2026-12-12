@@ -314,6 +314,12 @@ const Args = struct {
     cur_per_step: bool = false,
     kl_thresh: f32 = 0.0,
     cue_bytes: usize = 8,
+    // N7 SlowMoE (sparse routed slow FFN experts in B-det main_hi)
+    moe_experts: u32 = 0,
+    moe_topk: u32 = 2,
+    moe_dff: u32 = 192,
+    moe_bal: f32 = 0.01,
+    moe_bal_ema: f32 = 0.01,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -648,6 +654,16 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.kl_thresh = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
             a.cue_bytes = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--moe-experts")) {
+            a.moe_experts = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--moe-topk")) {
+            a.moe_topk = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--moe-dff")) {
+            a.moe_dff = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--moe-bal")) {
+            a.moe_bal = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--moe-bal-ema")) {
+            a.moe_bal_ema = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--ends-from")) {
             a.ends_from = val;
         } else if (std.mem.eql(u8, opt, "--params")) {
@@ -837,6 +853,13 @@ pub fn main(init: std.process.Init) !u8 {
                 .ratio_weight = args.ratio_weight,
                 .aux = aux_cfg,
                 .mem = mem_cfg,
+                .moe = .{
+                    .experts = args.moe_experts,
+                    .topk = args.moe_topk,
+                    .d_exp = args.moe_dff,
+                    .balance_weight = args.moe_bal,
+                    .bal_ema = args.moe_bal_ema,
+                },
             } } else if (std.mem.eql(u8, args.arch, "hpgm")) .{ .hpgm = .{
                 .d_model = args.d_model,
                 .n_heads = args.heads,
@@ -984,8 +1007,10 @@ pub fn main(init: std.process.Init) !u8 {
             .upper_ffn
         else if (std.mem.eql(u8, args.consolidate_scope, "main-ffn") or std.mem.eql(u8, args.consolidate_scope, "main_ffn"))
             .main_ffn
+        else if (std.mem.eql(u8, args.consolidate_scope, "main-moe") or std.mem.eql(u8, args.consolidate_scope, "main_moe"))
+            .main_moe
         else {
-            std.log.err("--consolidate-scope: all, upper, upper-ffn, or main-ffn, got '{s}'", .{args.consolidate_scope});
+            std.log.err("--consolidate-scope: all, upper, upper-ffn, main-ffn, or main-moe, got '{s}'", .{args.consolidate_scope});
             return 2;
         };
         const release_mode = std.meta.stringToEnum(online.ReleaseMode, args.release_mode) orelse {
