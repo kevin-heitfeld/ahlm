@@ -345,6 +345,9 @@ pub const Options = struct {
     lower_anchor_wd: f32 = 0.0,
     /// Number of most-recently-seen worlds placed at the front of each replay batch (0 = R / 2).
     replay_recent: usize = 0,
+    /// In `gen_cur` mode, pin slot 0 of every distillation mini-batch to the current stream doc
+    /// while remaining replay slots cycle through generated self-replay sequences (0 stored bytes).
+    cur_per_step: bool = false,
 };
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -981,8 +984,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
     if (uses_mem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b{s}, {d} B state)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), if (c.mem.soft_norm) " sn" else "", c.mem.storedBytes() });
-    if (o.method == .consolidate) try log.print(", consolidate every={d} steps={d} seqs={d}x{d}(rec={d},anc={d}@{d:.2}) mode={s}{s} scope={s} alpha={d:.2} temp={d:.2} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1}", .{
-        o.consolidate_every, o.consolidate_steps, o.replay_seqs, o.replay_len, o.replay_recent, A_anc, o.anchor_weight, @tagName(o.replay_mode), if (o.replay_no_sep) "+nosep" else "", @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd,
+    if (o.method == .consolidate) try log.print(", consolidate every={d} steps={d} seqs={d}x{d}(rec={d},anc={d}@{d:.2}) mode={s}{s}{s} scope={s} alpha={d:.2} temp={d:.2} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1}", .{
+        o.consolidate_every, o.consolidate_steps, o.replay_seqs, o.replay_len, o.replay_recent, A_anc, o.anchor_weight, @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd,
     });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), model.paramCount(), fwd * 1e-6 });
@@ -1242,9 +1245,17 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const st_buf = step_tl_buf.?;
                                 const al_pool = anc_logits_pool.?;
                                 const seq_elems = L_rep * 256;
+                                const pin_cur = (o.replay_mode == .gen_cur and o.cur_per_step);
                                 for (0..bn_rep) |b| {
-                                    const r_idx = rep_cursor % n_sel;
-                                    rep_cursor += 1;
+                                    const r_idx: usize = if (pin_cur and b == 0) 0 else if (pin_cur and n_sel > 1) blk: {
+                                        const idx = 1 + (rep_cursor % (n_sel - 1));
+                                        rep_cursor += 1;
+                                        break :blk idx;
+                                    } else blk: {
+                                        const idx = rep_cursor % n_sel;
+                                        rep_cursor += 1;
+                                        break :blk idx;
+                                    };
                                     slot_is_cur[b] = (o.replay_mode == .gen_cur and r_idx == 0);
                                     const seq_b = rep_bytes[r_idx * L_rep ..][0..L_rep];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
@@ -1990,6 +2001,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("anchor_wd", o.anchor_wd);
             try j.fieldFloat("lower_anchor_wd", o.lower_anchor_wd);
             try j.fieldBool("replay_no_sep", o.replay_no_sep);
+            try j.fieldBool("cur_per_step", o.cur_per_step);
             try j.fieldInt("anchor_seqs", A_anc);
             try j.fieldFloat("anchor_weight", o.anchor_weight);
             try j.fieldInt("replay_recent", o.replay_recent);

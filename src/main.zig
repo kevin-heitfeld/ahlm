@@ -64,7 +64,7 @@ const usage =
     \\           --release-mode none|uniform|selective (none)  --release-decay G (0.5)
     \\           --consolidate-min-docs M (1)  --anchor-wd L (0.0)  --replay-no-sep
     \\           --anchor-seqs A (0: θ_0 anchor seqs/step)  --anchor-weight W (1.0)
-    \\           --lower-anchor-wd L (0.0)  --replay-recent N (0: auto R/2)
+    \\           --lower-anchor-wd L (0.0)  --replay-recent N (0: auto R/2)  --cur-per-step
     \\           --out NAME (default META-S-METHOD)
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
@@ -311,6 +311,7 @@ const Args = struct {
     anchor_weight: f32 = 1.0,
     lower_anchor_wd: f32 = 0.0,
     replay_recent: usize = 0,
+    cur_per_step: bool = false,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -392,6 +393,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--replay-no-sep")) {
             a.replay_no_sep = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--cur-per-step")) {
+            a.cur_per_step = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -1028,6 +1033,7 @@ pub fn main(init: std.process.Init) !u8 {
             .anchor_weight = args.anchor_weight,
             .lower_anchor_wd = args.lower_anchor_wd,
             .replay_recent = args.replay_recent,
+            .cur_per_step = args.cur_per_step,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "ends")) {
