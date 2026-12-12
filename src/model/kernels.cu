@@ -3237,10 +3237,13 @@ extern "C" __global__ void sum_f32(const float* x, long long n, float* out) {
 // Soft-target KL distillation blended with optional hard CE:
 //   L = (1 - alpha) * (1 / inv_temp^2) * KL(softmax(z_T * inv_temp) || softmax(z_S * inv_temp))
 //     + alpha * CE(z_S, tgt)
-// Targets < 0 are masked (zero loss, zero grad). If grad_scale != 0, student_logits is overwritten
-// in place with grad_scale * dL/d(student_logits). One warp per row (V <= 1024).
+// Targets < 0 are masked (zero loss, zero grad). If kl_thresh > 0 and raw KL < kl_thresh, the
+// gradient is zeroed while loss[warp] still reports the unmasked value (surgical fact distillation).
+// If grad_scale != 0, student_logits is overwritten in place with grad_scale * dL/d(student_logits).
+// One warp per row (V <= 1024).
 extern "C" __global__ void kl_distill(float* student_logits, const float* teacher_logits, const int* targets,
-                                      float* loss, int N, int V, float alpha, float inv_temp, float grad_scale) {
+                                      float* loss, int N, int V, float alpha, float inv_temp, float grad_scale,
+                                      float kl_thresh) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp >= N) return;
@@ -3295,6 +3298,10 @@ extern "C" __global__ void kl_distill(float* student_logits, const float* teache
     }
     if (grad_scale != 0.f) {
         __syncwarp();
+        if (kl_thresh > 0.f && kl < kl_thresh) {
+            for (int i = lane; i < V; i += 32) zs[i] = 0.f;
+            return;
+        }
         for (int i = lane; i < V; i += 32) {
             float pt = __expf(zt[i] * inv_temp - lse_t);
             float ps = __expf(zs[i] * inv_temp - lse_s);

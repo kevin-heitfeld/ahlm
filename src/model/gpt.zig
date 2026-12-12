@@ -403,6 +403,20 @@ pub const Model = struct {
             try self.zeroMemGrads();
         }
     }
+
+    /// Zero all gradients except the FFN parameters (`g2`, `w1`, `w2`) of layers strictly above FastMem.
+    pub fn zeroUpperNonFfnGrads(self: *Model, _: bool) !void {
+        if (!self.c.mem.enabled()) return;
+        try self.zeroLowerGrads();
+        const mid = self.c.mem.insertAfter(self.c.n_layers);
+        for (self.lay.layers[mid..self.c.n_layers]) |lp| {
+            const attn_len = lp.g2.off - lp.g1.off;
+            try self.dev.zero(f32, self.grads.slice(lp.g1.off, attn_len));
+        }
+        const head_off = self.lay.gf.off;
+        const head_len = self.lay.wout.off + self.lay.wout.len() - head_off;
+        try self.dev.zero(f32, self.grads.slice(head_off, head_len));
+    }
 };
 
 // ------------------------------------------------------------------ tests
@@ -761,10 +775,11 @@ test "N5 kl_distill, anchor_grad, and fm_scale_banks match exact CPU reference" 
     try dev.upload(f32, zt_d, zt_h);
     try dev.upload(i32, tg_d, &tg_h);
 
-    const cases = [_]struct { alpha: f32, inv_temp: f32 }{
-        .{ .alpha = 0.0, .inv_temp = 1.0 },
-        .{ .alpha = 0.3, .inv_temp = 1.0 },
-        .{ .alpha = 0.25, .inv_temp = 0.5 },
+    const cases = [_]struct { alpha: f32, inv_temp: f32, kl_thresh: f32 }{
+        .{ .alpha = 0.0, .inv_temp = 1.0, .kl_thresh = 0.0 },
+        .{ .alpha = 0.3, .inv_temp = 1.0, .kl_thresh = 0.0 },
+        .{ .alpha = 0.25, .inv_temp = 0.5, .kl_thresh = 0.0 },
+        .{ .alpha = 0.0, .inv_temp = 1.0, .kl_thresh = 100.0 }, // masks all gradients while preserving loss
     };
     const gscale: f32 = 0.25;
     const loss_gpu = try gpa.alloc(f32, N);
@@ -775,7 +790,7 @@ test "N5 kl_distill, anchor_grad, and fm_scale_banks match exact CPU reference" 
     for (cases) |cs| {
         try dev.upload(f32, zs_d, zs_h);
         try dev.launch(k.kl_distill, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
-            zs_d.ptr, zt_d.ptr, tg_d.ptr, loss_d.ptr, ci(N), ci(V), cs.alpha, cs.inv_temp, gscale,
+            zs_d.ptr, zt_d.ptr, tg_d.ptr, loss_d.ptr, ci(N), ci(V), cs.alpha, cs.inv_temp, gscale, cs.kl_thresh,
         });
         try dev.download(f32, loss_gpu, loss_d);
         try dev.download(f32, grad_gpu, zs_d);
@@ -815,7 +830,12 @@ test "N5 kl_distill, anchor_grad, and fm_scale_banks match exact CPU reference" 
             const l_ce = lse_s1 - @as(f64, zs_h[n * V + @as(usize, @intCast(tg_h[n]))]);
             const l_ref = (1.0 - cs.alpha) * temp * temp * kl + cs.alpha * l_ce;
             try testing.expectApproxEqAbs(l_ref, loss_gpu[n], 1e-4);
+            const masked_kl = cs.kl_thresh > 0 and kl < cs.kl_thresh;
             for (0..V) |v| {
+                if (masked_kl) {
+                    try testing.expectEqual(@as(f32, 0), grad_gpu[n * V + v]);
+                    continue;
+                }
                 const pt = @exp(@as(f64, zt_h[n * V + v]) * cs.inv_temp - lse_t);
                 const ps = @exp(@as(f64, zs_h[n * V + v]) * cs.inv_temp - lse_s);
                 const ps1 = @exp(@as(f64, zs_h[n * V + v]) - lse_s1);

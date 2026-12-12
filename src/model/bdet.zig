@@ -429,6 +429,35 @@ pub const Model = struct {
             try self.zeroMemGrads();
         }
     }
+
+    /// Zero all gradients except the FFN parameters (`g2`, `w1`, `w2`) of layers strictly above FastMem:
+    /// `main_hi` only (`include_dec = false`, `main_ffn`) or `main_hi` + `dec` (`include_dec = true`, `upper_ffn`).
+    /// Keeps all attention projections (`g1`, `wqkv`, `wo`), lower layers, router, FastMem, `gf`, and `wout` frozen.
+    pub fn zeroUpperNonFfnGrads(self: *Model, include_dec: bool) !void {
+        if (!self.c.mem.enabled()) return;
+        try self.zeroLowerGrads();
+        const mid = self.c.mem.insertAfter(self.c.main_layers);
+        for (self.lay.main[mid..self.c.main_layers]) |lp| {
+            // In Layout, each layer is laid out contiguously as: g1, wqkv, wo, g2, w1, w2.
+            const attn_len = lp.g2.off - lp.g1.off;
+            try self.dev.zero(f32, self.grads.slice(lp.g1.off, attn_len));
+        }
+        if (include_dec) {
+            for (self.lay.dec) |lp| {
+                const attn_len = lp.g2.off - lp.g1.off;
+                try self.dev.zero(f32, self.grads.slice(lp.g1.off, attn_len));
+            }
+            // Freeze final norm and output head (`gf`, `wout`) so byte-level output calibration stays pinned.
+            const head_off = self.lay.gf.off;
+            const head_len = self.lay.wout.off + self.lay.wout.len() - head_off;
+            try self.dev.zero(f32, self.grads.slice(head_off, head_len));
+        } else {
+            // Freeze entire decoder, final norm, and output head (`dec[0]..wout`).
+            const dec_off = self.lay.dec[0].g1.off;
+            const tail_len = self.lay.wout.off + self.lay.wout.len() - dec_off;
+            try self.dev.zero(f32, self.grads.slice(dec_off, tail_len));
+        }
+    }
 };
 
 // ------------------------------------------------------------------ tests
@@ -641,4 +670,59 @@ test "B-det + FastMem: routed & dense gradients match finite differences with pa
         try model.forward(false);
         try testing.expect(model.bytesPerChunk() > 1.0);
     }
+}
+
+test "B-det zeroUpperNonFfnGrads preserves only upper FFN slices (main_ffn and upper_ffn)" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    const c: bc.BdetConfig = .{
+        .d_model = 64,
+        .n_heads = 2,
+        .d_ff = 128,
+        .enc_layers = 1,
+        .main_layers = 3,
+        .dec_layers = 1,
+        .enc_window = 5,
+        .dec_window = 5,
+        .n_max = 4,
+        .target_ratio = 2.5,
+        .ratio_weight = 0.03,
+        .seq_len = 16,
+        .mem = .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .layer = 1 },
+    };
+    var model = try Model.init(gpa, &dev, c, 1);
+    defer model.deinit();
+    const ones = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(ones);
+    const got = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(got);
+    @memset(ones, 1.0);
+
+    // main_ffn: only main[1..3].{g2, w1, w2} stay 1.0; everything else is 0.0
+    try dev.upload(f32, model.grads, ones);
+    try model.zeroUpperNonFfnGrads(false);
+    try model.getGrads(got);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.emb.off]);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.main[0].w1.off]);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.main[1].wqkv.off]);
+    try testing.expectEqual(@as(f32, 1.0), got[model.lay.main[1].g2.off]);
+    try testing.expectEqual(@as(f32, 1.0), got[model.lay.main[1].w1.off]);
+    try testing.expectEqual(@as(f32, 1.0), got[model.lay.main[2].w2.off]);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.dec[0].w1.off]);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.wout.off]);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.mem.wo.off]);
+
+    // upper_ffn: main[1..3].{g2, w1, w2} AND dec[0].{g2, w1, w2} stay 1.0; attention/head/mem stay 0.0
+    try dev.upload(f32, model.grads, ones);
+    try model.zeroUpperNonFfnGrads(true);
+    try model.getGrads(got);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.main[1].wo.off]);
+    try testing.expectEqual(@as(f32, 1.0), got[model.lay.main[1].w1.off]);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.dec[0].wqkv.off]);
+    try testing.expectEqual(@as(f32, 1.0), got[model.lay.dec[0].g2.off]);
+    try testing.expectEqual(@as(f32, 1.0), got[model.lay.dec[0].w2.off]);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.gf.off]);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.wout.off]);
+    try testing.expectEqual(@as(f32, 0.0), got[model.lay.mem.wo.off]);
 }

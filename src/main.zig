@@ -312,6 +312,8 @@ const Args = struct {
     lower_anchor_wd: f32 = 0.0,
     replay_recent: usize = 0,
     cur_per_step: bool = false,
+    kl_thresh: f32 = 0.0,
+    cue_bytes: usize = 8,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -642,6 +644,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.lower_anchor_wd = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--replay-recent")) {
             a.replay_recent = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--kl-thresh")) {
+            a.kl_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
+            a.cue_bytes = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--ends-from")) {
             a.ends_from = val;
         } else if (std.mem.eql(u8, opt, "--params")) {
@@ -964,12 +970,22 @@ pub fn main(init: std.process.Init) !u8 {
             .gen
         else if (std.mem.eql(u8, args.replay_mode, "gen-cur") or std.mem.eql(u8, args.replay_mode, "gen_cur"))
             .gen_cur
+        else if (std.mem.eql(u8, args.replay_mode, "cur"))
+            .cur
         else {
-            std.log.err("--replay-mode: gen or gen-cur, got '{s}'", .{args.replay_mode});
+            std.log.err("--replay-mode: gen, gen-cur, or cur, got '{s}'", .{args.replay_mode});
             return 2;
         };
-        const consolidate_scope = std.meta.stringToEnum(online.ConsolidateScope, args.consolidate_scope) orelse {
-            std.log.err("--consolidate-scope: all or upper, got '{s}'", .{args.consolidate_scope});
+        const consolidate_scope: online.ConsolidateScope = if (std.mem.eql(u8, args.consolidate_scope, "all"))
+            .all
+        else if (std.mem.eql(u8, args.consolidate_scope, "upper"))
+            .upper
+        else if (std.mem.eql(u8, args.consolidate_scope, "upper-ffn") or std.mem.eql(u8, args.consolidate_scope, "upper_ffn"))
+            .upper_ffn
+        else if (std.mem.eql(u8, args.consolidate_scope, "main-ffn") or std.mem.eql(u8, args.consolidate_scope, "main_ffn"))
+            .main_ffn
+        else {
+            std.log.err("--consolidate-scope: all, upper, upper-ffn, or main-ffn, got '{s}'", .{args.consolidate_scope});
             return 2;
         };
         const release_mode = std.meta.stringToEnum(online.ReleaseMode, args.release_mode) orelse {
@@ -1015,6 +1031,7 @@ pub fn main(init: std.process.Init) !u8 {
             .data_dir = if (args.data_given) args.data else null,
             .seed = args.seed,
             .tf32 = args.tf32,
+            .fp16 = args.fp16,
             .consolidate_every = args.consolidate_every,
             .consolidate_steps = args.consolidate_steps,
             .replay_seqs = args.replay_seqs,
@@ -1034,6 +1051,8 @@ pub fn main(init: std.process.Init) !u8 {
             .lower_anchor_wd = args.lower_anchor_wd,
             .replay_recent = args.replay_recent,
             .cur_per_step = args.cur_per_step,
+            .kl_thresh = args.kl_thresh,
+            .cue_bytes = args.cue_bytes,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "ends")) {
