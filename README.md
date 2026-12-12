@@ -3177,3 +3177,16 @@ Open after M3:
   oracle (`1,088 KiB`, `790 T` FLOPs) caps at `η(end) = 0.145` in this `3.3M`-parameter model's slow weights,
   far below `FastMem`'s `η(τ) = 0.35–0.90`; see
   [the N5 consolidation report](docs/reports/persistent_learning_n5.md).
+- N6 (natural-text transfer check on unmodified WikiText-103, Experiment L6): across 25 L4 runs (`nt-wiki`,
+  strictly disjoint Wikipedia articles, 98k train windows, 544-doc `blocked`/`interleaved`/`spaced` streams),
+  **Track 1 + Track 2 (`B-det 2/3/2 + FastMem`, `124.5 KiB`) transfers cleanly to real English**: it beats
+  Flat by `−0.0626` BPB (`1.2822` vs `1.3448`) at `−42 %` inference FLOPs (`8.59` vs `14.81` MFLOP/B,
+  `3.72` B/chunk), cuts held-out novel entity `body_first` BPB by `−0.0209` via `FastMem` alone (`15×`
+  lead-vs-body write selectivity), holds `η(1/16/64) = 0.079/0.079/0.079` (`100 %` 64-doc retention on
+  `blocked`) and `η(end) = 0.106–0.109` across all 3 schedules with `F = 0.0000`, `ctxD = 0.0000`, `0 T`
+  online train FLOPs, and achieves the best prequential `Δ_later = 1.3907` BPB of all 21 runs. By contrast,
+  byte-level `Flat + FastMem` over-prunes at synthetic `wl1 = 0.020` (`η̄ = 0.002–0.007`), standard online
+  gradient updates (`B0`, `B2` at `lr = 1e-4`) degrade raw `Δ_after` by `+0.06..+0.44` BPB (`preqLater = 1.46–1.56`
+  vs frozen `1.4155`) while creating drift-inflated `η > 1.0`, and N5's functional `θ_0` anchor cuts drift
+  `5–6×` vs `B0`/`B2` (`preqLater = 1.4346`) yet still trails `0`-FLOP `B-det + FastMem`; see
+  [the N6 natural-text transfer report](docs/reports/persistent_learning_n6.md).
