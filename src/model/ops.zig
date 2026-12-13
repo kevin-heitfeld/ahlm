@@ -122,6 +122,8 @@ pub const Kernels = struct {
     moe_combine_fwd: Kernel,
     moe_combine_bwd: Kernel,
     moe_scatter_bwd: Kernel,
+    moe_topic_ema_fwd: Kernel,
+    moe_topic_ema_bwd: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);

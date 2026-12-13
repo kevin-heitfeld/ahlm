@@ -320,6 +320,8 @@ const Args = struct {
     moe_dff: u32 = 192,
     moe_bal: f32 = 0.01,
     moe_bal_ema: f32 = 0.01,
+    moe_topic_ema: f32 = 0.0,
+    moe_topic_only: bool = false,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -405,6 +407,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--cur-per-step")) {
             a.cur_per_step = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--moe-topic-only")) {
+            a.moe_topic_only = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -664,6 +670,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.moe_bal = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--moe-bal-ema")) {
             a.moe_bal_ema = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--moe-topic-ema")) {
+            a.moe_topic_ema = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--ends-from")) {
             a.ends_from = val;
         } else if (std.mem.eql(u8, opt, "--params")) {
@@ -859,6 +867,8 @@ pub fn main(init: std.process.Init) !u8 {
                     .d_exp = args.moe_dff,
                     .balance_weight = args.moe_bal,
                     .bal_ema = args.moe_bal_ema,
+                    .topic_ema = args.moe_topic_ema,
+                    .topic_only = args.moe_topic_only,
                 },
             } } else if (std.mem.eql(u8, args.arch, "hpgm")) .{ .hpgm = .{
                 .d_model = args.d_model,

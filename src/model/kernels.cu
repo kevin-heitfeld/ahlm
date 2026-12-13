@@ -3498,3 +3498,51 @@ extern "C" __global__ void moe_scatter_bwd(const float* dx_perm, const int* pair
     }
     dh2[idx] += s;
 }
+
+// Strictly causal per-sequence EMA of chunk states h2[B, Tc, d] for topic-conditioned SlowMoE routing (N8):
+//   s[b, 0] = h2[b, 0],  s[b, t] = (1 - lam) * s[b, t-1] + lam * h2[b, t]  for t < ccount[b], 0 for padding.
+extern "C" __global__ void moe_topic_ema_fwd(const float* h2, float* s_out, const int* ccount,
+                                             int B, int Tc, int d, float lam) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long long)B * d) return;
+    int b = (int)(idx / d);
+    int c = (int)(idx % d);
+    int len = (ccount != nullptr) ? ccount[b] : Tc;
+    if (len > Tc) len = Tc;
+    float one_m = 1.f - lam;
+    if (len > 0) {
+        long long base = (long long)b * Tc * d + c;
+        float acc = h2[base];
+        s_out[base] = acc;
+        for (int t = 1; t < len; t++) {
+            long long pos = ((long long)b * Tc + t) * d + c;
+            acc = one_m * acc + lam * h2[pos];
+            s_out[pos] = acc;
+        }
+    }
+    for (int t = (len > 0 ? len : 0); t < Tc; t++) {
+        s_out[((long long)b * Tc + t) * d + c] = 0.f;
+    }
+}
+
+// Exact reverse-mode backward of moe_topic_ema_fwd: accumulates into dh2[B, Tc, d].
+extern "C" __global__ void moe_topic_ema_bwd(const float* ds, float* dh2, const int* ccount,
+                                             int B, int Tc, int d, float lam) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long long)B * d) return;
+    int b = (int)(idx / d);
+    int c = (int)(idx % d);
+    int len = (ccount != nullptr) ? ccount[b] : Tc;
+    if (len > Tc) len = Tc;
+    if (len <= 0) return;
+    float one_m = 1.f - lam;
+    float acc = 0.f;
+    for (int t = len - 1; t >= 1; t--) {
+        long long pos = ((long long)b * Tc + t) * d + c;
+        acc = ds[pos] + one_m * acc;
+        dh2[pos] += lam * acc;
+    }
+    long long pos0 = (long long)b * Tc * d + c;
+    acc = ds[pos0] + one_m * acc;
+    dh2[pos0] += acc;
+}

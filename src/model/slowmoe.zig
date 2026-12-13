@@ -34,6 +34,12 @@ pub const MoeConfig = struct {
     balance_weight: f32 = 0.01,
     /// EMA decay for expert utilization `f_ema` (1.0 = instantaneous per-step).
     bal_ema: f32 = 0.01,
+    /// Causal topic-EMA decay λ for document/topic-conditioned routing (N8; 0 = local chunk routing).
+    /// When > 0, s_0 = h2_0, s_t = (1 - λ) s_{t-1} + λ h2_t steers routing by running document topic.
+    topic_ema: f32 = 0.0,
+    /// When true (requires topic_ema > 0), route strictly from the causal topic vector s_t (r = s_t W_r);
+    /// when false, use hybrid routing (r = h2_t W_r + s_t W_rt).
+    topic_only: bool = false,
 
     pub fn enabled(c: MoeConfig) bool {
         return c.experts > 0;
@@ -44,7 +50,9 @@ pub const MoeConfig = struct {
         const ok = c.experts >= 2 and c.experts <= 128 and
             c.topk >= 1 and c.topk <= 4 and c.topk <= c.experts and
             c.d_exp >= 16 and c.d_exp % 4 == 0 and
-            c.balance_weight >= 0 and c.bal_ema > 0 and c.bal_ema <= 1.0;
+            c.balance_weight >= 0 and c.bal_ema > 0 and c.bal_ema <= 1.0 and
+            c.topic_ema >= 0 and c.topic_ema <= 1.0 and
+            (!c.topic_only or c.topic_ema > 0);
         if (!ok) return error.InvalidConfig;
     }
 
@@ -55,7 +63,8 @@ pub const MoeConfig = struct {
         const ef: f64 = @floatFromInt(c.experts);
         const kf: f64 = @floatFromInt(c.topk);
         const hf: f64 = @floatFromInt(c.d_exp);
-        return 2.0 * df * ef + 4.0 * kf * df * hf;
+        const r_mult: f64 = if (c.topic_ema > 0 and !c.topic_only) 4.0 else 2.0;
+        return r_mult * df * ef + 4.0 * kf * df * hf;
     }
 };
 
@@ -66,6 +75,8 @@ pub const SummaryMoe = struct {
     d_exp: u32 = 192,
     balance_weight: f32 = 0.01,
     bal_ema: f32 = 0.01,
+    topic_ema: f32 = 0.0,
+    topic_only: bool = false,
 
     pub fn fromConfig(c: MoeConfig) SummaryMoe {
         return .{
@@ -74,6 +85,8 @@ pub const SummaryMoe = struct {
             .d_exp = c.d_exp,
             .balance_weight = c.balance_weight,
             .bal_ema = c.bal_ema,
+            .topic_ema = c.topic_ema,
+            .topic_only = c.topic_only,
         };
     }
 
@@ -85,12 +98,15 @@ pub const SummaryMoe = struct {
             .d_exp = s.d_exp,
             .balance_weight = s.balance_weight,
             .bal_ema = s.bal_ema,
+            .topic_ema = s.topic_ema,
+            .topic_only = s.topic_only,
         };
     }
 };
 
 pub const MoeLayerParams = struct {
-    wr: Tensor, // [d, E]
+    wr: Tensor, // [d, E] (local router, or pure-topic router when topic_only == true)
+    wrt: Tensor, // [d, E] (topic router when topic_ema > 0 and !topic_only; empty otherwise)
     w1: Tensor, // [E * d, d_exp] (contiguous E blocks of [d, d_exp])
     w2: Tensor, // [E * d_exp, d] (contiguous E blocks of [d_exp, d])
 };
@@ -107,11 +123,15 @@ pub fn initLayout(gpa: std.mem.Allocator, off: *usize, list: *std.ArrayList(Tens
     };
     const E: usize = c.experts;
     const de: usize = c.d_exp;
+    const has_wrt = c.topic_ema > 0 and !c.topic_only;
     const out = try gpa.alloc(MoeLayerParams, n_layers);
     errdefer gpa.free(out);
     for (out) |*lp| {
+        const wr = try T.t(off, list, gpa, d, E, true);
+        const wrt: Tensor = if (has_wrt) try T.t(off, list, gpa, d, E, true) else .{ .off = off.*, .rows = 0, .cols = 0, .decay = false };
         lp.* = .{
-            .wr = try T.t(off, list, gpa, d, E, true),
+            .wr = wr,
+            .wrt = wrt,
             .w1 = try T.t(off, list, gpa, E * d, de, true),
             .w2 = try T.t(off, list, gpa, E * de, d, true),
         };
@@ -152,6 +172,8 @@ pub const SlowMoE = struct {
     // Shared scratch across MoE layers (reused per layer in forward & backward)
     r_logits: Buf, // [max_n, E]
     dr_logits: Buf, // [max_n, E]
+    s_topic: Buf, // [max_n, d] (when topic_ema > 0)
+    ds_topic: Buf, // [max_n, d] (when topic_ema > 0)
     x_perm: Buf, // [max_n * K, d]
     dy_perm: Buf, // [max_n * K, d]
     du_perm: Buf, // [max_n * K, d_exp]
@@ -208,6 +230,8 @@ pub const SlowMoE = struct {
             .layers = layers,
             .r_logits = try arena.f32s(max_n * E),
             .dr_logits = try arena.f32s(max_n * E),
+            .s_topic = if (c.topic_ema > 0) try arena.f32s(max_n * d) else .{},
+            .ds_topic = if (c.topic_ema > 0) try arena.f32s(max_n * d) else .{},
             .x_perm = try arena.f32s(max_n * K * d),
             .dy_perm = try arena.f32s(max_n * K * d),
             .du_perm = try arena.f32s(max_n * K * de),
@@ -257,8 +281,21 @@ pub const SlowMoE = struct {
         const nv = @max(@as(usize, 1), n_valid);
         st.n_valid = nv;
 
-        // 1. Router logits [N, E] + top-k softmax selection (reusing FastMem's exact router kernel)
-        try dev.gemm(false, false, N, E, d, 1, h2, t(P, lp.wr), 0, self.r_logits);
+        // 1. Router logits [N, E] (local, hybrid, or pure causal topic-EMA) + top-k softmax selection
+        if (self.c.topic_ema > 0) {
+            const B_cur = N / doc_tc;
+            try dev.launch(k.moe_topic_ema_fwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
+                h2.ptr, self.s_topic.ptr, ccount_ptr, ci(B_cur), ci(doc_tc), ci(d), self.c.topic_ema,
+            });
+            if (self.c.topic_only) {
+                try dev.gemm(false, false, N, E, d, 1, self.s_topic, t(P, lp.wr), 0, self.r_logits);
+            } else {
+                try dev.gemm(false, false, N, E, d, 1, h2, t(P, lp.wr), 0, self.r_logits);
+                try dev.gemm(false, false, N, E, d, 1, self.s_topic, t(P, lp.wrt), 1, self.r_logits);
+            }
+        } else {
+            try dev.gemm(false, false, N, E, d, 1, h2, t(P, lp.wr), 0, self.r_logits);
+        }
         try dev.zero(f32, st.bank_f);
         try dev.zero(f32, st.bank_p);
         try dev.launch(k.fm_route_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
@@ -388,7 +425,7 @@ pub const SlowMoE = struct {
             try dev.zero(f32, self.dtopk_w.slice(0, nk));
         }
 
-        // 7. Router backward (including Switch load-balancing gradient) -> dW_r and dh2 += dr_logits @ W_r^T
+        // 7. Router backward (including Switch load-balancing gradient) -> dW_r[, dW_rt] and dh2 += ...
         const f_src = if (self.c.bal_ema >= 1.0) st.bank_f else st.bank_f_ema;
         try dev.launch(k.fm_route_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
             st.probs.ptr,    st.topk_idx.ptr, st.topk_w.ptr, self.dtopk_w.ptr,
@@ -396,8 +433,27 @@ pub const SlowMoE = struct {
             ci(K),           self.c.balance_weight, ccount_ptr, ci(doc_tc),
             ci(st.n_valid),
         });
-        try dev.gemm(true, false, d, E, N, 1, h2, self.dr_logits, 0, t(G, lp.wr));
-        try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wr), 1, dh2);
+        if (self.c.topic_ema > 0) {
+            const B_cur = N / doc_tc;
+            try dev.launch(k.moe_topic_ema_fwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
+                h2.ptr, self.s_topic.ptr, ccount_ptr, ci(B_cur), ci(doc_tc), ci(d), self.c.topic_ema,
+            });
+            if (self.c.topic_only) {
+                try dev.gemm(true, false, d, E, N, 1, self.s_topic, self.dr_logits, 0, t(G, lp.wr));
+                try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wr), 0, self.ds_topic);
+            } else {
+                try dev.gemm(true, false, d, E, N, 1, h2, self.dr_logits, 0, t(G, lp.wr));
+                try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wr), 1, dh2);
+                try dev.gemm(true, false, d, E, N, 1, self.s_topic, self.dr_logits, 0, t(G, lp.wrt));
+                try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wrt), 0, self.ds_topic);
+            }
+            try dev.launch(k.moe_topic_ema_bwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
+                self.ds_topic.ptr, dh2.ptr, ccount_ptr, ci(B_cur), ci(doc_tc), ci(d), self.c.topic_ema,
+            });
+        } else {
+            try dev.gemm(true, false, d, E, N, 1, h2, self.dr_logits, 0, t(G, lp.wr));
+            try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wr), 1, dh2);
+        }
     }
 
     /// Total Switch load-balancing loss summed across all MoE layers.

@@ -1750,6 +1750,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try j.fieldInt("d_exp", c.moe.d_exp);
             try j.fieldFloat("balance_weight", c.moe.balance_weight);
             try j.fieldFloat("bal_ema", c.moe.bal_ema);
+            try j.fieldFloat("topic_ema", c.moe.topic_ema);
+            try j.fieldBool("topic_only", c.moe.topic_only);
             try j.endObject();
         }
     }
