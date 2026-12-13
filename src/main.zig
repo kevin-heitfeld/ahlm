@@ -314,6 +314,8 @@ const Args = struct {
     cur_per_step: bool = false,
     kl_thresh: f32 = 0.0,
     cue_bytes: usize = 8,
+    dream_cfg: f32 = 0.0,
+    dream_ref: []const u8 = "slow",
     // N7 SlowMoE (sparse routed slow FFN experts in B-det main_hi)
     moe_experts: u32 = 0,
     moe_topk: u32 = 2,
@@ -660,6 +662,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.kl_thresh = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
             a.cue_bytes = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--dream-cfg")) {
+            a.dream_cfg = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--dream-ref")) {
+            a.dream_ref = val;
         } else if (std.mem.eql(u8, opt, "--moe-experts")) {
             a.moe_experts = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--moe-topk")) {
@@ -1005,8 +1011,16 @@ pub fn main(init: std.process.Init) !u8 {
             .gen_cur
         else if (std.mem.eql(u8, args.replay_mode, "cur"))
             .cur
+        else if (std.mem.eql(u8, args.replay_mode, "dream"))
+            .dream
+        else if (std.mem.eql(u8, args.replay_mode, "dream-cur") or std.mem.eql(u8, args.replay_mode, "dream_cur"))
+            .dream_cur
         else {
-            std.log.err("--replay-mode: gen, gen-cur, or cur, got '{s}'", .{args.replay_mode});
+            std.log.err("--replay-mode: gen, gen-cur, cur, dream, or dream-cur, got '{s}'", .{args.replay_mode});
+            return 2;
+        };
+        const dream_ref = std.meta.stringToEnum(online.DreamRef, args.dream_ref) orelse {
+            std.log.err("--dream-ref: slow, init, or mix, got '{s}'", .{args.dream_ref});
             return 2;
         };
         const consolidate_scope: online.ConsolidateScope = if (std.mem.eql(u8, args.consolidate_scope, "all"))
@@ -1088,6 +1102,8 @@ pub fn main(init: std.process.Init) !u8 {
             .cur_per_step = args.cur_per_step,
             .kl_thresh = args.kl_thresh,
             .cue_bytes = args.cue_bytes,
+            .dream_cfg = args.dream_cfg,
+            .dream_ref = dream_ref,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "ends")) {

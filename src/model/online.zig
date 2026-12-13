@@ -92,6 +92,20 @@ pub const ReplayMode = enum {
     gen_cur,
     /// Current stream document only (pure live-doc distillation, zero generative rollouts, zero stored past docs).
     cur,
+    /// N9 true unconditional/contrastive dreaming from BOS (zero stored raw docs, zero stored cues or tags).
+    dream,
+    /// N9 live current document in slot 0 + pure zero-storage dreaming from BOS in remaining slots.
+    dream_cur,
+};
+
+/// Reference distribution for N9 contrastive / memory-guided dreaming (`--dream-ref`).
+pub const DreamRef = enum {
+    /// Pure hippocampal differential: p_act = f(θ, M) vs p_ref = f(θ, 0).
+    slow,
+    /// Unified hippocampal + neocortical differential: p_act = f(θ, M) vs p_ref = f(θ_0, 0).
+    init,
+    /// Biphasic sleep: half NREM hippocampal (f(θ, M) vs f(θ, 0)) + half REM neocortical (f(θ, 0) vs f(θ_0, 0)).
+    mix,
 };
 
 pub const max_cue_bytes: usize = 64;
@@ -141,6 +155,89 @@ fn sampleLogits(logits: []const f32, temp: f32, no_sep: bool, rng: *Rng) u8 {
         if (u <= 0) return @intCast(i);
     }
     return 'a';
+}
+
+/// Plausibility-masked contrastive / PMI-tilted byte sampling for N9 dreaming:
+///   score(v) = log p_act(v) + cfg * (log p_act(v) - log p_ref(v))
+/// restricted to plausible bytes with log p_act(v) >= max_u log p_act(u) + log(0.01).
+/// Reduces identically to `sampleLogits(act_logits, temp, no_sep, rng)` when `cfg <= 0`.
+fn sampleContrastive(act_logits: []const f32, ref_logits: []const f32, cfg: f32, temp: f32, no_sep: bool, rng: *Rng) u8 {
+    if (cfg <= 0.0) return sampleLogits(act_logits, temp, no_sep, rng);
+    var ma: f64 = -std.math.inf(f64);
+    var mr: f64 = -std.math.inf(f64);
+    for (act_logits, ref_logits, 0..) |xa, xr, i| {
+        if (no_sep and isHeaderSep(@intCast(i))) continue;
+        ma = @max(ma, @as(f64, xa));
+        mr = @max(mr, @as(f64, xr));
+    }
+    var sa: f64 = 0;
+    var sr: f64 = 0;
+    for (act_logits, ref_logits, 0..) |xa, xr, i| {
+        if (no_sep and isHeaderSep(@intCast(i))) continue;
+        sa += @exp(@as(f64, xa) - ma);
+        sr += @exp(@as(f64, xr) - mr);
+    }
+    const lza = ma + @log(sa);
+    const lzr = mr + @log(sr);
+    const plaus_floor = (ma - lza) + @log(@as(f64, 0.01));
+    const cfg_d: f64 = cfg;
+
+    var scores: [256]f64 = @splat(-std.math.inf(f64));
+    var ms: f64 = -std.math.inf(f64);
+    var best: usize = 0;
+    for (act_logits, ref_logits, 0..) |xa, xr, i| {
+        if (no_sep and isHeaderSep(@intCast(i))) continue;
+        const lpa = @as(f64, xa) - lza;
+        if (lpa < plaus_floor) continue;
+        const lpr = @as(f64, xr) - lzr;
+        const sc = lpa + cfg_d * (lpa - lpr);
+        scores[i] = sc;
+        if (sc > ms) {
+            ms = sc;
+            best = i;
+        }
+    }
+    if (temp <= 1e-4) return @intCast(best);
+    const inv_t: f64 = 1.0 / @as(f64, temp);
+    var probs: [256]f64 = @splat(0);
+    var s: f64 = 0;
+    for (scores, 0..) |sc, i| {
+        if (sc == -std.math.inf(f64)) continue;
+        const p = @exp((sc - ms) * inv_t);
+        probs[i] = p;
+        s += p;
+    }
+    var u = rng.uniform() * s;
+    for (probs, 0..) |p, i| {
+        u -= p;
+        if (u <= 0) return @intCast(i);
+    }
+    return @intCast(best);
+}
+
+test "online sampleContrastive: boosts memory-elevated token and masks implausible noise" {
+    var act: [256]f32 = @splat(-20.0);
+    var ref: [256]f32 = @splat(-20.0);
+    // Token 'A' (65) is base leader; token 'B' (66) is plausible and boosted by FastMem;
+    // token 'G' (71) is implausible (< 0.01 * max_p) with tiny ref logit (must be masked out).
+    act['A'] = 0.0;
+    ref['A'] = 0.0;
+    act['B'] = -1.5; // exp(-1.5) = 0.223 >= 0.01 -> plausible
+    ref['B'] = -5.0; // delta = +3.5 nats -> huge contrastive lift
+    act['G'] = -8.0; // exp(-8.0) = 0.00033 < 0.01 -> implausible!
+    ref['G'] = -40.0; // delta = +32 nats if unmasked!
+    var rng = Rng.init(42);
+    // Greedy (temp=0): at cfg=0 picks 'A'; at cfg=2 picks 'B' (never 'G').
+    try std.testing.expectEqual(@as(u8, 'A'), sampleContrastive(&act, &ref, 0.0, 0.0, false, &rng));
+    try std.testing.expectEqual(@as(u8, 'B'), sampleContrastive(&act, &ref, 2.0, 0.0, false, &rng));
+    // Stochastic sampling at cfg=2: 'G' must never be sampled in 200 draws, and 'B' dominates 'A'.
+    var nb_hits: usize = 0;
+    for (0..200) |_| {
+        const b = sampleContrastive(&act, &ref, 2.0, 1.0, false, &rng);
+        try std.testing.expect(b != 'G');
+        if (b == 'B') nb_hits += 1;
+    }
+    try std.testing.expect(nb_hits > 170);
 }
 
 /// Select `out.len` world tags for a consolidation cycle: half from the most recently seen eligible
@@ -369,8 +466,12 @@ pub const Options = struct {
     /// raw KL(teacher || student) < kl_thresh (0 = off). Anchor rows are never masked.
     kl_thresh: f32 = 0.0,
     /// Prompt cue bytes stored per seen world from its intro doc (default 8 = tag only; max 64).
-    /// Honestly counted in `stored_bytes`.
+    /// Honestly counted in `stored_bytes` (unused and 0 B in `dream` / `dream_cur` / `cur`).
     cue_bytes: usize = ws.tag_len,
+    /// N9 contrastive guidance strength γ >= 0 during dream/replay generation (0 = standard sampling).
+    dream_cfg: f32 = 0.0,
+    /// N9 contrastive reference mode (`slow`, `init`, or biphasic `mix`).
+    dream_ref: DreamRef = .slow,
 };
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -582,9 +683,10 @@ fn Driver(comptime M: type) type {
             }
         }
 
-        /// Autoregressively generate `n_seqs` replay sequences of length `L` from `f(·; θ, M)`
+        /// Autoregressively generate `n_seqs` replay/dream sequences of length `L` from `f(·; θ, act_ms)`
         /// continuing from pre-filled prompts in `out_bytes[r * L ..][0..prompt_len]` (`do_write = false`).
-        /// Uses O(L) KV-cached decode on `gpt.Model` and `setShape` fallback on `bdet.Model`.
+        /// Supports `prompt_len = 0` (BOS-only dreaming), `act_ms = null` (REM neocortical dreaming with
+        /// `M = 0`), and contrastive guidance `cfg > 0` against `f(·; ref_params orelse θ, M = 0)`.
         fn generateReplay(
             self: *Self,
             n_seqs: usize,
@@ -592,45 +694,51 @@ fn Driver(comptime M: type) type {
             L: usize,
             temp: f32,
             no_sep: bool,
-            ms: ops.Buf,
+            act_ms: ?ops.Buf,
+            cfg: f32,
+            ref_params: ?ops.Buf,
+            ref_params_f16: gpu.Buffer(u16),
             kv: ?*stackmod.KvCache,
             rng: *Rng,
             out_bytes: []u8,
             step_logits: []f32,
+            ref_logits: []f32,
         ) !void {
             const R = n_seqs;
             if (R == 0) return;
             const V: usize = 256;
             const max_b_model: usize = if (comptime M == bdet.Model) self.model.max_b else self.model.fm.max_streams;
             const b_cap = @min(@min(self.model.fm.max_streams, max_b_model), @min(self.model.max_n / L, step_logits.len / V));
-            const b_gen_max = @max(@as(usize, 1), if (kv) |k_| @min(b_cap, k_.B_max) else b_cap);
+            const use_kv = (comptime M == gpt.Model) and cfg <= 0.0 and act_ms != null and kv != null;
+            const b_gen_max = @max(@as(usize, 1), if (use_kv) @min(b_cap, kv.?.B_max) else b_cap);
 
             var start: usize = 0;
             while (start < R) {
                 const bc = @min(b_gen_max, R - start);
-                try self.replicateMem(ms, bc);
-                if (comptime M == gpt.Model) {
-                    const kvp = kv.?;
-                    var step_toks: [32]i32 = undefined;
-                    std.debug.assert(bc <= step_toks.len);
-                    for (0..L) |pos| {
-                        for (0..bc) |b| {
-                            step_toks[b] = if (pos == 0) @intCast(cfgmod.bos) else out_bytes[(start + b) * L + pos - 1];
-                        }
-                        try self.model.forwardDecodeStep(kvp, bc, pos, step_toks[0..bc], true);
-                        if (pos >= prompt_len) {
-                            try self.model.dev.download(f32, step_logits[0 .. bc * V], self.model.logits.slice(0, bc * V));
+                if (use_kv) {
+                    if (comptime M == gpt.Model) {
+                        try self.replicateMem(act_ms.?, bc);
+                        const kvp = kv.?;
+                        var step_toks: [32]i32 = undefined;
+                        std.debug.assert(bc <= step_toks.len);
+                        for (0..L) |pos| {
                             for (0..bc) |b| {
-                                out_bytes[(start + b) * L + pos] = sampleLogits(step_logits[b * V ..][0..V], temp, no_sep, rng);
+                                step_toks[b] = if (pos == 0) @intCast(cfgmod.bos) else out_bytes[(start + b) * L + pos - 1];
+                            }
+                            try self.model.forwardDecodeStep(kvp, bc, pos, step_toks[0..bc], true);
+                            if (pos >= prompt_len) {
+                                try self.model.dev.download(f32, step_logits[0 .. bc * V], self.model.logits.slice(0, bc * V));
+                                for (0..bc) |b| {
+                                    out_bytes[(start + b) * L + pos] = sampleLogits(step_logits[b * V ..][0..V], temp, no_sep, rng);
+                                }
                             }
                         }
+                        self.gen_bytes += bc * L;
                     }
-                    self.gen_bytes += bc * L;
                 } else {
                     for (prompt_len..L) |pos| {
                         const seq = pos + 1;
                         self.model.setShape(bc, seq);
-                        self.model.setMemMode(bc, seq, false);
                         for (0..bc) |b| {
                             const in = self.inputs[b * seq ..][0..seq];
                             const tg = self.targets[b * seq ..][0..seq];
@@ -639,12 +747,45 @@ fn Driver(comptime M: type) type {
                             @memset(tg, -1);
                         }
                         try self.model.setBatch(self.inputs[0 .. bc * seq], self.targets[0 .. bc * seq]);
+                        if (act_ms) |ams| {
+                            try self.replicateMem(ams, bc);
+                        } else {
+                            try self.model.resetMem();
+                        }
+                        self.model.setMemMode(bc, seq, false);
                         try self.model.forward(false);
                         for (0..bc) |b| {
-                            try self.model.dev.download(f32, step_logits[0..V], self.model.logits.slice((b * seq + pos) * V, V));
-                            out_bytes[(start + b) * L + pos] = sampleLogits(step_logits[0..V], temp, no_sep, rng);
+                            try self.model.dev.download(f32, step_logits[b * V ..][0..V], self.model.logits.slice((b * seq + pos) * V, V));
                         }
                         self.gen_bytes += bc * seq;
+
+                        if (cfg > 0.0) {
+                            const saved_p = self.model.params;
+                            const saved_p16 = self.model.opt.params_f16;
+                            if (ref_params) |rp| {
+                                self.model.params = rp;
+                                self.model.opt.params_f16 = ref_params_f16;
+                            }
+                            defer if (ref_params != null) {
+                                self.model.params = saved_p;
+                                self.model.opt.params_f16 = saved_p16;
+                                if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
+                            };
+                            try self.model.resetMem();
+                            self.model.setMemMode(bc, seq, false);
+                            try self.model.forward(false);
+                            for (0..bc) |b| {
+                                try self.model.dev.download(f32, ref_logits[b * V ..][0..V], self.model.logits.slice((b * seq + pos) * V, V));
+                            }
+                            self.gen_bytes += bc * seq;
+                            for (0..bc) |b| {
+                                out_bytes[(start + b) * L + pos] = sampleContrastive(step_logits[b * V ..][0..V], ref_logits[b * V ..][0..V], cfg, temp, no_sep, rng);
+                            }
+                        } else {
+                            for (0..bc) |b| {
+                                out_bytes[(start + b) * L + pos] = sampleLogits(step_logits[b * V ..][0..V], temp, no_sep, rng);
+                            }
+                        }
                     }
                 }
                 start += bc;
@@ -822,9 +963,13 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const T: usize = c.seq_len;
     if (T % 2 != 0) return error.BadDataFile;
     const N = T / 2;
-    const cue_len_cfg: usize = @max(ws.tag_len, @min(o.cue_bytes, max_cue_bytes));
+    const is_dream = (o.replay_mode == .dream or o.replay_mode == .dream_cur);
+    const has_cur = (o.replay_mode == .cur or o.replay_mode == .gen_cur or o.replay_mode == .dream_cur);
+    const uses_world_store = (o.replay_mode == .gen or o.replay_mode == .gen_cur);
+    const cue_len_cfg: usize = if (uses_world_store) @max(ws.tag_len, @min(o.cue_bytes, max_cue_bytes)) else 0;
     if (o.method == .consolidate) {
-        if (o.replay_len <= cue_len_cfg or o.replay_len > N or o.replay_seqs == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes) {
+        const min_rep_len = if (uses_world_store) cue_len_cfg else ws.tag_len;
+        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.dream_cfg < 0 or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
             std.log.err("invalid consolidation parameters", .{});
             return error.InvalidConfig;
         }
@@ -925,11 +1070,14 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         try dev.zero(f32, m_stream.?);
     }
 
-    // ---- N5/N7 consolidation buffers & diagnostics ----
+    // ---- N5/N7/N9 consolidation buffers & diagnostics ----
     const R_rep: usize = if (o.method == .consolidate) (if (o.replay_mode == .cur) 1 else o.replay_seqs) else 0;
     const L_rep: usize = if (o.method == .consolidate) o.replay_len else 0;
     const max_b_model: usize = if (comptime M == bdet.Model) model.max_b else model.fm.max_streams;
-    const b_step_max: usize = if (o.method == .consolidate) @max(@as(usize, 1), @min(max_b_model, @min(model.fm.max_streams, model.max_n / L_rep))) else 1;
+    // Keep distillation mini-batch capped at 2*B (=4) so replay:anchor ratio matches N7/N8 exactly,
+    // while allowing generateReplay to batch up to max_b_model (=8 on B-det) dreams in one GPU pass.
+    const b_gen_cap: usize = if (o.method == .consolidate) @max(@as(usize, 1), @min(max_b_model, @min(model.fm.max_streams, model.max_n / L_rep))) else 1;
+    const b_step_max: usize = if (o.method == .consolidate) @min(2 * B, b_gen_cap) else 1;
     const A_anc: usize = if (o.method == .consolidate and o.anchor_seqs > 0) @min(o.anchor_seqs, if (b_step_max > 1) b_step_max - 1 else 0) else 0;
     const P_anc: usize = if (A_anc > 0) @max(@as(usize, 16), A_anc * 8) else 0;
     var kv_cache: ?stackmod.KvCache = null;
@@ -939,11 +1087,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             kv_cache = try model.initKvCache(b_step_max, L_rep);
         }
     }
+    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
     var params_0: ?ops.Buf = null;
     defer if (params_0) |p0| dev.free(p0);
-    if (o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0)) {
+    var params_0_f16: gpu.Buffer(u16) = .{};
+    defer if (params_0_f16.ptr != 0) dev.free(params_0_f16);
+    if (need_p0) {
         params_0 = try dev.alloc(f32, model.paramTotal());
         try dev.upload(f32, params_0.?, params);
+        if (model.opt.params_f16.ptr != 0) {
+            params_0_f16 = try dev.alloc(u16, model.paramTotal());
+            try dev.copy(u16, params_0_f16, model.opt.params_f16);
+        }
     }
     var teacher_logits_all: ?ops.Buf = null;
     defer if (teacher_logits_all) |tl| dev.free(tl);
@@ -971,7 +1126,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const rep_scratch = try arena.alloc(usize, S + 1);
     const rep_bytes = try arena.alloc(u8, R_rep * L_rep);
     const rep_prompt_lens = try arena.alloc(usize, R_rep);
-    const step_logits_h = try arena.alloc(f32, @max(@as(usize, 1), b_step_max) * 256);
+    const step_logits_h = try arena.alloc(f32, @max(@as(usize, 1), b_gen_cap) * 256);
+    const ref_logits_h = try arena.alloc(f32, @max(@as(usize, 1), b_gen_cap) * 256);
     const kl_before_h = try arena.alloc(f32, R_rep * L_rep);
     const kl_after_h = try arena.alloc(f32, R_rep * L_rep);
     const sel_active = o.method == .consolidate and o.release_mode == .selective and c.mem.isRouted();
@@ -992,6 +1148,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     var con_kl_active_tokens: u64 = 0;
     var con_bank_keep_sum: f64 = 0;
     var con_bank_keep_n: u64 = 0;
+    // N9 read-only dream diagnostics (never fed back into dream generation)
+    var con_dream_seqs: u64 = 0;
+    var con_dream_tag_valid: u64 = 0;
+    var con_dream_tag_hits: u64 = 0;
+    var dream_unique_tags = std.AutoHashMap(u32, void).init(arena);
 
     // a separate prequential forward when the training window differs from [i-1, i]
     const own_preq = learn and o.train_context != .previous;
@@ -1013,8 +1174,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
     if (uses_mem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b{s}, {d} B state)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), if (c.mem.soft_norm) " sn" else "", c.mem.storedBytes() });
-    if (o.method == .consolidate) try log.print(", consolidate every={d} steps={d} seqs={d}x{d}(rec={d},anc={d}@{d:.2},cue={d}B) mode={s}{s}{s} scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1}", .{
-        o.consolidate_every, o.consolidate_steps, R_rep, o.replay_len, o.replay_recent, A_anc, o.anchor_weight, cue_len_cfg, @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd,
+    if (o.method == .consolidate) try log.print(", consolidate every={d} steps={d} seqs={d}x{d}(rec={d},anc={d}@{d:.2},cue={d}B) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1}", .{
+        o.consolidate_every, o.consolidate_steps, R_rep, o.replay_len, o.replay_recent, A_anc, o.anchor_weight, cue_len_cfg, @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd,
     });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
@@ -1067,6 +1228,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     // Pre-generate immutable θ_0 functional-anchor pool at t = 0 (zero stream data, M = 0):
     // first half body-only (pins Δnever) and second half unconstrained header+body (pins Δctx),
     // generated in two batched calls for 4x faster startup.
+    const anc_mask_len: usize = if (is_dream) 0 else ws.tag_len;
     if (P_anc > 0) {
         var anc_rng = Rng.derive(o.seed, 0x414E_4348_504F, 0);
         for (anc_tags) |*tg| tg.* = @intCast(anc_rng.below(ws.tag_space));
@@ -1074,8 +1236,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         defer dev.free(m_zero);
         for (anc_tags, 0..) |tg, r| ws.writeTag(tg, anc_bytes[r * L_rep ..][0..ws.tag_len], null);
         const half_anc = P_anc / 2;
-        try drv.generateReplay(half_anc, ws.tag_len, L_rep, o.replay_temp, true, m_zero, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[0 .. half_anc * L_rep], step_logits_h);
-        try drv.generateReplay(P_anc - half_anc, ws.tag_len, L_rep, o.replay_temp, false, m_zero, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[half_anc * L_rep .. P_anc * L_rep], step_logits_h);
+        try drv.generateReplay(half_anc, ws.tag_len, L_rep, o.replay_temp, true, m_zero, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[0 .. half_anc * L_rep], step_logits_h, ref_logits_h);
+        try drv.generateReplay(P_anc - half_anc, ws.tag_len, L_rep, o.replay_temp, false, m_zero, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[half_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
         const al_pool = anc_logits_pool.?;
         const anc_mbs = (P_anc + b_step_max - 1) / b_step_max;
         try model.resetMem();
@@ -1090,7 +1252,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 const tg_b = targets[b * L_rep ..][0..L_rep];
                 in_b[0] = @intCast(cfgmod.bos);
                 for (0..L_rep) |t| {
-                    tg_b[t] = if (t < ws.tag_len) -1 else seq_b[t];
+                    tg_b[t] = if (t < anc_mask_len) -1 else seq_b[t];
                     if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
                 }
             }
@@ -1135,13 +1297,15 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 if ((i + 1) % o.consolidate_every == 0) {
                     const n_sel: usize = if (o.replay_mode == .cur)
                         (if (seen_worlds.items[seen_world_idx.get(tag).?].count >= o.consolidate_min_docs) 1 else 0)
+                    else if (is_dream)
+                        R_rep
                     else
                         selectReplayTags(seen_worlds.items, o.consolidate_min_docs, o.replay_recent, &rng, rep_tags, rep_scratch);
                     if (n_sel > 0) {
                         con_cycles += 1;
-                        // 1. Build replay batch: current doc (cur / gen_cur slot 0) + cue-prompted generative replay.
-                        const gen_start: usize = if (o.replay_mode == .gen) 0 else 1;
-                        if (o.replay_mode != .gen) {
+                        // 1. Build replay batch: current doc (cur / gen_cur / dream_cur slot 0) + cue-prompted replay or zero-storage BOS dreaming.
+                        const gen_start: usize = if (has_cur) 1 else 0;
+                        if (has_cur) {
                             const cur_is_intro = hasHeader(stream_cls[i * N ..][0..N]);
                             if (cur_is_intro) {
                                 if (std.mem.indexOfScalarPos(u8, cur_doc_bytes, ws.tag_len, doclex.header_end)) |hend| {
@@ -1159,22 +1323,50 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             } else {
                                 @memcpy(rep_bytes[0..L_rep], cur_doc_bytes[0..L_rep]);
                             }
-                            rep_prompt_lens[0] = ws.tag_len;
+                            rep_prompt_lens[0] = if (is_dream) 0 else ws.tag_len;
                         }
                         if (gen_start < n_sel) {
                             const n_gen = n_sel - gen_start;
-                            for (gen_start..n_sel) |r| {
-                                const w_idx = seen_world_idx.get(rep_tags[r]).?;
-                                const sw = &seen_worlds.items[w_idx];
-                                @memcpy(rep_bytes[r * L_rep ..][0..sw.cue_len], sw.cue[0..sw.cue_len]);
-                                rep_prompt_lens[r] = sw.cue_len;
+                            const gen_prompt_len: usize = if (is_dream) 0 else cue_len_cfg;
+                            if (is_dream) {
+                                for (gen_start..n_sel) |r| rep_prompt_lens[r] = 0;
+                            } else {
+                                for (gen_start..n_sel) |r| {
+                                    const w_idx = seen_world_idx.get(rep_tags[r]).?;
+                                    const sw = &seen_worlds.items[w_idx];
+                                    @memcpy(rep_bytes[r * L_rep ..][0..sw.cue_len], sw.cue[0..sw.cue_len]);
+                                    rep_prompt_lens[r] = sw.cue_len;
+                                }
                             }
-                            try drv.generateReplay(n_gen, cue_len_cfg, L_rep, o.replay_temp, o.replay_no_sep, ms, if (kv_cache != null) &kv_cache.? else null, &rng, rep_bytes[gen_start * L_rep .. n_sel * L_rep], step_logits_h);
+                            const kv_ptr = if (kv_cache != null) &kv_cache.? else null;
+                            if (o.dream_ref == .mix and n_gen > 1) {
+                                const n_nrem = (n_gen + 1) / 2;
+                                const n_rem = n_gen - n_nrem;
+                                // NREM hippocampal dreams: f(θ, M) contrastively guided against f(θ, 0).
+                                try drv.generateReplay(n_nrem, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, null, .{}, kv_ptr, &rng, rep_bytes[gen_start * L_rep .. (gen_start + n_nrem) * L_rep], step_logits_h, ref_logits_h);
+                                // REM neocortical dreams: f(θ, 0) contrastively guided against f(θ_0, 0).
+                                try drv.generateReplay(n_rem, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, null, o.dream_cfg, params_0, params_0_f16, kv_ptr, &rng, rep_bytes[(gen_start + n_nrem) * L_rep .. n_sel * L_rep], step_logits_h, ref_logits_h);
+                            } else {
+                                const ref_p = if (o.dream_ref == .init) params_0 else null;
+                                const ref_p16 = if (o.dream_ref == .init) params_0_f16 else gpu.Buffer(u16){};
+                                try drv.generateReplay(n_gen, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, ref_p, ref_p16, kv_ptr, &rng, rep_bytes[gen_start * L_rep .. n_sel * L_rep], step_logits_h, ref_logits_h);
+                            }
                             con_gen_seqs += n_gen;
                             for (gen_start..n_sel) |r| {
-                                for (rep_bytes[r * L_rep + rep_prompt_lens[r] .. (r + 1) * L_rep]) |ch| {
+                                const seq_r = rep_bytes[r * L_rep ..][0..L_rep];
+                                for (seq_r[rep_prompt_lens[r]..L_rep]) |ch| {
                                     con_body_bytes += 1;
                                     if (isHeaderSep(ch)) con_sep_bytes += 1;
+                                }
+                                if (is_dream) {
+                                    con_dream_seqs += 1;
+                                    if (ws.parseTag(seq_r)) |dtag| {
+                                        con_dream_tag_valid += 1;
+                                        if (seen_world_idx.contains(dtag)) {
+                                            con_dream_tag_hits += 1;
+                                            try dream_unique_tags.put(dtag, {});
+                                        }
+                                    } else |_| {}
                                 }
                             }
                         }
@@ -1285,7 +1477,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const mb = step % n_mbs;
                                 const s0 = mb * b_step_max;
                                 for (0..bn_rep) |b| {
-                                    slot_is_cur[b] = (o.replay_mode != .gen and (s0 + b) == 0);
+                                    slot_is_cur[b] = (has_cur and (s0 + b) == 0);
                                     const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[s0 + b];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
@@ -1302,7 +1494,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const st_buf = step_tl_buf.?;
                                 const al_pool = anc_logits_pool.?;
                                 const seq_elems = L_rep * 256;
-                                const pin_cur = (o.replay_mode == .gen_cur and o.cur_per_step);
+                                const pin_cur = ((o.replay_mode == .gen_cur or o.replay_mode == .dream_cur) and o.cur_per_step);
                                 for (0..bn_rep) |b| {
                                     const r_idx: usize = if (pin_cur and b == 0) 0 else if (pin_cur and n_sel > 1) blk: {
                                         const idx = 1 + (rep_cursor % (n_sel - 1));
@@ -1313,7 +1505,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         rep_cursor += 1;
                                         break :blk idx;
                                     };
-                                    slot_is_cur[b] = (o.replay_mode != .gen and r_idx == 0);
+                                    slot_is_cur[b] = (has_cur and r_idx == 0);
                                     const seq_b = rep_bytes[r_idx * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[r_idx];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
@@ -1347,10 +1539,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     const tg_b = targets[b * L_rep ..][0..L_rep];
                                     in_b[0] = @intCast(cfgmod.bos);
                                     for (0..L_rep) |t| {
-                                        tg_b[t] = if (t < ws.tag_len) -1 else seq_b[t];
+                                        tg_b[t] = if (t < anc_mask_len) -1 else seq_b[t];
                                         if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
                                     }
-                                    n_act += L_rep - ws.tag_len;
+                                    n_act += L_rep - anc_mask_len;
                                     try dev.copy(f32, st_buf.slice(b * seq_elems, seq_elems), al_pool.slice(a_idx * seq_elems, seq_elems));
                                 }
                                 tl_step_buf_cur = st_buf.slice(0, n_tok * 256);
@@ -1358,15 +1550,16 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             try model.setBatch(inputs[0..n_tok], targets[0..n_tok]);
                             try model.forward(false);
                             const gscale: f32 = 1.0 / @as(f32, @floatFromInt(n_act));
-                            if (A_anc == 0 and o.replay_mode != .gen_cur) {
+                            const mixed_cur_gen = (o.replay_mode == .gen_cur or o.replay_mode == .dream_cur);
+                            if (A_anc == 0 and !mixed_cur_gen) {
                                 try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
                                     model.logits.ptr, tl_step_buf_cur.ptr, model.targets.ptr, model.loss_tok.ptr,
                                     ops.ci(n_tok),    ops.ci(256),         o.distill_alpha,   inv_temp,
                                     gscale,           o.kl_thresh,
                                 });
                             } else {
-                                if (o.replay_mode == .gen_cur) {
-                                    // Apply distill_alpha only to the real current doc; pure soft KL on generated replay.
+                                if (mixed_cur_gen) {
+                                    // Apply distill_alpha only to the real current doc; pure soft KL on generated/dreamed replay.
                                     for (0..bn_rep) |b| {
                                         const row0 = b * L_rep;
                                         const a_b: f32 = if (slot_is_cur[b]) o.distill_alpha else 0.0;
@@ -1474,14 +1667,15 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             cyc_ntok += 1;
                         };
                         if (con_cycles <= 5 or con_cycles % 16 == 0) {
-                            var prev_txt: [40]u8 = undefined;
+                            const prev_slot: usize = if (gen_start < n_sel) gen_start else 0;
+                            var prev_txt: [56]u8 = undefined;
                             const plen = @min(prev_txt.len, L_rep);
                             for (0..plen) |pi| {
-                                const ch = rep_bytes[pi];
+                                const ch = rep_bytes[prev_slot * L_rep + pi];
                                 prev_txt[pi] = if (ch >= 32 and ch < 127) ch else if (ch == '\n') '|' else '?';
                             }
-                            try log.print("  consolidate #{d} (doc {d}): kl {d:.4} -> {d:.4}, |g| {d:.3}, sep {d:.3}, sample=\"{s}\"\n", .{
-                                con_cycles, i + 1, cyc_kb / @as(f64, @floatFromInt(cyc_ntok)), cyc_ka / @as(f64, @floatFromInt(cyc_ntok)), last_gn, @as(f64, @floatFromInt(cyc_sep)) / @as(f64, @floatFromInt(cyc_ntok)), prev_txt[0..plen],
+                            try log.print("  consolidate #{d} (doc {d}): kl {d:.4} -> {d:.4}, |g| {d:.3}, sep {d:.3}, {s}=\"{s}\"\n", .{
+                                con_cycles, i + 1, cyc_kb / @as(f64, @floatFromInt(cyc_ntok)), cyc_ka / @as(f64, @floatFromInt(cyc_ntok)), last_gn, @as(f64, @floatFromInt(cyc_sep)) / @as(f64, @floatFromInt(cyc_ntok)), if (is_dream) "dream" else "sample", prev_txt[0..plen],
                             });
                             try log.flush();
                         }
@@ -1999,6 +2193,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const kl_after_mean: f64 = if (con_kl_tokens > 0) con_kl_after_sum / @as(f64, @floatFromInt(con_kl_tokens)) else nan;
     const kl_active_frac: f64 = if (con_kl_tokens > 0) @as(f64, @floatFromInt(con_kl_active_tokens)) / @as(f64, @floatFromInt(con_kl_tokens)) else 1.0;
     const mean_bank_keep: f64 = if (con_bank_keep_n > 0) con_bank_keep_sum / @as(f64, @floatFromInt(con_bank_keep_n)) else 1.0;
+    const dream_tag_valid_frac: f64 = if (con_dream_seqs > 0) @as(f64, @floatFromInt(con_dream_tag_valid)) / @as(f64, @floatFromInt(con_dream_seqs)) else 0.0;
+    const dream_tag_hit_frac: f64 = if (con_dream_seqs > 0) @as(f64, @floatFromInt(con_dream_tag_hits)) / @as(f64, @floatFromInt(con_dream_seqs)) else 0.0;
 
     {
         var f = try dir.createFile(io, "summary.json", .{});
@@ -2039,10 +2235,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         }
         try j.fieldFloat("prequential_flops", fwd * @as(f64, @floatFromInt(S * T)));
         try j.fieldFloat("probe_eval_flops", fwd * @as(f64, @floatFromInt(eval_flops_bytes)));
-        // replay buffer, fast memory persistent state (+ tag/cue tracker for consolidate), plus same-world buffer
-        const world_meta_bytes: usize = 12 + (cue_len_cfg - ws.tag_len);
+        // replay buffer, fast memory persistent state (+ tag/cue tracker only for gen/gen_cur), plus same-world buffer
+        const world_meta_bytes: usize = if (uses_world_store) 12 + (cue_len_cfg - ws.tag_len) else 0;
         const stored = (if (uses_mem) c.mem.storedBytes() else 0) +
-            (if (o.method == .consolidate and o.replay_mode != .cur) seen_worlds.items.len * world_meta_bytes else 0) +
+            (if (o.method == .consolidate and uses_world_store) seen_worlds.items.len * world_meta_bytes else 0) +
             (if (o.method == .replay or o.method == .retrieve) o.replay_docs * N else 0) +
             (if (own_preq) last_of.count() * N else 0);
         try j.fieldInt("stored_bytes", stored);
@@ -2073,6 +2269,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldInt("replay_recent", o.replay_recent);
             try j.fieldFloat("kl_thresh", o.kl_thresh);
             try j.fieldInt("cue_bytes", cue_len_cfg);
+            try j.fieldFloat("dream_cfg", o.dream_cfg);
+            try j.fieldStr("dream_ref", @tagName(o.dream_ref));
+            try j.fieldFloat("dream_tag_valid_frac", dream_tag_valid_frac);
+            try j.fieldFloat("dream_tag_hit_frac", dream_tag_hit_frac);
+            try j.fieldInt("dream_unique_tags", dream_unique_tags.count());
             try j.fieldInt("cycles", con_cycles);
             try j.fieldInt("gen_seqs", con_gen_seqs);
             try j.fieldInt("seen_worlds", seen_worlds.items.len);
@@ -2183,6 +2384,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         try log.print("consolidation ({d} cycles, {d} gen seqs, sep {d:.3}, active {d:.3}): KL {d:.4} -> {d:.4}, mean bank keep {d:.3}; slow-only (M=0): η_end {d:.3} (all {d:.3}, early {d:.3}, late {d:.3}), F {d:.4}, drift {d:.4}\n", .{
             con_cycles, con_gen_seqs, gen_sep_frac, kl_active_frac, kl_before_mean, kl_after_mean, mean_bank_keep, slow_eta_end, slow_eta_all_end, slow_eta_early, slow_eta_late, slow_mean_f, slow_drift_end,
         });
+        if (is_dream) {
+            try log.print("dreaming ({d} dream seqs, cfg {d:.2}, ref {s}): valid_tag {d:.3}, seen_tag_hit {d:.3}, unique_seen_tags {d}\n", .{
+                con_dream_seqs, o.dream_cfg, @tagName(o.dream_ref), dream_tag_valid_frac, dream_tag_hit_frac, dream_unique_tags.count(),
+            });
+        }
     }
     try log.print("end of stream: Δctx change {d:.4} (use of the context), controls' Δnever change {d:.4} (drift), plasticity Π {d:.4}\n", .{ ctx_damage_end, drift_end, plasticity_pi });
     try log.print("prequential Δ: introductions {d:.4}, later documents {d:.4}; wrote {s}/summary.json\n", .{ preq_all[0].delta(), preq_all[1].delta(), run_dir });
