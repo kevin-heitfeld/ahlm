@@ -3190,3 +3190,15 @@ Open after M3:
   vs frozen `1.4155`) while creating drift-inflated `η > 1.0`, and N5's functional `θ_0` anchor cuts drift
   `5–6×` vs `B0`/`B2` (`preqLater = 1.4346`) yet still trails `0`-FLOP `B-det + FastMem`; see
   [the N6 natural-text transfer report](docs/reports/persistent_learning_n6.md).
+- N7 (zero-drift slow-weight continual learning on natural English via hierarchical `B-det 2/6/2` and sparse
+  `SlowMoE`): across 3 phases (40 L4 runs, 100 % `B-det`, Flat retired from active experiments), scaling to
+  `42.0M` `B-det 2/6/2` (`d = 384`) + 32 top-2 routed residual slow FFN experts (`SlowMoE`, `+5 %` forward
+  FLOPs) lowers WikiText-103 `val` BPB to `1.2108` (`−0.134` BPB vs Flat). Combining frozen-backbone
+  `--consolidate-scope main-moe` (updating only the 2 active experts per chunk while keeping 100 % of the
+  shared dense model and routers frozen), `48 B` title-cue self-replay (`4.9 KiB` total, 0 raw docs), and
+  `θ_0` functional anchors achieves the first **zero-forgetting, zero-drift, raw-BPB-improving slow-weight
+  continual learning on unmodified English WikiText-103**: `slowEnd = +0.029 (+0.030 all)` in `M = 0` slow
+  weights (`+0.032` at `α = 1.00`), **zero temporal forgetting (`early +0.030 > late +0.027`)**, zero
+  general-English drift (`sDrf = −0.0006`), `ctxD = +0.0003` (`18–27×` lower than dense `main-ffn`), and
+  strict raw gains over `0`-FLOP `FastMem` on `preqLater` (`1.3242` vs `1.3271`), `Δ_after(τ)`, `body_first`
+  (`−0.0156` BPB), and plasticity `Π`; see [the N7 SlowMoE consolidation report](docs/reports/persistent_learning_n7.md).
