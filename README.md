@@ -3202,3 +3202,15 @@ Open after M3:
   general-English drift (`sDrf = −0.0006`), `ctxD = +0.0003` (`18–27×` lower than dense `main-ffn`), and
   strict raw gains over `0`-FLOP `FastMem` on `preqLater` (`1.3242` vs `1.3271`), `Δ_after(τ)`, `body_first`
   (`−0.0156` BPB), and plasticity `Π`; see [the N7 SlowMoE consolidation report](docs/reports/persistent_learning_n7.md).
+- N8 (hybrid topic-conditioned 64-expert `SlowMoE` + stronger `FastMem` teacher on natural English): across
+  2 phases (21 L4 runs on unmodified WikiText-103 `nt-wiki`, `81.5M` `B-det 2/6/2 d = 384`, `SlowMoE 64×2×256`
+  at `3.125 %` active per chunk and flat `23.3` MFLOP/B forward compute), **Hybrid Topic + Local routing**
+  ($r_t = h_{2,t} W_r + s_t W_{r,\text{topic}}$ via causal sequence-level EMA `λ = 0.04`) beats Pure Topic
+  routing by **`3.3–4.2×`** on both `FastMem` (`η(1) = 0.209` vs `0.049`, `val η_mem = 0.263`) and slow-weight
+  consolidation (`slowEnd = +0.142` vs `+0.043`). At the clean sweet spot (`n8p2-hmoe64-a075-lr15e4-blk`,
+  `α = 0.75, lr = 1.5e-4, anc = 2@4.0`), `main-moe` consolidation reaches **`slowEnd = +0.113 (+0.114 all)`**
+  (`3.8×` N7; up to `+0.136` at `α = 1.00, anc = 2@6.0`) with **zero temporal forgetting (`early +0.129 > late
+  +0.096`)**, **`ctxD = +0.0004`**, **strict net raw `M = 0` `Δ_after` improvement (`−0.0008` BPB below `θ_0`)**,
+  `η(1) = 0.368`, `η(τ → end) = 0.399 → 0.289`, `η̄ = 0.235` (`0.240` at `a100-anc6`), `−0.0227` BPB on novel
+  entity `d = 1 body_first`, and strict raw BPB wins over `0`-FLOP `FastMem` across all 3 schedules (`blocked`,
+  `interleaved`, `spaced`); see [the N8 hybrid topic SlowMoE report](docs/reports/persistent_learning_n8.md).
