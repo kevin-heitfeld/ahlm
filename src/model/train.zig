@@ -1518,7 +1518,11 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             last_ev = ev;
             last_val = ev.bpb;
             last_near = ev.near_bpb;
-            best_val = @min(best_val, ev.bpb);
+            if (ev.bpb < best_val) {
+                best_val = ev.bpb;
+                try model.getParams(params);
+                try dir.writeFile(io, .{ .sub_path = "best_params.bin", .data = std.mem.sliceAsBytes(params) });
+            }
         }
         if (do_log or do_eval) {
             const dt = seconds(io, t_log);

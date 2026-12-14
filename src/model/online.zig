@@ -429,6 +429,8 @@ pub const Options = struct {
     retrieve_policy: RetrievePolicy = .fifo,
     /// Share of same-world training windows under `mixed`.
     ctx_prob: f64 = 0.5,
+    /// Optional parameter filename inside `runs/<meta_run>/` (default `"params.bin"`, e.g. `"best_params.bin"`).
+    params_file: ?[]const u8 = null,
     /// Package with the evaluation stream (default: the meta run's package). A package with another
     /// data seed has other stream worlds: learning rates are tuned there, not on the reported stream.
     data_dir: ?[]const u8 = null,
@@ -1030,7 +1032,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (!o.tf32) try dev.setTf32(false) else if (o.fp16) try dev.setFp16Tc(true);
     var model = try M.init(gpa, &dev, c, B);
     defer model.deinit();
-    const params_raw = try readFile(gpa, io, "runs/{s}/params.bin", .{o.meta_run});
+    const params_name = o.params_file orelse "params.bin";
+    const params_raw = try readFile(gpa, io, "runs/{s}/{s}", .{ o.meta_run, params_name });
     defer gpa.free(params_raw);
     if (params_raw.len != model.paramTotal() * @sizeOf(f32)) return error.ParamMismatch;
     const params = try gpa.alloc(f32, model.paramTotal());

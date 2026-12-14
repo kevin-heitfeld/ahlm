@@ -1077,6 +1077,7 @@ pub fn main(init: std.process.Init) !u8 {
             .train_context = train_context,
             .ctx_prob = args.ctx_prob,
             .retrieve_policy = retrieve_policy,
+            .params_file = args.params_file,
             .data_dir = if (args.data_given) args.data else null,
             .seed = args.seed,
             .tf32 = args.tf32,
