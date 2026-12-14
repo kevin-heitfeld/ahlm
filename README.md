@@ -3227,3 +3227,17 @@ Open after M3:
   self-contained, zero-storage continual learning across all 3 schedules (`interleaved`: `slowEnd = +0.084`,
   `η̄ = 0.192 > FM 0.172`; `spaced`: `slowEnd = +0.060`, `netRawM0 = −0.00214` BPB); see
   [the N9 zero-storage dream consolidation report](docs/reports/persistent_learning_n9.md).
+- N10 (sub-1.20 BPB scaling, `4×` long-horizon stress test across 256 Wikipedia articles, & `FastMem`
+  release handoff): across 2 phases (18 L4 runs on strictly disjoint `nt-wiki-long`), `n10-bdet384-hmoe64-96k`
+  (`81.5M`, `23.26` MFLOP/B) reaches an all-time AHLM WikiText-103 record of **`best_val = 1.1943` BPB**
+  (`−0.1505` BPB vs Flat, `g4 = 0.714`), while diagnosing late-epoch training-article memorization (`80k–96k`,
+  `7×` online `FastMem` atrophy) and curing it via `wd = 0.15` over `68k` steps + automatic `best_params.bin`
+  (`η_mem(K = 4/16/64) = 0.306 / 0.289 / 0.253`, `+59 %` at `K = 64` vs N8). On the **`4×` longer stream
+  (`256` recurring Wikipedia articles / `2,080` docs)**, `0`-FLOP `124.5 KiB` `FastMem` saturates `7.5×` from
+  newest to oldest quartile (`Q4 +0.098 → Q1 +0.013`), whereas zero-storage `dream-a100` (`0 B` extra) holds
+  **flat `Q1..Q3` retention (`+0.099 / +0.093 / +0.099` — `7.6×` `FastMem` on `Q1`!)**, **`slowEnd = +0.072`**
+  with zero temporal forgetting (`early +0.079 > late +0.062`), **`sDrf = +0.0002`** after 6,240 gradient steps,
+  strict net raw `M = 0` gain (`−0.00071` BPB), and better plasticity `Π` (`+0.0244` vs `+0.0258`); adding
+  `FastMem` release handoff (`rel90`) wins best raw `pLat`, `finA`, `bf1A`, plasticity `Π` (`+0.0239`), and
+  episodic recall (`η(1) = 0.405`, `η(16) = 0.200`) across all 2,080 docs; see
+  [the N10 long-horizon report](docs/reports/persistent_learning_n10.md).
