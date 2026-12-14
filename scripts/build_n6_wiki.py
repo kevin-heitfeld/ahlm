@@ -170,12 +170,14 @@ def load_wikitext103(cache_dir: Path) -> list[tuple[str, bytes]]:
     return parse_wikitext_lines(pq_line_gen())
 
 
-def slice_chunks(article_bytes: bytes, payload_len: int) -> list[bytes]:
+def slice_chunks(article_bytes: bytes, payload_len: int, max_chunks: int | None = None) -> list[bytes]:
     """Slice an article into non-overlapping `payload_len`-byte chunks aligned at whitespace."""
     chunks: list[bytes] = []
     n = len(article_bytes)
     pos = 0
     while pos + payload_len <= n:
+        if max_chunks is not None and len(chunks) >= max_chunks:
+            break
         if pos > 0:
             # Snap forward up to 32 bytes to avoid starting mid-word
             snap = pos
@@ -188,6 +190,120 @@ def slice_chunks(article_bytes: bytes, payload_len: int) -> list[bytes]:
         chunks.append(article_bytes[pos : pos + payload_len])
         pos += payload_len
     return chunks
+
+
+def _download_with_retry(url: str, dst: Path, retries: int = 3) -> None:
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            urllib.request.urlretrieve(url, tmp)
+            tmp.replace(dst)
+            return
+        except Exception as e:
+            last_err = e
+            if tmp.exists():
+                tmp.unlink()
+            if attempt < retries:
+                wait_s = 5 * attempt
+                print(f"Download failed (attempt {attempt}/{retries}: {e}); retrying in {wait_s}s...")
+                time.sleep(wait_s)
+    raise RuntimeError(f"Failed to download {url}: {last_err}")
+
+
+def load_enwiki_chunked(
+    cache_dir: Path,
+    payload_len: int,
+    need_rec: int,
+    target_articles: int,
+    input_parquet_dir: Path | None = None,
+) -> list[tuple[str, list[bytes]]]:
+    """Stream authentic English Wikipedia (`wikimedia/wikipedia`, `20231101.en`) Parquet shards
+    into memory-bounded `(title, chunks)` tuples until `target_articles` unique articles are collected.
+
+    Uses a deterministic coprime-strided shard order across all 41 shards so eval, val, and train
+    draw from the exact same article distribution while downloading only the shards needed.
+    """
+    import pyarrow.parquet as pq  # type: ignore
+
+    n_shards = 41
+    # Coprime stride 7 visits all 41 shards uniformly across the dump.
+    shard_order = [(i * 7) % n_shards for i in range(n_shards)]
+    if input_parquet_dir is not None:
+        local_files = sorted(input_parquet_dir.glob("*.parquet"))
+        if not local_files:
+            raise RuntimeError(f"No .parquet files found in {input_parquet_dir}")
+        shard_sources: list[tuple[str, Path | None, str | None]] = [
+            (pf.name, pf, None) for pf in local_files
+        ]
+    else:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        shard_sources = [
+            (
+                f"shard {s:02d}/41",
+                cache_dir / f"enwiki_20231101_{s:05d}_of_00041.parquet",
+                f"https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.en/train-{s:05d}-of-00041.parquet",
+            )
+            for s in shard_order
+        ]
+
+    keep_long_chunks = max(12, need_rec)
+    keep_short_chunks = 4
+    long_cap = 4096
+    min_long_needed = 1024
+
+    chunked: list[tuple[str, list[bytes]]] = []
+    seen_titles: set[str] = set()
+    n_long = 0
+    t_start = time.time()
+
+    for idx, (label, pf_path, url) in enumerate(shard_sources):
+        if len(chunked) >= target_articles and n_long >= min_long_needed:
+            break
+        assert pf_path is not None
+        if not pf_path.exists():
+            assert url is not None
+            print(f"[{idx + 1}/{len(shard_sources)}] Downloading {label} -> {pf_path.name}...")
+            _download_with_retry(url, pf_path)
+        pf = pq.ParquetFile(pf_path)
+        for batch in pf.iter_batches(batch_size=4096, columns=["title", "text"]):
+            titles = batch.column("title").to_pylist()
+            texts = batch.column("text").to_pylist()
+            for title, text in zip(titles, texts):
+                if not title or not text:
+                    continue
+                t_clean = title.strip()
+                if not t_clean or "(disambiguation)" in t_clean or t_clean.startswith("List of "):
+                    continue
+                t_key = t_clean.lower()
+                if t_key in seen_titles:
+                    continue
+                # Quick length pre-filter before UTF-8 cleaning
+                if len(text) < 4200 or len(text) > 250_000:
+                    continue
+                raw = clean_text(f"{t_clean}\n{text}")
+                if len(raw) < 4200 or len(raw) > 250_000:
+                    continue
+                # Reject bullet/table-heavy stub pages
+                if raw.count(b"\n") > len(raw) // 12:
+                    continue
+                max_ch = keep_long_chunks if n_long < long_cap else keep_short_chunks
+                ch = slice_chunks(raw, payload_len, max_chunks=max_ch)
+                if len(ch) < 2:
+                    continue
+                if len(ch) >= need_rec:
+                    n_long += 1
+                seen_titles.add(t_key)
+                chunked.append((t_clean, ch))
+                if len(chunked) >= target_articles and n_long >= min_long_needed:
+                    break
+            if len(chunked) >= target_articles and n_long >= min_long_needed:
+                break
+        print(
+            f"  enwiki {label}: {len(chunked)}/{target_articles} articles, "
+            f"{n_long} long (>={need_rec} chunks) [{time.time() - t_start:.1f}s]"
+        )
+    return chunked
 
 
 def extract_intro_vocab(intro_payload: bytes, stopwords: set[bytes]) -> set[bytes]:
@@ -399,9 +515,13 @@ def build_schedule(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build N6 natural-text WorldStream package from WikiText-103.")
+    ap = argparse.ArgumentParser(description="Build N6/N11 natural-text WorldStream package from WikiText-103 or English Wikipedia.")
     ap.add_argument("--out", required=True, help="Output package directory (e.g. data/nt-wiki)")
+    ap.add_argument("--source", choices=["wikitext103", "enwiki"], default="wikitext103", help="Corpus source (default: wikitext103)")
     ap.add_argument("--input-txt", default=None, help="Optional local WikiText-formatted text file (skips download)")
+    ap.add_argument("--input-parquet", default=None, help="Optional local directory of Wikipedia parquet shards (for --source enwiki)")
+    ap.add_argument("--target-articles", type=int, default=265000, help="Target unique multi-chunk articles for --source enwiki")
+    ap.add_argument("--unique-train", action="store_true", help="Sample train ctx articles without replacement (auto-enabled for enwiki)")
     ap.add_argument("--cache-dir", default="data/_cache_wt103", help="Parquet download cache directory")
     ap.add_argument("--doc-len", type=int, default=2048, help="Single document length in bytes (window = 2 * doc_len)")
     ap.add_argument("--train-windows", type=int, default=98304, help="Number of 2-doc training windows")
@@ -425,29 +545,40 @@ def main():
     T = 2 * N
     payload_len = N - TAG_LEN
 
-    if args.input_txt:
-        print(f"Reading local WikiText file: {args.input_txt}")
-        with open(args.input_txt, "r", encoding="utf-8", errors="ignore") as f:
-            articles = parse_wikitext_lines(f)
+    need_rec = args.docs_per_world + args.tests_per_world  # 12 chunks (~24.5 KiB)
+    need_ep = 1 + args.tests_per_world  # 5 chunks (~10.2 KiB)
+
+    if args.source == "enwiki":
+        in_pq = Path(args.input_parquet) if args.input_parquet else None
+        chunked = load_enwiki_chunked(
+            Path(args.cache_dir),
+            payload_len=payload_len,
+            need_rec=need_rec,
+            target_articles=args.target_articles,
+            input_parquet_dir=in_pq,
+        )
+        print(f"Loaded & chunked {len(chunked)} unique enwiki articles in {time.time() - t0:.1f}s (payload {payload_len} B)")
     else:
-        articles = load_wikitext103(Path(args.cache_dir))
+        if args.input_txt:
+            print(f"Reading local WikiText file: {args.input_txt}")
+            with open(args.input_txt, "r", encoding="utf-8", errors="ignore") as f:
+                articles = parse_wikitext_lines(f)
+        else:
+            articles = load_wikitext103(Path(args.cache_dir))
 
-    print(f"Parsed {len(articles)} articles (>= 4.2 KiB) in {time.time() - t0:.1f}s")
+        print(f"Parsed {len(articles)} articles (>= 4.2 KiB) in {time.time() - t0:.1f}s")
 
-    # Pre-chunk every article cleanly (zero padding!)
-    chunked = []
-    for title, raw in articles:
-        ch = slice_chunks(raw, payload_len)
-        if len(ch) >= 2:
-            chunked.append((title, ch))
-    print(f"Chunked {len(chunked)} multi-chunk articles (payload {payload_len} B)")
+        # Pre-chunk every article cleanly (zero padding!)
+        chunked = []
+        for title, raw in articles:
+            ch = slice_chunks(raw, payload_len)
+            if len(ch) >= 2:
+                chunked.append((title, ch))
+        print(f"Chunked {len(chunked)} multi-chunk articles (payload {payload_len} B)")
 
     # Deterministic master partition (fixed seed 42): strictly disjoint pools across train, val, and eval seeds
     master_rng = random.Random(42)
     master_rng.shuffle(chunked)
-
-    need_rec = args.docs_per_world + args.tests_per_world  # 12 chunks (~24.5 KiB)
-    need_ep = 1 + args.tests_per_world  # 5 chunks (~10.2 KiB)
 
     long_arts = [a for a in chunked if len(a[1]) >= need_rec]
     used_ids: set[int] = set()
@@ -517,14 +648,39 @@ def main():
     # ---- Write train.bytes ----
     n_train_win = 8 if args.stream_only else args.train_windows
     tr_rng = random.Random(mix64(args.data_seed ^ 0x747261696E))
+    use_unique = args.unique_train or (args.source == "enwiki")
     ctx_count = 0
+    ctx_articles_used: set[int] = set()
+    if use_unique:
+        ctx_perm = list(range(len(train_pool)))
+        tr_rng.shuffle(ctx_perm)
+        ctx_cur = 0
+        non_perm = list(range(len(train_pool)))
+        tr_rng.shuffle(non_perm)
+        non_cur = 0
     with open(out_dir / "train.bytes", "wb") as f_tr:
         for wi in range(n_train_win):
-            a_idx = tr_rng.randrange(len(train_pool))
+            if not use_unique:
+                a_idx = tr_rng.randrange(len(train_pool))
+                is_ctx = tr_rng.random() < 0.5
+            else:
+                is_ctx = tr_rng.random() < 0.5
+                if is_ctx:
+                    if ctx_cur >= len(ctx_perm):
+                        tr_rng.shuffle(ctx_perm)
+                        ctx_cur = 0
+                    a_idx = ctx_perm[ctx_cur]
+                    ctx_cur += 1
+                else:
+                    if non_cur >= len(non_perm):
+                        tr_rng.shuffle(non_perm)
+                        non_cur = 0
+                    a_idx = non_perm[non_cur]
+                    non_cur += 1
             _, ch_a = train_pool[a_idx]
-            is_ctx = tr_rng.random() < 0.5
             if is_ctx:
                 ctx_count += 1
+                ctx_articles_used.add(a_idx)
                 tag_a = world_tag(world_id(0, wi % SET_SIZE), args.data_seed)
                 k_test = 1 + tr_rng.randrange(len(ch_a) - 1)
                 f_tr.write(format_tag(tag_a) + ch_a[0])
@@ -539,6 +695,11 @@ def main():
                 k_test = 1 + tr_rng.randrange(len(ch_b) - 1)
                 f_tr.write(format_tag(tag_a) + ch_a[0])
                 f_tr.write(format_tag(tag_b) + ch_b[k_test])
+    if not args.stream_only:
+        print(
+            f"train: {n_train_win} windows ({ctx_count} ctx, "
+            f"{len(ctx_articles_used)} unique ctx articles / {len(train_pool)} pool)"
+        )
 
     # ---- Write paired val.{bytes,cls,nll} ----
     n_val_pairs = 4 if args.stream_only else args.val_pairs
@@ -680,13 +841,15 @@ def main():
     summary = {
         "benchmark": "ahlm-worldstream-natural",
         "format_version": 1,
-        "preset": "wikitext103",
+        "preset": "enwiki2023" if args.source == "enwiki" else "wikitext103",
         "model_seed": 1,
         "data_seed": args.data_seed,
         "doc_len": T,
         "ws_doc_len": N,
         "window_docs": 2,
         "ctx_prob_train": 0.5,
+        "unique_train_pool": len(train_pool),
+        "unique_ctx_articles": len(ctx_articles_used),
         "tag_len": TAG_LEN,
         "stopwords": args.stopwords,
         "classes": ["tag", "header_known", "header_world", "body_shared", "body_first", "body_recur"],
