@@ -3214,3 +3214,16 @@ Open after M3:
   `η(1) = 0.368`, `η(τ → end) = 0.399 → 0.289`, `η̄ = 0.235` (`0.240` at `a100-anc6`), `−0.0227` BPB on novel
   entity `d = 1 body_first`, and strict raw BPB wins over `0`-FLOP `FastMem` across all 3 schedules (`blocked`,
   `interleaved`, `spaced`); see [the N8 hybrid topic SlowMoE report](docs/reports/persistent_learning_n8.md).
+- N9 (zero-storage true generative / dream consolidation past 20 % slow recall on natural English): across 2
+  phases (13 L4 runs on `n8-bdet384-hmoe64-wiki`, zero retraining), removing **every byte of stored text cues
+  and world tags** (`--replay-mode dream-cur`, `BOS`-only dreaming, `stored_bytes == 124.5 KiB` `FastMem` only)
+  beats N8's `48 B` cue champion by `+40 %` on slow recall and `2.6×` on net raw `M = 0` BPB gain. At `a075,
+  lr = 2e-4` (`0 B` extra), `dream-cur` reaches **`slowEnd = +0.161 (+0.160 all)`**, **`early +0.178 > late
+  +0.143`**, **`lost = 0.02`**, **`sDrf = +0.0003`**, **`netRawM0 = −0.00206` BPB**, and `bf1A = −0.0251` BPB
+  vs `FastMem`; at `a100, lr = 1.5e-4` (`0 B` extra), it breaks **`slowEnd = +0.223 (+0.218 all)`** (`early
+  +0.246 > late +0.200`, `lost = −0.17`, `η(end) = 0.363`, `η̄ = 0.259`, net raw `M = 0 = −0.00060` BPB). Even
+  removing the static `t = 0` anchor pool (`--anchor-seqs 0`, `[1 live doc + 3 live BOS dreams]/step`) reaches
+  **`slowEnd = +0.197`**, `lost = −0.02`, `sDrf = +0.0010`, and **`netRawM0 = −0.00193` BPB** — proving fully
+  self-contained, zero-storage continual learning across all 3 schedules (`interleaved`: `slowEnd = +0.084`,
+  `η̄ = 0.192 > FM 0.172`; `spaced`: `slowEnd = +0.060`, `netRawM0 = −0.00214` BPB); see
+  [the N9 zero-storage dream consolidation report](docs/reports/persistent_learning_n9.md).
