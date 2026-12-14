@@ -252,6 +252,7 @@ def build_schedule(
     checkpoints: int,
     spacing: int,
     data_seed: int,
+    blocked_cp_every: int = 1,
 ):
     """Exact port of `buildStream` from src/synth/worldstream.zig."""
     slots = [[0, w, k] for w in range(K) for k in range(n)]
@@ -313,8 +314,13 @@ def build_schedule(
     S = len(docs)
     events = []
     if schedule == "blocked":
+        w_done = 0
+        cp_every = max(1, blocked_cp_every)
         for i, d in enumerate(docs):
-            if i + 1 == S or (d["world_kind"] == "recurring" and d["k"] + 1 == n):
+            is_w_end = (d["world_kind"] == "recurring" and d["k"] + 1 == n)
+            if is_w_end:
+                w_done += 1
+            if i + 1 == S or (is_w_end and w_done % cp_every == 0):
                 events.append((i, 0, "checkpoint", None, 0))
     else:
         n_cp = max(1, checkpoints)
@@ -405,6 +411,7 @@ def main():
     ap.add_argument("--episodic", type=int, default=32, help="Episodic stream worlds")
     ap.add_argument("--controls", type=int, default=16, help="Never-introduced control worlds")
     ap.add_argument("--tests-per-world", type=int, default=4, help="Held-out test chunks per stream/control world")
+    ap.add_argument("--blocked-cp-every", type=int, default=1, help="Emit blocked checkpoint every N recurring worlds")
     ap.add_argument("--schedules", default="blocked,interleaved,spaced", help="Comma-separated stream schedules")
     ap.add_argument("--data-seed", type=int, default=1, help="Eval stream partition seed (1 = main eval, 2 = tuning)")
     ap.add_argument("--stream-only", action="store_true", help="Write tiny train/val stubs (for tuning stream)")
@@ -597,6 +604,7 @@ def main():
             checkpoints=16,
             spacing=4,
             data_seed=args.data_seed,
+            blocked_cp_every=args.blocked_cp_every,
         )
         s_bytes = bytearray()
         s_cls = bytearray()
