@@ -312,6 +312,7 @@ const Args = struct {
     lower_anchor_wd: f32 = 0.0,
     replay_recent: usize = 0,
     cur_per_step: bool = false,
+    cur_slices: usize = 1,
     kl_thresh: f32 = 0.0,
     cue_bytes: usize = 8,
     dream_cfg: f32 = 0.0,
@@ -658,6 +659,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.lower_anchor_wd = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--replay-recent")) {
             a.replay_recent = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--cur-slices")) {
+            a.cur_slices = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--kl-thresh")) {
             a.kl_thresh = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
@@ -1037,8 +1040,16 @@ pub fn main(init: std.process.Init) !u8 {
             std.log.err("--consolidate-scope: all, upper, upper-ffn, main-ffn, or main-moe, got '{s}'", .{args.consolidate_scope});
             return 2;
         };
-        const release_mode = std.meta.stringToEnum(online.ReleaseMode, args.release_mode) orelse {
-            std.log.err("--release-mode: none, uniform or selective, got '{s}'", .{args.release_mode});
+        const release_mode: online.ReleaseMode = if (std.mem.eql(u8, args.release_mode, "none"))
+            .none
+        else if (std.mem.eql(u8, args.release_mode, "uniform"))
+            .uniform
+        else if (std.mem.eql(u8, args.release_mode, "selective"))
+            .selective
+        else if (std.mem.eql(u8, args.release_mode, "selective-cur") or std.mem.eql(u8, args.release_mode, "selective_cur"))
+            .selective_cur
+        else {
+            std.log.err("--release-mode: none, uniform, selective, or selective-cur, got '{s}'", .{args.release_mode});
             return 2;
         };
         const train_context: online.TrainContext = if (std.mem.eql(u8, args.train_context, "previous"))
@@ -1101,6 +1112,7 @@ pub fn main(init: std.process.Init) !u8 {
             .lower_anchor_wd = args.lower_anchor_wd,
             .replay_recent = args.replay_recent,
             .cur_per_step = args.cur_per_step,
+            .cur_slices = args.cur_slices,
             .kl_thresh = args.kl_thresh,
             .cue_bytes = args.cue_bytes,
             .dream_cfg = args.dream_cfg,

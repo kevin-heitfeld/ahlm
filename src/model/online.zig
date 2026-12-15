@@ -82,6 +82,11 @@ pub const ReleaseMode = enum {
     /// Per-bank selective release: scale bank h by `1 - (1 - release_decay) * r_h`, where
     /// `r_h = clamp(1 - KL_after_h / KL_before_h, 0, 1)` measures slow-weight absorption.
     selective,
+    /// N12 live-doc-only selective release: restricts per-bank absorption measurement strictly
+    /// to the consolidated live-document slices (never random BOS dreams), using CE loss drop
+    /// when `distill_alpha > 0` or KL drop when `distill_alpha == 0` so untouched episodic banks
+    /// stay at `keep = 1.0`.
+    selective_cur,
 };
 
 /// Source of consolidation replay sequences.
@@ -238,6 +243,120 @@ test "online sampleContrastive: boosts memory-elevated token and masks implausib
         if (b == 'B') nb_hits += 1;
     }
     try std.testing.expect(nb_hits > 170);
+}
+
+/// Fill `n_slices` evenly spaced `L_rep`-byte live-document slices into `rep_bytes[0 .. n_slices * L_rep]`,
+/// each prefixed with the document's 8-byte `#tag\n` so every slice carries the world tag and distinct prose.
+/// When `n_slices == 1`, matches the original N5–N11 single-slice extraction byte-for-byte.
+fn fillCurSlices(cur_doc_bytes: []const u8, cur_is_intro: bool, L_rep: usize, n_slices: usize, is_dream: bool, rep_bytes: []u8, rep_prompt_lens: []usize) void {
+    const body_need = L_rep - ws.tag_len;
+    var body0: usize = ws.tag_len;
+    if (cur_is_intro) {
+        if (std.mem.indexOfScalarPos(u8, cur_doc_bytes, ws.tag_len, doclex.header_end)) |hend| {
+            if (hend + 1 + body_need <= cur_doc_bytes.len) body0 = hend + 1;
+        }
+    }
+    const avail = cur_doc_bytes.len -| body0;
+    const max_off = if (avail > body_need) avail - body_need else 0;
+    const p_len: usize = if (is_dream) 0 else ws.tag_len;
+    for (0..n_slices) |s| {
+        const dst = rep_bytes[s * L_rep ..][0..L_rep];
+        const off = if (n_slices <= 1 or max_off == 0)
+            body0
+        else
+            body0 + (s * max_off) / (n_slices - 1);
+        if (off == ws.tag_len and L_rep <= cur_doc_bytes.len) {
+            @memcpy(dst, cur_doc_bytes[0..L_rep]);
+        } else {
+            @memcpy(dst[0..ws.tag_len], cur_doc_bytes[0..ws.tag_len]);
+            @memcpy(dst[ws.tag_len..L_rep], cur_doc_bytes[off..][0..body_need]);
+        }
+        rep_prompt_lens[s] = p_len;
+    }
+}
+
+/// Compute per-bank FastMem retention scales for selective release from `n_slots` replay slots.
+/// For each bank `g`, `ratio_g = clamp(1 - after[g] / before[g], 0, 1)` and
+/// `scales_out[g] = 1 - (1 - release_decay) * ratio_g`. Untouched banks stay at `1.0`.
+/// Returns the mean bank keep across `0..G_b`.
+fn computeSelectiveBankScales(
+    G_b: usize,
+    topk_u: usize,
+    n_slots: usize,
+    L_rep: usize,
+    prompt_lens: []const usize,
+    tok_banks: []const i32,
+    tok_weights: []const f32,
+    loss_before: []const f32,
+    loss_after: []const f32,
+    release_decay: f32,
+    scales_out: []f32,
+) f64 {
+    var kb: [256]f64 = @splat(0);
+    var ka: [256]f64 = @splat(0);
+    var wh: [256]f64 = @splat(0);
+    for (0..n_slots) |r| for (prompt_lens[r]..L_rep) |t| {
+        const tok = r * L_rep + t;
+        const bef: f64 = loss_before[tok];
+        const aft: f64 = loss_after[tok];
+        for (0..topk_u) |a| {
+            const g_raw = tok_banks[tok * topk_u + a];
+            if (g_raw < 0) continue;
+            const g_id: usize = @intCast(g_raw);
+            if (g_id >= G_b) continue;
+            const w_a: f64 = tok_weights[tok * topk_u + a];
+            kb[g_id] += w_a * bef;
+            ka[g_id] += w_a * aft;
+            wh[g_id] += w_a;
+        }
+    };
+    var mean_keep: f64 = 0;
+    for (0..G_b) |g_id| {
+        var keep: f64 = 1.0;
+        if (wh[g_id] > 0 and kb[g_id] > 1e-6) {
+            const ratio = std.math.clamp(1.0 - ka[g_id] / kb[g_id], 0.0, 1.0);
+            keep = 1.0 - (1.0 - @as(f64, release_decay)) * ratio;
+        }
+        scales_out[g_id] = @floatCast(keep);
+        mean_keep += keep;
+    }
+    return mean_keep / @as(f64, @floatFromInt(G_b));
+}
+
+test "online fillCurSlices: tags preserved and non-overlapping evenly spaced slices" {
+    var doc: [64]u8 = undefined;
+    @memcpy(doc[0..8], "#123456\n");
+    for (8..64) |i| doc[i] = @intCast('a' + ((i - 8) % 26));
+    var rep: [3 * 16]u8 = @splat(0);
+    var plens: [3]usize = @splat(99);
+    fillCurSlices(&doc, false, 16, 3, true, &rep, &plens);
+    // All 3 slices begin with #123456\n and prompt_len == 0 in dream mode.
+    for (0..3) |s| {
+        try std.testing.expectEqualStrings("#123456\n", rep[s * 16 ..][0..8]);
+        try std.testing.expectEqual(@as(usize, 0), plens[s]);
+    }
+    // Slice 0 starts at offset 8, slice 1 at midpoint 32, slice 2 at end 56.
+    try std.testing.expectEqualSlices(u8, doc[8..16], rep[8..16]);
+    try std.testing.expectEqualSlices(u8, doc[32..40], rep[16 + 8 .. 32]);
+    try std.testing.expectEqualSlices(u8, doc[56..64], rep[32 + 8 .. 48]);
+}
+
+test "online computeSelectiveBankScales: decays only absorbed live-doc banks and preserves untouched banks" {
+    // 4 banks, topk=1, 2 slots of len 2: slot 0 (live doc) touches bank 0 (50% loss drop) and bank 1 (no drop);
+    // slot 1 (dream) touches bank 2 (90% loss drop) and must be ignored when n_slots == 1.
+    const plens = [_]usize{ 0, 0 };
+    const banks = [_]i32{ 0, 1, 2, 2 };
+    const weights = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+    const bef = [_]f32{ 2.0, 2.0, 1.0, 1.0 };
+    const aft = [_]f32{ 1.0, 2.4, 0.1, 0.1 };
+    var scales: [4]f32 = @splat(0);
+    const mean_cur = computeSelectiveBankScales(4, 1, 1, 2, &plens, &banks, &weights, &bef, &aft, 0.5, &scales);
+    // Bank 0: ratio = 0.5 -> keep = 1 - 0.5*0.5 = 0.75; banks 1, 2, 3 stay at 1.0.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), scales[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), scales[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), scales[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), scales[3], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.9375), mean_cur, 1e-6);
 }
 
 /// Select `out.len` world tags for a consolidation cycle: half from the most recently seen eligible
@@ -474,6 +593,9 @@ pub const Options = struct {
     dream_cfg: f32 = 0.0,
     /// N9 contrastive reference mode (`slow`, `init`, or biphasic `mix`).
     dream_ref: DreamRef = .slow,
+    /// N12 number of evenly spaced live-document slices (each prefixed with `#tag\n`) placed
+    /// in slots `0..cur_slices-1` during `cur` / `gen_cur` / `dream_cur` consolidation (default 1).
+    cur_slices: usize = 1,
 };
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -971,7 +1093,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const cue_len_cfg: usize = if (uses_world_store) @max(ws.tag_len, @min(o.cue_bytes, max_cue_bytes)) else 0;
     if (o.method == .consolidate) {
         const min_rep_len = if (uses_world_store) cue_len_cfg else ws.tag_len;
-        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.dream_cfg < 0 or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
+        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.dream_cfg < 0 or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
             std.log.err("invalid consolidation parameters", .{});
             return error.InvalidConfig;
         }
@@ -1073,8 +1195,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         try dev.zero(f32, m_stream.?);
     }
 
-    // ---- N5/N7/N9 consolidation buffers & diagnostics ----
-    const R_rep: usize = if (o.method == .consolidate) (if (o.replay_mode == .cur) 1 else o.replay_seqs) else 0;
+    // ---- N5/N7/N9/N12 consolidation buffers & diagnostics ----
+    const R_rep: usize = if (o.method == .consolidate) (if (o.replay_mode == .cur) @max(@as(usize, 1), o.cur_slices) else o.replay_seqs) else 0;
     const L_rep: usize = if (o.method == .consolidate) o.replay_len else 0;
     const max_b_model: usize = if (comptime M == bdet.Model) model.max_b else model.fm.max_streams;
     // Keep distillation mini-batch capped at 2*B (=4) so replay:anchor ratio matches N7/N8 exactly,
@@ -1120,7 +1242,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const anc_tags = try arena.alloc(u32, P_anc);
     var anc_cursor_body: usize = 0;
     var anc_cursor_ctx: usize = 0;
-    const bank_scales_d: ?ops.Buf = if (o.method == .consolidate and o.release_mode == .selective and c.mem.isRouted()) try dev.alloc(f32, c.mem.heads) else null;
+    const is_sel = (o.release_mode == .selective or o.release_mode == .selective_cur);
+    const bank_scales_d: ?ops.Buf = if (o.method == .consolidate and is_sel and c.mem.isRouted()) try dev.alloc(f32, c.mem.heads) else null;
     defer if (bank_scales_d) |bs| dev.free(bs);
 
     var seen_worlds: std.ArrayList(SeenWorld) = .empty;
@@ -1133,7 +1256,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const ref_logits_h = try arena.alloc(f32, @max(@as(usize, 1), b_gen_cap) * 256);
     const kl_before_h = try arena.alloc(f32, R_rep * L_rep);
     const kl_after_h = try arena.alloc(f32, R_rep * L_rep);
-    const sel_active = o.method == .consolidate and o.release_mode == .selective and c.mem.isRouted();
+    const sel_active = o.method == .consolidate and is_sel and c.mem.isRouted();
+    const sel_use_ce = sel_active and o.release_mode == .selective_cur and has_cur and o.distill_alpha > 0.0;
+    const ce_before_h = try arena.alloc(f32, if (sel_use_ce) R_rep * L_rep else 0);
+    const ce_after_h = try arena.alloc(f32, if (sel_use_ce) R_rep * L_rep else 0);
     const topk_u: usize = if (sel_active) c.mem.topk else 0;
     const tok_banks_h = try arena.alloc(i32, if (sel_active) R_rep * L_rep * topk_u else 0);
     const tok_weights_h = try arena.alloc(f32, if (sel_active) R_rep * L_rep * topk_u else 0);
@@ -1177,8 +1303,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
     if (uses_mem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b{s}, {d} B state)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), if (c.mem.soft_norm) " sn" else "", c.mem.storedBytes() });
-    if (o.method == .consolidate) try log.print(", consolidate every={d} steps={d} seqs={d}x{d}(rec={d},anc={d}@{d:.2},cue={d}B) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1}", .{
-        o.consolidate_every, o.consolidate_steps, R_rep, o.replay_len, o.replay_recent, A_anc, o.anchor_weight, cue_len_cfg, @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd,
+    if (o.method == .consolidate) try log.print(", consolidate every={d} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2},cue={d}B) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1}", .{
+        o.consolidate_every, o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, cue_len_cfg, @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd,
     });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
@@ -1299,34 +1425,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
 
                 if ((i + 1) % o.consolidate_every == 0) {
                     const n_sel: usize = if (o.replay_mode == .cur)
-                        (if (seen_worlds.items[seen_world_idx.get(tag).?].count >= o.consolidate_min_docs) 1 else 0)
+                        (if (seen_worlds.items[seen_world_idx.get(tag).?].count >= o.consolidate_min_docs) R_rep else 0)
                     else if (is_dream)
                         R_rep
                     else
                         selectReplayTags(seen_worlds.items, o.consolidate_min_docs, o.replay_recent, &rng, rep_tags, rep_scratch);
                     if (n_sel > 0) {
                         con_cycles += 1;
-                        // 1. Build replay batch: current doc (cur / gen_cur / dream_cur slot 0) + cue-prompted replay or zero-storage BOS dreaming.
-                        const gen_start: usize = if (has_cur) 1 else 0;
+                        // 1. Build replay batch: current doc slices (slots 0..gen_start-1) + cue-prompted replay or zero-storage BOS dreaming.
+                        const gen_start: usize = if (has_cur) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
                         if (has_cur) {
                             const cur_is_intro = hasHeader(stream_cls[i * N ..][0..N]);
-                            if (cur_is_intro) {
-                                if (std.mem.indexOfScalarPos(u8, cur_doc_bytes, ws.tag_len, doclex.header_end)) |hend| {
-                                    const body_start = hend + 1;
-                                    const body_need = L_rep - ws.tag_len;
-                                    if (body_start + body_need <= cur_doc_bytes.len) {
-                                        @memcpy(rep_bytes[0..ws.tag_len], cur_doc_bytes[0..ws.tag_len]);
-                                        @memcpy(rep_bytes[ws.tag_len..L_rep], cur_doc_bytes[body_start..][0..body_need]);
-                                    } else {
-                                        @memcpy(rep_bytes[0..L_rep], cur_doc_bytes[0..L_rep]);
-                                    }
-                                } else {
-                                    @memcpy(rep_bytes[0..L_rep], cur_doc_bytes[0..L_rep]);
-                                }
-                            } else {
-                                @memcpy(rep_bytes[0..L_rep], cur_doc_bytes[0..L_rep]);
-                            }
-                            rep_prompt_lens[0] = if (is_dream) 0 else ws.tag_len;
+                            fillCurSlices(cur_doc_bytes, cur_is_intro, L_rep, gen_start, is_dream, rep_bytes, rep_prompt_lens);
                         }
                         if (gen_start < n_sel) {
                             const n_gen = n_sel - gen_start;
@@ -1442,6 +1552,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
                             try model.forward(false);
                             const n_tok = bn * L_rep;
+                            if (sel_use_ce) try model.getLosses(ce_before_h[s0 * L_rep ..][0..n_tok]);
                             try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
                                 model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
                                 ops.ci(n_tok),    ops.ci(256),                                     @as(f32, 0.0),     @as(f32, 1.0),
@@ -1462,6 +1573,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         var last_gn: f32 = 0;
                         const b_rep_step = @max(@as(usize, 1), b_step_max - A_anc);
                         var rep_cursor: usize = 0;
+                        var cur_cursor: usize = 0;
                         for (0..o.consolidate_steps) |step| {
                             const bn_rep = if (A_anc > 0) @min(b_rep_step, n_sel) else blk: {
                                 const mb = step % n_mbs;
@@ -1480,7 +1592,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const mb = step % n_mbs;
                                 const s0 = mb * b_step_max;
                                 for (0..bn_rep) |b| {
-                                    slot_is_cur[b] = (has_cur and (s0 + b) == 0);
+                                    slot_is_cur[b] = (has_cur and (s0 + b) < gen_start);
                                     const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[s0 + b];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
@@ -1499,8 +1611,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const seq_elems = L_rep * 256;
                                 const pin_cur = ((o.replay_mode == .gen_cur or o.replay_mode == .dream_cur) and o.cur_per_step);
                                 for (0..bn_rep) |b| {
-                                    const r_idx: usize = if (pin_cur and b == 0) 0 else if (pin_cur and n_sel > 1) blk: {
-                                        const idx = 1 + (rep_cursor % (n_sel - 1));
+                                    const r_idx: usize = if (pin_cur and b == 0) blk: {
+                                        const idx = cur_cursor % gen_start;
+                                        cur_cursor += 1;
+                                        break :blk idx;
+                                    } else if (pin_cur and n_sel > gen_start) blk: {
+                                        const idx = gen_start + (rep_cursor % (n_sel - gen_start));
                                         rep_cursor += 1;
                                         break :blk idx;
                                     } else blk: {
@@ -1508,7 +1624,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         rep_cursor += 1;
                                         break :blk idx;
                                     };
-                                    slot_is_cur[b] = (has_cur and r_idx == 0);
+                                    slot_is_cur[b] = (has_cur and r_idx < gen_start);
                                     const seq_b = rep_bytes[r_idx * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[r_idx];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
@@ -1651,6 +1767,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             }
                             try model.setBatch(inputs[0..n_tok], targets[0..n_tok]);
                             try model.forward(false);
+                            if (sel_use_ce) try model.getLosses(ce_after_h[s0 * L_rep ..][0..n_tok]);
                             try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
                                 model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
                                 ops.ci(n_tok),    ops.ci(256),                                     @as(f32, 0.0),     @as(f32, 1.0),
@@ -1708,35 +1825,26 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 con_bank_keep_sum += o.release_decay;
                                 con_bank_keep_n += 1;
                             },
-                            .selective => {
+                            .selective, .selective_cur => {
                                 if (sel_active) {
                                     const G_b: usize = c.mem.heads;
-                                    var kb: [256]f64 = @splat(0);
-                                    var ka: [256]f64 = @splat(0);
-                                    var wh: [256]f64 = @splat(0);
-                                    for (0..n_sel) |r| for (rep_prompt_lens[r]..L_rep) |t| {
-                                        const tok = r * L_rep + t;
-                                        const bef: f64 = kl_before_h[tok];
-                                        const aft: f64 = kl_after_h[tok];
-                                        for (0..topk_u) |a| {
-                                            const g_id: usize = @intCast(tok_banks_h[tok * topk_u + a]);
-                                            const w_a: f64 = tok_weights_h[tok * topk_u + a];
-                                            kb[g_id] += w_a * bef;
-                                            ka[g_id] += w_a * aft;
-                                            wh[g_id] += w_a;
-                                        }
-                                    };
+                                    const n_rel_slots: usize = if (o.release_mode == .selective_cur and has_cur) gen_start else n_sel;
+                                    const bef_arr = if (sel_use_ce) ce_before_h else kl_before_h;
+                                    const aft_arr = if (sel_use_ce) ce_after_h else kl_after_h;
                                     var scales_h: [256]f32 = @splat(1.0);
-                                    var mean_keep: f64 = 0;
-                                    for (0..G_b) |g_id| {
-                                        var keep: f64 = 1.0;
-                                        if (wh[g_id] > 0 and kb[g_id] > 1e-6) {
-                                            const ratio = std.math.clamp(1.0 - ka[g_id] / kb[g_id], 0.0, 1.0);
-                                            keep = 1.0 - (1.0 - @as(f64, o.release_decay)) * ratio;
-                                        }
-                                        scales_h[g_id] = @floatCast(keep);
-                                        mean_keep += keep;
-                                    }
+                                    const mean_keep = computeSelectiveBankScales(
+                                        G_b,
+                                        topk_u,
+                                        n_rel_slots,
+                                        L_rep,
+                                        rep_prompt_lens,
+                                        tok_banks_h,
+                                        tok_weights_h,
+                                        bef_arr,
+                                        aft_arr,
+                                        o.release_decay,
+                                        scales_h[0..G_b],
+                                    );
                                     try dev.upload(f32, bank_scales_d.?, scales_h[0..G_b]);
                                     const bank_elems: usize = @as(usize, c.mem.d_k) * c.mem.d_v;
                                     try dev.launch(model.k.fm_scale_banks, ops.grid1(ms.len, 256), .{ 256, 1, 1 }, 0, .{
@@ -1748,7 +1856,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         else => {},
                                     }
                                     drv.version += 1;
-                                    con_bank_keep_sum += mean_keep / @as(f64, @floatFromInt(G_b));
+                                    con_bank_keep_sum += mean_keep;
                                     con_bank_keep_n += 1;
                                 } else {
                                     if (o.release_decay == 0.0) {
@@ -2267,6 +2375,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("lower_anchor_wd", o.lower_anchor_wd);
             try j.fieldBool("replay_no_sep", o.replay_no_sep);
             try j.fieldBool("cur_per_step", o.cur_per_step);
+            try j.fieldInt("cur_slices", o.cur_slices);
             try j.fieldInt("anchor_seqs", A_anc);
             try j.fieldFloat("anchor_weight", o.anchor_weight);
             try j.fieldInt("replay_recent", o.replay_recent);
