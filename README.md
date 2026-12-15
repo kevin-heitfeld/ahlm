@@ -3257,3 +3257,19 @@ Open after M3:
   on `d = 1` novel entities (`w64`), while diagnosing weaker `SlowMoE` expert isolation (`slowEnd = +0.008..+0.017`,
   `early < late`) under `< 1`-epoch `265k`-article training; see
   [the N11 handoff & 1-epoch Wikipedia report](docs/reports/persistent_learning_n11.md).
+- N12 (multi-slice live consolidation `--cur-slices 3`, live-doc `selective-cur` release, `128`-expert
+  `SlowMoE` on 1-epoch `nt-enwiki`, & coupled-`anchor_grad` AdamW erasure discovery): across 14 runs
+  (commit `b4ac60b`), `--cur-slices 3` (`576 B` vs `192 B` live doc/cycle, `0 B` extra) delivers major
+  raw-BPB and adaptation wins everywhere — on `n10p2-68k` (`256` worlds) cutting `pLat` to `1.3705`
+  (`−0.0055` vs `FM`), `bf1A` to `1.7375`, `ctxD = −0.0000`, `finA = 1.3944` (< `FM`), `η(τ) = 0.266`,
+  `2.5×` Net Raw `M = 0` (`−0.00177` BPB), and all-time `w256` interleaved `η̄ = 0.114` / `Q1 = +0.126`;
+  on `nt-enwiki` `w64` lifting `η(τ)` `5.3×` (`0.131 → 0.688`), `pLat −0.0115` BPB, and `bf1A −0.0506` BPB.
+  Live-doc `selective-cur(0.50)` lifts `η(64)` `+65 %` over `sel50` (`0.031 → 0.051`) and hits `slowEnd = +0.073`
+  (`early +0.079 > late +0.063`). Scaling `nt-enwiki` to `113.2M` `128×2×192` Hybrid `SlowMoE` (`1.56 %` active,
+  `24.62` MF/B < `64E`, `wl1 = 0.002`, `topic_ema = 0.02`) lifts online `FastMem` `+44–76 %`, triples `w64`
+  `slowEnd` (`+0.032` vs `+0.010`), and restores `early > late` zero temporal forgetting on `256` authentic
+  Wikipedia articles (`+0.014/+0.007`; `selcur` `+0.016/+0.007`; `int` `+0.043/−0.002`). Crucially, diagnosing
+  why `η(τ) = 0.65–0.69` decayed `90 %+` by stream end uncovered that `anchor_grad` (`--anchor-wd 0.01`) adds
+  `λ (θ − θ_0)` **before AdamW**, so AdamW normalizes idle experts' zero-data gradients into `sign(Δ)` and
+  erases every idle `SlowMoE` expert at full `lr = 1.5e-4`/step (~15 steps) — directly motivating decoupled
+  anchor decay in N13; see [the N12 multi-slice & 128-expert report](docs/reports/persistent_learning_n12.md).
