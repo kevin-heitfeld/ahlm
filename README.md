@@ -3241,3 +3241,19 @@ Open after M3:
   `FastMem` release handoff (`rel90`) wins best raw `pLat`, `finA`, `bf1A`, plasticity `Π` (`+0.0239`), and
   episodic recall (`η(1) = 0.405`, `η(16) = 0.200`) across all 2,080 docs; see
   [the N10 long-horizon report](docs/reports/persistent_learning_n10.md).
+- N11 (two-timescale handoff `a100 + release`, 256-article interleaved retention, & 1-epoch authentic English
+  Wikipedia `nt-enwiki` scaling): across 15 runs (commit `6b44990`), on `n10p2-68k` (`256` WikiText-103
+  articles / `2,080` docs, `0 B` extra), **zero-storage `dream-a100` on `interleaved`** beats `0`-FLOP `FastMem`
+  by `2.6×` at stream end (`η(end) = 0.105` vs `0.040`, `η̄ = 0.112` vs `0.080`, `2.1–3.2×` in every quartile
+  `Q1..Q4 = +0.116 / +0.113 / +0.102 / +0.089`) with **zero forgetting (`lost = −0.01`, `F = −0.0000`)** and
+  **`slowEnd = +0.080` (`+0.073` all, `early +0.096 > late +0.080`, `sDrf = +0.0002`, `netRawM0 = −0.00076` BPB)**;
+  pairing `a100` with `FastMem` release cures N10's `a075 + rel90` `slowEnd` collapse (`−0.026 → +0.061..+0.068`,
+  `early > late`), with `a100 + rel95` hitting the balanced Pareto point (`Q1 = +0.080` = `6.2×` FM, peak
+  `η(τ) = 0.231`, `Π = +0.0238`) and `a100 + sel50` (`mean_keep = 0.882`) winning `slowEnd = +0.068`, `Π = +0.0237`,
+  `pLat`, `finA`, and `bf1A`. On strictly `< 1`-epoch authentic English Wikipedia (`wikimedia/wikipedia`
+  `20231101.en`, `265k` unique articles, `491,520` unique-ctx windows, `wd = 0.10`, `96k` steps),
+  `n11-bdet384-hmoe64-enwiki-96k` **100 % cures overfitting and `FastMem` atrophy** (`best_val = 1.2141`,
+  `final = 1.2142`, flat `η_mem(K=1..64) = 0.092–0.109`, `20×` `β_h/b` selectivity) and delivers `−0.0404` BPB
+  on `d = 1` novel entities (`w64`), while diagnosing weaker `SlowMoE` expert isolation (`slowEnd = +0.008..+0.017`,
+  `early < late`) under `< 1`-epoch `265k`-article training; see
+  [the N11 handoff & 1-epoch Wikipedia report](docs/reports/persistent_learning_n11.md).
