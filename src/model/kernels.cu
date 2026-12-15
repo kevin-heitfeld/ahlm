@@ -3383,6 +3383,19 @@ extern "C" __global__ void anchor_grad(const float* p, const float* p0, float* g
     if (i < n) g[i] += lambda * (p[i] - p0[i]);
 }
 
+// Decoupled post-AdamW anchor decay toward initial parameters p0 (N13):
+//   p[i] -= scale * (p[i] - p0[i]), with optional in-place FP16 shadow sync `p16`.
+// Avoids AdamW normalizing coupled L2 gradients on idle SlowMoE experts (`data_grad == 0`)
+// into full-LR sign descent (`-lr * sign(p - p0)`).
+extern "C" __global__ void anchor_decay(float* p, unsigned short* p16, const float* p0, long long n, float scale) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = p[i] - scale * (p[i] - p0[i]);
+        p[i] = v;
+        if (p16 != nullptr) p16[i] = (unsigned short)(pack_f16x2(v, 0.f) & 0xffffu);
+    }
+}
+
 // In-place uniform scaling: x[i] *= s.
 extern "C" __global__ void scale_buf(float* x, long long n, float s) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;

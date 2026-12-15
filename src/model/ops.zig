@@ -112,6 +112,7 @@ pub const Kernels = struct {
     kl_distill: Kernel,
     attn_decode_step: Kernel,
     anchor_grad: Kernel,
+    anchor_decay: Kernel,
     scale_buf: Kernel,
     fm_scale_banks: Kernel,
     // N7 SlowMoE (slowmoe.zig)
@@ -660,5 +661,40 @@ test "OptimState fused AdamW matches adamwStep and updates shadow FP16 weights" 
             const f: f32 = @floatCast(@as(f16, @bitCast(b)));
             try testing.expectApproxEqAbs(x, f, 2e-3);
         }
+    }
+}
+
+test "anchor_decay applies decoupled decay toward p0 and syncs fp16 shadow" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    const k = try Kernels.load(&dev, 64);
+
+    const n: usize = 8;
+    var a: DevArena = .{ .gpa = gpa, .dev = &dev };
+    defer a.deinit();
+    const dp = try a.f32s(n);
+    const dp0 = try a.f32s(n);
+    const dp16 = try a.u16s(n);
+
+    const h_p0 = [_]f32{ 1.0, -2.0, 0.5, 0.0, 3.0, -0.25, 0.125, -4.0 };
+    const h_p = [_]f32{ 1.0, -1.0, 1.5, 0.0, 3.0, 0.75, 0.125, -3.5 };
+    try dev.upload(f32, dp0, &h_p0);
+    try dev.upload(f32, dp, &h_p);
+    try dev.launch(k.f32_to_f16_buf, grid1(n, 256), .{ 256, 1, 1 }, 0, .{ dp.ptr, dp16.ptr, @as(i64, @intCast(n)) });
+
+    const scale: f32 = 0.1;
+    try dev.launch(k.anchor_decay, grid1(n, 256), .{ 256, 1, 1 }, 0, .{ dp.ptr, dp16.ptr, dp0.ptr, @as(i64, @intCast(n)), scale });
+
+    var out: [n]f32 = undefined;
+    var out16: [n]u16 = undefined;
+    try dev.download(f32, &out, dp);
+    try dev.download(u16, &out16, dp16);
+    for (0..n) |i| {
+        const expected = h_p[i] - scale * (h_p[i] - h_p0[i]);
+        try testing.expectApproxEqAbs(expected, out[i], 1e-6);
+        if (h_p[i] == h_p0[i]) try testing.expectEqual(h_p0[i], out[i]);
+        const f: f32 = @floatCast(@as(f16, @bitCast(out16[i])));
+        try testing.expectApproxEqAbs(expected, f, 2e-3);
     }
 }

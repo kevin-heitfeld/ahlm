@@ -1715,22 +1715,6 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 }
                             }
                             try model.backward();
-                            if (params_0) |p0| {
-                                if (o.anchor_wd > 0) {
-                                    const n_tot = model.paramTotal();
-                                    try dev.launch(model.k.anchor_grad, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
-                                        model.params.ptr, p0.ptr, model.grads.ptr, @as(i64, @intCast(n_tot)), o.anchor_wd,
-                                    });
-                                }
-                                if (o.lower_anchor_wd > 0 and o.consolidate_scope == .all) {
-                                    const lower_end = model.lowerParamEnd();
-                                    if (lower_end > 0) {
-                                        try dev.launch(model.k.anchor_grad, ops.grid1(lower_end, 256), .{ 256, 1, 1 }, 0, .{
-                                            model.params.ptr, p0.ptr, model.grads.ptr, @as(i64, @intCast(lower_end)), o.lower_anchor_wd,
-                                        });
-                                    }
-                                }
-                            }
                             switch (o.consolidate_scope) {
                                 .all => try model.zeroMemGrads(),
                                 .upper => try model.zeroLowerGrads(),
@@ -1741,6 +1725,23 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             updates += 1;
                             hp.lr = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;
                             last_gn = try model.optimizerStep(hp);
+                            // N13 decoupled post-AdamW anchor decay toward θ_0 (preserves idle SlowMoE experts).
+                            if (params_0) |p0| {
+                                if (o.anchor_wd > 0) {
+                                    const n_tot = model.paramTotal();
+                                    try dev.launch(model.k.anchor_decay, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
+                                        model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), hp.lr * o.anchor_wd,
+                                    });
+                                }
+                                if (o.lower_anchor_wd > 0 and o.consolidate_scope == .all) {
+                                    const lower_end = model.lowerParamEnd();
+                                    if (lower_end > 0) {
+                                        try dev.launch(model.k.anchor_decay, ops.grid1(lower_end, 256), .{ 256, 1, 1 }, 0, .{
+                                            model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(lower_end)), hp.lr * o.lower_anchor_wd,
+                                        });
+                                    }
+                                }
+                            }
                             drv.version += 1;
                             drv.theta_version += 1;
                             drv.bytes_trained += n_act;
