@@ -596,6 +596,12 @@ pub const Options = struct {
     /// N12 number of evenly spaced live-document slices (each prefixed with `#tag\n`) placed
     /// in slots `0..cur_slices-1` during `cur` / `gen_cur` / `dream_cur` consolidation (default 1).
     cur_slices: usize = 1,
+    /// N14 hard L_inf trust-region radius around θ_0 (`|p - p0| <= anchor_clip`, 0 = off).
+    anchor_clip: f32 = 0.0,
+    /// N14 active-only sparse AdamW (skip zero-gradient parameters so idle SlowMoE experts do not coast).
+    sparse_adamw: bool = false,
+    /// N14 refresh θ_0 functional anchor pool every N consolidation cycles (0 = static t=0 pool).
+    anchor_refresh: u64 = 0,
 };
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -1093,7 +1099,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const cue_len_cfg: usize = if (uses_world_store) @max(ws.tag_len, @min(o.cue_bytes, max_cue_bytes)) else 0;
     if (o.method == .consolidate) {
         const min_rep_len = if (uses_world_store) cue_len_cfg else ws.tag_len;
-        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.dream_cfg < 0 or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
+        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
             std.log.err("invalid consolidation parameters", .{});
             return error.InvalidConfig;
         }
@@ -1185,7 +1191,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         .probe_nll = probe_nll,
         .probe_cls = probe_cls,
     };
-    var hp: ops.AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip };
+    var hp: ops.AdamW = .{ .lr = o.lr, .weight_decay = o.weight_decay, .clip = o.clip, .sparse = o.sparse_adamw };
     var updates: u64 = 0;
     const learn = o.method == .ogd or o.method == .replay;
     var m_stream: ?ops.Buf = null;
@@ -1212,7 +1218,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             kv_cache = try model.initKvCache(b_step_max, L_rep);
         }
     }
-    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
+    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
     var params_0: ?ops.Buf = null;
     defer if (params_0) |p0| dev.free(p0);
     var params_0_f16: gpu.Buffer(u16) = .{};
@@ -1242,6 +1248,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const anc_tags = try arena.alloc(u32, P_anc);
     var anc_cursor_body: usize = 0;
     var anc_cursor_ctx: usize = 0;
+    var anc_rng = Rng.derive(o.seed, 0x414E_4348_504F, 0);
+    var con_anc_refreshes: u64 = 0;
+    const m_zero_anc: ?ops.Buf = if (P_anc > 0) try dev.allocZero(f32, c.mem.stateElems()) else null;
+    defer if (m_zero_anc) |mz| dev.free(mz);
     const is_sel = (o.release_mode == .selective or o.release_mode == .selective_cur);
     const bank_scales_d: ?ops.Buf = if (o.method == .consolidate and is_sel and c.mem.isRouted()) try dev.alloc(f32, c.mem.heads) else null;
     defer if (bank_scales_d) |bs| dev.free(bs);
@@ -1303,8 +1313,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
     if (uses_mem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b{s}, {d} B state)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), if (c.mem.soft_norm) " sn" else "", c.mem.storedBytes() });
-    if (o.method == .consolidate) try log.print(", consolidate every={d} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2},cue={d}B) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1}", .{
-        o.consolidate_every, o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, cue_len_cfg, @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd,
+    if (o.method == .consolidate) try log.print(", consolidate every={d} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2}/ref={d},cue={d}B) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1} clip={e:.1}{s}", .{
+        o.consolidate_every, o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, o.anchor_refresh, cue_len_cfg, @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd, o.anchor_clip, if (o.sparse_adamw) " sparse-adamw" else "",
     });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
@@ -1359,10 +1369,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     // generated in two batched calls for 4x faster startup.
     const anc_mask_len: usize = if (is_dream) 0 else ws.tag_len;
     if (P_anc > 0) {
-        var anc_rng = Rng.derive(o.seed, 0x414E_4348_504F, 0);
         for (anc_tags) |*tg| tg.* = @intCast(anc_rng.below(ws.tag_space));
-        const m_zero = try dev.allocZero(f32, c.mem.stateElems());
-        defer dev.free(m_zero);
+        const m_zero = m_zero_anc.?;
         for (anc_tags, 0..) |tg, r| ws.writeTag(tg, anc_bytes[r * L_rep ..][0..ws.tag_len], null);
         const half_anc = P_anc / 2;
         try drv.generateReplay(half_anc, ws.tag_len, L_rep, o.replay_temp, true, m_zero, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[0 .. half_anc * L_rep], step_logits_h, ref_logits_h);
@@ -1432,6 +1440,51 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         selectReplayTags(seen_worlds.items, o.consolidate_min_docs, o.replay_recent, &rng, rep_tags, rep_scratch);
                     if (n_sel > 0) {
                         con_cycles += 1;
+                        // N14 periodic refresh of θ_0 functional anchor pool (prevents memorizing static 3 KB pool).
+                        if (P_anc > 0 and o.anchor_refresh > 0 and con_cycles > 1 and (con_cycles - 1) % o.anchor_refresh == 0) {
+                            const saved_p = model.params;
+                            const saved_p16 = model.opt.params_f16;
+                            model.params = params_0.?;
+                            model.opt.params_f16 = params_0_f16;
+                            if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
+                            defer {
+                                model.params = saved_p;
+                                model.opt.params_f16 = saved_p16;
+                                if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
+                            }
+                            for (anc_tags) |*tg| tg.* = @intCast(anc_rng.below(ws.tag_space));
+                            const m_zero = m_zero_anc.?;
+                            for (anc_tags, 0..) |tg, r| ws.writeTag(tg, anc_bytes[r * L_rep ..][0..ws.tag_len], null);
+                            const half_anc = P_anc / 2;
+                            try drv.generateReplay(half_anc, ws.tag_len, L_rep, o.replay_temp, true, m_zero, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[0 .. half_anc * L_rep], step_logits_h, ref_logits_h);
+                            try drv.generateReplay(P_anc - half_anc, ws.tag_len, L_rep, o.replay_temp, false, m_zero, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[half_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
+                            const al_pool = anc_logits_pool.?;
+                            const anc_mbs = (P_anc + b_step_max - 1) / b_step_max;
+                            try model.resetMem();
+                            for (0..anc_mbs) |mb| {
+                                const s0 = mb * b_step_max;
+                                const bn = @min(b_step_max, P_anc - s0);
+                                model.setShape(bn, L_rep);
+                                model.setMemMode(bn, L_rep, false);
+                                for (0..bn) |b| {
+                                    const seq_b = anc_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                    const in_b = inputs[b * L_rep ..][0..L_rep];
+                                    const tg_b = targets[b * L_rep ..][0..L_rep];
+                                    in_b[0] = @intCast(cfgmod.bos);
+                                    for (0..L_rep) |t| {
+                                        tg_b[t] = if (t < anc_mask_len) -1 else seq_b[t];
+                                        if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                    }
+                                }
+                                try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
+                                try model.forward(false);
+                                con_teacher_bytes += bn * L_rep;
+                                try dev.copy(f32, al_pool.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
+                            }
+                            anc_cursor_body = 0;
+                            anc_cursor_ctx = 0;
+                            con_anc_refreshes += 1;
+                        }
                         // 1. Build replay batch: current doc slices (slots 0..gen_start-1) + cue-prompted replay or zero-storage BOS dreaming.
                         const gen_start: usize = if (has_cur) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
                         if (has_cur) {
@@ -1740,6 +1793,13 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                             model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(lower_end)), hp.lr * o.lower_anchor_wd,
                                         });
                                     }
+                                }
+                                // N14 hard L_inf trust-region projection around θ_0 (0% idle decay, strict active bound).
+                                if (o.anchor_clip > 0) {
+                                    const n_tot = model.paramTotal();
+                                    try dev.launch(model.k.anchor_clip, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
+                                        model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), o.anchor_clip,
+                                    });
                                 }
                             }
                             drv.version += 1;
@@ -2374,6 +2434,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldInt("min_docs", o.consolidate_min_docs);
             try j.fieldFloat("anchor_wd", o.anchor_wd);
             try j.fieldFloat("lower_anchor_wd", o.lower_anchor_wd);
+            try j.fieldFloat("anchor_clip", o.anchor_clip);
+            try j.fieldBool("sparse_adamw", o.sparse_adamw);
+            try j.fieldInt("anchor_refresh", o.anchor_refresh);
+            try j.fieldInt("anchor_refreshes", con_anc_refreshes);
             try j.fieldBool("replay_no_sep", o.replay_no_sep);
             try j.fieldBool("cur_per_step", o.cur_per_step);
             try j.fieldInt("cur_slices", o.cur_slices);

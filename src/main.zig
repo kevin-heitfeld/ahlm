@@ -62,8 +62,8 @@ const usage =
     \\           --distill-alpha A (0.0: pure KL, 1.0: pure CE)  --distill-temp T (1.0)
     \\           --consolidate-scope all|upper (all; FastMem always frozen)
     \\           --release-mode none|uniform|selective (none)  --release-decay G (0.5)
-    \\           --consolidate-min-docs M (1)  --anchor-wd L (0.0)  --replay-no-sep
-    \\           --anchor-seqs A (0: θ_0 anchor seqs/step)  --anchor-weight W (1.0)
+    \\           --consolidate-min-docs M (1)  --anchor-wd L (0.0)  --anchor-clip D (0.0)  --sparse-adamw  --replay-no-sep
+    \\           --anchor-seqs A (0: θ_0 anchor seqs/step)  --anchor-weight W (1.0)  --anchor-refresh N (0: static)
     \\           --lower-anchor-wd L (0.0)  --replay-recent N (0: auto R/2)  --cur-per-step
     \\           --out NAME (default META-S-METHOD)
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
@@ -306,9 +306,12 @@ const Args = struct {
     release_decay: f32 = 0.5,
     consolidate_min_docs: u32 = 1,
     anchor_wd: f32 = 0.0,
+    anchor_clip: f32 = 0.0,
+    sparse_adamw: bool = false,
     replay_no_sep: bool = false,
     anchor_seqs: usize = 0,
     anchor_weight: f32 = 1.0,
+    anchor_refresh: u64 = 0,
     lower_anchor_wd: f32 = 0.0,
     replay_recent: usize = 0,
     cur_per_step: bool = false,
@@ -410,6 +413,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--cur-per-step")) {
             a.cur_per_step = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--sparse-adamw")) {
+            a.sparse_adamw = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--moe-topic-only")) {
@@ -651,10 +658,14 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.consolidate_min_docs = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--anchor-wd")) {
             a.anchor_wd = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--anchor-clip")) {
+            a.anchor_clip = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--anchor-seqs")) {
             a.anchor_seqs = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--anchor-weight")) {
             a.anchor_weight = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--anchor-refresh")) {
+            a.anchor_refresh = try parseInt(u64, opt, val);
         } else if (std.mem.eql(u8, opt, "--lower-anchor-wd")) {
             a.lower_anchor_wd = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--replay-recent")) {
@@ -1106,9 +1117,12 @@ pub fn main(init: std.process.Init) !u8 {
             .release_decay = args.release_decay,
             .consolidate_min_docs = args.consolidate_min_docs,
             .anchor_wd = args.anchor_wd,
+            .anchor_clip = args.anchor_clip,
+            .sparse_adamw = args.sparse_adamw,
             .replay_no_sep = args.replay_no_sep,
             .anchor_seqs = args.anchor_seqs,
             .anchor_weight = args.anchor_weight,
+            .anchor_refresh = args.anchor_refresh,
             .lower_anchor_wd = args.lower_anchor_wd,
             .replay_recent = args.replay_recent,
             .cur_per_step = args.cur_per_step,

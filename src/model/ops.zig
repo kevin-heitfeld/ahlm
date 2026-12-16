@@ -113,6 +113,8 @@ pub const Kernels = struct {
     attn_decode_step: Kernel,
     anchor_grad: Kernel,
     anchor_decay: Kernel,
+    anchor_clip: Kernel,
+    adamw_sparse_fused: Kernel,
     scale_buf: Kernel,
     fm_scale_banks: Kernel,
     // N7 SlowMoE (slowmoe.zig)
@@ -227,6 +229,8 @@ pub const AdamW = struct {
     /// When true, `OptimState.step` skips the synchronous grad-norm download (norm is accumulated
     /// on GPU into `gn_acc` and retrieved once per log interval via `takeGradNormSum`).
     async_norm: bool = false,
+    /// Active-only sparse AdamW (N14): skip parameters whose gradient is identically 0.
+    sparse: bool = false,
 };
 
 const Tensor = @import("config.zig").Tensor;
@@ -304,7 +308,8 @@ pub const OptimState = struct {
         const bc2 = 1 - std.math.pow(f32, hp.beta2, s);
         const gn_ptr: u64 = if (hp.async_norm) self.gn_acc.ptr else 0;
         const n4 = self.total >> 2;
-        try dev.launch(k.adamw_fused, grid1(n4, 256), .{ 256, 1, 1 }, 0, .{
+        const kern = if (hp.sparse) k.adamw_sparse_fused else k.adamw_fused;
+        try dev.launch(kern, grid1(n4, 256), .{ 256, 1, 1 }, 0, .{
             params.ptr,          self.params_f16.ptr, grads.ptr, m.ptr,
             v.ptr,               self.decay_mask.ptr, scalar.ptr, gn_ptr,
             @as(i64, @intCast(self.total)), hp.lr,    hp.beta1,  hp.beta2,
@@ -696,5 +701,91 @@ test "anchor_decay applies decoupled decay toward p0 and syncs fp16 shadow" {
         if (h_p[i] == h_p0[i]) try testing.expectEqual(h_p0[i], out[i]);
         const f: f32 = @floatCast(@as(f16, @bitCast(out16[i])));
         try testing.expectApproxEqAbs(expected, f, 2e-3);
+    }
+}
+
+test "anchor_clip clamps parameters to [p0 - delta, p0 + delta] without touching interior weights" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    const k = try Kernels.load(&dev, 64);
+
+    const n: usize = 8;
+    var a: DevArena = .{ .gpa = gpa, .dev = &dev };
+    defer a.deinit();
+    const dp = try a.f32s(n);
+    const dp0 = try a.f32s(n);
+    const dp16 = try a.u16s(n);
+
+    const h_p0 = [_]f32{ 1.0, -2.0, 0.5, 0.0, 3.0, -0.25, 0.125, -4.0 };
+    const h_p = [_]f32{ 1.003, -2.02, 0.52, -0.004, 3.0, -0.249, 0.10, -3.995 };
+    try dev.upload(f32, dp0, &h_p0);
+    try dev.upload(f32, dp, &h_p);
+    try dev.launch(k.f32_to_f16_buf, grid1(n, 256), .{ 256, 1, 1 }, 0, .{ dp.ptr, dp16.ptr, @as(i64, @intCast(n)) });
+
+    const delta: f32 = 0.005;
+    try dev.launch(k.anchor_clip, grid1(n, 256), .{ 256, 1, 1 }, 0, .{ dp.ptr, dp16.ptr, dp0.ptr, @as(i64, @intCast(n)), delta });
+
+    var out: [n]f32 = undefined;
+    var out16: [n]u16 = undefined;
+    try dev.download(f32, &out, dp);
+    try dev.download(u16, &out16, dp16);
+    for (0..n) |i| {
+        const expected = @min(h_p0[i] + delta, @max(h_p0[i] - delta, h_p[i]));
+        try testing.expectApproxEqAbs(expected, out[i], 1e-6);
+        // Interior weights must be bit-for-bit untouched
+        if (@abs(h_p[i] - h_p0[i]) <= delta) try testing.expectEqual(h_p[i], out[i]);
+        const f: f32 = @floatCast(@as(f16, @bitCast(out16[i])));
+        try testing.expectApproxEqAbs(expected, f, 3e-3);
+    }
+}
+
+test "adamw_sparse_fused freezes zero-gradient parameters even with non-zero momentum" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    const k = try Kernels.load(&dev, 64);
+
+    const total: usize = 8;
+    const tensors = [_]Tensor{.{ .off = 0, .rows = 2, .cols = 4, .decay = true }};
+    var opt = try OptimState.init(gpa, &dev, &tensors, total);
+    defer opt.deinit();
+
+    var a: DevArena = .{ .gpa = gpa, .dev = &dev };
+    defer a.deinit();
+    const dp = try a.f32s(total);
+    const dg = try a.f32s(total);
+    const dm = try a.f32s(total);
+    const dv = try a.f32s(total);
+    const sc = try a.f32s(1);
+
+    const p_init = [_]f32{ 0.5, -0.5, 0.25, -0.25, 1.0, -1.0, 0.1, -0.1 };
+    const m_init = [_]f32{ 0.2, -0.3, 0.4, -0.1, 0.5, -0.5, 0.2, -0.2 };
+    const v_init = [_]f32{ 0.04, 0.09, 0.16, 0.01, 0.25, 0.25, 0.04, 0.04 };
+    // First 4 elements have zero grad (whole float4 idle); lane 4 & 6 active, lane 5 & 7 zero grad.
+    const g_vals = [_]f32{ 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, -0.2, 0.0 };
+    try dev.upload(f32, dp, &p_init);
+    try dev.upload(f32, dm, &m_init);
+    try dev.upload(f32, dv, &v_init);
+    try dev.upload(f32, dg, &g_vals);
+    try opt.syncParamsF16(&k, dp);
+
+    const hp: AdamW = .{ .lr = 1e-2, .weight_decay = 0.0, .clip = 0.0, .sparse = true };
+    _ = try opt.step(&k, dp, dg, dm, dv, sc, 10, hp);
+
+    var p_out: [total]f32 = undefined;
+    var m_out: [total]f32 = undefined;
+    var v_out: [total]f32 = undefined;
+    try dev.download(f32, &p_out, dp);
+    try dev.download(f32, &m_out, dm);
+    try dev.download(f32, &v_out, dv);
+    for (0..total) |i| {
+        if (g_vals[i] == 0.0) {
+            try testing.expectEqual(p_init[i], p_out[i]);
+            try testing.expectEqual(m_init[i], m_out[i]);
+            try testing.expectEqual(v_init[i], v_out[i]);
+        } else {
+            try testing.expect(p_out[i] != p_init[i]);
+        }
     }
 }

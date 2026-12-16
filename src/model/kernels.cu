@@ -3197,6 +3197,48 @@ extern "C" __global__ void adamw_fused(float* p, unsigned short* p16, const floa
     }
 }
 
+__device__ __forceinline__ void adamw_elem_sparse(float& p, float g, float& m, float& v, float lr, float b1, float b2,
+                                                  float eps, float wd, float ibc1, float ibc2, float gscale) {
+    if (g == 0.f) {
+        if (wd != 0.f) p -= lr * wd * p;
+        return;
+    }
+    adamw_elem(p, g, m, v, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+}
+
+// Active-only sparse AdamW (N14): skips parameters whose gradient is identically zero (e.g., idle
+// SlowMoE experts) so stale momentum `m` never coasts idle weights and `v` never decays while idle.
+extern "C" __global__ void adamw_sparse_fused(float* p, unsigned short* p16, const float* g, float* m, float* v,
+                                              const unsigned int* decay_mask, const float* sq_ptr, float* gn_acc,
+                                              long long n, float lr, float b1, float b2, float eps, float wd, float bc1, float bc2, float clip) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n4 = n >> 2;
+    float norm = sqrtf(sq_ptr[0]);
+    if (idx == 0 && gn_acc != nullptr) gn_acc[0] += norm;
+    if (idx >= n4) return;
+    float wdi = ((decay_mask[idx >> 5] >> (idx & 31)) & 1u) ? wd : 0.f;
+    float4 gv = reinterpret_cast<const float4*>(g)[idx];
+    if (gv.x == 0.f && gv.y == 0.f && gv.z == 0.f && gv.w == 0.f && wdi == 0.f) return;
+    float gscale = (clip > 0.f && norm > clip) ? (clip / norm) : 1.f;
+    float ibc1 = 1.f / bc1, ibc2 = 1.f / bc2;
+    float4 pv = reinterpret_cast<float4*>(p)[idx];
+    float4 mv = reinterpret_cast<float4*>(m)[idx];
+    float4 vv = reinterpret_cast<float4*>(v)[idx];
+    adamw_elem_sparse(pv.x, gv.x, mv.x, vv.x, lr, b1, b2, eps, wdi, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.y, gv.y, mv.y, vv.y, lr, b1, b2, eps, wdi, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.z, gv.z, mv.z, vv.z, lr, b1, b2, eps, wdi, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.w, gv.w, mv.w, vv.w, lr, b1, b2, eps, wdi, ibc1, ibc2, gscale);
+    reinterpret_cast<float4*>(p)[idx] = pv;
+    reinterpret_cast<float4*>(m)[idx] = mv;
+    reinterpret_cast<float4*>(v)[idx] = vv;
+    if (p16 != nullptr) {
+        uint2 out;
+        out.x = pack_f16x2(pv.x, pv.y);
+        out.y = pack_f16x2(pv.z, pv.w);
+        reinterpret_cast<uint2*>(p16)[idx] = out;
+    }
+}
+
 extern "C" __global__ void f32_to_f16_buf(const float* src, unsigned short* dst, long long n) {
     long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long n4 = n >> 2;
@@ -3391,6 +3433,19 @@ extern "C" __global__ void anchor_decay(float* p, unsigned short* p16, const flo
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float v = p[i] - scale * (p[i] - p0[i]);
+        p[i] = v;
+        if (p16 != nullptr) p16[i] = (unsigned short)(pack_f16x2(v, 0.f) & 0xffffu);
+    }
+}
+
+// Hard L_inf trust-region projection around initial parameters p0 (N14):
+//   p[i] = clamp(p[i], p0[i] - delta, p0[i] + delta), with optional in-place FP16 shadow sync.
+// Idle experts inside the ball experience 0% decay forever, while active experts stay bounded.
+extern "C" __global__ void anchor_clip(float* p, unsigned short* p16, const float* p0, long long n, float delta) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float base = p0[i];
+        float v = fminf(base + delta, fmaxf(base - delta, p[i]));
         p[i] = v;
         if (p16 != nullptr) p16[i] = (unsigned short)(pack_f16x2(v, 0.f) & 0xffffu);
     }
