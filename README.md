@@ -3273,3 +3273,18 @@ Open after M3:
   `λ (θ − θ_0)` **before AdamW**, so AdamW normalizes idle experts' zero-data gradients into `sign(Δ)` and
   erases every idle `SlowMoE` expert at full `lr = 1.5e-4`/step (~15 steps) — directly motivating decoupled
   anchor decay in N13; see [the N12 multi-slice & 128-expert report](docs/reports/persistent_learning_n12.md).
+- N13 (decoupled post-AdamW `anchor_decay`, unclamped drift diagnosis, & the damage-differential `η > 1`
+  trap): across 12 zero-retraining runs on all 3 existing checkpoints (`n10p2-68k`, `n11-enwiki64-96k`,
+  `n12-enwiki128-96k`, commit `20440a4`), replacing coupled `anchor_grad` with decoupled post-AdamW
+  `anchor_decay` (`lr · λ = 1.5e-6`/step, plus `--anchor-wd 0.0`) **confirms the idle-expert erasure
+  hypothesis** — on `128E` `nt-enwiki` `w256`, `lost` drops `0.73 → 0.08` and novel first-mention entities
+  (`body_first`) open a `+0.1339` BPB relative gap (`+0.1994` BPB on `w64`, `103×` N12) — **while exposing
+  coupled `anchor_grad`'s hidden dual role as the only weight-space trust-region clamp**: without it, all 12
+  runs suffer catastrophic manifold drift (`sDrf = +0.143..+0.507` BPB, `ctxD = +0.129..+0.462` BPB,
+  `netRawM0 = +0.120..+0.484` BPB, `pLat +0.08..+0.29` BPB worse), which in turn creates misleading paired
+  `η > 1.0` (`+1.0..+2.97`) from `dNev > dRec > 0`. Ablations isolate four concrete drivers (12-step
+  `α = 1.00` hard-CE `10×` KL overshoot on cycle #1, `2.6×` recursive self-dreaming collapse under `cs = 1`
+  vs `cs = 3`, memorization of the `16`-sequence `3 KB` static anchor pool, and dense AdamW momentum coasting
+  on idle experts) — pointing directly to N14: hard per-parameter / per-expert trust-region projection around
+  `θ_0` (`0 %` idle decay + strict active bound), active-only sparse AdamW, gentler `lr`/steps, and fresh
+  `θ_0` functional anchors; see [the N13 decoupled anchor decay report](docs/reports/persistent_learning_n13.md).
