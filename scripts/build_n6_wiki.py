@@ -217,18 +217,22 @@ def load_enwiki_chunked(
     need_rec: int,
     target_articles: int,
     input_parquet_dir: Path | None = None,
+    shard_offset: int = 0,
+    min_long_needed: int = 1024,
 ) -> list[tuple[str, list[bytes]]]:
     """Stream authentic English Wikipedia (`wikimedia/wikipedia`, `20231101.en`) Parquet shards
     into memory-bounded `(title, chunks)` tuples until `target_articles` unique articles are collected.
 
     Uses a deterministic coprime-strided shard order across all 41 shards so eval, val, and train
     draw from the exact same article distribution while downloading only the shards needed.
+    `shard_offset` shifts the starting position in the coprime permutation so large zero-retraining
+    stress streams (e.g., 1,024 worlds) can draw from strictly unseen Parquet shards.
     """
     import pyarrow.parquet as pq  # type: ignore
 
     n_shards = 41
     # Coprime stride 7 visits all 41 shards uniformly across the dump.
-    shard_order = [(i * 7) % n_shards for i in range(n_shards)]
+    shard_order = [((i + shard_offset) * 7) % n_shards for i in range(n_shards)]
     if input_parquet_dir is not None:
         local_files = sorted(input_parquet_dir.glob("*.parquet"))
         if not local_files:
@@ -249,8 +253,7 @@ def load_enwiki_chunked(
 
     keep_long_chunks = max(12, need_rec)
     keep_short_chunks = 4
-    long_cap = 4096
-    min_long_needed = 1024
+    long_cap = max(4096, min_long_needed + 1024)
 
     chunked: list[tuple[str, list[bytes]]] = []
     seen_titles: set[str] = set()
@@ -521,6 +524,7 @@ def main():
     ap.add_argument("--input-txt", default=None, help="Optional local WikiText-formatted text file (skips download)")
     ap.add_argument("--input-parquet", default=None, help="Optional local directory of Wikipedia parquet shards (for --source enwiki)")
     ap.add_argument("--target-articles", type=int, default=265000, help="Target unique multi-chunk articles for --source enwiki")
+    ap.add_argument("--shard-offset", type=int, default=0, help="Starting offset in the 41-shard enwiki permutation (e.g. 20 for disjoint stress streams)")
     ap.add_argument("--unique-train", action="store_true", help="Sample train ctx articles without replacement (auto-enabled for enwiki)")
     ap.add_argument("--cache-dir", default="data/_cache_wt103", help="Parquet download cache directory")
     ap.add_argument("--doc-len", type=int, default=2048, help="Single document length in bytes (window = 2 * doc_len)")
@@ -556,6 +560,8 @@ def main():
             need_rec=need_rec,
             target_articles=args.target_articles,
             input_parquet_dir=in_pq,
+            shard_offset=args.shard_offset,
+            min_long_needed=max(1024, 2 * args.worlds),
         )
         print(f"Loaded & chunked {len(chunked)} unique enwiki articles in {time.time() - t0:.1f}s (payload {payload_len} B)")
     else:
