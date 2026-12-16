@@ -24,7 +24,7 @@ const grid1 = ops.grid1;
 const ci = ops.ci;
 
 pub const MoeConfig = struct {
-    /// Number of routed FFN experts per `main_hi` layer (0 = disabled, 2..128 when enabled).
+    /// Number of routed FFN experts per `main_hi` layer (0 = disabled, 2..256 when enabled).
     experts: u32 = 0,
     /// Active experts per chunk (1..4, <= experts).
     topk: u32 = 2,
@@ -47,7 +47,7 @@ pub const MoeConfig = struct {
 
     pub fn validate(c: MoeConfig) error{InvalidConfig}!void {
         if (c.experts == 0) return;
-        const ok = c.experts >= 2 and c.experts <= 128 and
+        const ok = c.experts >= 2 and c.experts <= 256 and
             c.topk >= 1 and c.topk <= 4 and c.topk <= c.experts and
             c.d_exp >= 16 and c.d_exp % 4 == 0 and
             c.balance_weight >= 0 and c.bal_ema > 0 and c.bal_ema <= 1.0 and
