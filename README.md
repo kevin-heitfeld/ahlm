@@ -3288,3 +3288,20 @@ Open after M3:
   on idle experts) — pointing directly to N14: hard per-parameter / per-expert trust-region projection around
   `θ_0` (`0 %` idle decay + strict active bound), active-only sparse AdamW, gentler `lr`/steps, and fresh
   `θ_0` functional anchors; see [the N13 decoupled anchor decay report](docs/reports/persistent_learning_n13.md).
+- N14 (hard \(L_\infty\) trust-region `--anchor-clip`, active-only `--sparse-adamw`, periodic fresh \(\theta_0\)
+  `--anchor-refresh`, & gentle step budget — zero-drift `21–40 %` slow-weight retention across `256` Wikipedia
+  articles): across 14 zero-retraining runs (`0 B` extra storage, commit `dc20fd3`), combining `--anchor-clip
+  0.005`, `--sparse-adamw` (alone lifting `Q1 +51 %` and early-half `slowAll +73 %` over dense AdamW),
+  `--anchor-refresh 16`, and a `2×`-cheaper gentle budget (`lr = 5e-5, steps = 6, α = 0.75`, flat `KL =
+  0.007 → 0.007`) eliminates N13's drift completely while unlocking massive persistent `SlowMoE` memory
+  everywhere. On `128E` authentic English Wikipedia (`nt-enwiki`), `w64` reaches **`η(end) = 0.454` /
+  `slowAll = +0.404` (`12.6×` N12)** with negative forgetting (**`lost = −0.28`**, `Q1..Q4 = +0.424/+0.469/
+  +0.414/+0.507`), `sDrf = +0.0001`, `ctxD = −0.0016`, `netRawM0 = −0.00933` BPB (`5.5×` N12), and `body_first
+  dRec = −0.0642` BPB; over **`256` authentic Wikipedia articles (`2,080` docs)**, `blk` hits **`η(end) =
+  0.249` / `slowAll = +0.209` (`14.9×` N12)**, `Q1 = +0.212` (`19×` N12), `sDrf = +0.0000`, `netRawM0 =
+  −0.00503` (`finA < FM`), and `int` hits **`η(end) = 0.219` / `slowAll = +0.177` (`35×` N12)**, `lost = 0.08`,
+  `Q1 = +0.268` (oldest quartile highest!), `sDrf = −0.0001`, beating `FM` on both `pLat` and `finA`. On
+  `64E` WikiText-103 (`256` articles), `blk` / `int` reach **`η(end) = 0.439 / 0.455`** (`9.5× / 11.4×` `FM`),
+  **`slowAll = +0.360 / +0.385`**, **`Q1 = +0.341 / +0.411` (`26×` `FM`)**, `sDrf = −0.0016 / −0.0010`,
+  `ctxD = −0.0017 / −0.0014`, and `netRawM0 = −0.00617 / −0.00593` BPB (all-time best `finA` and interleaved
+  `pLat`); see [the N14 trust-region & sparse-AdamW report](docs/reports/persistent_learning_n14.md).
