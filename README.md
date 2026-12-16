@@ -3305,3 +3305,21 @@ Open after M3:
   **`slowAll = +0.360 / +0.385`**, **`Q1 = +0.341 / +0.411` (`26×` `FM`)**, `sDrf = −0.0016 / −0.0010`,
   `ctxD = −0.0017 / −0.0014`, and `netRawM0 = −0.00617 / −0.00593` BPB (all-time best `finA` and interleaved
   `pLat`); see [the N14 trust-region & sparse-AdamW report](docs/reports/persistent_learning_n14.md).
+- N15 (`1,024`-article / `16.8 MB` zero-leakage stress test, two-timescale `FastMem` handoff `gnt + rel95`,
+  full 3-schedule proof, & sub-factor ablations): across 13 zero-retraining runs on `128E` authentic English
+  Wikipedia (`0 B` extra storage, commit `fda58dd`), **scaling `4×` further to `1,024` strictly unseen Wikipedia
+  articles (`8,224` docs / `16.8 MB`, `--shard-offset 20`)** beats `0`-FLOP `FastMem` **`4.1×` on `blk`
+  (`η(end) = 0.175` vs `0.043`, `slowAll = +0.123`, `Q1 = +0.164`, `sDrf = +0.0008`, `netRawM0 = −0.00268`)**
+  and **`5.5×` on `int` (`η(end) = 0.249` vs `0.045`, `slowAll = +0.200`, `lost = −0.09`, `Q1 = +0.290`,
+  `netRawM0 = −0.00143`)**. Pairing `clip005-sp-gnt` with **`FastMem` release handoff (`rel95`)** achieves a
+  strict Pareto win on every raw-BPB, drift, and plasticity metric — lifting `w64` `slowAll` to `+0.407`,
+  `netRawM0 = −0.00964`, `finA = 1.3178` (`−0.0078` vs `FM`), `sDrf = −0.0001`, `drf = −0.0005`, `Π = +0.0163`;
+  and on `w256` eliminating `M`-saturation drift (`drf: +0.0020 → −0.0008`, `sDrf = −0.0004`, `ctxD = −0.0004`),
+  beating `FM` on `pLat` (`1.3213`), `bf1A` (`1.6619`), and all-time best `finA` (`1.3337`), restoring `Π =
+  +0.0146` (`≈ FM`), while holding `slowAll = +0.199`. Completing the 3-schedule proof on `w256`, **`spaced`**
+  hits `η(end) = 0.247` (`3.4×` `FM`), `lost = −0.02`, `slowAll = +0.204`, `sDrf = −0.0002`, and doubling
+  cadence (`--consolidate-every 2`) lifts `w256` `blk` to **`η(end) = 0.344` / `slowAll = +0.306` / `Q1 =
+  +0.286` / `netRawM0 = −0.00667`**. Controlled `w64` ablations prove `--anchor-refresh 16` cuts `sDrf` `17×`
+  (`+0.0017 → +0.0001`), `α = 1.00` matches `α = 0.75` at zero drift (`netRawM0 = −0.00945`), and `lr = 8e-5`
+  breaks `50 %` retention (`η(end) = 0.517`, `slowAll = +0.483`) at mild drift (`sDrf = +0.0027`); see
+  [the N15 1,024-article & handoff report](docs/reports/persistent_learning_n15.md).
