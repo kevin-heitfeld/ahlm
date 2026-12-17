@@ -158,7 +158,11 @@ const LayerState = struct {
     bank_f: Buf, // [E]
     bank_p: Buf, // [E]
     bank_f_ema: Buf, // [E]
-    host_offsets: []i32, // [E + 1]
+    offsets: IBuf, // [E + 1] (offsets[E] = tot_valid on GPU; zero DtoH sync)
+    tile_exp: IBuf, // [max_tiles]
+    tile_row0: IBuf, // [max_tiles]
+    tile_rows: IBuf, // [max_tiles]
+    n_tiles: IBuf, // [1]
     n_valid: usize = 1,
 };
 
@@ -180,7 +184,6 @@ pub const SlowMoE = struct {
     dx_perm: Buf, // [max_n * K, d]
     dtopk_w: Buf, // [max_n, K]
     counts: IBuf, // [E]
-    offsets: IBuf, // [E + 1]
     cursor: IBuf, // [E]
     host_f: []f32, // [E]
     host_p: []f32, // [E]
@@ -190,10 +193,9 @@ pub const SlowMoE = struct {
         const K: usize = c.topk;
         const de: usize = c.d_exp;
         const L = params.len;
+        const max_tiles: usize = E + (max_n * K + 15) / 16;
         const layers = try gpa.alloc(LayerState, L);
         errdefer gpa.free(layers);
-        var allocated: usize = 0;
-        errdefer for (layers[0..allocated]) |st| gpa.free(st.host_offsets);
 
         const init_f = try gpa.alloc(f32, E);
         defer gpa.free(init_f);
@@ -211,9 +213,12 @@ pub const SlowMoE = struct {
                 .bank_f = try arena.f32s(E),
                 .bank_p = try arena.f32s(E),
                 .bank_f_ema = try arena.f32s(E),
-                .host_offsets = try gpa.alloc(i32, E + 1),
+                .offsets = try arena.i32s(E + 1),
+                .tile_exp = try arena.i32s(max_tiles),
+                .tile_row0 = try arena.i32s(max_tiles),
+                .tile_rows = try arena.i32s(max_tiles),
+                .n_tiles = try arena.i32s(1),
             };
-            allocated += 1;
             try dev.upload(f32, st.bank_f_ema, init_f);
         }
         const host_f = try gpa.alloc(f32, E);
@@ -238,7 +243,6 @@ pub const SlowMoE = struct {
             .dx_perm = try arena.f32s(max_n * K * d),
             .dtopk_w = try arena.f32s(max_n * K),
             .counts = try arena.i32s(E),
-            .offsets = try arena.i32s(E + 1),
             .cursor = try arena.i32s(E),
             .host_f = host_f,
             .host_p = host_p,
@@ -246,7 +250,6 @@ pub const SlowMoE = struct {
     }
 
     pub fn deinit(self: *SlowMoE) void {
-        for (self.layers) |st| self.gpa.free(st.host_offsets);
         self.gpa.free(self.layers);
         self.gpa.free(self.host_f);
         self.gpa.free(self.host_p);
@@ -309,43 +312,43 @@ pub const SlowMoE = struct {
             });
         }
 
-        // 2. Permute tokens into contiguous per-expert buckets
+        // 2. Permute tokens into contiguous per-expert buckets + build GPU tile schedule (zero DtoH sync)
         const nk = N * K;
+        const max_tiles: usize = E + (nk + 15) / 16;
         try dev.zero(i32, self.counts);
         try dev.launch(k.moe_count, grid1(nk, 256), .{ 256, 1, 1 }, 0, .{ st.topk_idx.ptr, self.counts.ptr, ci(nk) });
-        try dev.launch(k.moe_prefix_sum, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, .{ self.counts.ptr, self.offsets.ptr, self.cursor.ptr, ci(E) });
+        try dev.launch(k.moe_schedule, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, .{
+            self.counts.ptr, st.offsets.ptr, self.cursor.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(E),
+        });
         try dev.launch(k.moe_assign_pos, grid1(nk, 256), .{ 256, 1, 1 }, 0, .{ st.topk_idx.ptr, self.cursor.ptr, st.pair_pos.ptr, ci(nk) });
-        try dev.download(i32, st.host_offsets, self.offsets);
-        const tot_valid: usize = @intCast(st.host_offsets[E]);
-        if (tot_valid == 0) return;
-
         try dev.launch(k.moe_gather_rows, grid1(nk * d, 256), .{ 256, 1, 1 }, 0, .{
             h2.ptr, st.pair_pos.ptr, self.x_perm.ptr, ci(N), ci(K), ci(d),
         });
 
-        // 3. Per-expert up-projection GEMMs (cuBLAS Tensor Cores)
-        const w1_stride = d * de;
-        const w2_stride = de * d;
-        for (0..E) |e| {
-            const off: usize = @intCast(st.host_offsets[e]);
-            const end: usize = @intCast(st.host_offsets[e + 1]);
-            const cnt = end - off;
-            if (cnt == 0) continue;
-            try dev.gemm(false, false, cnt, de, d, 1, self.x_perm.slice(off * d, cnt * d), P.slice(lp.w1.off + e * w1_stride, w1_stride), 0, st.a_perm.slice(off * de, cnt * de));
-        }
-
-        // 4. Single fused GELU over all active expert activations
-        const n_act = tot_valid * de;
-        const gelu_grid = grid1((n_act >> 2) + (n_act & 3), 256);
-        try dev.launch(k.gelu_fwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ st.a_perm.ptr, st.u_perm.ptr, @as(i64, @intCast(n_act)) });
-
-        // 5. Per-expert down-projection GEMMs
-        for (0..E) |e| {
-            const off: usize = @intCast(st.host_offsets[e]);
-            const end: usize = @intCast(st.host_offsets[e + 1]);
-            const cnt = end - off;
-            if (cnt == 0) continue;
-            try dev.gemm(false, false, cnt, d, de, 1, st.u_perm.slice(off * de, cnt * de), P.slice(lp.w2.off + e * w2_stride, w2_stride), 0, st.y_perm.slice(off * d, cnt * d));
+        // 3-5. Zero-sync single-launch grouped W1 -> GELU -> W2 (FP16 Tensor Cores with shadow weights, or strict FP32)
+        const w1_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w1), lp.w1.len(), 1.0) else null;
+        const w2_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w2), lp.w2.len(), 1.0) else null;
+        const tot_valid_ptr = st.offsets.slice(E, 1).ptr;
+        if (w1_f16 != null and w2_f16 != null) {
+            try dev.launch(k.moe_grouped_nn_f16, .{ @intCast((de + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                self.x_perm.ptr, w1_f16.?, st.a_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
+            });
+            try dev.launch(k.moe_gelu_fwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
+                st.a_perm.ptr, st.u_perm.ptr, tot_valid_ptr, ci(de),
+            });
+            try dev.launch(k.moe_grouped_nn_f16, .{ @intCast((d + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                st.u_perm.ptr, w2_f16.?, st.y_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
+            });
+        } else {
+            try dev.launch(k.moe_grouped_nn_f32, .{ @intCast((de + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                self.x_perm.ptr, t(P, lp.w1).ptr, st.a_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
+            });
+            try dev.launch(k.moe_gelu_fwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
+                st.a_perm.ptr, st.u_perm.ptr, tot_valid_ptr, ci(de),
+            });
+            try dev.launch(k.moe_grouped_nn_f32, .{ @intCast((d + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                st.u_perm.ptr, t(P, lp.w2).ptr, st.y_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
+            });
         }
 
         // 6. Weighted residual combine into x_out
@@ -376,54 +379,61 @@ pub const SlowMoE = struct {
         const de: usize = self.c.d_exp;
         const lp = self.params[l];
         const st = &self.layers[l];
-        const tot_valid: usize = @intCast(st.host_offsets[E]);
         const nk = N * K;
+        const max_tiles: usize = E + (nk + 15) / 16;
+        const tot_valid_ptr = st.offsets.slice(E, 1).ptr;
 
-        if (tot_valid > 0) {
-            // 1. Backward through weighted combine -> dy_perm, dtopk_w
-            try dev.launch(k.moe_combine_bwd, grid1(nk * 32, 256), .{ 256, 1, 1 }, 0, .{
-                dx_out.ptr, st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, self.dy_perm.ptr, self.dtopk_w.ptr, ci(N), ci(K), ci(d),
+        // 1. Backward through weighted combine -> dy_perm, dtopk_w (handles padded pairs with p < 0)
+        try dev.launch(k.moe_combine_bwd, grid1(nk * 32, 256), .{ 256, 1, 1 }, 0, .{
+            dx_out.ptr, st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, self.dy_perm.ptr, self.dtopk_w.ptr, ci(N), ci(K), ci(d),
+        });
+
+        // 2. Re-gather x_perm from h2 (avoids storing per-layer x_perm across all layers)
+        try dev.launch(k.moe_gather_rows, grid1(nk * d, 256), .{ 256, 1, 1 }, 0, .{
+            h2.ptr, st.pair_pos.ptr, self.x_perm.ptr, ci(N), ci(K), ci(d),
+        });
+
+        // 3-5. Zero-sync single-launch grouped W2 bwd -> GELU bwd -> W1 bwd
+        const w1_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w1), lp.w1.len(), 1.0) else null;
+        const w2_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w2), lp.w2.len(), 1.0) else null;
+        if (w1_f16 != null and w2_f16 != null) {
+            try dev.launch(k.moe_grouped_tn_f16, .{ @intCast((d + 63) / 64), @intCast((de + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
+                st.u_perm.ptr, self.dy_perm.ptr, t(G, lp.w2).ptr, st.offsets.ptr, ci(de), ci(d),
             });
-
-            // 2. Re-gather x_perm from h2 (avoids storing per-layer x_perm across all layers)
-            try dev.launch(k.moe_gather_rows, grid1(nk * d, 256), .{ 256, 1, 1 }, 0, .{
-                h2.ptr, st.pair_pos.ptr, self.x_perm.ptr, ci(N), ci(K), ci(d),
+            try dev.launch(k.moe_grouped_nt_f16, .{ @intCast((de + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                self.dy_perm.ptr, w2_f16.?, self.du_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
             });
-
-            const w1_stride = d * de;
-            const w2_stride = de * d;
-            // 3. Per-expert W2 backward -> dW2, du_perm
-            for (0..E) |e| {
-                const off: usize = @intCast(st.host_offsets[e]);
-                const end: usize = @intCast(st.host_offsets[e + 1]);
-                const cnt = end - off;
-                if (cnt == 0) continue;
-                try dev.gemm(true, false, de, d, cnt, 1, st.u_perm.slice(off * de, cnt * de), self.dy_perm.slice(off * d, cnt * d), 0, G.slice(lp.w2.off + e * w2_stride, w2_stride));
-                try dev.gemm(false, true, cnt, de, d, 1, self.dy_perm.slice(off * d, cnt * d), P.slice(lp.w2.off + e * w2_stride, w2_stride), 0, self.du_perm.slice(off * de, cnt * de));
-            }
-
-            // 4. GELU backward over all active expert activations
-            const n_act = tot_valid * de;
-            const gelu_grid = grid1((n_act >> 2) + (n_act & 3), 256);
-            try dev.launch(k.gelu_bwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ st.a_perm.ptr, self.du_perm.ptr, @as(i64, @intCast(n_act)) });
-
-            // 5. Per-expert W1 backward -> dW1, dx_perm
-            for (0..E) |e| {
-                const off: usize = @intCast(st.host_offsets[e]);
-                const end: usize = @intCast(st.host_offsets[e + 1]);
-                const cnt = end - off;
-                if (cnt == 0) continue;
-                try dev.gemm(true, false, d, de, cnt, 1, self.x_perm.slice(off * d, cnt * d), self.du_perm.slice(off * de, cnt * de), 0, G.slice(lp.w1.off + e * w1_stride, w1_stride));
-                try dev.gemm(false, true, cnt, d, de, 1, self.du_perm.slice(off * de, cnt * de), P.slice(lp.w1.off + e * w1_stride, w1_stride), 0, self.dx_perm.slice(off * d, cnt * d));
-            }
-
-            // 6. Scatter dx_perm back into dh2 (+=)
-            try dev.launch(k.moe_scatter_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{
-                self.dx_perm.ptr, st.pair_pos.ptr, dh2.ptr, ci(N), ci(K), ci(d),
+            try dev.launch(k.moe_gelu_bwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
+                st.a_perm.ptr, self.du_perm.ptr, tot_valid_ptr, ci(de),
+            });
+            try dev.launch(k.moe_grouped_tn_f16, .{ @intCast((de + 63) / 64), @intCast((d + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
+                self.x_perm.ptr, self.du_perm.ptr, t(G, lp.w1).ptr, st.offsets.ptr, ci(d), ci(de),
+            });
+            try dev.launch(k.moe_grouped_nt_f16, .{ @intCast((d + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                self.du_perm.ptr, w1_f16.?, self.dx_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
             });
         } else {
-            try dev.zero(f32, self.dtopk_w.slice(0, nk));
+            try dev.launch(k.moe_grouped_tn_f32, .{ @intCast((d + 31) / 32), @intCast((de + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
+                st.u_perm.ptr, self.dy_perm.ptr, t(G, lp.w2).ptr, st.offsets.ptr, ci(de), ci(d),
+            });
+            try dev.launch(k.moe_grouped_nt_f32, .{ @intCast((de + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                self.dy_perm.ptr, t(P, lp.w2).ptr, self.du_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
+            });
+            try dev.launch(k.moe_gelu_bwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
+                st.a_perm.ptr, self.du_perm.ptr, tot_valid_ptr, ci(de),
+            });
+            try dev.launch(k.moe_grouped_tn_f32, .{ @intCast((de + 31) / 32), @intCast((d + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
+                self.x_perm.ptr, self.du_perm.ptr, t(G, lp.w1).ptr, st.offsets.ptr, ci(d), ci(de),
+            });
+            try dev.launch(k.moe_grouped_nt_f32, .{ @intCast((d + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                self.du_perm.ptr, t(P, lp.w1).ptr, self.dx_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
+            });
         }
+
+        // 6. Scatter dx_perm back into dh2 (+=)
+        try dev.launch(k.moe_scatter_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{
+            self.dx_perm.ptr, st.pair_pos.ptr, dh2.ptr, ci(N), ci(K), ci(d),
+        });
 
         // 7. Router backward (including Switch load-balancing gradient) -> dW_r[, dW_rt] and dh2 += ...
         const f_src = if (self.c.bal_ema >= 1.0) st.bank_f else st.bank_f_ema;

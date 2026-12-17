@@ -516,7 +516,7 @@ pub const Device = struct {
         self.shadow_f16_base = params_f16.ptr;
     }
 
-    fn shadowPtr(self: *const Device, src: Buffer(f32), n: usize, scale: f32) ?api.CUdeviceptr {
+    pub fn shadowPtr(self: *const Device, src: Buffer(f32), n: usize, scale: f32) ?api.CUdeviceptr {
         if (scale == 1.0 and self.shadow_f16_base != 0 and src.ptr >= self.shadow_f32_base) {
             const rel_bytes = src.ptr - self.shadow_f32_base;
             if (rel_bytes + n * @sizeOf(f32) <= self.shadow_f32_bytes) {

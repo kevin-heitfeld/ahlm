@@ -127,6 +127,15 @@ pub const Kernels = struct {
     moe_scatter_bwd: Kernel,
     moe_topic_ema_fwd: Kernel,
     moe_topic_ema_bwd: Kernel,
+    moe_schedule: Kernel,
+    moe_gelu_fwd: Kernel,
+    moe_gelu_bwd: Kernel,
+    moe_grouped_nn_f32: Kernel,
+    moe_grouped_nt_f32: Kernel,
+    moe_grouped_tn_f32: Kernel,
+    moe_grouped_nn_f16: Kernel,
+    moe_grouped_nt_f16: Kernel,
+    moe_grouped_tn_f16: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);
@@ -787,5 +796,138 @@ test "adamw_sparse_fused freezes zero-gradient parameters even with non-zero mom
         } else {
             try testing.expect(p_out[i] != p_init[i]);
         }
+    }
+}
+
+test "moe_grouped_{nn,nt,tn}_{f32,f16} match exact reference with zero DtoH sync" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    const k = try Kernels.load(&dev, 64);
+
+    const E: usize = 6;
+    const K_in: usize = 48; // intentionally not a multiple of 32/64 to exercise edge guards
+    const N_out: usize = 36;
+    const counts_h = [_]i32{ 0, 3, 19, 0, 16, 1 }; // mix of empty, <16, ==16, >16 buckets
+    var tot: usize = 0;
+    for (counts_h) |c| tot += @intCast(c);
+    const max_tiles = E + (tot + 15) / 16;
+
+    var a: DevArena = .{ .gpa = gpa, .dev = &dev };
+    defer a.deinit();
+    const d_counts = try a.i32s(E);
+    const d_offsets = try a.i32s(E + 1);
+    const d_cursor = try a.i32s(E);
+    const d_texp = try a.i32s(max_tiles);
+    const d_trow0 = try a.i32s(max_tiles);
+    const d_trows = try a.i32s(max_tiles);
+    const d_ntiles = try a.i32s(1);
+    try dev.upload(i32, d_counts, &counts_h);
+    try dev.launch(k.moe_schedule, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, .{
+        d_counts.ptr, d_offsets.ptr, d_cursor.ptr, d_texp.ptr, d_trow0.ptr, d_trows.ptr, d_ntiles.ptr, ci(E),
+    });
+
+    const h_A = try gpa.alloc(f32, tot * K_in);
+    defer gpa.free(h_A);
+    const h_W = try gpa.alloc(f32, E * K_in * N_out);
+    defer gpa.free(h_W);
+    const h_dC = try gpa.alloc(f32, tot * N_out);
+    defer gpa.free(h_dC);
+    const Rng = @import("../core/rng.zig").Rng;
+    var rng = Rng.init(42);
+    for (h_A) |*x| x.* = @floatCast((rng.uniform() - 0.5) * 1.2);
+    for (h_W) |*x| x.* = @floatCast((rng.uniform() - 0.5) * 0.5);
+    for (h_dC) |*x| x.* = @floatCast((rng.uniform() - 0.5) * 2e-3); // small gradient scale to test 512x FP16 scaling
+
+    const d_A = try a.f32s(h_A.len);
+    const d_W = try a.f32s(h_W.len);
+    const d_W16 = try a.u16s(h_W.len);
+    const d_dC = try a.f32s(h_dC.len);
+    const d_C32 = try a.f32s(tot * N_out);
+    const d_C16 = try a.f32s(tot * N_out);
+    const d_dA32 = try a.f32s(tot * K_in);
+    const d_dA16 = try a.f32s(tot * K_in);
+    const d_dW32 = try a.f32s(h_W.len);
+    const d_dW16 = try a.f32s(h_W.len);
+    try dev.upload(f32, d_A, h_A);
+    try dev.upload(f32, d_W, h_W);
+    try dev.upload(f32, d_dC, h_dC);
+    try dev.launch(k.f32_to_f16_buf, grid1((h_W.len >> 2) + (h_W.len & 3), 256), .{ 256, 1, 1 }, 0, .{ d_W.ptr, d_W16.ptr, @as(i64, @intCast(h_W.len)) });
+    try dev.zero(f32, d_dW32);
+    try dev.zero(f32, d_dW16);
+
+    // NN: C = A @ W
+    try dev.launch(k.moe_grouped_nn_f32, .{ @intCast((N_out + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+        d_A.ptr, d_W.ptr, d_C32.ptr, d_texp.ptr, d_trow0.ptr, d_trows.ptr, d_ntiles.ptr, ci(K_in), ci(N_out),
+    });
+    try dev.launch(k.moe_grouped_nn_f16, .{ @intCast((N_out + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+        d_A.ptr, d_W16.ptr, d_C16.ptr, d_texp.ptr, d_trow0.ptr, d_trows.ptr, d_ntiles.ptr, ci(K_in), ci(N_out),
+    });
+    // NT: dA = dC @ W^T (W has shape [E, K_in, N_out], so W^T maps N_out -> K_in)
+    try dev.launch(k.moe_grouped_nt_f32, .{ @intCast((K_in + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+        d_dC.ptr, d_W.ptr, d_dA32.ptr, d_texp.ptr, d_trow0.ptr, d_trows.ptr, d_ntiles.ptr, ci(N_out), ci(K_in),
+    });
+    try dev.launch(k.moe_grouped_nt_f16, .{ @intCast((K_in + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+        d_dC.ptr, d_W16.ptr, d_dA16.ptr, d_texp.ptr, d_trow0.ptr, d_trows.ptr, d_ntiles.ptr, ci(N_out), ci(K_in),
+    });
+    // TN: dW = A^T @ dC
+    try dev.launch(k.moe_grouped_tn_f32, .{ @intCast((N_out + 31) / 32), @intCast((K_in + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
+        d_A.ptr, d_dC.ptr, d_dW32.ptr, d_offsets.ptr, ci(K_in), ci(N_out),
+    });
+    try dev.launch(k.moe_grouped_tn_f16, .{ @intCast((N_out + 63) / 64), @intCast((K_in + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
+        d_A.ptr, d_dC.ptr, d_dW16.ptr, d_offsets.ptr, ci(K_in), ci(N_out),
+    });
+
+    const out_C32 = try gpa.alloc(f32, tot * N_out);
+    defer gpa.free(out_C32);
+    const out_C16 = try gpa.alloc(f32, tot * N_out);
+    defer gpa.free(out_C16);
+    const out_dA32 = try gpa.alloc(f32, tot * K_in);
+    defer gpa.free(out_dA32);
+    const out_dA16 = try gpa.alloc(f32, tot * K_in);
+    defer gpa.free(out_dA16);
+    const out_dW32 = try gpa.alloc(f32, h_W.len);
+    defer gpa.free(out_dW32);
+    const out_dW16 = try gpa.alloc(f32, h_W.len);
+    defer gpa.free(out_dW16);
+    try dev.download(f32, out_C32, d_C32);
+    try dev.download(f32, out_C16, d_C16);
+    try dev.download(f32, out_dA32, d_dA32);
+    try dev.download(f32, out_dA16, d_dA16);
+    try dev.download(f32, out_dW32, d_dW32);
+    try dev.download(f32, out_dW16, d_dW16);
+
+    var off: usize = 0;
+    for (0..E) |e| {
+        const cnt: usize = @intCast(counts_h[e]);
+        const we = h_W[e * K_in * N_out ..][0 .. K_in * N_out];
+        for (0..cnt) |r| {
+            const row = off + r;
+            for (0..N_out) |n| {
+                var ref: f64 = 0;
+                for (0..K_in) |kk| ref += @as(f64, h_A[row * K_in + kk]) * @as(f64, we[kk * N_out + n]);
+                try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), out_C32[row * N_out + n], 1e-5);
+                try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), out_C16[row * N_out + n], 3e-3);
+            }
+            for (0..K_in) |kk| {
+                var ref: f64 = 0;
+                for (0..N_out) |n| ref += @as(f64, h_dC[row * N_out + n]) * @as(f64, we[kk * N_out + n]);
+                try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), out_dA32[row * K_in + kk], 1e-6);
+                try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), out_dA16[row * K_in + kk], 3e-5);
+            }
+        }
+        for (0..K_in) |kk| for (0..N_out) |n| {
+            var ref: f64 = 0;
+            for (0..cnt) |r| ref += @as(f64, h_A[(off + r) * K_in + kk]) * @as(f64, h_dC[(off + r) * N_out + n]);
+            const idx = (e * K_in + kk) * N_out + n;
+            if (cnt == 0) {
+                try testing.expectEqual(@as(f32, 0.0), out_dW32[idx]);
+                try testing.expectEqual(@as(f32, 0.0), out_dW16[idx]);
+            } else {
+                try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), out_dW32[idx], 1e-6);
+                try testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), out_dW16[idx], 5e-5);
+            }
+        };
+        off += cnt;
     }
 }

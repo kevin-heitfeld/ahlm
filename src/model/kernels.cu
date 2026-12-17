@@ -3614,3 +3614,397 @@ extern "C" __global__ void moe_topic_ema_bwd(const float* ds, float* dh2, const 
     acc = ds[pos0] + one_m * acc;
     dh2[pos0] += acc;
 }
+
+// ================================================================ N17 Zero-Sync Grouped SlowMoE Kernels
+
+// Prefix sum over expert counts + GPU 16-row tile schedule (zero DtoH sync).
+// Emits at most E + (NK + 15) / 16 tiles into (tile_exp, tile_row0, tile_rows) and writes n_tiles[0].
+extern "C" __global__ void moe_schedule(const int* counts, int* offsets, int* cursor,
+                                        int* tile_exp, int* tile_row0, int* tile_rows, int* n_tiles, int E) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int s = 0;
+    int nt = 0;
+    for (int e = 0; e < E; e++) {
+        int c = counts[e];
+        offsets[e] = s;
+        cursor[e] = s;
+        for (int r = 0; r < c; r += 16) {
+            tile_exp[nt] = e;
+            tile_row0[nt] = s + r;
+            tile_rows[nt] = (c - r < 16) ? (c - r) : 16;
+            nt++;
+        }
+        s += c;
+    }
+    offsets[E] = s;
+    n_tiles[0] = nt;
+}
+
+// GPU-side GELU forward reading tot_valid = offsets[E] directly from device memory (zero DtoH sync).
+extern "C" __global__ void moe_gelu_fwd(const float* x, float* y, const int* tot_valid_ptr, int de) {
+    long long tot = (long long)tot_valid_ptr[0] * de;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tot) return;
+    float v = x[i];
+    float k = 0.7978845608f; // sqrt(2/pi)
+    float u = k * (v + 0.044715f * v * v * v);
+    y[i] = 0.5f * v * (1.f + tanhf(u));
+}
+
+// GPU-side GELU backward reading tot_valid = offsets[E] directly from device memory (zero DtoH sync).
+extern "C" __global__ void moe_gelu_bwd(const float* x, float* dy, const int* tot_valid_ptr, int de) {
+    long long tot = (long long)tot_valid_ptr[0] * de;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tot) return;
+    float v = x[i];
+    float k = 0.7978845608f;
+    float v2 = v * v;
+    float u = k * (v + 0.044715f * v * v2);
+    float th = tanhf(u);
+    float sech2 = 1.f - th * th;
+    float du = k * (1.f + 0.134145f * v2);
+    dy[i] *= 0.5f * (1.f + th) + 0.5f * v * sech2 * du;
+}
+
+// ---- Strict FP32 zero-sync grouped SlowMoE GEMMs (16x32 output tile, BK=16, 128 threads = 8x16, 2x2 per thread)
+
+// C[row0..+rows, N_out] = A[row0..+rows, K_in] @ W[e, K_in, N_out]
+extern "C" __global__ void moe_grouped_nn_f32(const float* A, const float* W, float* C,
+                                              const int* tile_exp, const int* tile_row0, const int* tile_rows,
+                                              const int* n_tiles, int K_in, int N_out) {
+    int tid = blockIdx.y;
+    if (tid >= n_tiles[0]) return;
+    int e = tile_exp[tid];
+    int row0 = tile_row0[tid];
+    int rows = tile_rows[tid];
+    int col0 = blockIdx.x * 32;
+    int ty = threadIdx.x >> 4; // 0..7 (2 rows each)
+    int tx = threadIdx.x & 15; // 0..15 (2 cols each)
+    __shared__ float sA[16][17];
+    __shared__ float sB[16][33];
+    const float* We = W + (long long)e * K_in * N_out;
+    float c00 = 0.f, c01 = 0.f, c10 = 0.f, c11 = 0.f;
+    for (int k0 = 0; k0 < K_in; k0 += 16) {
+        // Load sA[16][16] (128 threads -> 2 elements/thread)
+        for (int s = 0; s < 2; s++) {
+            int idx = threadIdx.x + s * 128;
+            int r = idx >> 4, k = idx & 15;
+            sA[r][k] = (r < rows && k0 + k < K_in) ? A[(long long)(row0 + r) * K_in + (k0 + k)] : 0.f;
+        }
+        // Load sB[16][32] (128 threads -> 4 elements/thread)
+        for (int s = 0; s < 4; s++) {
+            int idx = threadIdx.x + s * 128;
+            int k = idx >> 5, n = idx & 31;
+            sB[k][n] = (k0 + k < K_in && col0 + n < N_out) ? We[(long long)(k0 + k) * N_out + (col0 + n)] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            float a0 = sA[ty][k], a1 = sA[ty + 8][k];
+            float b0 = sB[k][tx], b1 = sB[k][tx + 16];
+            c00 += a0 * b0; c01 += a0 * b1;
+            c10 += a1 * b0; c11 += a1 * b1;
+        }
+        __syncthreads();
+    }
+    if (ty < rows) {
+        if (col0 + tx < N_out) C[(long long)(row0 + ty) * N_out + col0 + tx] = c00;
+        if (col0 + tx + 16 < N_out) C[(long long)(row0 + ty) * N_out + col0 + tx + 16] = c01;
+    }
+    if (ty + 8 < rows) {
+        if (col0 + tx < N_out) C[(long long)(row0 + ty + 8) * N_out + col0 + tx] = c10;
+        if (col0 + tx + 16 < N_out) C[(long long)(row0 + ty + 8) * N_out + col0 + tx + 16] = c11;
+    }
+}
+
+// C[row0..+rows, N_out] = A[row0..+rows, K_in] @ W[e, N_out, K_in]^T
+extern "C" __global__ void moe_grouped_nt_f32(const float* A, const float* W, float* C,
+                                              const int* tile_exp, const int* tile_row0, const int* tile_rows,
+                                              const int* n_tiles, int K_in, int N_out) {
+    int tid = blockIdx.y;
+    if (tid >= n_tiles[0]) return;
+    int e = tile_exp[tid];
+    int row0 = tile_row0[tid];
+    int rows = tile_rows[tid];
+    int col0 = blockIdx.x * 32;
+    int ty = threadIdx.x >> 4;
+    int tx = threadIdx.x & 15;
+    __shared__ float sA[16][17];
+    __shared__ float sB[32][17];
+    const float* We = W + (long long)e * N_out * K_in;
+    float c00 = 0.f, c01 = 0.f, c10 = 0.f, c11 = 0.f;
+    for (int k0 = 0; k0 < K_in; k0 += 16) {
+        for (int s = 0; s < 2; s++) {
+            int idx = threadIdx.x + s * 128;
+            int r = idx >> 4, k = idx & 15;
+            sA[r][k] = (r < rows && k0 + k < K_in) ? A[(long long)(row0 + r) * K_in + (k0 + k)] : 0.f;
+        }
+        for (int s = 0; s < 4; s++) {
+            int idx = threadIdx.x + s * 128;
+            int n = idx >> 4, k = idx & 15;
+            sB[n][k] = (col0 + n < N_out && k0 + k < K_in) ? We[(long long)(col0 + n) * K_in + (k0 + k)] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            float a0 = sA[ty][k], a1 = sA[ty + 8][k];
+            float b0 = sB[tx][k], b1 = sB[tx + 16][k];
+            c00 += a0 * b0; c01 += a0 * b1;
+            c10 += a1 * b0; c11 += a1 * b1;
+        }
+        __syncthreads();
+    }
+    if (ty < rows) {
+        if (col0 + tx < N_out) C[(long long)(row0 + ty) * N_out + col0 + tx] = c00;
+        if (col0 + tx + 16 < N_out) C[(long long)(row0 + ty) * N_out + col0 + tx + 16] = c01;
+    }
+    if (ty + 8 < rows) {
+        if (col0 + tx < N_out) C[(long long)(row0 + ty + 8) * N_out + col0 + tx] = c10;
+        if (col0 + tx + 16 < N_out) C[(long long)(row0 + ty + 8) * N_out + col0 + tx + 16] = c11;
+    }
+}
+
+// dW[e, M_out, N_out] = A[off..end, M_out]^T @ B[off..end, N_out]
+extern "C" __global__ void moe_grouped_tn_f32(const float* A, const float* B, float* dW,
+                                              const int* offsets, int M_out, int N_out) {
+    int e = blockIdx.z;
+    int off = offsets[e];
+    int end = offsets[e + 1];
+    if (off >= end) return;
+    int m0 = blockIdx.y * 16;
+    int n0 = blockIdx.x * 32;
+    int ty = threadIdx.x >> 4;
+    int tx = threadIdx.x & 15;
+    __shared__ float sA[16][17];
+    __shared__ float sB[16][33];
+    float c00 = 0.f, c01 = 0.f, c10 = 0.f, c11 = 0.f;
+    for (int k0 = off; k0 < end; k0 += 16) {
+        for (int s = 0; s < 2; s++) {
+            int idx = threadIdx.x + s * 128;
+            int k = idx >> 4, m = idx & 15;
+            sA[m][k] = (k0 + k < end && m0 + m < M_out) ? A[(long long)(k0 + k) * M_out + (m0 + m)] : 0.f;
+        }
+        for (int s = 0; s < 4; s++) {
+            int idx = threadIdx.x + s * 128;
+            int k = idx >> 5, n = idx & 31;
+            sB[k][n] = (k0 + k < end && n0 + n < N_out) ? B[(long long)(k0 + k) * N_out + (n0 + n)] : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            float a0 = sA[ty][k], a1 = sA[ty + 8][k];
+            float b0 = sB[k][tx], b1 = sB[k][tx + 16];
+            c00 += a0 * b0; c01 += a0 * b1;
+            c10 += a1 * b0; c11 += a1 * b1;
+        }
+        __syncthreads();
+    }
+    float* dWe = dW + (long long)e * M_out * N_out;
+    if (m0 + ty < M_out) {
+        if (n0 + tx < N_out) dWe[(long long)(m0 + ty) * N_out + n0 + tx] = c00;
+        if (n0 + tx + 16 < N_out) dWe[(long long)(m0 + ty) * N_out + n0 + tx + 16] = c01;
+    }
+    if (m0 + ty + 8 < M_out) {
+        if (n0 + tx < N_out) dWe[(long long)(m0 + ty + 8) * N_out + n0 + tx] = c10;
+        if (n0 + tx + 16 < N_out) dWe[(long long)(m0 + ty + 8) * N_out + n0 + tx + 16] = c11;
+    }
+}
+
+// ---- FP16 Tensor Core zero-sync grouped SlowMoE GEMMs (sm_75+, mma.sync.m16n8k8, 16x64 tile, BK=32, 4 warps)
+
+// C[row0..+rows, N_out] = A[row0..+rows, K_in] @ W16[e, K_in, N_out]
+extern "C" __global__ void moe_grouped_nn_f16(const float* A, const unsigned short* W16, float* C,
+                                              const int* tile_exp, const int* tile_row0, const int* tile_rows,
+                                              const int* n_tiles, int K_in, int N_out) {
+    int tid = blockIdx.y;
+    if (tid >= n_tiles[0]) return;
+    int e = tile_exp[tid];
+    int row0 = tile_row0[tid];
+    int rows = tile_rows[tid];
+    int col0 = blockIdx.x * 64;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int q = lane & 3;
+    __shared__ unsigned short sA[16][34];
+    __shared__ unsigned short sB[32][66];
+    const unsigned short* We = W16 + (long long)e * K_in * N_out;
+    float c0[4] = {0.f, 0.f, 0.f, 0.f};
+    float c1[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int k0 = 0; k0 < K_in; k0 += 32) {
+        // Load sA[16][32] (128 threads -> 4 elements/thread)
+        for (int s = 0; s < 4; s++) {
+            int idx = threadIdx.x + s * 128;
+            int r = idx >> 5, k = idx & 31;
+            float v = (r < rows && k0 + k < K_in) ? A[(long long)(row0 + r) * K_in + (k0 + k)] : 0.f;
+            sA[r][k] = pack_f16(v);
+        }
+        // Load sB[32][64] directly from FP16 shadow (128 threads -> 16 halfs/thread, coalesced)
+        for (int s = 0; s < 16; s++) {
+            int idx = threadIdx.x + s * 128;
+            int k = idx >> 6, n = idx & 63;
+            sB[k][n] = (k0 + k < K_in && col0 + n < N_out) ? We[(long long)(k0 + k) * N_out + (col0 + n)] : 0;
+        }
+        __syncthreads();
+        int wn = warp * 16;
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+            unsigned a[2];
+            a[0] = *reinterpret_cast<const unsigned*>(&sA[g][kk + 2 * q]);
+            a[1] = *reinterpret_cast<const unsigned*>(&sA[g + 8][kk + 2 * q]);
+            int k2 = kk + 2 * q;
+            unsigned b0 = (unsigned)sB[k2][wn + g] | ((unsigned)sB[k2 + 1][wn + g] << 16);
+            unsigned b1 = (unsigned)sB[k2][wn + 8 + g] | ((unsigned)sB[k2 + 1][wn + 8 + g] << 16);
+            mma_f16(c0, a, b0);
+            mma_f16(c1, a, b1);
+        }
+        __syncthreads();
+    }
+    int cbase = col0 + warp * 16 + 2 * q;
+    if (g < rows) {
+        long long rb = (long long)(row0 + g) * N_out;
+        if (cbase < N_out) C[rb + cbase] = c0[0];
+        if (cbase + 1 < N_out) C[rb + cbase + 1] = c0[1];
+        if (cbase + 8 < N_out) C[rb + cbase + 8] = c1[0];
+        if (cbase + 9 < N_out) C[rb + cbase + 9] = c1[1];
+    }
+    if (g + 8 < rows) {
+        long long rb = (long long)(row0 + g + 8) * N_out;
+        if (cbase < N_out) C[rb + cbase] = c0[2];
+        if (cbase + 1 < N_out) C[rb + cbase + 1] = c0[3];
+        if (cbase + 8 < N_out) C[rb + cbase + 8] = c1[2];
+        if (cbase + 9 < N_out) C[rb + cbase + 9] = c1[3];
+    }
+}
+
+// C[row0..+rows, N_out] = A[row0..+rows, K_in] @ W16[e, N_out, K_in]^T (with 512x grad scaling for FP16 safety)
+extern "C" __global__ void moe_grouped_nt_f16(const float* A, const unsigned short* W16, float* C,
+                                              const int* tile_exp, const int* tile_row0, const int* tile_rows,
+                                              const int* n_tiles, int K_in, int N_out) {
+    int tid = blockIdx.y;
+    if (tid >= n_tiles[0]) return;
+    int e = tile_exp[tid];
+    int row0 = tile_row0[tid];
+    int rows = tile_rows[tid];
+    int col0 = blockIdx.x * 64;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int q = lane & 3;
+    __shared__ unsigned short sA[16][34];
+    __shared__ unsigned short sB[64][34];
+    const unsigned short* We = W16 + (long long)e * N_out * K_in;
+    float c0[4] = {0.f, 0.f, 0.f, 0.f};
+    float c1[4] = {0.f, 0.f, 0.f, 0.f};
+    const float sc = 512.f;
+    const float inv_sc = 1.f / 512.f;
+    for (int k0 = 0; k0 < K_in; k0 += 32) {
+        for (int s = 0; s < 4; s++) {
+            int idx = threadIdx.x + s * 128;
+            int r = idx >> 5, k = idx & 31;
+            float v = (r < rows && k0 + k < K_in) ? A[(long long)(row0 + r) * K_in + (k0 + k)] * sc : 0.f;
+            sA[r][k] = pack_f16(v);
+        }
+        // Load sB[64][32] = W16[e, col0..+64, k0..+32] (100% coalesced!)
+        for (int s = 0; s < 16; s++) {
+            int idx = threadIdx.x + s * 128;
+            int n = idx >> 5, k = idx & 31;
+            sB[n][k] = (col0 + n < N_out && k0 + k < K_in) ? We[(long long)(col0 + n) * K_in + (k0 + k)] : 0;
+        }
+        __syncthreads();
+        int wn = warp * 16;
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+            unsigned a[2];
+            a[0] = *reinterpret_cast<const unsigned*>(&sA[g][kk + 2 * q]);
+            a[1] = *reinterpret_cast<const unsigned*>(&sA[g + 8][kk + 2 * q]);
+            unsigned b0 = *reinterpret_cast<const unsigned*>(&sB[wn + g][kk + 2 * q]);
+            unsigned b1 = *reinterpret_cast<const unsigned*>(&sB[wn + 8 + g][kk + 2 * q]);
+            mma_f16(c0, a, b0);
+            mma_f16(c1, a, b1);
+        }
+        __syncthreads();
+    }
+    int cbase = col0 + warp * 16 + 2 * q;
+    if (g < rows) {
+        long long rb = (long long)(row0 + g) * N_out;
+        if (cbase < N_out) C[rb + cbase] = c0[0] * inv_sc;
+        if (cbase + 1 < N_out) C[rb + cbase + 1] = c0[1] * inv_sc;
+        if (cbase + 8 < N_out) C[rb + cbase + 8] = c1[0] * inv_sc;
+        if (cbase + 9 < N_out) C[rb + cbase + 9] = c1[1] * inv_sc;
+    }
+    if (g + 8 < rows) {
+        long long rb = (long long)(row0 + g + 8) * N_out;
+        if (cbase < N_out) C[rb + cbase] = c0[2] * inv_sc;
+        if (cbase + 1 < N_out) C[rb + cbase + 1] = c0[3] * inv_sc;
+        if (cbase + 8 < N_out) C[rb + cbase + 8] = c1[2] * inv_sc;
+        if (cbase + 9 < N_out) C[rb + cbase + 9] = c1[3] * inv_sc;
+    }
+}
+
+// dW[e, M_out, N_out] = A[off..end, M_out]^T @ B[off..end, N_out] (B is 512x-scaled grad)
+extern "C" __global__ void moe_grouped_tn_f16(const float* A, const float* B, float* dW,
+                                              const int* offsets, int M_out, int N_out) {
+    int e = blockIdx.z;
+    int off = offsets[e];
+    int end = offsets[e + 1];
+    if (off >= end) return;
+    int m0 = blockIdx.y * 16;
+    int n0 = blockIdx.x * 64;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2;
+    int q = lane & 3;
+    __shared__ unsigned short sA[16][34];
+    __shared__ unsigned short sB[32][66];
+    float c0[4] = {0.f, 0.f, 0.f, 0.f};
+    float c1[4] = {0.f, 0.f, 0.f, 0.f};
+    const float sc = 512.f;
+    const float inv_sc = 1.f / 512.f;
+    for (int k0 = off; k0 < end; k0 += 32) {
+        // Load A[k0..+32, m0..+16] transposed into sA[16][32]
+        for (int s = 0; s < 4; s++) {
+            int idx = threadIdx.x + s * 128;
+            int k = idx >> 4, m = idx & 15;
+            float v = (k0 + k < end && m0 + m < M_out) ? A[(long long)(k0 + k) * M_out + (m0 + m)] : 0.f;
+            sA[m][k] = pack_f16(v);
+        }
+        // Load B[k0..+32, n0..+64] scaled into sB[32][64]
+        for (int s = 0; s < 16; s++) {
+            int idx = threadIdx.x + s * 128;
+            int k = idx >> 6, n = idx & 63;
+            float v = (k0 + k < end && n0 + n < N_out) ? B[(long long)(k0 + k) * N_out + (n0 + n)] * sc : 0.f;
+            sB[k][n] = pack_f16(v);
+        }
+        __syncthreads();
+        int wn = warp * 16;
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+            unsigned a[2];
+            a[0] = *reinterpret_cast<const unsigned*>(&sA[g][kk + 2 * q]);
+            a[1] = *reinterpret_cast<const unsigned*>(&sA[g + 8][kk + 2 * q]);
+            int k2 = kk + 2 * q;
+            unsigned b0 = (unsigned)sB[k2][wn + g] | ((unsigned)sB[k2 + 1][wn + g] << 16);
+            unsigned b1 = (unsigned)sB[k2][wn + 8 + g] | ((unsigned)sB[k2 + 1][wn + 8 + g] << 16);
+            mma_f16(c0, a, b0);
+            mma_f16(c1, a, b1);
+        }
+        __syncthreads();
+    }
+    float* dWe = dW + (long long)e * M_out * N_out;
+    int cbase = n0 + warp * 16 + 2 * q;
+    if (m0 + g < M_out) {
+        long long rb = (long long)(m0 + g) * N_out;
+        if (cbase < N_out) dWe[rb + cbase] = c0[0] * inv_sc;
+        if (cbase + 1 < N_out) dWe[rb + cbase + 1] = c0[1] * inv_sc;
+        if (cbase + 8 < N_out) dWe[rb + cbase + 8] = c1[0] * inv_sc;
+        if (cbase + 9 < N_out) dWe[rb + cbase + 9] = c1[1] * inv_sc;
+    }
+    if (m0 + g + 8 < M_out) {
+        long long rb = (long long)(m0 + g + 8) * N_out;
+        if (cbase < N_out) dWe[rb + cbase] = c0[2] * inv_sc;
+        if (cbase + 1 < N_out) dWe[rb + cbase + 1] = c0[3] * inv_sc;
+        if (cbase + 8 < N_out) dWe[rb + cbase + 8] = c1[2] * inv_sc;
+        if (cbase + 9 < N_out) dWe[rb + cbase + 9] = c1[3] * inv_sc;
+    }
+}
