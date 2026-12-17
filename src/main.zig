@@ -331,6 +331,9 @@ const Args = struct {
     moe_topic_only: bool = false,
     // N17 weight export & generative recall evaluator
     save_final: bool = false,
+    surp_thresh: f32 = 0.0,
+    consolidate_on_intro: bool = false,
+    cur_title_cue: bool = false,
     cue_bytes_given: bool = false,
     gen_bytes: usize = 192,
     recall_temp: f32 = 0.0,
@@ -432,6 +435,14 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--save-final")) {
             a.save_final = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--consolidate-on-intro")) {
+            a.consolidate_on_intro = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--cur-title-cue")) {
+            a.cur_title_cue = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -685,6 +696,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.cur_slices = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--kl-thresh")) {
             a.kl_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--surp-thresh")) {
+            a.surp_thresh = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
             a.cue_bytes = try parseInt(usize, opt, val);
             a.cue_bytes_given = true;
@@ -1150,6 +1163,9 @@ pub fn main(init: std.process.Init) !u8 {
             .dream_cfg = args.dream_cfg,
             .dream_ref = dream_ref,
             .save_final = args.save_final,
+            .surp_thresh = args.surp_thresh,
+            .consolidate_on_intro = args.consolidate_on_intro,
+            .cur_title_cue = args.cur_title_cue,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "recall")) {

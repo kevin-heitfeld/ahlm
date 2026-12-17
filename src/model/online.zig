@@ -246,30 +246,34 @@ test "online sampleContrastive: boosts memory-elevated token and masks implausib
 }
 
 /// Fill `n_slices` evenly spaced `L_rep`-byte live-document slices into `rep_bytes[0 .. n_slices * L_rep]`,
-/// each prefixed with the document's 8-byte `#tag\n` so every slice carries the world tag and distinct prose.
-/// When `n_slices == 1`, matches the original N5–N11 single-slice extraction byte-for-byte.
-fn fillCurSlices(cur_doc_bytes: []const u8, cur_is_intro: bool, L_rep: usize, n_slices: usize, is_dream: bool, rep_bytes: []u8, rep_prompt_lens: []usize) void {
-    const body_need = L_rep - ws.tag_len;
-    var body0: usize = ws.tag_len;
-    if (cur_is_intro) {
+/// each prefixed with `cue_prefix` (default: the document's 8-byte `#tag\n`; or up to `48 B` `#tag\n<Title>`
+/// under N18 `--cur-title-cue` so every slice binds facts directly to the world's title cue).
+/// When `cue_prefix.len == ws.tag_len` and `n_slices == 1`, matches N5–N17 byte-for-byte.
+fn fillCurSlices(cur_doc_bytes: []const u8, cur_is_intro: bool, cue_prefix: []const u8, L_rep: usize, n_slices: usize, is_dream: bool, rep_bytes: []u8, rep_prompt_lens: []usize) void {
+    const plen_cue = @min(cue_prefix.len, L_rep - 1);
+    const body_need = L_rep - plen_cue;
+    var body0: usize = if (cur_is_intro and plen_cue > ws.tag_len) plen_cue else ws.tag_len;
+    if (cur_is_intro and plen_cue == ws.tag_len) {
         if (std.mem.indexOfScalarPos(u8, cur_doc_bytes, ws.tag_len, doclex.header_end)) |hend| {
             if (hend + 1 + body_need <= cur_doc_bytes.len) body0 = hend + 1;
         }
     }
     const avail = cur_doc_bytes.len -| body0;
     const max_off = if (avail > body_need) avail - body_need else 0;
-    const p_len: usize = if (is_dream) 0 else ws.tag_len;
+    const p_len: usize = if (plen_cue > ws.tag_len) plen_cue else (if (is_dream) 0 else ws.tag_len);
     for (0..n_slices) |s| {
         const dst = rep_bytes[s * L_rep ..][0..L_rep];
         const off = if (n_slices <= 1 or max_off == 0)
             body0
         else
             body0 + (s * max_off) / (n_slices - 1);
-        if (off == ws.tag_len and L_rep <= cur_doc_bytes.len) {
+        if (s == 0 and cur_is_intro and L_rep <= cur_doc_bytes.len and off == plen_cue) {
+            @memcpy(dst, cur_doc_bytes[0..L_rep]);
+        } else if (off == ws.tag_len and plen_cue == ws.tag_len and L_rep <= cur_doc_bytes.len) {
             @memcpy(dst, cur_doc_bytes[0..L_rep]);
         } else {
-            @memcpy(dst[0..ws.tag_len], cur_doc_bytes[0..ws.tag_len]);
-            @memcpy(dst[ws.tag_len..L_rep], cur_doc_bytes[off..][0..body_need]);
+            @memcpy(dst[0..plen_cue], cue_prefix[0..plen_cue]);
+            @memcpy(dst[plen_cue..L_rep], cur_doc_bytes[off..][0..body_need]);
         }
         rep_prompt_lens[s] = p_len;
     }
@@ -329,7 +333,7 @@ test "online fillCurSlices: tags preserved and non-overlapping evenly spaced sli
     for (8..64) |i| doc[i] = @intCast('a' + ((i - 8) % 26));
     var rep: [3 * 16]u8 = @splat(0);
     var plens: [3]usize = @splat(99);
-    fillCurSlices(&doc, false, 16, 3, true, &rep, &plens);
+    fillCurSlices(&doc, false, doc[0..8], 16, 3, true, &rep, &plens);
     // All 3 slices begin with #123456\n and prompt_len == 0 in dream mode.
     for (0..3) |s| {
         try std.testing.expectEqualStrings("#123456\n", rep[s * 16 ..][0..8]);
@@ -339,6 +343,17 @@ test "online fillCurSlices: tags preserved and non-overlapping evenly spaced sli
     try std.testing.expectEqualSlices(u8, doc[8..16], rep[8..16]);
     try std.testing.expectEqualSlices(u8, doc[32..40], rep[16 + 8 .. 32]);
     try std.testing.expectEqualSlices(u8, doc[56..64], rep[32 + 8 .. 48]);
+
+    // N18 title-cue mode: 12-byte cue prefixed to every slice, prompt_len == 12.
+    const cue = "#123456\nTtl\n";
+    var rep2: [3 * 20]u8 = @splat(0);
+    fillCurSlices(&doc, false, cue, 20, 3, true, &rep2, &plens);
+    for (0..3) |s| {
+        try std.testing.expectEqualStrings(cue, rep2[s * 20 ..][0..12]);
+        try std.testing.expectEqual(@as(usize, 12), plens[s]);
+    }
+    try std.testing.expectEqualSlices(u8, doc[8..16], rep2[12..20]);
+    try std.testing.expectEqualSlices(u8, doc[56..64], rep2[40 + 12 .. 60]);
 }
 
 test "online computeSelectiveBankScales: decays only absorbed live-doc banks and preserves untouched banks" {
@@ -605,6 +620,15 @@ pub const Options = struct {
     /// N17 save final consolidated slow weights (`params_final.bin`) and FastMem state (`m_final.bin`)
     /// in `runs/<out>/` for downstream generative recall & cross-domain forgetting evaluation.
     save_final: bool = false,
+    /// N18 surprise-gated consolidation threshold (nats): zero CE gradient on live-doc tokens whose
+    /// student surprisal `ce < surp_thresh` (0 = off). Anchors are never masked.
+    surp_thresh: f32 = 0.0,
+    /// N18 trigger consolidation immediately whenever a brand-new world's intro doc arrives (0 B stored;
+    /// fixes blocked-schedule parity where `consolidate_every = 2` skipped 100% of `k == 0` intro docs).
+    consolidate_on_intro: bool = false,
+    /// N18 cue-to-fact consolidation: store each world's `cue_bytes`-byte opening title cue (honestly
+    /// counted in `stored_bytes`) and prefix all live-doc slices with it so body facts bind to the title.
+    cur_title_cue: bool = false,
 };
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -1131,11 +1155,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const N = T / 2;
     const is_dream = (o.replay_mode == .dream or o.replay_mode == .dream_cur);
     const has_cur = (o.replay_mode == .cur or o.replay_mode == .gen_cur or o.replay_mode == .dream_cur);
-    const uses_world_store = (o.replay_mode == .gen or o.replay_mode == .gen_cur);
+    const uses_world_store = (o.replay_mode == .gen or o.replay_mode == .gen_cur or o.cur_title_cue);
     const cue_len_cfg: usize = if (uses_world_store) @max(ws.tag_len, @min(o.cue_bytes, max_cue_bytes)) else 0;
     if (o.method == .consolidate) {
         const min_rep_len = if (uses_world_store) cue_len_cfg else ws.tag_len;
-        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
+        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
             std.log.err("invalid consolidation parameters", .{});
             return error.InvalidConfig;
         }
@@ -1363,8 +1387,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
     if (uses_mem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b{s}, {d} B state)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), if (c.mem.soft_norm) " sn" else "", c.mem.storedBytes() });
-    if (o.method == .consolidate) try log.print(", consolidate every={d} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2}/ref={d},cue={d}B) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1} clip={e:.1}{s}", .{
-        o.consolidate_every, o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, o.anchor_refresh, cue_len_cfg, @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd, o.anchor_clip, if (o.sparse_adamw) " sparse-adamw" else "",
+    if (o.method == .consolidate) try log.print(", consolidate every={d}{s} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2}/ref={d},cue={d}B{s}) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} surp_thr={d:.2} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1} clip={e:.1}{s}", .{
+        o.consolidate_every, if (o.consolidate_on_intro) "+intro" else "", o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, o.anchor_refresh, cue_len_cfg, if (o.cur_title_cue) "+tcue" else "", @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, o.surp_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd, o.anchor_clip, if (o.sparse_adamw) " sparse-adamw" else "",
     });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
@@ -1470,17 +1494,19 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             if (o.method == .consolidate) {
                 const cur_doc_bytes = drv.streamDoc(i);
                 const tag = try ws.parseTag(cur_doc_bytes);
+                var is_new_world = false;
                 if (seen_world_idx.get(tag)) |idx| {
                     seen_worlds.items[idx].count += 1;
                     seen_worlds.items[idx].last_doc = @intCast(i);
                 } else {
+                    is_new_world = true;
                     var sw: SeenWorld = .{ .tag = tag, .count = 1, .last_doc = @intCast(i), .cue_len = @intCast(@min(cue_len_cfg, cur_doc_bytes.len)) };
                     @memcpy(sw.cue[0..sw.cue_len], cur_doc_bytes[0..sw.cue_len]);
                     try seen_world_idx.put(tag, seen_worlds.items.len);
                     try seen_worlds.append(arena, sw);
                 }
 
-                if ((i + 1) % o.consolidate_every == 0) {
+                if ((i + 1) % o.consolidate_every == 0 or (o.consolidate_on_intro and is_new_world)) {
                     const n_sel: usize = if (o.replay_mode == .cur)
                         (if (seen_worlds.items[seen_world_idx.get(tag).?].count >= o.consolidate_min_docs) R_rep else 0)
                     else if (is_dream)
@@ -1537,7 +1563,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         const gen_start: usize = if (has_cur) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
                         if (has_cur) {
                             const cur_is_intro = hasHeader(stream_cls[i * N ..][0..N]);
-                            fillCurSlices(cur_doc_bytes, cur_is_intro, L_rep, gen_start, is_dream, rep_bytes, rep_prompt_lens);
+                            const cur_cue: []const u8 = if (o.cur_title_cue) blk: {
+                                const w_idx = seen_world_idx.get(tag).?;
+                                const sw = &seen_worlds.items[w_idx];
+                                break :blk sw.cue[0..sw.cue_len];
+                            } else cur_doc_bytes[0..ws.tag_len];
+                            fillCurSlices(cur_doc_bytes, cur_is_intro, cur_cue, L_rep, gen_start, is_dream, rep_bytes, rep_prompt_lens);
                         }
                         if (gen_start < n_sel) {
                             const n_gen = n_sel - gen_start;
@@ -1658,7 +1689,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
                                 model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
                                 ops.ci(n_tok),    ops.ci(256),                                     @as(f32, 0.0),     @as(f32, 1.0),
-                                @as(f32, 0.0),    @as(f32, 0.0),
+                                @as(f32, 0.0),    @as(f32, 0.0),                                   @as(f32, 0.0),
                             });
                             try model.getLosses(kl_before_h[s0 * L_rep ..][0..n_tok]);
                         }
@@ -1776,20 +1807,21 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
                                     model.logits.ptr, tl_step_buf_cur.ptr, model.targets.ptr, model.loss_tok.ptr,
                                     ops.ci(n_tok),    ops.ci(256),         o.distill_alpha,   inv_temp,
-                                    gscale,           o.kl_thresh,
+                                    gscale,           o.kl_thresh,         o.surp_thresh,
                                 });
                             } else {
                                 if (mixed_cur_gen) {
-                                    // Apply distill_alpha only to the real current doc; pure soft KL on generated/dreamed replay.
+                                    // Apply distill_alpha & surp_thresh only to the real current doc; pure soft KL on generated/dreamed replay.
                                     for (0..bn_rep) |b| {
                                         const row0 = b * L_rep;
                                         const a_b: f32 = if (slot_is_cur[b]) o.distill_alpha else 0.0;
+                                        const s_b: f32 = if (slot_is_cur[b]) o.surp_thresh else 0.0;
                                         try dev.launch(model.k.kl_distill, ops.grid1(L_rep * 32, 256), .{ 256, 1, 1 }, 0, .{
                                             model.logits.slice(row0 * 256, L_rep * 256).ptr,
                                             tl_step_buf_cur.slice(row0 * 256, L_rep * 256).ptr,
                                             model.targets.slice(row0, L_rep).ptr,
                                             model.loss_tok.slice(row0, L_rep).ptr,
-                                            ops.ci(L_rep), ops.ci(256), a_b, inv_temp, gscale, o.kl_thresh,
+                                            ops.ci(L_rep), ops.ci(256), a_b, inv_temp, gscale, o.kl_thresh, s_b,
                                         });
                                     }
                                 } else {
@@ -1799,11 +1831,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         tl_step_buf_cur.slice(0, n_rep_tok * 256).ptr,
                                         model.targets.slice(0, n_rep_tok).ptr,
                                         model.loss_tok.slice(0, n_rep_tok).ptr,
-                                        ops.ci(n_rep_tok), ops.ci(256), o.distill_alpha, inv_temp, gscale, o.kl_thresh,
+                                        ops.ci(n_rep_tok), ops.ci(256), o.distill_alpha, inv_temp, gscale, o.kl_thresh, o.surp_thresh,
                                     });
                                 }
                                 if (A_anc > 0) {
-                                    // Anchor rows always use pure soft KL (alpha = 0, kl_thresh = 0) weighted by anchor_weight.
+                                    // Anchor rows always use pure soft KL (alpha = 0, kl_thresh = 0, surp_thresh = 0) weighted by anchor_weight.
                                     const row0 = bn_rep * L_rep;
                                     const n_anc_tok = A_anc * L_rep;
                                     const gscale_anc: f32 = gscale * o.anchor_weight;
@@ -1812,7 +1844,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         tl_step_buf_cur.slice(row0 * 256, n_anc_tok * 256).ptr,
                                         model.targets.slice(row0, n_anc_tok).ptr,
                                         model.loss_tok.slice(row0, n_anc_tok).ptr,
-                                        ops.ci(n_anc_tok), ops.ci(256), @as(f32, 0.0), inv_temp, gscale_anc, @as(f32, 0.0),
+                                        ops.ci(n_anc_tok), ops.ci(256), @as(f32, 0.0), inv_temp, gscale_anc, @as(f32, 0.0), @as(f32, 0.0),
                                     });
                                 }
                             }
@@ -1881,7 +1913,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
                                 model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
                                 ops.ci(n_tok),    ops.ci(256),                                     @as(f32, 0.0),     @as(f32, 1.0),
-                                @as(f32, 0.0),    @as(f32, 0.0),
+                                @as(f32, 0.0),    @as(f32, 0.0),                                   @as(f32, 0.0),
                             });
                             try model.getLosses(kl_after_h[s0 * L_rep ..][0..n_tok]);
                         }
@@ -2494,6 +2526,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("anchor_weight", o.anchor_weight);
             try j.fieldInt("replay_recent", o.replay_recent);
             try j.fieldFloat("kl_thresh", o.kl_thresh);
+            try j.fieldFloat("surp_thresh", o.surp_thresh);
+            try j.fieldBool("consolidate_on_intro", o.consolidate_on_intro);
+            try j.fieldBool("cur_title_cue", o.cur_title_cue);
             try j.fieldInt("cue_bytes", cue_len_cfg);
             try j.fieldFloat("dream_cfg", o.dream_cfg);
             try j.fieldStr("dream_ref", @tagName(o.dream_ref));

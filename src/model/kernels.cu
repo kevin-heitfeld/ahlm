@@ -3353,7 +3353,7 @@ extern "C" __global__ void sum_f32(const float* x, long long n, float* out) {
 // One warp per row (V <= 1024).
 extern "C" __global__ void kl_distill(float* student_logits, const float* teacher_logits, const int* targets,
                                       float* loss, int N, int V, float alpha, float inv_temp, float grad_scale,
-                                      float kl_thresh) {
+                                      float kl_thresh, float surp_thresh) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp >= N) return;
@@ -3401,14 +3401,14 @@ extern "C" __global__ void kl_distill(float* student_logits, const float* teache
     }
     kl = warp_sum(kl);
     float z_tgt = (alpha > 0.f && lane == 0) ? zs[tgt] : 0.f;
+    float ce_val = alpha > 0.f ? (lse_s1 - __shfl_sync(0xffffffffu, z_tgt, 0)) : 0.f;
     if (lane == 0) {
         float l_kl = temp * temp * kl;
-        float l_ce = alpha > 0.f ? (lse_s1 - z_tgt) : 0.f;
-        loss[warp] = (1.f - alpha) * l_kl + alpha * l_ce;
+        loss[warp] = (1.f - alpha) * l_kl + alpha * ce_val;
     }
     if (grad_scale != 0.f) {
         __syncwarp();
-        if (kl_thresh > 0.f && kl < kl_thresh) {
+        if ((kl_thresh > 0.f && kl < kl_thresh) || (surp_thresh > 0.f && alpha > 0.f && ce_val < surp_thresh)) {
             for (int i = lane; i < V; i += 32) zs[i] = 0.f;
             return;
         }
