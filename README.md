@@ -3323,3 +3323,20 @@ Open after M3:
   (`+0.0017 → +0.0001`), `α = 1.00` matches `α = 0.75` at zero drift (`netRawM0 = −0.00945`), and `lr = 8e-5`
   breaks `50 %` retention (`η(end) = 0.517`, `slowAll = +0.483`) at mild drift (`sDrf = +0.0027`); see
   [the N15 1,024-article & handoff report](docs/reports/persistent_learning_n15.md).
+- N16 (sub-`1.14` BPB `256`-expert Hybrid `SlowMoE` & zero-drift `1,024`-article two-timescale continual
+  learning): across 13 runs (commit `8a561c0`), scaling `SlowMoE` to **`256 × 2 × 128` (`145.1M` params,
+  `0.78 %` active)** over `144k` steps (`0.80` epochs on `360k` unique authentic English Wikipedia articles,
+  `wd = 0.08`, `lr = 7e-4`) sets an **all-time AHLM perplexity record of `val = 1.1397` BPB (`best_val =
+  1.1397`, zero overfitting, `−0.1155` BPB below `n12-128E`, `−0.0546` BPB below prior all-time record)**
+  with healthy `FastMem` (`18×` `β_h/b` selectivity). On `n12-128E` (`w256`, `0 B` extra), combining
+  `ev2 + rel95 + α = 1.00` achieves **strict Pareto dominance over `FastMem` across all 3 schedules
+  (`blk` / `int` / `spc`)**: `slowAll = +0.287 / +0.266 / +0.316`, `Q1 = +0.262 / +0.332 / +0.261`,
+  all-negative `sDrf` (`−0.0004..−0.0011`), `drf` (`−0.0007..−0.0014`), and `ctxD` (`−0.0018..−0.0025`),
+  record `netRawM0 = −0.00729..−0.00788`, `finA = 1.3308–1.3317` (`−0.0056..−0.0065` vs `FM`), and better
+  plasticity `Π` than `FM`. Across **`1,024` strictly unseen Wikipedia articles (`8,224` docs / `16.8 MB`,
+  `--shard-offset 20`)**, `rel95` cures N15's `M`-saturation drift (`128E` `blk` `drf: +0.0060 → −0.0008`,
+  `sDrf = −0.0005`, `netRawM0 = −0.00390`, strictly beating `FM` on `pLat`, `finA`, `bf1A`, and `Π`), while
+  **`256E` beats `128E` on the exact same `1,024` articles at `−0.113` BPB lower absolute perplexity
+  (`finA = 1.2357` vs `1.3479`) AND higher retention in all 4 quartiles (`η(end) = 0.147` vs `0.114`,
+  `slowAll = +0.136` vs `+0.121`, `Q1 = +0.121` vs `+0.098`, `1.93×` `body_first` gap `+0.0310` vs
+  `+0.0161`)**; see [the N16 256-expert & 1,024-article handoff report](docs/reports/persistent_learning_n16.md).
