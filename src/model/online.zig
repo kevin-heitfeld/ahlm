@@ -602,6 +602,9 @@ pub const Options = struct {
     sparse_adamw: bool = false,
     /// N14 refresh θ_0 functional anchor pool every N consolidation cycles (0 = static t=0 pool).
     anchor_refresh: u64 = 0,
+    /// N17 save final consolidated slow weights (`params_final.bin`) and FastMem state (`m_final.bin`)
+    /// in `runs/<out>/` for downstream generative recall & cross-domain forgetting evaluation.
+    save_final: bool = false,
 };
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -2589,6 +2592,29 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         try j.endObject();
         try j.endObject();
         try fw.interface.flush();
+    }
+
+    if (o.save_final) {
+        try model.getParams(params);
+        {
+            const f = try dir.createFile(io, "params_final.bin", .{});
+            defer f.close(io);
+            var wb: [1 << 16]u8 = undefined;
+            var fw = f.writer(io, &wb);
+            try fw.interface.writeAll(std.mem.sliceAsBytes(params));
+            try fw.interface.flush();
+        }
+        if (m_stream) |ms| {
+            const mh = try gpa.alloc(f32, ms.len);
+            defer gpa.free(mh);
+            try dev.download(f32, mh, ms);
+            const f = try dir.createFile(io, "m_final.bin", .{});
+            defer f.close(io);
+            var wb: [1 << 16]u8 = undefined;
+            var fw = f.writer(io, &wb);
+            try fw.interface.writeAll(std.mem.sliceAsBytes(mh));
+            try fw.interface.flush();
+        }
     }
 
     try log.print("done in {d:.1} s: {d} B trained, {d} probe windows scored\n", .{ secs, drv.bytes_trained, drv.bytes_scored / N });

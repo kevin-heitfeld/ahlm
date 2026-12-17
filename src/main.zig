@@ -22,6 +22,7 @@ const generate = @import("model/generate.zig");
 const gradbias = @import("model/gradbias.zig");
 const entropy = @import("model/entropy.zig");
 const online = @import("model/online.zig");
+const recall = @import("model/recall.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -328,6 +329,12 @@ const Args = struct {
     moe_bal_ema: f32 = 0.01,
     moe_topic_ema: f32 = 0.0,
     moe_topic_only: bool = false,
+    // N17 weight export & generative recall evaluator
+    save_final: bool = false,
+    cue_bytes_given: bool = false,
+    gen_bytes: usize = 192,
+    recall_temp: f32 = 0.0,
+    eval_data: ?[]const u8 = null,
 };
 
 /// Parse a comma-separated list of non-negative integers into `buf`.
@@ -421,6 +428,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--moe-topic-only")) {
             a.moe_topic_only = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--save-final")) {
+            a.save_final = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -676,6 +687,13 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.kl_thresh = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
             a.cue_bytes = try parseInt(usize, opt, val);
+            a.cue_bytes_given = true;
+        } else if (std.mem.eql(u8, opt, "--gen-bytes")) {
+            a.gen_bytes = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--temp")) {
+            a.recall_temp = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--eval-data")) {
+            a.eval_data = val;
         } else if (std.mem.eql(u8, opt, "--dream-cfg")) {
             a.dream_cfg = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--dream-ref")) {
@@ -1131,6 +1149,23 @@ pub fn main(init: std.process.Init) !u8 {
             .cue_bytes = args.cue_bytes,
             .dream_cfg = args.dream_cfg,
             .dream_ref = dream_ref,
+            .save_final = args.save_final,
+        }, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "recall")) {
+        const n_samp: usize = if (std.mem.eql(u8, args.samples, "1,16,128")) 1 else parseInt(usize, "--samples", args.samples) catch return 2;
+        try recall.run(gpa, io, .{
+            .online_run = args.run,
+            .params_file = args.params_file,
+            .out_name = args.out orelse "recall",
+            .cue_bytes = if (args.cue_bytes_given) args.cue_bytes else 48,
+            .gen_bytes = args.gen_bytes,
+            .temp = args.recall_temp,
+            .samples = n_samp,
+            .eval_data = args.eval_data,
+            .seed = args.seed,
+            .tf32 = args.tf32,
+            .fp16 = args.fp16,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "ends")) {
@@ -1450,4 +1485,5 @@ test {
     _ = @import("model/gradbias.zig");
     _ = @import("model/train.zig");
     _ = @import("model/online.zig");
+    _ = @import("model/recall.zig");
 }

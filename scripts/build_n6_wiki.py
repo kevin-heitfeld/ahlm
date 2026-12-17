@@ -309,6 +309,150 @@ def load_enwiki_chunked(
     return chunked
 
 
+def _hf_parquet_urls(dataset_id: str, split: str = "train") -> list[tuple[str, str]]:
+    """Query HuggingFace datasets-server Parquet inventory for an ungated public dataset."""
+    api = f"https://datasets-server.huggingface.co/parquet?dataset={dataset_id}"
+    with urllib.request.urlopen(api, timeout=30) as resp:
+        info = json.loads(resp.read().decode("utf-8"))
+    files = [f for f in info.get("parquet_files", []) if f.get("split") == split]
+    if not files:
+        files = info.get("parquet_files", [])
+    if not files:
+        raise RuntimeError(f"No parquet files returned by {api}")
+    return [(f["filename"], f["url"]) for f in files]
+
+
+def load_hf_ood_chunked(
+    source: str,
+    cache_dir: Path,
+    payload_len: int,
+    need_rec: int,
+    target_articles: int,
+    shard_offset: int = 0,
+    min_long_needed: int = 600,
+) -> list[tuple[str, list[bytes]]]:
+    """Stream authentic out-of-domain corpora (`arxiv`, `code`, `books`) from ungated
+    HuggingFace Parquet shards into `(title, chunks)` tuples compatible with WorldStream.
+    """
+    import pyarrow.parquet as pq  # type: ignore
+
+    cfg = {
+        "arxiv": {
+            "dataset": "common-pile/arxiv_papers",
+            "cols": ["id", "text"],
+            "min_len": 4200,
+            "max_len": 500_000,
+            "min_alpha": 0.45,
+        },
+        "code": {
+            "dataset": "codeparrot/codeparrot-clean",
+            "cols": ["repo_name", "path", "content"],
+            "min_len": 4200,
+            "max_len": 250_000,
+            "min_alpha": 0.35,
+        },
+        "books": {
+            "dataset": "emozilla/pg19",
+            "cols": ["short_book_title", "text"],
+            "min_len": 4200,
+            "max_len": 5_000_000,
+            "min_alpha": 0.60,
+        },
+    }[source]
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    pq_list = _hf_parquet_urls(cfg["dataset"], split="train")
+    n_sh = len(pq_list)
+    if shard_offset > 0 and n_sh > 1:
+        off = shard_offset % n_sh
+        pq_list = pq_list[off:] + pq_list[:off]
+
+    keep_long_chunks = max(12, need_rec)
+    keep_short_chunks = 4
+    long_cap = max(2048, min_long_needed + 512)
+
+    chunked: list[tuple[str, list[bytes]]] = []
+    seen_keys: set[str] = set()
+    n_long = 0
+    t_start = time.time()
+
+    for idx, (fname, url) in enumerate(pq_list):
+        if len(chunked) >= target_articles and n_long >= min_long_needed:
+            break
+        pf_path = cache_dir / f"{source}_{idx:03d}_{fname}"
+        if not pf_path.exists():
+            print(f"[{idx + 1}/{n_sh}] Downloading {source} ({cfg['dataset']}) {fname}...")
+            _download_with_retry(url, pf_path)
+        pf = pq.ParquetFile(pf_path)
+        cols = cfg["cols"]
+        for batch in pf.iter_batches(batch_size=1024, columns=cols):
+            col_lists = [batch.column(c).to_pylist() for c in cols]
+            for row in zip(*col_lists):
+                if source == "arxiv":
+                    doc_id, text = row
+                    if not text or len(text) < cfg["min_len"] or len(text) > cfg["max_len"]:
+                        continue
+                    lines = [ln.strip() for ln in text[:600].splitlines() if ln.strip()]
+                    title = (lines[0][:120] if lines else str(doc_id or "arxiv")).strip()
+                    key = str(doc_id or title).lower()
+                    body_str = text if text.lstrip().startswith(title[:24]) else f"{title}\n{text}"
+                elif source == "code":
+                    repo, path, content = row
+                    if not content or len(content) < cfg["min_len"] or len(content) > cfg["max_len"]:
+                        continue
+                    title = f"# {repo}/{path}".strip()
+                    key = f"{repo}/{path}".lower()
+                    body_str = f"{title}\n{content}"
+                else:  # books (pg19)
+                    title_raw, text = row
+                    if not text or len(text) < cfg["min_len"]:
+                        continue
+                    title = (title_raw or "Untitled Book").strip()
+                    key = title.lower()
+                    # Skip Project Gutenberg boilerplate header if book is long enough
+                    start_pos = 2048 if len(text) > 36_000 else 0
+                    if start_pos > 0:
+                        nl = text.find("\n\n", start_pos)
+                        if nl != -1 and nl < start_pos + 2048:
+                            start_pos = nl + 2
+                    # Bound slice to enough text for keep_long_chunks (~40 KiB) so clean_text stays fast
+                    slice_lim = start_pos + (keep_long_chunks + 2) * payload_len + 4096
+                    body_str = f"{title}\n{text[start_pos:slice_lim]}"
+
+                if not key or key in seen_keys:
+                    continue
+                if source == "code":
+                    raw = (body_str.replace("\r\n", "\n").strip() + "\n").encode("utf-8", errors="ignore")
+                else:
+                    raw = clean_text(body_str)
+                if len(raw) < cfg["min_len"]:
+                    continue
+                # Quick ASCII-letter fraction check on a sample to reject binary/numeric dumps
+                sample = raw[:4096]
+                alpha_cnt = sum(1 for b in sample if (65 <= b <= 90) or (97 <= b <= 122))
+                if alpha_cnt / max(1, len(sample)) < cfg["min_alpha"]:
+                    continue
+                if source in ("arxiv", "books") and raw.count(b"\n") > len(raw) // 10:
+                    continue
+                max_ch = keep_long_chunks if n_long < long_cap else keep_short_chunks
+                ch = slice_chunks(raw, payload_len, max_chunks=max_ch)
+                if len(ch) < 2:
+                    continue
+                if len(ch) >= need_rec:
+                    n_long += 1
+                seen_keys.add(key)
+                chunked.append((title, ch))
+                if len(chunked) >= target_articles and n_long >= min_long_needed:
+                    break
+            if len(chunked) >= target_articles and n_long >= min_long_needed:
+                break
+        print(
+            f"  {source} shard {idx + 1}/{n_sh}: {len(chunked)}/{target_articles} docs, "
+            f"{n_long} long (>={need_rec} chunks) [{time.time() - t_start:.1f}s]"
+        )
+    return chunked
+
+
 def extract_intro_vocab(intro_payload: bytes, stopwords: set[bytes]) -> set[bytes]:
     vocab: set[bytes] = set()
     for m in WORD_RE.finditer(intro_payload):
@@ -520,7 +664,7 @@ def build_schedule(
 def main():
     ap = argparse.ArgumentParser(description="Build N6/N11 natural-text WorldStream package from WikiText-103 or English Wikipedia.")
     ap.add_argument("--out", required=True, help="Output package directory (e.g. data/nt-wiki)")
-    ap.add_argument("--source", choices=["wikitext103", "enwiki"], default="wikitext103", help="Corpus source (default: wikitext103)")
+    ap.add_argument("--source", choices=["wikitext103", "enwiki", "arxiv", "code", "books"], default="wikitext103", help="Corpus source (default: wikitext103)")
     ap.add_argument("--input-txt", default=None, help="Optional local WikiText-formatted text file (skips download)")
     ap.add_argument("--input-parquet", default=None, help="Optional local directory of Wikipedia parquet shards (for --source enwiki)")
     ap.add_argument("--target-articles", type=int, default=265000, help="Target unique multi-chunk articles for --source enwiki")
@@ -564,6 +708,17 @@ def main():
             min_long_needed=max(1024, 2 * args.worlds),
         )
         print(f"Loaded & chunked {len(chunked)} unique enwiki articles in {time.time() - t0:.1f}s (payload {payload_len} B)")
+    elif args.source in ("arxiv", "code", "books"):
+        chunked = load_hf_ood_chunked(
+            args.source,
+            Path(args.cache_dir),
+            payload_len=payload_len,
+            need_rec=need_rec,
+            target_articles=args.target_articles,
+            shard_offset=args.shard_offset,
+            min_long_needed=max(600, 2 * args.worlds + 64),
+        )
+        print(f"Loaded & chunked {len(chunked)} unique {args.source} documents in {time.time() - t0:.1f}s (payload {payload_len} B)")
     else:
         if args.input_txt:
             print(f"Reading local WikiText file: {args.input_txt}")
@@ -847,7 +1002,7 @@ def main():
     summary = {
         "benchmark": "ahlm-worldstream-natural",
         "format_version": 1,
-        "preset": "enwiki2023" if args.source == "enwiki" else "wikitext103",
+        "preset": {"enwiki": "enwiki2023", "wikitext103": "wikitext103", "arxiv": "arxiv", "code": "code_py", "books": "pg19_books"}[args.source],
         "model_seed": 1,
         "data_seed": args.data_seed,
         "doc_len": T,

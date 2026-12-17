@@ -1,0 +1,1163 @@
+//! N17 Generative Recall & Cross-Domain Forgetting Evaluator (`ahlm-bench recall`).
+//!
+//! Evaluates a completed `online --save-final` run across up to 4 exact model regimes:
+//!   - `base` : meta-trained weights θ_0, M = 0 (zero-exposure parametric baseline)
+//!   - `slow` : consolidated weights θ_end, M = 0 (FastMem wiped! pure permanent slow-weight memory)
+//!   - `fm`   : meta-trained weights θ_0, M = M_end (FastMem-only ablation, when m_final.bin exists)
+//!   - `full` : consolidated weights θ_end, M = M_end (complete two-timescale model)
+//!
+//! Measures three objective, zero-judge evaluations:
+//!   Task A — Cue-prompted O(L) KV-cached autoregressive generative recall from each world's
+//!            intro cue (`cue_bytes` B) over `gen_bytes` B, scored against unseen-in-prompt
+//!            world-distinctive vocabulary V(w), longest exact substring (LCS), and 4-gram
+//!            overlap, paired against a deranged wrong-world control `(w + W/2) % W` and unseen
+//!            control worlds.
+//!   Task B — Zero-context novel-entity (`body_first`) completion accuracy on held-out `after`
+//!            test probes: BPB, Top-1, Top-5, and exact full-word suffix spelling accuracy.
+//!   Task C — Optional cross-domain forgetting check (`--eval-data DIR`): scores held-out
+//!            `val.bytes` (e.g., English Wikipedia) under θ_0 vs θ_end (M = 0) to verify
+//!            zero catastrophic forgetting after out-of-domain continual learning.
+
+const std = @import("std");
+const Io = std.Io;
+const gpu = @import("../gpu/device.zig");
+const cfgmod = @import("config.zig");
+const gpt = @import("gpt.zig");
+const bdet = @import("bdet.zig");
+const bdet_cfg = @import("bdet_config.zig");
+const stackmod = @import("stack.zig");
+const ops = @import("ops.zig");
+const auxmod = @import("auxpred.zig");
+const fastmem = @import("fastmem.zig");
+const slowmoe = @import("slowmoe.zig");
+const Json = @import("../core/json.zig").Writer;
+const Rng = @import("../core/rng.zig").Rng;
+const ws = @import("../synth/worldstream.zig");
+const Config = cfgmod.Config;
+
+pub const Options = struct {
+    /// Completed `online --save-final` run name under `runs/<online_run>/`.
+    online_run: []const u8,
+    /// Optional override for the θ_0 baseline parameter file in `runs/<meta_run>/`.
+    params_file: ?[]const u8 = null,
+    /// Output basename inside `runs/<online_run>/` (writes `<out_name>.json` and `<out_name>_samples.txt`).
+    out_name: []const u8 = "recall",
+    /// Number of intro bytes used as prompt cue (8 = tag-only; 48 = tag + title/lead).
+    cue_bytes: usize = 48,
+    /// Number of autoregressive continuation bytes generated per cue.
+    gen_bytes: usize = 192,
+    /// Sampling temperature (0.0 = deterministic greedy argmax).
+    temp: f32 = 0.0,
+    /// Number of generations per world (1 for greedy; >1 for stochastic pass@K / mean).
+    samples: usize = 1,
+    /// Optional held-out dataset directory (e.g. `data/nt-enwiki-360k`) for cross-domain forgetting check.
+    eval_data: ?[]const u8 = null,
+    seed: u64 = 1,
+    tf32: bool = true,
+    fp16: bool = false,
+};
+
+fn readFile(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: anytype) ![]u8 {
+    var buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, fmt, args);
+    return Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| {
+        std.log.err("cannot read {s}: {s}", .{ path, @errorName(e) });
+        return e;
+    };
+}
+
+fn tryReadFile(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: anytype) !?[]u8 {
+    var buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, fmt, args);
+    return Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+}
+
+fn csvRows(gpa: std.mem.Allocator, text: []const u8) ![][][]const u8 {
+    var rows: std.ArrayList([][]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    _ = lines.next(); // header
+    while (lines.next()) |line_raw| {
+        const line = std.mem.trimEnd(u8, line_raw, "\r");
+        if (line.len == 0) continue;
+        var fields: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, line, ',');
+        while (it.next()) |f| try fields.append(gpa, f);
+        try rows.append(gpa, try fields.toOwnedSlice(gpa));
+    }
+    return rows.toOwnedSlice(gpa);
+}
+
+fn parseU64(s: []const u8) !u64 {
+    return std.fmt.parseInt(u64, s, 10);
+}
+
+fn isAsciiAlpha(b: u8) bool {
+    return (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z');
+}
+
+fn toLower(b: u8) u8 {
+    return if (b >= 'A' and b <= 'Z') b + 32 else b;
+}
+
+/// Extract unique lowercased ASCII alphabetic words of length >= `min_len` from `text`.
+fn extractWords(arena: std.mem.Allocator, text: []const u8, min_len: usize, set: *std.StringHashMap(void)) !void {
+    var i: usize = 0;
+    while (i < text.len) {
+        while (i < text.len and !isAsciiAlpha(text[i])) : (i += 1) {}
+        const start = i;
+        while (i < text.len and isAsciiAlpha(text[i])) : (i += 1) {}
+        const len = i - start;
+        if (len >= min_len and len <= 48) {
+            var tmp: [48]u8 = undefined;
+            for (0..len) |k| tmp[k] = toLower(text[start + k]);
+            if (!set.contains(tmp[0..len])) {
+                const dup = try arena.dupe(u8, tmp[0..len]);
+                try set.put(dup, {});
+            }
+        }
+    }
+}
+
+/// Pack 4 bytes into a u32 key for fast 4-gram membership checks.
+fn pack4(s: []const u8) u32 {
+    return @as(u32, s[0]) | (@as(u32, s[1]) << 8) | (@as(u32, s[2]) << 16) | (@as(u32, s[3]) << 24);
+}
+
+/// Length of the longest contiguous exact byte substring of `gen` (at least 4 bytes) appearing in `ref`.
+fn longestCommonSubstr(gen: []const u8, ref: []const u8, ref_4grams: *const std.AutoHashMap(u32, void)) usize {
+    if (gen.len < 4 or ref.len < 4) return 0;
+    var best: usize = 0;
+    var i: usize = 0;
+    while (i + 4 <= gen.len) : (i += 1) {
+        if (i + best + 1 > gen.len) break;
+        if (!ref_4grams.contains(pack4(gen[i..][0..4]))) continue;
+        // Scan ref occurrences of this 4-gram and extend forward
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, ref, pos, gen[i..][0..4])) |hit| {
+            var k: usize = 4;
+            while (i + k < gen.len and hit + k < ref.len and gen[i + k] == ref[hit + k]) : (k += 1) {}
+            if (k > best) best = k;
+            pos = hit + 1;
+        }
+    }
+    return best;
+}
+
+/// Fraction of unique 4-grams in `gen` that occur in `ref_4grams`.
+fn gram4Precision(gen: []const u8, ref_4grams: *const std.AutoHashMap(u32, void)) f64 {
+    if (gen.len < 4) return 0;
+    var hits: usize = 0;
+    const total = gen.len - 3;
+    for (0..total) |i| {
+        if (ref_4grams.contains(pack4(gen[i..][0..4]))) hits += 1;
+    }
+    return @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(total));
+}
+
+fn sampleLogits(logits: []const f32, temp: f32, rng: *Rng) u8 {
+    var mx: f32 = -std.math.inf(f32);
+    var best: usize = 0;
+    for (logits, 0..) |x, i| {
+        if (x > mx) {
+            mx = x;
+            best = i;
+        }
+    }
+    if (temp <= 1e-4) return @intCast(best);
+    const inv_t: f64 = 1.0 / @as(f64, temp);
+    var probs: [256]f64 = undefined;
+    var s: f64 = 0;
+    for (logits, 0..) |x, i| {
+        const p = @exp((@as(f64, x) - @as(f64, mx)) * inv_t);
+        probs[i] = p;
+        s += p;
+    }
+    var u = rng.uniform() * s;
+    for (probs, 0..) |p, i| {
+        u -= p;
+        if (u <= 0) return @intCast(i);
+    }
+    return @intCast(best);
+}
+
+const WorldRef = struct {
+    wid: u64,
+    is_control: bool,
+    quartile: usize, // 0..3 for recurring, 4 for control
+    cue: []const u8,
+    unseen_ref: []const u8,
+    target_words: std.StringHashMap(void),
+    ref_4grams: std.AutoHashMap(u32, void),
+};
+
+const GenAgg = struct {
+    n: u64 = 0,
+    target_words_sum: u64 = 0,
+    word_hits_sum: f64 = 0,
+    word_recall_sum: f64 = 0,
+    any_hit_sum: f64 = 0,
+    wrong_hits_sum: f64 = 0,
+    wrong_recall_sum: f64 = 0,
+    wrong_any_hit_sum: f64 = 0,
+    lcs_sum: f64 = 0,
+    wrong_lcs_sum: f64 = 0,
+    g4_sum: f64 = 0,
+    wrong_g4_sum: f64 = 0,
+
+    fn add(
+        self: *GenAgg,
+        n_tgt: usize,
+        hits: usize,
+        wrong_n_tgt: usize,
+        wrong_hits: usize,
+        lcs: usize,
+        wrong_lcs: usize,
+        g4: f64,
+        wrong_g4: f64,
+    ) void {
+        self.n += 1;
+        self.target_words_sum += n_tgt;
+        self.word_hits_sum += @floatFromInt(hits);
+        if (n_tgt > 0) self.word_recall_sum += @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(n_tgt));
+        if (hits > 0) self.any_hit_sum += 1.0;
+        self.wrong_hits_sum += @floatFromInt(wrong_hits);
+        if (wrong_n_tgt > 0) self.wrong_recall_sum += @as(f64, @floatFromInt(wrong_hits)) / @as(f64, @floatFromInt(wrong_n_tgt));
+        if (wrong_hits > 0) self.wrong_any_hit_sum += 1.0;
+        self.lcs_sum += @floatFromInt(lcs);
+        self.wrong_lcs_sum += @floatFromInt(wrong_lcs);
+        self.g4_sum += g4;
+        self.wrong_g4_sum += wrong_g4;
+    }
+
+    fn mean(sum: f64, n: u64) f64 {
+        return if (n == 0) 0 else sum / @as(f64, @floatFromInt(n));
+    }
+
+    fn wordRecall(self: GenAgg) f64 {
+        return mean(self.word_recall_sum, self.n);
+    }
+    fn wrongWordRecall(self: GenAgg) f64 {
+        return mean(self.wrong_recall_sum, self.n);
+    }
+    fn netWordRecall(self: GenAgg) f64 {
+        return self.wordRecall() - self.wrongWordRecall();
+    }
+    fn wordHits(self: GenAgg) f64 {
+        return mean(self.word_hits_sum, self.n);
+    }
+    fn wrongWordHits(self: GenAgg) f64 {
+        return mean(self.wrong_hits_sum, self.n);
+    }
+    fn anyHitRate(self: GenAgg) f64 {
+        return mean(self.any_hit_sum, self.n);
+    }
+    fn wrongAnyHitRate(self: GenAgg) f64 {
+        return mean(self.wrong_any_hit_sum, self.n);
+    }
+    fn meanLcs(self: GenAgg) f64 {
+        return mean(self.lcs_sum, self.n);
+    }
+    fn meanWrongLcs(self: GenAgg) f64 {
+        return mean(self.wrong_lcs_sum, self.n);
+    }
+    fn meanG4(self: GenAgg) f64 {
+        return mean(self.g4_sum, self.n);
+    }
+    fn meanWrongG4(self: GenAgg) f64 {
+        return mean(self.wrong_g4_sum, self.n);
+    }
+};
+
+const Bf1Agg = struct {
+    bytes: u64 = 0,
+    bits: f64 = 0,
+    top1: u64 = 0,
+    top5: u64 = 0,
+    words_total: u64 = 0,
+    words_exact: u64 = 0,
+
+    fn bpb(self: Bf1Agg) f64 {
+        return if (self.bytes == 0) 0 else self.bits / @as(f64, @floatFromInt(self.bytes));
+    }
+    fn top1Acc(self: Bf1Agg) f64 {
+        return if (self.bytes == 0) 0 else @as(f64, @floatFromInt(self.top1)) / @as(f64, @floatFromInt(self.bytes));
+    }
+    fn top5Acc(self: Bf1Agg) f64 {
+        return if (self.bytes == 0) 0 else @as(f64, @floatFromInt(self.top5)) / @as(f64, @floatFromInt(self.bytes));
+    }
+    fn wordExact(self: Bf1Agg) f64 {
+        return if (self.words_total == 0) 0 else @as(f64, @floatFromInt(self.words_exact)) / @as(f64, @floatFromInt(self.words_total));
+    }
+};
+
+const RegimeStats = struct {
+    name: []const u8,
+    active: bool = false,
+    gen_all: GenAgg = .{},
+    gen_q: [4]GenAgg = @splat(.{}),
+    gen_ctrl: GenAgg = .{},
+    bf1_all: Bf1Agg = .{},
+    bf1_q: [4]Bf1Agg = @splat(.{}),
+};
+
+const EvalForgetting = struct {
+    active: bool = false,
+    data_dir: []const u8 = "",
+    windows: usize = 0,
+    bpb_before: f64 = 0,
+    bpb_after: f64 = 0,
+    ctx_before: f64 = 0,
+    ctx_after: f64 = 0,
+    never_before: f64 = 0,
+    never_after: f64 = 0,
+};
+
+fn countWordHits(gen: []const u8, target_words: *const std.StringHashMap(void), out_matched: ?*std.ArrayList([]const u8), arena: ?std.mem.Allocator) !usize {
+    var seen_buf: [64][]const u8 = undefined;
+    var n_seen: usize = 0;
+    var i: usize = 0;
+    while (i < gen.len) {
+        while (i < gen.len and !isAsciiAlpha(gen[i])) : (i += 1) {}
+        const start = i;
+        while (i < gen.len and isAsciiAlpha(gen[i])) : (i += 1) {}
+        const len = i - start;
+        if (len >= 5 and len <= 48) {
+            var tmp: [48]u8 = undefined;
+            for (0..len) |k| tmp[k] = toLower(gen[start + k]);
+            if (target_words.getKey(tmp[0..len])) |key| {
+                var dup = false;
+                for (seen_buf[0..n_seen]) |s| {
+                    if (std.mem.eql(u8, s, key)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup and n_seen < seen_buf.len) {
+                    seen_buf[n_seen] = key;
+                    n_seen += 1;
+                    if (out_matched) |om| {
+                        if (arena) |a| try om.append(a, key);
+                    }
+                }
+            }
+        }
+    }
+    return n_seen;
+}
+
+fn formatReadable(buf: []u8, src: []const u8) []const u8 {
+    var k: usize = 0;
+    for (src) |c| {
+        if (k + 2 >= buf.len) break;
+        if (c == '\n') {
+            buf[k] = '\\';
+            buf[k + 1] = 'n';
+            k += 2;
+        } else if (c >= 32 and c < 127) {
+            buf[k] = c;
+            k += 1;
+        } else {
+            buf[k] = '.';
+            k += 1;
+        }
+    }
+    return buf[0..k];
+}
+
+pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
+    const OnlineSum = struct {
+        meta_run: []const u8,
+        data_dir: []const u8,
+        schedule: []const u8,
+        method: []const u8 = "consolidate",
+    };
+    const onl_text = try readFile(gpa, io, "runs/{s}/summary.json", .{o.online_run});
+    defer gpa.free(onl_text);
+    const onl_parsed = try std.json.parseFromSlice(OnlineSum, gpa, onl_text, .{ .ignore_unknown_fields = true });
+    defer onl_parsed.deinit();
+    const onl = onl_parsed.value;
+
+    const MetaSum = struct {
+        model: struct {
+            arch: []const u8,
+            d_model: u32,
+            n_layers: u32,
+            n_heads: u32,
+            d_ff: u32,
+            seq_len: u32,
+            context: std.json.Value,
+            enc_layers: u32 = 1,
+            main_layers: u32 = 2,
+            dec_layers: u32 = 1,
+            enc_window: u32 = 31,
+            dec_window: u32 = 31,
+            n_max: u32 = 16,
+            target_ratio: f32 = 4,
+            ratio_weight: f32 = 0.03,
+            aux: ?auxmod.SummaryAux = null,
+            mem: ?fastmem.SummaryMem = null,
+            moe: ?slowmoe.SummaryMoe = null,
+        },
+    };
+    const meta_text = try readFile(gpa, io, "runs/{s}/summary.json", .{onl.meta_run});
+    defer gpa.free(meta_text);
+    const meta_parsed = try std.json.parseFromSlice(MetaSum, gpa, meta_text, .{ .ignore_unknown_fields = true });
+    defer meta_parsed.deinit();
+    const m = meta_parsed.value.model;
+
+    if (std.mem.eql(u8, m.arch, "flat")) {
+        var c: Config = .{
+            .d_model = m.d_model,
+            .n_layers = m.n_layers,
+            .n_heads = m.n_heads,
+            .d_ff = m.d_ff,
+            .seq_len = m.seq_len,
+            .aux = try auxmod.SummaryAux.config(m.aux),
+            .mem = fastmem.SummaryMem.toConfig(m.mem),
+        };
+        c.context = switch (m.context) {
+            .integer => |w| @intCast(w),
+            else => null,
+        };
+        try c.validate();
+        try runWithModel(gpt.Model, c, gpa, io, o, onl.meta_run, onl.data_dir, onl.schedule, log);
+    } else if (std.mem.eql(u8, m.arch, "bdet")) {
+        const c: bdet_cfg.BdetConfig = .{
+            .d_model = m.d_model,
+            .n_heads = m.n_heads,
+            .d_ff = m.d_ff,
+            .enc_layers = m.enc_layers,
+            .main_layers = m.main_layers,
+            .dec_layers = m.dec_layers,
+            .enc_window = m.enc_window,
+            .dec_window = m.dec_window,
+            .n_max = m.n_max,
+            .target_ratio = m.target_ratio,
+            .ratio_weight = m.ratio_weight,
+            .seq_len = m.seq_len,
+            .aux = try auxmod.SummaryAux.config(m.aux),
+            .mem = fastmem.SummaryMem.toConfig(m.mem),
+            .moe = slowmoe.SummaryMoe.toConfig(m.moe),
+        };
+        try c.validate();
+        try runWithModel(bdet.Model, c, gpa, io, o, onl.meta_run, onl.data_dir, onl.schedule, log);
+    } else return error.UnsupportedArch;
+}
+
+fn runWithModel(
+    comptime M: type,
+    c: anytype,
+    gpa: std.mem.Allocator,
+    io: Io,
+    o: Options,
+    meta_run: []const u8,
+    data_dir: []const u8,
+    sch: []const u8,
+    log: *Io.Writer,
+) !void {
+    const t_start = Io.Clock.awake.now(io);
+    const T: usize = c.seq_len;
+    const N: usize = T / 2;
+    const L_tot: usize = o.cue_bytes + o.gen_bytes;
+    if (o.cue_bytes < ws.tag_len or o.gen_bytes == 0 or L_tot > N or o.samples == 0) {
+        std.log.err("invalid recall parameters: cue={d}, gen={d}, N={d}", .{ o.cue_bytes, o.gen_bytes, N });
+        return error.InvalidConfig;
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // ---- Load stream & probes ----
+    const stream = try readFile(arena, io, "{s}/stream_{s}.bytes", .{ data_dir, sch });
+    const probe = try readFile(arena, io, "{s}/probe_{s}.bytes", .{ data_dir, sch });
+    const probe_cls = try readFile(arena, io, "{s}/probe_{s}.cls", .{ data_dir, sch });
+    const docs_rows = try csvRows(arena, try readFile(arena, io, "{s}/stream_{s}.docs.csv", .{ data_dir, sch }));
+    const probe_rows = try csvRows(arena, try readFile(arena, io, "{s}/probe_{s}.csv", .{ data_dir, sch }));
+    const S = stream.len / N;
+    const P = probe.len / T;
+    if (docs_rows.len != S or probe_rows.len != P or probe_cls.len != probe.len) return error.BadDataFile;
+
+    // Collect recurring worlds in chronological order of first appearance (intro k == 0)
+    const DocRec = struct { wid: u64, kind: ws.WorldKind, k: u64 };
+    const docs = try arena.alloc(DocRec, S);
+    var rec_wids: std.ArrayList(u64) = .empty;
+    var rec_idx_map = std.AutoHashMap(u64, usize).init(arena);
+    for (docs_rows, docs) |r, *d| {
+        const wid = try parseU64(r[1]);
+        const kind = std.meta.stringToEnum(ws.WorldKind, r[2]) orelse return error.BadDataFile;
+        const k = try parseU64(r[3]);
+        d.* = .{ .wid = wid, .kind = kind, .k = k };
+        if (kind == .recurring and !rec_idx_map.contains(wid)) {
+            try rec_idx_map.put(wid, rec_wids.items.len);
+            try rec_wids.append(arena, wid);
+        }
+    }
+    const W_rec = rec_wids.items.len;
+    if (W_rec == 0) return error.BadDataFile;
+
+    // Collect control worlds from probe_rows (`ctx_control` has intro doc in prefix half, `never` has test chunks)
+    const ProbeRec = struct { wid: u64, kind: ws.WorldKind, variant: ws.ProbeVariant };
+    const probes = try arena.alloc(ProbeRec, P);
+    var ctrl_wids: std.ArrayList(u64) = .empty;
+    var ctrl_idx_map = std.AutoHashMap(u64, usize).init(arena);
+    for (probe_rows, probes) |r, *pr| {
+        const wid = try parseU64(r[1]);
+        const kind = std.meta.stringToEnum(ws.WorldKind, r[2]) orelse return error.BadDataFile;
+        const variant = std.meta.stringToEnum(ws.ProbeVariant, r[3]) orelse return error.BadDataFile;
+        pr.* = .{ .wid = wid, .kind = kind, .variant = variant };
+        if (kind == .control and variant == .ctx_control and !ctrl_idx_map.contains(wid)) {
+            try ctrl_idx_map.put(wid, ctrl_wids.items.len);
+            try ctrl_wids.append(arena, wid);
+        }
+    }
+    const W_ctrl = ctrl_wids.items.len;
+    const W_tot = W_rec + W_ctrl;
+
+    // Assemble per-world cue & unseen reference text
+    const world_refs = try arena.alloc(WorldRef, W_tot);
+    var ref_builders = try arena.alloc(std.ArrayList(u8), W_tot);
+    for (0..W_tot) |w| ref_builders[w] = .empty;
+    var world_cues = try arena.alloc(?[]const u8, W_tot);
+    @memset(world_cues, null);
+
+    for (docs, 0..) |d, i| {
+        if (d.kind != .recurring) continue;
+        const wi = rec_idx_map.get(d.wid).?;
+        const doc_b = stream[i * N ..][0..N];
+        if (d.k == 0) {
+            world_cues[wi] = doc_b[0..o.cue_bytes];
+            try ref_builders[wi].appendSlice(arena, doc_b[o.cue_bytes..N]);
+        } else {
+            try ref_builders[wi].append(arena, '\n');
+            try ref_builders[wi].appendSlice(arena, doc_b[ws.tag_len..N]);
+        }
+    }
+    for (probes, 0..) |pr, pi| {
+        if (pr.kind != .control) continue;
+        const ci_opt = ctrl_idx_map.get(pr.wid);
+        if (ci_opt == null) continue;
+        const wi = W_rec + ci_opt.?;
+        const pref_b = probe[pi * T ..][0..N];
+        const test_b = probe[pi * T + N ..][0..N];
+        if (pr.variant == .ctx_control and world_cues[wi] == null) {
+            world_cues[wi] = pref_b[0..o.cue_bytes];
+            try ref_builders[wi].appendSlice(arena, pref_b[o.cue_bytes..N]);
+        } else if (pr.variant == .never) {
+            try ref_builders[wi].append(arena, '\n');
+            try ref_builders[wi].appendSlice(arena, test_b[ws.tag_len..N]);
+        }
+    }
+
+    // Build document frequency across recurring worlds so V(w) keeps ONLY world-distinctive words (df <= 10%)
+    var raw_word_sets = try arena.alloc(std.StringHashMap(void), W_tot);
+    var df_map = std.StringHashMap(u32).init(arena);
+    for (0..W_tot) |w| {
+        raw_word_sets[w] = std.StringHashMap(void).init(arena);
+        try extractWords(arena, ref_builders[w].items, 5, &raw_word_sets[w]);
+        if (w < W_rec) {
+            var it = raw_word_sets[w].keyIterator();
+            while (it.next()) |kp| {
+                const gop = try df_map.getOrPut(kp.*);
+                if (!gop.found_existing) gop.value_ptr.* = 1 else gop.value_ptr.* += 1;
+            }
+        }
+    }
+    const max_df: u32 = @max(@as(u32, 2), @as(u32, @intCast(W_rec / 10)));
+    var total_tgt_words: usize = 0;
+    for (0..W_tot) |w| {
+        const is_ctrl = w >= W_rec;
+        const q: usize = if (is_ctrl) 4 else @min(@as(usize, 3), (w * 4) / W_rec);
+        const cue_s = world_cues[w] orelse return error.BadDataFile;
+        var cue_words = std.StringHashMap(void).init(arena);
+        try extractWords(arena, cue_s, 4, &cue_words);
+
+        var tgt = std.StringHashMap(void).init(arena);
+        var it = raw_word_sets[w].keyIterator();
+        while (it.next()) |kp| {
+            const word = kp.*;
+            if (cue_words.contains(word)) continue;
+            if ((df_map.get(word) orelse 0) > max_df) continue;
+            try tgt.put(word, {});
+        }
+        if (!is_ctrl) total_tgt_words += tgt.count();
+
+        var g4 = std.AutoHashMap(u32, void).init(arena);
+        const uref = ref_builders[w].items;
+        if (uref.len >= 4) {
+            for (0..uref.len - 3) |pos| try g4.put(pack4(uref[pos..][0..4]), {});
+        }
+        world_refs[w] = .{
+            .wid = if (is_ctrl) ctrl_wids.items[w - W_rec] else rec_wids.items[w],
+            .is_control = is_ctrl,
+            .quartile = q,
+            .cue = cue_s,
+            .unseen_ref = uref,
+            .target_words = tgt,
+            .ref_4grams = g4,
+        };
+    }
+
+    // Collect indices of recurring `after` probes for Task B
+    var after_probe_ids: std.ArrayList(usize) = .empty;
+    var after_probe_q: std.ArrayList(usize) = .empty;
+    for (probes, 0..) |pr, pi| {
+        if (pr.kind == .recurring and pr.variant == .after) {
+            const wi = rec_idx_map.get(pr.wid).?;
+            try after_probe_ids.append(arena, pi);
+            try after_probe_q.append(arena, world_refs[wi].quartile);
+        }
+    }
+
+    // ---- Device, model, and saved parameters ----
+    var dev = try gpu.Device.init(gpa, io);
+    defer dev.deinit();
+    if (!o.tf32) try dev.setTf32(false) else if (o.fp16) try dev.setFp16Tc(true);
+    const B_alloc: usize = blk: {
+        if (comptime M == bdet.Model) {
+            if (dev.memInfo()) |mi| {
+                if (mi.free >= 8 * 1024 * 1024 * 1024) break :blk 8;
+                if (mi.free >= 4 * 1024 * 1024 * 1024) break :blk 4;
+            } else |_| {}
+        }
+        break :blk 2;
+    };
+    var model = try M.init(gpa, &dev, c, B_alloc);
+    defer model.deinit();
+
+    // Load θ_0 (prefer best_params.bin unless overridden)
+    const p0_raw: []u8 = blk: {
+        if (o.params_file) |pf| {
+            break :blk try readFile(gpa, io, "runs/{s}/{s}", .{ meta_run, pf });
+        }
+        if (try tryReadFile(gpa, io, "runs/{s}/best_params.bin", .{meta_run})) |raw| break :blk raw;
+        break :blk try readFile(gpa, io, "runs/{s}/params.bin", .{meta_run});
+    };
+    defer gpa.free(p0_raw);
+    if (p0_raw.len != model.paramTotal() * @sizeOf(f32)) return error.ParamMismatch;
+    const p0 = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p0);
+    @memcpy(std.mem.sliceAsBytes(p0), p0_raw);
+
+    // Load θ_end (`params_final.bin` in `runs/<online_run>/`)
+    const pf_raw = try readFile(gpa, io, "runs/{s}/params_final.bin", .{o.online_run});
+    defer gpa.free(pf_raw);
+    if (pf_raw.len != model.paramTotal() * @sizeOf(f32)) return error.ParamMismatch;
+    const p_end = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p_end);
+    @memcpy(std.mem.sliceAsBytes(p_end), pf_raw);
+
+    // Load optional FastMem state (`m_final.bin`)
+    var m_end_dev: ?ops.Buf = null;
+    defer if (m_end_dev) |mb| dev.free(mb);
+    if (c.mem.enabled()) {
+        if (try tryReadFile(gpa, io, "runs/{s}/m_final.bin", .{o.online_run})) |mf_raw| {
+            defer gpa.free(mf_raw);
+            if (mf_raw.len != c.mem.stateElems() * @sizeOf(f32)) return error.ParamMismatch;
+            const mh = try gpa.alloc(f32, c.mem.stateElems());
+            defer gpa.free(mh);
+            @memcpy(std.mem.sliceAsBytes(mh), mf_raw);
+            const mb = try dev.alloc(f32, c.mem.stateElems());
+            try dev.upload(f32, mb, mh);
+            m_end_dev = mb;
+        }
+    }
+
+    // Check if θ_end differs from θ_0 (for FastMem-only runs θ_end == θ_0)
+    var params_changed = false;
+    for (p0, p_end) |a, b| {
+        if (a != b) {
+            params_changed = true;
+            break;
+        }
+    }
+
+    const max_b_model: usize = if (comptime M == bdet.Model) model.max_b else model.fm.max_streams;
+    const b_gen: usize = @max(@as(usize, 1), @min(@as(usize, 16), @min(max_b_model, model.max_n / L_tot)));
+    var kv = try model.initKvCache(b_gen, L_tot);
+    defer kv.deinit();
+
+    const step_logits_h = try gpa.alloc(f32, b_gen * 256);
+    defer gpa.free(step_logits_h);
+    const b_probe: usize = @max(@as(usize, 1), @min(@as(usize, 8), @min(max_b_model, model.max_n / N)));
+    const inputs_h = try gpa.alloc(i32, @max(B_alloc * T, b_probe * N));
+    defer gpa.free(inputs_h);
+    const targets_h = try gpa.alloc(i32, @max(B_alloc * T, b_probe * N));
+    defer gpa.free(targets_h);
+    const losses_h = try gpa.alloc(f32, @max(B_alloc * T, b_probe * N));
+    defer gpa.free(losses_h);
+    const probe_logits_h = try gpa.alloc(f32, b_probe * N * 256);
+    defer gpa.free(probe_logits_h);
+
+    // Choose 12 showcase worlds (3 per quartile Q1..Q4) for side-by-side readable transcripts
+    var sample_worlds: [12]usize = undefined;
+    var n_show: usize = 0;
+    for (0..4) |q| {
+        const q0 = (q * W_rec) / 4;
+        const q1 = ((q + 1) * W_rec) / 4;
+        var picked: usize = 0;
+        var wi = q0;
+        while (wi < q1 and picked < 3 and n_show < 12) : (wi += 1) {
+            sample_worlds[n_show] = wi;
+            n_show += 1;
+            picked += 1;
+        }
+    }
+    var show_gens = try arena.alloc([4][]u8, n_show);
+    for (0..n_show) |si| {
+        for (0..4) |ri| show_gens[si][ri] = &.{};
+    }
+
+    try log.print("recall '{s}' (meta '{s}', data '{s}/{s}'): {d} recurring worlds ({d:.1} distinctive target words/world), {d} controls, cue={d} B, gen={d} B, temp={d:.2}, samples={d}\n", .{
+        o.online_run, meta_run, data_dir, sch, W_rec, @as(f64, @floatFromInt(total_tgt_words)) / @as(f64, @floatFromInt(W_rec)), W_ctrl, o.cue_bytes, o.gen_bytes, o.temp, o.samples,
+    });
+    try log.flush();
+
+    const RegimeCfg = struct { name: []const u8, use_end_params: bool, use_mem: bool, run: bool };
+    const regime_cfgs = [4]RegimeCfg{
+        .{ .name = "base", .use_end_params = false, .use_mem = false, .run = true },
+        .{ .name = "slow", .use_end_params = true, .use_mem = false, .run = params_changed },
+        .{ .name = "fm", .use_end_params = false, .use_mem = true, .run = m_end_dev != null },
+        .{ .name = "full", .use_end_params = true, .use_mem = true, .run = params_changed and m_end_dev != null },
+    };
+    var stats: [4]RegimeStats = .{
+        .{ .name = "base" },
+        .{ .name = "slow" },
+        .{ .name = "fm" },
+        .{ .name = "full" },
+    };
+
+    const gen_buf = try gpa.alloc(u8, b_gen * o.gen_bytes);
+    defer gpa.free(gen_buf);
+    var step_toks: [32]i32 = undefined;
+
+    for (regime_cfgs, 0..) |rc, ri| {
+        if (!rc.run) continue;
+        stats[ri].active = true;
+        try model.setParams(if (rc.use_end_params) p_end else p0);
+        const use_mem = rc.use_mem and m_end_dev != null;
+        if (use_mem) {
+            const mb = m_end_dev.?;
+            const n_rep = @max(b_gen, b_probe);
+            const se = mb.len;
+            for (0..@min(n_rep, model.fm.max_streams)) |s| {
+                try dev.copy(f32, model.fm.m_init.slice(s * se, se), mb);
+            }
+        } else if (c.mem.enabled()) {
+            try model.resetMem();
+        }
+
+        // ---- Task A: O(L) KV-cached autoregressive generative recall ----
+        var rng = Rng.derive(o.seed, 0x5245_4341_4C4C, 0);
+        for (0..o.samples) |samp| {
+            var w0: usize = 0;
+            while (w0 < W_tot) {
+                const bc = @min(b_gen, W_tot - w0);
+                for (0..L_tot) |pos| {
+                    for (0..bc) |b| {
+                        const wr = &world_refs[w0 + b];
+                        step_toks[b] = if (pos == 0)
+                            @intCast(cfgmod.bos)
+                        else if (pos <= o.cue_bytes)
+                            wr.cue[pos - 1]
+                        else
+                            gen_buf[b * o.gen_bytes + (pos - o.cue_bytes - 1)];
+                    }
+                    try model.forwardDecodeStep(&kv, bc, pos, step_toks[0..bc], use_mem);
+                    if (pos >= o.cue_bytes) {
+                        try dev.download(f32, step_logits_h[0 .. bc * 256], model.logits.slice(0, bc * 256));
+                        for (0..bc) |b| {
+                            gen_buf[b * o.gen_bytes + (pos - o.cue_bytes)] = sampleLogits(step_logits_h[b * 256 ..][0..256], o.temp, &rng);
+                        }
+                    }
+                }
+                for (0..bc) |b| {
+                    const wi = w0 + b;
+                    const wr = &world_refs[wi];
+                    const gen_s = gen_buf[b * o.gen_bytes ..][0..o.gen_bytes];
+                    const wrong_i: usize = if (wr.is_control) (wi - W_rec) % W_rec else (wi + @max(@as(usize, 1), W_rec / 2)) % W_rec;
+                    const wrong_wr = &world_refs[wrong_i];
+
+                    const hits = try countWordHits(gen_s, &wr.target_words, null, null);
+                    const w_hits = try countWordHits(gen_s, &wrong_wr.target_words, null, null);
+                    const lcs = longestCommonSubstr(gen_s, wr.unseen_ref, &wr.ref_4grams);
+                    const w_lcs = longestCommonSubstr(gen_s, wrong_wr.unseen_ref, &wrong_wr.ref_4grams);
+                    const g4 = gram4Precision(gen_s, &wr.ref_4grams);
+                    const w_g4 = gram4Precision(gen_s, &wrong_wr.ref_4grams);
+
+                    if (wr.is_control) {
+                        stats[ri].gen_ctrl.add(wr.target_words.count(), hits, wrong_wr.target_words.count(), w_hits, lcs, w_lcs, g4, w_g4);
+                    } else {
+                        stats[ri].gen_all.add(wr.target_words.count(), hits, wrong_wr.target_words.count(), w_hits, lcs, w_lcs, g4, w_g4);
+                        stats[ri].gen_q[wr.quartile].add(wr.target_words.count(), hits, wrong_wr.target_words.count(), w_hits, lcs, w_lcs, g4, w_g4);
+                        if (samp == 0) {
+                            for (0..n_show) |si| {
+                                if (sample_worlds[si] == wi) {
+                                    show_gens[si][ri] = try arena.dupe(u8, gen_s);
+                                }
+                            }
+                        }
+                    }
+                }
+                w0 += bc;
+            }
+        }
+
+        // ---- Task B: Zero-context `body_first` forced completion on recurring `after` probes ----
+        const n_ap = after_probe_ids.items.len;
+        var p0_idx: usize = 0;
+        while (p0_idx < n_ap) {
+            const bn = @min(b_probe, n_ap - p0_idx);
+            if (use_mem) {
+                const mb = m_end_dev.?;
+                const se = mb.len;
+                for (0..bn) |b| try dev.copy(f32, model.fm.m_init.slice(b * se, se), mb);
+            } else if (c.mem.enabled()) {
+                try model.resetMem();
+            }
+            model.setShape(bn, N);
+            if (c.mem.enabled()) model.setMemMode(bn, N, false);
+            for (0..bn) |b| {
+                const pi = after_probe_ids.items[p0_idx + b];
+                const doc_b = probe[pi * T + N ..][0..N];
+                const in_b = inputs_h[b * N ..][0..N];
+                const tg_b = targets_h[b * N ..][0..N];
+                in_b[0] = @intCast(cfgmod.bos);
+                for (0..N) |t| {
+                    tg_b[t] = doc_b[t];
+                    if (t + 1 < N) in_b[t + 1] = doc_b[t];
+                }
+            }
+            try model.setBatch(inputs_h[0 .. bn * N], targets_h[0 .. bn * N]);
+            try model.forward(false);
+            try model.getLosses(losses_h[0 .. bn * N]);
+            try dev.download(f32, probe_logits_h[0 .. bn * N * 256], model.logits.slice(0, bn * N * 256));
+
+            const inv_ln2: f64 = 1.0 / @log(@as(f64, 2.0));
+            for (0..bn) |b| {
+                const pi = after_probe_ids.items[p0_idx + b];
+                const q = after_probe_q.items[p0_idx + b];
+                const cls_b = probe_cls[pi * T + N ..][0..N];
+                const doc_b = probe[pi * T + N ..][0..N];
+                const loss_b = losses_h[b * N ..][0..N];
+
+                var t: usize = 1;
+                while (t < N) {
+                    if ((cls_b[t] & 15) != @intFromEnum(ws.Class.body_first)) {
+                        t += 1;
+                        continue;
+                    }
+                    // Found start of a `body_first` rare word run
+                    const w_start = t;
+                    while (t < N and (cls_b[t] & 15) == @intFromEnum(ws.Class.body_first)) : (t += 1) {}
+                    const w_end = t;
+                    var suffix_all_exact = true;
+                    for (w_start..w_end) |pos| {
+                        const tgt: usize = doc_b[pos];
+                        const lrow = probe_logits_h[(b * N + pos) * 256 ..][0..256];
+                        const tgt_v = lrow[tgt];
+                        var better: usize = 0;
+                        for (lrow) |v| {
+                            if (v > tgt_v) better += 1;
+                        }
+                        const is_top1 = (better == 0);
+                        const is_top5 = (better < 5);
+                        const bits = @as(f64, loss_b[pos]) * inv_ln2;
+                        stats[ri].bf1_all.bytes += 1;
+                        stats[ri].bf1_all.bits += bits;
+                        if (is_top1) stats[ri].bf1_all.top1 += 1;
+                        if (is_top5) stats[ri].bf1_all.top5 += 1;
+                        stats[ri].bf1_q[q].bytes += 1;
+                        stats[ri].bf1_q[q].bits += bits;
+                        if (is_top1) stats[ri].bf1_q[q].top1 += 1;
+                        if (is_top5) stats[ri].bf1_q[q].top5 += 1;
+                        if (pos > w_start and !is_top1) suffix_all_exact = false;
+                    }
+                    if (w_end - w_start >= 4) {
+                        stats[ri].bf1_all.words_total += 1;
+                        stats[ri].bf1_q[q].words_total += 1;
+                        if (suffix_all_exact) {
+                            stats[ri].bf1_all.words_exact += 1;
+                            stats[ri].bf1_q[q].words_exact += 1;
+                        }
+                    }
+                }
+            }
+            p0_idx += bn;
+        }
+    }
+
+    // ---- Task C: Optional cross-domain forgetting check (`--eval-data DIR`) ----
+    var ef: EvalForgetting = .{};
+    if (o.eval_data) |ed| {
+        const val_bytes = try readFile(arena, io, "{s}/val.bytes", .{ed});
+        const val_cls = try readFile(arena, io, "{s}/val.cls", .{ed});
+        const n_val = @min(@as(usize, 128), val_bytes.len / T);
+        if (n_val > 0 and val_cls.len >= n_val * T) {
+            ef.active = true;
+            ef.data_dir = ed;
+            ef.windows = n_val;
+            const b_ev: usize = @max(@as(usize, 1), @min(B_alloc, model.max_n / T));
+            const inv_ln2: f64 = 1.0 / @log(@as(f64, 2.0));
+            for (0..2) |pass| {
+                try model.setParams(if (pass == 0) p0 else p_end);
+                if (c.mem.enabled()) try model.resetMem();
+                var all_bits: f64 = 0;
+                var all_n: u64 = 0;
+                var ctx_bits: f64 = 0;
+                var ctx_n: u64 = 0;
+                var nev_bits: f64 = 0;
+                var nev_n: u64 = 0;
+                var wi: usize = 0;
+                while (wi < n_val) {
+                    const bn = @min(b_ev, n_val - wi);
+                    model.setShape(bn, T);
+                    if (c.mem.enabled()) model.setMemMode(bn, T, false);
+                    for (0..bn) |b| {
+                        const win = val_bytes[(wi + b) * T ..][0..T];
+                        const in_b = inputs_h[b * T ..][0..T];
+                        const tg_b = targets_h[b * T ..][0..T];
+                        in_b[0] = @intCast(cfgmod.bos);
+                        for (0..T) |t| {
+                            tg_b[t] = win[t];
+                            if (t + 1 < T) in_b[t + 1] = win[t];
+                        }
+                    }
+                    try model.setBatch(inputs_h[0 .. bn * T], targets_h[0 .. bn * T]);
+                    try model.forward(false);
+                    try model.getLosses(losses_h[0 .. bn * T]);
+                    for (0..bn) |b| {
+                        const cls_w = val_cls[(wi + b) * T ..][0..T];
+                        const los_w = losses_h[b * T ..][0..T];
+                        for (N..T) |t| {
+                            const cl = cls_w[t] & 15;
+                            if (cl != @intFromEnum(ws.Class.body_shared) and cl != @intFromEnum(ws.Class.body_first) and cl != @intFromEnum(ws.Class.body_recur)) continue;
+                            const role = cls_w[t] >> 4;
+                            const bits = @as(f64, los_w[t]) * inv_ln2;
+                            all_bits += bits;
+                            all_n += 1;
+                            if (role == @intFromEnum(ws.Role.ctx)) {
+                                ctx_bits += bits;
+                                ctx_n += 1;
+                            } else if (role == @intFromEnum(ws.Role.never)) {
+                                nev_bits += bits;
+                                nev_n += 1;
+                            }
+                        }
+                    }
+                    wi += bn;
+                }
+                const ab = if (all_n > 0) all_bits / @as(f64, @floatFromInt(all_n)) else 0;
+                const cb = if (ctx_n > 0) ctx_bits / @as(f64, @floatFromInt(ctx_n)) else 0;
+                const nb = if (nev_n > 0) nev_bits / @as(f64, @floatFromInt(nev_n)) else 0;
+                if (pass == 0) {
+                    ef.bpb_before = ab;
+                    ef.ctx_before = cb;
+                    ef.never_before = nb;
+                } else {
+                    ef.bpb_after = ab;
+                    ef.ctx_after = cb;
+                    ef.never_after = nb;
+                }
+            }
+        }
+    }
+
+    const secs = @as(f64, @floatFromInt(t_start.durationTo(Io.Clock.awake.now(io)).toNanoseconds())) * 1e-9;
+
+    // ---- Write JSON report & human-readable side-by-side samples ----
+    var pbuf: [512]u8 = undefined;
+    const run_dir = try std.fmt.bufPrint(&pbuf, "runs/{s}", .{o.online_run});
+    var dir = try Io.Dir.cwd().openDir(io, run_dir, .{});
+    defer dir.close(io);
+
+    {
+        var jname_buf: [256]u8 = undefined;
+        const jname = try std.fmt.bufPrint(&jname_buf, "{s}.json", .{o.out_name});
+        const f = try dir.createFile(io, jname, .{});
+        defer f.close(io);
+        var wb: [1 << 16]u8 = undefined;
+        var fw = f.writer(io, &wb);
+        var j: Json = .{ .w = &fw.interface };
+        try j.beginObject();
+        try j.fieldStr("online_run", o.online_run);
+        try j.fieldStr("meta_run", meta_run);
+        try j.fieldStr("data_dir", data_dir);
+        try j.fieldStr("schedule", sch);
+        try j.fieldInt("recurring_worlds", W_rec);
+        try j.fieldInt("control_worlds", W_ctrl);
+        try j.fieldInt("cue_bytes", o.cue_bytes);
+        try j.fieldInt("gen_bytes", o.gen_bytes);
+        try j.fieldFloat("temp", o.temp);
+        try j.fieldInt("samples", o.samples);
+        try j.fieldFloat("mean_target_words", @as(f64, @floatFromInt(total_tgt_words)) / @as(f64, @floatFromInt(W_rec)));
+        try j.fieldFloat("seconds", secs);
+
+        try j.key("regimes");
+        try j.beginObject();
+        for (stats) |st| {
+            if (!st.active) continue;
+            try j.key(st.name);
+            try j.beginObject();
+            try writeGenJson(&j, "gen_all", st.gen_all);
+            try writeGenJson(&j, "gen_q1", st.gen_q[0]);
+            try writeGenJson(&j, "gen_q2", st.gen_q[1]);
+            try writeGenJson(&j, "gen_q3", st.gen_q[2]);
+            try writeGenJson(&j, "gen_q4", st.gen_q[3]);
+            try writeGenJson(&j, "gen_ctrl", st.gen_ctrl);
+            try writeBf1Json(&j, "bf1_all", st.bf1_all);
+            try writeBf1Json(&j, "bf1_q1", st.bf1_q[0]);
+            try writeBf1Json(&j, "bf1_q2", st.bf1_q[1]);
+            try writeBf1Json(&j, "bf1_q3", st.bf1_q[2]);
+            try writeBf1Json(&j, "bf1_q4", st.bf1_q[3]);
+            try j.endObject();
+        }
+        try j.endObject();
+
+        if (ef.active) {
+            try j.key("cross_domain_forgetting");
+            try j.beginObject();
+            try j.fieldStr("eval_data", ef.data_dir);
+            try j.fieldInt("windows", ef.windows);
+            try j.fieldFloat("bpb_before", ef.bpb_before);
+            try j.fieldFloat("bpb_after", ef.bpb_after);
+            try j.fieldFloat("bpb_delta", ef.bpb_after - ef.bpb_before);
+            try j.fieldFloat("ctx_before", ef.ctx_before);
+            try j.fieldFloat("ctx_after", ef.ctx_after);
+            try j.fieldFloat("ctx_delta", ef.ctx_after - ef.ctx_before);
+            try j.fieldFloat("never_before", ef.never_before);
+            try j.fieldFloat("never_after", ef.never_after);
+            try j.fieldFloat("never_delta", ef.never_after - ef.never_before);
+            try j.endObject();
+        }
+        try j.endObject();
+        try fw.interface.flush();
+    }
+
+    {
+        var sname_buf: [256]u8 = undefined;
+        const sname = try std.fmt.bufPrint(&sname_buf, "{s}_samples.txt", .{o.out_name});
+        const f = try dir.createFile(io, sname, .{});
+        defer f.close(io);
+        var wb: [1 << 16]u8 = undefined;
+        var fw = f.writer(io, &wb);
+        var w = &fw.interface;
+        var fmt_buf: [512]u8 = undefined;
+        try w.print("# Generative Recall Samples — {s} (cue={d} B, gen={d} B, temp={d:.2})\n\n", .{ o.online_run, o.cue_bytes, o.gen_bytes, o.temp });
+        for (0..n_show) |si| {
+            const wi = sample_worlds[si];
+            const wr = &world_refs[wi];
+            try w.print("=== World #{d} (wid={d}, Q{d}, |V(w)|={d}) ===\n", .{ wi, wr.wid, wr.quartile + 1, wr.target_words.count() });
+            try w.print("CUE  : {s}\n", .{formatReadable(&fmt_buf, wr.cue)});
+            const ref_show = wr.unseen_ref[0..@min(@as(usize, 192), wr.unseen_ref.len)];
+            try w.print("TRUTH: {s}\n", .{formatReadable(&fmt_buf, ref_show)});
+            for (stats, 0..) |st, ri| {
+                if (!st.active or show_gens[si][ri].len == 0) continue;
+                var matched: std.ArrayList([]const u8) = .empty;
+                const nh = try countWordHits(show_gens[si][ri], &wr.target_words, &matched, arena);
+                const lcs = longestCommonSubstr(show_gens[si][ri], wr.unseen_ref, &wr.ref_4grams);
+                try w.print("{s:<5} (hits={d}, lcs={d}B): {s}\n", .{ st.name, nh, lcs, formatReadable(&fmt_buf, show_gens[si][ri]) });
+                if (matched.items.len > 0) {
+                    try w.writeAll("      recalled words: ");
+                    for (matched.items, 0..) |mw, k| {
+                        if (k > 0) try w.writeAll(", ");
+                        try w.writeAll(mw);
+                    }
+                    try w.writeAll("\n");
+                }
+            }
+            try w.writeAll("\n");
+        }
+        try w.flush();
+    }
+
+    // ---- Console summary table ----
+    try log.print("done in {d:.1} s — wrote runs/{s}/{s}.json & {s}_samples.txt\n", .{ secs, o.online_run, o.out_name, o.out_name });
+    try log.writeAll("regime  gen_hits(ctrl)  net_rec%   any_hit%(ctrl)  lcs(ctrl)  g4%(ctrl)  | bf1_bpb  top1%   top5%   word_exact%  [Q1..Q4 top1%]\n");
+    for (stats) |st| {
+        if (!st.active) continue;
+        try log.print("{s:<6}  {d:5.2}({d:4.2})      {d:6.2}%   {d:5.1}%({d:4.1}%)   {d:4.1}({d:4.1})  {d:4.1}({d:4.1}) | {d:6.4}   {d:5.2}%  {d:5.2}%  {d:6.2}%      [{d:4.1}/{d:4.1}/{d:4.1}/{d:4.1}]\n", .{
+            st.name,
+            st.gen_all.wordHits(),
+            st.gen_all.wrongWordHits(),
+            st.gen_all.netWordRecall() * 100.0,
+            st.gen_all.anyHitRate() * 100.0,
+            st.gen_all.wrongAnyHitRate() * 100.0,
+            st.gen_all.meanLcs(),
+            st.gen_all.meanWrongLcs(),
+            st.gen_all.meanG4() * 100.0,
+            st.gen_all.meanWrongG4() * 100.0,
+            st.bf1_all.bpb(),
+            st.bf1_all.top1Acc() * 100.0,
+            st.bf1_all.top5Acc() * 100.0,
+            st.bf1_all.wordExact() * 100.0,
+            st.bf1_q[0].top1Acc() * 100.0,
+            st.bf1_q[1].top1Acc() * 100.0,
+            st.bf1_q[2].top1Acc() * 100.0,
+            st.bf1_q[3].top1Acc() * 100.0,
+        });
+    }
+    if (ef.active) {
+        try log.print("cross-domain forgetting ({s}, {d} val windows, M=0): all {d:.4} -> {d:.4} (delta {d:.4}), ctx {d:.4} -> {d:.4} (delta {d:.4}), never {d:.4} -> {d:.4} (delta {d:.4})\n", .{
+            ef.data_dir, ef.windows, ef.bpb_before, ef.bpb_after, ef.bpb_after - ef.bpb_before, ef.ctx_before, ef.ctx_after, ef.ctx_after - ef.ctx_before, ef.never_before, ef.never_after, ef.never_after - ef.never_before,
+        });
+    }
+    try log.flush();
+}
+
+fn writeGenJson(j: *Json, name: []const u8, a: GenAgg) !void {
+    try j.key(name);
+    try j.beginObject();
+    try j.fieldInt("n", a.n);
+    try j.fieldFloat("word_hits", a.wordHits());
+    try j.fieldFloat("wrong_word_hits", a.wrongWordHits());
+    try j.fieldFloat("word_recall", a.wordRecall());
+    try j.fieldFloat("wrong_word_recall", a.wrongWordRecall());
+    try j.fieldFloat("net_word_recall", a.netWordRecall());
+    try j.fieldFloat("any_hit_rate", a.anyHitRate());
+    try j.fieldFloat("wrong_any_hit_rate", a.wrongAnyHitRate());
+    try j.fieldFloat("lcs_bytes", a.meanLcs());
+    try j.fieldFloat("wrong_lcs_bytes", a.meanWrongLcs());
+    try j.fieldFloat("gram4_prec", a.meanG4());
+    try j.fieldFloat("wrong_gram4_prec", a.meanWrongG4());
+    try j.endObject();
+}
+
+fn writeBf1Json(j: *Json, name: []const u8, a: Bf1Agg) !void {
+    try j.key(name);
+    try j.beginObject();
+    try j.fieldInt("bytes", a.bytes);
+    try j.fieldFloat("bpb", a.bpb());
+    try j.fieldFloat("top1", a.top1Acc());
+    try j.fieldFloat("top5", a.top5Acc());
+    try j.fieldInt("words_total", a.words_total);
+    try j.fieldFloat("word_exact", a.wordExact());
+    try j.endObject();
+}
+
+test "recall word extraction, distinctive matching, LCS, and 4-gram scoring" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tgt = std.StringHashMap(void).init(arena);
+    try extractWords(arena, "Quantum entanglement in Perovskite superconductors produces Majorana fermions.", 5, &tgt);
+    try std.testing.expect(tgt.contains("perovskite"));
+    try std.testing.expect(tgt.contains("majorana"));
+    try std.testing.expect(!tgt.contains("in"));
+
+    const gen = "The experiment observed Perovskite crystals hosting majorana modes and perovskite films.";
+    const hits = try countWordHits(gen, &tgt, null, null);
+    try std.testing.expectEqual(@as(usize, 2), hits); // deduplicated: perovskite + majorana
+
+    const ref = "We study Perovskite crystals hosting majorana modes at low temperature.";
+    var g4 = std.AutoHashMap(u32, void).init(arena);
+    for (0..ref.len - 3) |i| try g4.put(pack4(ref[i..][0..4]), {});
+    const lcs = longestCommonSubstr(gen, ref, &g4);
+    try std.testing.expect(lcs >= 30);
+    const p4 = gram4Precision(gen, &g4);
+    try std.testing.expect(p4 > 0.3);
+}
