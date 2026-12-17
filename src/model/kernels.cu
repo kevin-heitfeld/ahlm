@@ -277,6 +277,74 @@ extern "C" __global__ void rmsnorm_res_fwd_f16(const float* x_res, const float* 
     if (lane == 0) rstd[warp] = r;
 }
 
+// Fused residual add + dual FP32/FP16-output RMSNorm (for SlowMoE layers under fp16_tc).
+extern "C" __global__ void rmsnorm_res_fwd_dual(const float* x_res, const float* delta, const float* g, float* x_out,
+                                                float* y, unsigned short* y16, float* rstd, int N, int d, float eps) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    long off = (long)warp * d;
+    if ((d & 3) == 0 && d <= 512) {
+        int d4 = d >> 2;
+        const float4* xr4 = reinterpret_cast<const float4*>(x_res + off);
+        const float4* d4p = reinterpret_cast<const float4*>(delta + off);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        float4* xo4 = reinterpret_cast<float4*>(x_out + off);
+        float4* y4 = reinterpret_cast<float4*>(y + off);
+        uint2* y16_4 = reinterpret_cast<uint2*>(y16 + off);
+        float4 xv[4];
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 a = xr4[idx], b = d4p[idx];
+                float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+                xo4[idx] = v;
+                xv[c] = v;
+                s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s = warp_sum(s);
+        float r = rsqrtf(s / (float)d + eps);
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = xv[c];
+                float4 gv = g4[idx];
+                float4 o = make_float4(v.x * r * gv.x, v.y * r * gv.y, v.z * r * gv.z, v.w * r * gv.w);
+                y4[idx] = o;
+                uint2 o16;
+                o16.x = pack_f16x2(o.x, o.y);
+                o16.y = pack_f16x2(o.z, o.w);
+                y16_4[idx] = o16;
+            }
+        }
+        if (lane == 0) rstd[warp] = r;
+        return;
+    }
+    const float* xr = x_res + off;
+    const float* dr = delta + off;
+    float* xo = x_out + off;
+    float* yr = y + off;
+    unsigned short* y16r = y16 + off;
+    float s = 0.f;
+    for (int i = lane; i < d; i += 32) {
+        float v = xr[i] + dr[i];
+        xo[i] = v;
+        s += v * v;
+    }
+    s = warp_sum(s);
+    float r = rsqrtf(s / d + eps);
+    for (int i = lane; i < d; i += 32) {
+        float ov = xo[i] * r * g[i];
+        yr[i] = ov;
+        y16r[i] = pack_f16(ov);
+    }
+    if (lane == 0) rstd[warp] = r;
+}
+
 // Warps stride over rows; per-lane partial dg in registers (d <= 32 * 16), block-reduced in
 // shared memory, one atomicAdd per block and feature. dx is accumulated (dx += ...).
 // Register-cached float4 path for d % 4 == 0 && d <= 512 loads g once and avoids re-reading x, dy.
@@ -4007,4 +4075,174 @@ extern "C" __global__ void moe_grouped_tn_f16(const float* A, const float* B, fl
         if (cbase + 8 < N_out) dWe[rb + cbase + 8] = c1[2] * inv_sc;
         if (cbase + 9 < N_out) dWe[rb + cbase + 9] = c1[3] * inv_sc;
     }
+}
+
+// ================================================================ N17 B-det O(L) KV-Cached Autoregressive Decode
+
+// Single-token KV-cached RoPE + causal windowed attention for variable per-sequence cache slots/positions.
+// grid (H, n_act, 1), block (32, 1, 1). Supports even D <= 64 (D = 32 or 64).
+// qkv: [n_act, 3*d], k_cache/v_cache: [B_max, T_max, d], o: [n_act, d].
+extern "C" __global__ void attn_decode_step_var(const float* qkv, float* k_cache, float* v_cache, float* o,
+                                                const int* seq_ids, const int* pos_arr,
+                                                int n_act, int T_max, int H, int D, float rope_base, int window) {
+    int h = blockIdx.x;
+    int idx = blockIdx.y;
+    int lane = threadIdx.x;
+    if (h >= H || idx >= n_act) return;
+    int b_slot = seq_ids[idx];
+    int pos = pos_arr[idx];
+    int d = H * D;
+    int half = D >> 1;
+    __shared__ float q_sh[64];
+    const float* qb = qkv + (long)idx * 3 * d + h * D;
+    const float* kb = qb + d;
+    const float* vb = kb + d;
+    long cache_base = ((long)b_slot * T_max + pos) * d + h * D;
+    float* kdst = k_cache + cache_base;
+    float* vdst = v_cache + cache_base;
+    if (lane < half) {
+        float freq = __expf((-2.0f * (float)lane / (float)D) * __logf(rope_base));
+        float s, c;
+        __sincosf((float)pos * freq, &s, &c);
+        float aq = qb[lane], bq = qb[lane + half];
+        q_sh[lane] = aq * c - bq * s;
+        q_sh[lane + half] = aq * s + bq * c;
+        float ak = kb[lane], bk = kb[lane + half];
+        kdst[lane] = ak * c - bk * s;
+        kdst[lane + half] = ak * s + bk * c;
+    }
+    for (int i = lane; i < D; i += 32) vdst[i] = vb[i];
+    __syncwarp();
+
+    float scale = rsqrtf((float)D);
+    float m = NEG_INF;
+    float l = 0.f;
+    float acc0 = 0.f, acc1 = 0.f;
+    int lo = pos - window;
+    if (lo < 0) lo = 0;
+    const float* kc_b = k_cache + (long)b_slot * T_max * d + h * D;
+    const float* vc_b = v_cache + (long)b_slot * T_max * d + h * D;
+    for (int j = lo; j <= pos; j++) {
+        const float* kj = kc_b + (long)j * d;
+        const float* vj = vc_b + (long)j * d;
+        float dot = 0.f;
+        if (lane < D) dot += q_sh[lane] * kj[lane];
+        if (lane + 32 < D) dot += q_sh[lane + 32] * kj[lane + 32];
+        float s = warp_sum(dot) * scale;
+        float mn = fmaxf(m, s);
+        float c_old = __expf(m - mn);
+        float p = __expf(s - mn);
+        l = l * c_old + p;
+        m = mn;
+        if (lane < D) acc0 = acc0 * c_old + p * vj[lane];
+        if (lane + 32 < D) acc1 = acc1 * c_old + p * vj[lane + 32];
+    }
+    float inv_l = 1.f / l;
+    float* ob = o + (long)idx * d + h * D;
+    if (lane < D) ob[lane] = acc0 * inv_l;
+    if (lane + 32 < D) ob[lane + 32] = acc1 * inv_l;
+}
+
+// Per-byte B-det boundary routing step for KV-cached decoding.
+// Grid (B, 1, 1), Block (32, 1, 1) — one warp per sequence.
+extern "C" __global__ void bdet_route_step(const float* qr, const float* kr, float* k_prev,
+                                           float* p_step, int* bnd_step, int* cpos_step,
+                                           int* ccount, int* run_len, int B, int pos, int d, int n_max) {
+    int b = blockIdx.x;
+    int lane = threadIdx.x;
+    if (b >= B) return;
+    const float* qrow = qr + (long)b * d;
+    const float* krow = kr + (long)b * d;
+    float* kprow = k_prev + (long)b * d;
+    float p = 1.f;
+    if (pos > 0) {
+        float qk = 0.f, qq = 0.f, kk = 0.f;
+        for (int i = lane; i < d; i += 32) {
+            float qv = qrow[i];
+            float kv = kprow[i];
+            qk += qv * kv;
+            qq += qv * qv;
+            kk += kv * kv;
+        }
+        qk = warp_sum(qk); qq = warp_sum(qq); kk = warp_sum(kk);
+        p = 0.5f * (1.f - qk * rsqrtf(qq * kk + 1e-12f));
+    }
+    for (int i = lane; i < d; i += 32) kprow[i] = krow[i];
+    if (lane == 0) {
+        p_step[b] = p;
+        int cc = (pos == 0) ? 0 : ccount[b];
+        int rl = (pos == 0) ? 0 : run_len[b];
+        int s = (pos == 0) || (p >= 0.5f) || (rl >= n_max);
+        bnd_step[b] = s;
+        if (s) {
+            cpos_step[b] = cc;
+            ccount[b] = cc + 1;
+            run_len[b] = 1;
+        } else {
+            cpos_step[b] = cc - 1;
+            ccount[b] = cc;
+            run_len[b] = rl + 1;
+        }
+    }
+}
+
+// Compact active sequences (bnd_step[b] == 1) into (act_seq, act_cpos, act_p) and write n_act[0].
+extern "C" __global__ void bdet_pack_active(const int* bnd_step, const int* cpos_step, const float* p_step,
+                                            int* act_seq, int* act_cpos, float* act_p, int* n_act, int B) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int k = 0;
+    for (int b = 0; b < B; b++) {
+        if (bnd_step[b]) {
+            act_seq[k] = b;
+            act_cpos[k] = cpos_step[b];
+            act_p[k] = p_step[b];
+            k++;
+        }
+    }
+    n_act[0] = k;
+}
+
+// Gather active encoder rows: dst[i, f] = src[act_seq[i], f] for i in 0..n_act-1.
+extern "C" __global__ void bdet_gather_act(const float* src, const int* act_seq, float* dst, int n_act, int d) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)n_act * d) return;
+    int i = (int)(idx / d), f = (int)(idx % d);
+    dst[idx] = src[(long)act_seq[i] * d + f];
+}
+
+// Incremental chunk EMA update for active sequences:
+//   z_prev[act_seq[i]] = P * main_out[i] + (1 - P) * (cpos == 0 ? 0 : z_prev[act_seq[i]]).
+extern "C" __global__ void bdet_ema_step(const float* main_out, const int* act_seq, const int* act_cpos,
+                                         const float* act_p, float* z_prev, int n_act, int d) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)n_act * d) return;
+    int i = (int)(idx / d), f = (int)(idx % d);
+    int b = act_seq[i];
+    int cpos = act_cpos[i];
+    float P = act_p[i];
+    long off = (long)b * d + f;
+    float prev = (cpos == 0) ? 0.f : z_prev[off];
+    z_prev[off] = P * main_out[idx] + (1.f - P) * prev;
+}
+
+// Incremental dechunk: dec_in[b, f] = h[b, f] + z_prev[b, f].
+extern "C" __global__ void bdet_dechunk_step(const float* h, const float* z_prev, float* dec_in, int B, int d) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)B * d) return;
+    dec_in[idx] = h[idx] + z_prev[idx];
+}
+
+// Incremental causal per-sequence topic-EMA update for KV-cached SlowMoE decode step.
+extern "C" __global__ void moe_topic_ema_step(const float* h2, float* s_state, float* s_out,
+                                              const int* act_seq, const int* act_cpos, int n_act, int d, float lam) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)n_act * d) return;
+    int i = (int)(idx / d), c = (int)(idx % d);
+    int b = act_seq[i];
+    int cpos = act_cpos[i];
+    float v = h2[idx];
+    long soff = (long)b * d + c;
+    float s = (cpos == 0) ? v : (1.f - lam) * s_state[soff] + lam * v;
+    s_state[soff] = s;
+    s_out[idx] = s;
 }

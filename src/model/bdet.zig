@@ -342,17 +342,19 @@ pub const Model = struct {
         const gscale: f32 = if (want_grad) 1.0 / @as(f32, @floatFromInt(N)) else 0;
         try dev.launch(k.xent, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.logits.ptr, self.targets.ptr, self.loss_tok.ptr, ci(N), ci(256), gscale });
 
-        // ratio loss (F = chunks / bytes is treated as a constant, as in H-Net)
-        try dev.zero(f32, self.scalar);
-        try dev.launch(k.sum_f32, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.prob.ptr, @as(i64, @intCast(N)), self.scalar.ptr });
-        var psum: [1]f32 = undefined;
-        try dev.download(f32, &psum, self.scalar);
-        const nf: f64 = @floatFromInt(N);
-        const G: f64 = @as(f64, psum[0]) / nf;
-        const F = @as(f64, @floatFromInt(chunks)) / nf;
-        const R: f64 = c.target_ratio;
-        self.ratio_loss = R / (R - 1) * ((R - 1) * F * G + (1 - F) * (1 - G));
-        self.dp_extra = @floatCast(c.ratio_weight * R / (R - 1) * ((R - 1) * F - (1 - F)) / nf);
+        // ratio loss (F = chunks / bytes is treated as a constant, as in H-Net); only needed for training/backward
+        if (want_grad) {
+            try dev.zero(f32, self.scalar);
+            try dev.launch(k.sum_f32, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.prob.ptr, @as(i64, @intCast(N)), self.scalar.ptr });
+            var psum: [1]f32 = undefined;
+            try dev.download(f32, &psum, self.scalar);
+            const nf: f64 = @floatFromInt(N);
+            const G: f64 = @as(f64, psum[0]) / nf;
+            const F = @as(f64, @floatFromInt(chunks)) / nf;
+            const R: f64 = c.target_ratio;
+            self.ratio_loss = R / (R - 1) * ((R - 1) * F * G + (1 - F) * (1 - G));
+            self.dp_extra = @floatCast(c.ratio_weight * R / (R - 1) * ((R - 1) * F - (1 - F)) / nf);
+        }
     }
 
     pub fn backward(self: *Model) !void {
@@ -425,6 +427,77 @@ pub const Model = struct {
         return self.opt.takeGradNormSum();
     }
 
+    pub fn initKvCache(self: *const Model, B_max: usize, T_max: usize) !KvCache {
+        return KvCache.init(self.gpa, self.dev, self, B_max, T_max);
+    }
+
+    /// Single-byte O(L) KV-cached autoregressive decode step at position `pos` for `B_cur` sequences.
+    /// Leaves raw logits `[B_cur, 256]` at the start of `self.logits`.
+    /// When `use_mem` is true and FastMem is enabled, reads from `self.fm.m_init` slot 0 (shared across
+    /// all `B_cur` sequences, `do_write = false`); when `use_mem` is false, treats `M = 0` (`fm(x) = x`).
+    pub fn forwardDecodeStep(self: *Model, kv: *KvCache, B_cur: usize, pos: usize, tokens: []const i32, use_mem: bool) !void {
+        const dev = self.dev;
+        const k = &self.k;
+        const c = self.c;
+        const lay = &self.lay;
+        const d: usize = c.d_model;
+        const P = self.params;
+        std.debug.assert(tokens.len == B_cur and B_cur > 0 and B_cur <= kv.B_max and pos < kv.T_max and B_cur <= self.max_n);
+        if (self.opt.params_f16.ptr != 0) dev.bindParamsShadow(P, self.opt.params_f16);
+
+        try dev.upload(i32, self.inputs.slice(0, B_cur), tokens);
+        try dev.launch(k.embed_fwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, t(P, lay.emb).ptr, self.enc.input().ptr, ci(B_cur), ci(d) });
+        try self.enc.forwardStep(dev, k, P, &kv.enc, 0, B_cur, pos);
+        const h = self.enc.output();
+
+        try dev.gemm(false, false, B_cur, d, d, 1, h, t(P, lay.wq), 0, self.qr);
+        try dev.gemm(false, false, B_cur, d, d, 1, h, t(P, lay.wk), 0, self.kr);
+        try dev.launch(k.bdet_route_step, .{ @intCast(B_cur), 1, 1 }, .{ 32, 1, 1 }, 0, .{
+            self.qr.ptr,       self.kr.ptr,       kv.k_prev.ptr, kv.p_step.ptr,
+            kv.bnd_step.ptr,   kv.cpos_step.ptr,  kv.ccount.ptr, kv.run_len.ptr,
+            ci(B_cur),         ci(pos),           ci(d),         ci(c.n_max),
+        });
+        try dev.launch(k.bdet_pack_active, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, .{
+            kv.bnd_step.ptr, kv.cpos_step.ptr, kv.p_step.ptr, kv.act_seq.ptr,
+            kv.act_cpos.ptr, kv.act_p.ptr,     kv.n_act.ptr,  ci(B_cur),
+        });
+        var n_act_h: [1]i32 = undefined;
+        try dev.download(i32, &n_act_h, kv.n_act);
+        const n_act: usize = @intCast(n_act_h[0]);
+
+        if (n_act > 0) {
+            try dev.launch(k.bdet_gather_act, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                h.ptr, kv.act_seq.ptr, self.main.input().ptr, ci(n_act), ci(d),
+            });
+            try self.main.forwardStepVar(dev, k, P, &kv.main, 0, n_act, kv.act_seq, kv.act_cpos, null);
+            const main_out = if (c.mem.enabled()) blk: {
+                const fm_dst = if (self.main_hi) |*mh| mh.input() else self.fm_out;
+                if (use_mem) {
+                    try self.fm.forward(dev, k, P, self.main.output(), fm_dst, 1, n_act, c.eps, false, false);
+                } else {
+                    try dev.copy(f32, fm_dst.slice(0, n_act * d), self.main.output().slice(0, n_act * d));
+                }
+                if (self.main_hi) |*mh| {
+                    mh.moe = if (self.moe) |*mo| mo else null;
+                    const st_kv: ?[]const Buf = if (kv.s_topic.len > 0) kv.s_topic else null;
+                    try mh.forwardStepVar(dev, k, P, &kv.main_hi.?, 0, n_act, kv.act_seq, kv.act_cpos, st_kv);
+                    break :blk mh.output();
+                }
+                break :blk self.fm_out;
+            } else self.main.output();
+            try dev.launch(k.bdet_ema_step, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                main_out.ptr, kv.act_seq.ptr, kv.act_cpos.ptr, kv.act_p.ptr, kv.z_prev.ptr, ci(n_act), ci(d),
+            });
+        }
+
+        try dev.launch(k.bdet_dechunk_step, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
+            h.ptr, kv.z_prev.ptr, self.dec.input().ptr, ci(B_cur), ci(d),
+        });
+        try self.dec.forwardStep(dev, k, P, &kv.dec, 0, B_cur, pos);
+        try dev.launch(k.rmsnorm_fwd, grid1(B_cur * 32, 256), .{ 256, 1, 1 }, 0, .{ self.dec.output().ptr, t(P, lay.gf).ptr, self.hf.ptr, self.rf.ptr, ci(B_cur), ci(d), c.eps });
+        try dev.gemm(false, false, B_cur, 256, d, 1, self.hf, t(P, lay.wout), 0, self.logits);
+    }
+
     /// Zero gradients on FastMem parameters so consolidation never drifts memory projections.
     pub fn zeroMemGrads(self: *Model) !void {
         if (!self.c.mem.enabled()) return;
@@ -492,6 +565,96 @@ pub const Model = struct {
             const tail_len = self.lay.wout.off + self.lay.wout.len() - dec_off;
             try self.dev.zero(f32, self.grads.slice(dec_off, tail_len));
         }
+    }
+};
+
+/// Per-stack KV cache and incremental chunking/EMA/topic-EMA state for O(L) autoregressive
+/// decoding on `bdet.Model` (exact parity with full `bdet.Model.forward`).
+pub const KvCache = struct {
+    gpa: std.mem.Allocator,
+    dev: *Device,
+    B_max: usize,
+    T_max: usize,
+    enc: stackmod.KvCache,
+    main: stackmod.KvCache,
+    main_hi: ?stackmod.KvCache,
+    dec: stackmod.KvCache,
+    arena: ops.DevArena,
+    k_prev: Buf,
+    z_prev: Buf,
+    ccount: IBuf,
+    run_len: IBuf,
+    p_step: Buf,
+    bnd_step: IBuf,
+    cpos_step: IBuf,
+    act_seq: IBuf,
+    act_cpos: IBuf,
+    act_p: Buf,
+    n_act: IBuf,
+    s_topic: []Buf,
+
+    pub fn init(gpa: std.mem.Allocator, dev: *Device, m: *const Model, B_max: usize, T_max: usize) !KvCache {
+        const d: usize = m.c.d_model;
+        var enc = try stackmod.KvCache.init(gpa, dev, m.enc.layers.len, B_max, T_max, d);
+        errdefer enc.deinit();
+        var main = try stackmod.KvCache.init(gpa, dev, m.main.layers.len, B_max, T_max, d);
+        errdefer main.deinit();
+        var main_hi: ?stackmod.KvCache = if (m.main_hi) |mh| try stackmod.KvCache.init(gpa, dev, mh.layers.len, B_max, T_max, d) else null;
+        errdefer if (main_hi) |*mh| mh.deinit();
+        var dec = try stackmod.KvCache.init(gpa, dev, m.dec.layers.len, B_max, T_max, d);
+        errdefer dec.deinit();
+
+        var arena: ops.DevArena = .{ .gpa = gpa, .dev = dev };
+        errdefer arena.deinit();
+        const n_topic: usize = if (m.moe != null and m.c.moe.topic_ema > 0) m.lay.moe.len else 0;
+        const s_topic = try gpa.alloc(Buf, n_topic);
+        errdefer gpa.free(s_topic);
+        for (s_topic) |*sb| sb.* = try arena.f32s(B_max * d);
+
+        const k_prev = try arena.f32s(B_max * d);
+        const z_prev = try arena.f32s(B_max * d);
+        const ccount = try arena.i32s(B_max);
+        const run_len = try arena.i32s(B_max);
+        const p_step = try arena.f32s(B_max);
+        const bnd_step = try arena.i32s(B_max);
+        const cpos_step = try arena.i32s(B_max);
+        const act_seq = try arena.i32s(B_max);
+        const act_cpos = try arena.i32s(B_max);
+        const act_p = try arena.f32s(B_max);
+        const n_act = try arena.i32s(1);
+
+        return .{
+            .gpa = gpa,
+            .dev = dev,
+            .B_max = B_max,
+            .T_max = T_max,
+            .enc = enc,
+            .main = main,
+            .main_hi = main_hi,
+            .dec = dec,
+            .arena = arena,
+            .k_prev = k_prev,
+            .z_prev = z_prev,
+            .ccount = ccount,
+            .run_len = run_len,
+            .p_step = p_step,
+            .bnd_step = bnd_step,
+            .cpos_step = cpos_step,
+            .act_seq = act_seq,
+            .act_cpos = act_cpos,
+            .act_p = act_p,
+            .n_act = n_act,
+            .s_topic = s_topic,
+        };
+    }
+
+    pub fn deinit(self: *KvCache) void {
+        self.gpa.free(self.s_topic);
+        self.arena.deinit();
+        self.dec.deinit();
+        if (self.main_hi) |*mh| mh.deinit();
+        self.main.deinit();
+        self.enc.deinit();
     }
 };
 
@@ -892,5 +1055,103 @@ test "B-det + FastMem + SlowMoE: local, hybrid-topic, and pure-topic gradients m
         if (lp1.wrt.len() > 0) try testing.expectEqual(@as(f32, 0.0), grads[lp1.wrt.off]);
         try testing.expectEqual(@as(f32, 1.0), grads[lp1.w1.off]);
         try testing.expectEqual(@as(f32, 1.0), grads[lp1.w2.off]);
+    }
+}
+
+test "B-det forwardDecodeStep matches full forward with FastMem and SlowMoE" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+
+    const L: usize = 48;
+    const B: usize = 3;
+    const modes = [_]struct { fp16: bool, topic_only: bool, use_mem: bool }{
+        .{ .fp16 = false, .topic_only = false, .use_mem = true },
+        .{ .fp16 = false, .topic_only = true, .use_mem = false },
+        .{ .fp16 = true, .topic_only = false, .use_mem = true },
+    };
+    for (modes) |mode| {
+        try dev.setTf32(false);
+        try dev.setFp16Tc(mode.fp16);
+        const c: bc.BdetConfig = .{
+            .d_model = 64,
+            .n_heads = 2,
+            .d_ff = 128,
+            .enc_layers = 1,
+            .main_layers = 3,
+            .dec_layers = 1,
+            .enc_window = 15,
+            .dec_window = 15,
+            .n_max = 6,
+            .seq_len = L,
+            .mem = .{ .heads = 8, .d_k = 16, .d_v = 4, .topk = 2, .layer = 1, .decay = true, .soft_norm = true },
+            .moe = .{ .experts = 16, .topk = 2, .d_exp = 32, .topic_ema = 0.2, .topic_only = mode.topic_only },
+        };
+        var model = try Model.init(gpa, &dev, c, B);
+        defer model.deinit();
+        const p = try gpa.alloc(f32, model.paramTotal());
+        defer gpa.free(p);
+        model.initParams(p, 0xBEEF_1701);
+        try model.setParams(p);
+
+        // Prime FastMem with a prior document so m_init[0] is non-zero when mode.use_mem is true.
+        var rng = Rng.init(0xC0DE_4242);
+        const prime_in = try gpa.alloc(i32, L);
+        defer gpa.free(prime_in);
+        const prime_tg = try gpa.alloc(i32, L);
+        defer gpa.free(prime_tg);
+        for (0..L) |t_i| {
+            prime_in[t_i] = @intCast(rng.below(256));
+            prime_tg[t_i] = @intCast(rng.below(256));
+        }
+        try model.resetMem();
+        if (mode.use_mem) {
+            model.setShape(1, L);
+            model.setMemMode(1, L, true);
+            try model.setBatch(prime_in, prime_tg);
+            try model.forward(false);
+            try model.commitMem(1);
+            const se = c.mem.stateElems();
+            for (1..B) |s| try dev.copy(f32, model.fm.m_init.slice(s * se, se), model.fm.m_init.slice(0, se));
+        }
+
+        // Full-sequence forward reference on B sequences of length L
+        const inputs = try gpa.alloc(i32, B * L);
+        defer gpa.free(inputs);
+        const targets = try gpa.alloc(i32, B * L);
+        defer gpa.free(targets);
+        for (0..B * L) |i| {
+            inputs[i] = @intCast(rng.below(256));
+            targets[i] = -1;
+        }
+        model.setShape(B, L);
+        model.setMemMode(B, L, false);
+        try model.setBatch(inputs, targets);
+        try model.forward(false);
+        const full_logits = try gpa.alloc(f32, B * L * 256);
+        defer gpa.free(full_logits);
+        try dev.download(f32, full_logits, model.logits.slice(0, B * L * 256));
+
+        // Incremental KV-cached decode step by step
+        var kv = try model.initKvCache(B, L);
+        defer kv.deinit();
+        const step_logits = try gpa.alloc(f32, B * 256);
+        defer gpa.free(step_logits);
+        var step_toks: [B]i32 = undefined;
+        var max_err: f32 = 0;
+        for (0..L) |pos| {
+            for (0..B) |b| step_toks[b] = inputs[b * L + pos];
+            try model.forwardDecodeStep(&kv, B, pos, &step_toks, mode.use_mem);
+            try dev.download(f32, step_logits, model.logits.slice(0, B * 256));
+            for (0..B) |b| {
+                for (0..256) |v| {
+                    const got = step_logits[b * 256 + v];
+                    const exp = full_logits[(b * L + pos) * 256 + v];
+                    max_err = @max(max_err, @abs(got - exp));
+                }
+            }
+        }
+        const tol: f32 = if (mode.fp16) 5e-3 else 1e-4;
+        try testing.expect(max_err < tol);
     }
 }

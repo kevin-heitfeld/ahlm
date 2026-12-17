@@ -314,7 +314,7 @@ pub const SlowMoE = struct {
 
         // 2. Permute tokens into contiguous per-expert buckets + build GPU tile schedule (zero DtoH sync)
         const nk = N * K;
-        const max_tiles: usize = E + (nk + 15) / 16;
+        const max_tiles: usize = @max(@as(usize, 1), @min(E + (nk + 15) / 16, nk));
         try dev.zero(i32, self.counts);
         try dev.launch(k.moe_count, grid1(nk, 256), .{ 256, 1, 1 }, 0, .{ st.topk_idx.ptr, self.counts.ptr, ci(nk) });
         try dev.launch(k.moe_schedule, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, .{
@@ -357,6 +357,93 @@ pub const SlowMoE = struct {
         });
     }
 
+    /// Single-chunk KV-cached decode forward for `n_act` active sequences at variable chunk positions.
+    /// Updates per-layer `s_topic_state` (`[B_max, d]`) when `topic_ema > 0` and accumulates routed
+    /// expert outputs into `x_out` (`[n_act, d]`).
+    pub fn forwardStep(
+        self: *SlowMoE,
+        l: usize,
+        dev: *Device,
+        k: *const ops.Kernels,
+        P: Buf,
+        h2: Buf,
+        x_out: Buf,
+        n_act: usize,
+        act_seq: IBuf,
+        act_cpos: IBuf,
+        s_topic_state: Buf,
+    ) !void {
+        const E: usize = self.c.experts;
+        const K: usize = self.c.topk;
+        const d = self.d;
+        const de: usize = self.c.d_exp;
+        const lp = self.params[l];
+        const st = &self.layers[l];
+        std.debug.assert(n_act > 0 and n_act <= self.max_n);
+
+        if (self.c.topic_ema > 0) {
+            try dev.launch(k.moe_topic_ema_step, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                h2.ptr, s_topic_state.ptr, self.s_topic.ptr, act_seq.ptr, act_cpos.ptr, ci(n_act), ci(d), self.c.topic_ema,
+            });
+            if (self.c.topic_only) {
+                try dev.gemm(false, false, n_act, E, d, 1, self.s_topic, t(P, lp.wr), 0, self.r_logits);
+            } else {
+                try dev.gemm(false, false, n_act, E, d, 1, h2, t(P, lp.wr), 0, self.r_logits);
+                try dev.gemm(false, false, n_act, E, d, 1, self.s_topic, t(P, lp.wrt), 1, self.r_logits);
+            }
+        } else {
+            try dev.gemm(false, false, n_act, E, d, 1, h2, t(P, lp.wr), 0, self.r_logits);
+        }
+        try dev.zero(f32, st.bank_f);
+        try dev.zero(f32, st.bank_p);
+        try dev.launch(k.fm_route_fwd, grid1(n_act * 32, 256), .{ 256, 1, 1 }, 0, .{
+            self.r_logits.ptr, st.probs.ptr, st.topk_idx.ptr, st.topk_w.ptr,
+            st.bank_f.ptr,     st.bank_p.ptr, ci(n_act),       ci(E),
+            ci(K),             @as(u64, 0),  ci(1),           ci(n_act),
+        });
+
+        const nk = n_act * K;
+        const max_tiles: usize = @max(@as(usize, 1), @min(E + (nk + 15) / 16, nk));
+        try dev.zero(i32, self.counts);
+        try dev.launch(k.moe_count, grid1(nk, 256), .{ 256, 1, 1 }, 0, .{ st.topk_idx.ptr, self.counts.ptr, ci(nk) });
+        try dev.launch(k.moe_schedule, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, .{
+            self.counts.ptr, st.offsets.ptr, self.cursor.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(E),
+        });
+        try dev.launch(k.moe_assign_pos, grid1(nk, 256), .{ 256, 1, 1 }, 0, .{ st.topk_idx.ptr, self.cursor.ptr, st.pair_pos.ptr, ci(nk) });
+        try dev.launch(k.moe_gather_rows, grid1(nk * d, 256), .{ 256, 1, 1 }, 0, .{
+            h2.ptr, st.pair_pos.ptr, self.x_perm.ptr, ci(n_act), ci(K), ci(d),
+        });
+
+        const w1_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w1), lp.w1.len(), 1.0) else null;
+        const w2_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w2), lp.w2.len(), 1.0) else null;
+        const tot_valid_ptr = st.offsets.slice(E, 1).ptr;
+        if (w1_f16 != null and w2_f16 != null) {
+            try dev.launch(k.moe_grouped_nn_f16, .{ @intCast((de + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                self.x_perm.ptr, w1_f16.?, st.a_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
+            });
+            try dev.launch(k.moe_gelu_fwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
+                st.a_perm.ptr, st.u_perm.ptr, tot_valid_ptr, ci(de),
+            });
+            try dev.launch(k.moe_grouped_nn_f16, .{ @intCast((d + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                st.u_perm.ptr, w2_f16.?, st.y_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
+            });
+        } else {
+            try dev.launch(k.moe_grouped_nn_f32, .{ @intCast((de + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                self.x_perm.ptr, t(P, lp.w1).ptr, st.a_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
+            });
+            try dev.launch(k.moe_gelu_fwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
+                st.a_perm.ptr, st.u_perm.ptr, tot_valid_ptr, ci(de),
+            });
+            try dev.launch(k.moe_grouped_nn_f32, .{ @intCast((d + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                st.u_perm.ptr, t(P, lp.w2).ptr, st.y_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
+            });
+        }
+
+        try dev.launch(k.moe_combine_fwd, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+            st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, x_out.ptr, ci(n_act), ci(K), ci(d),
+        });
+    }
+
     /// Backward pass for `main_hi` layer `l`: writes parameter gradients into `G` (must be zeroed)
     /// and accumulates (`+=`) `d(h2)` into `dh2`.
     pub fn backwardLayer(
@@ -380,7 +467,7 @@ pub const SlowMoE = struct {
         const lp = self.params[l];
         const st = &self.layers[l];
         const nk = N * K;
-        const max_tiles: usize = E + (nk + 15) / 16;
+        const max_tiles: usize = @max(@as(usize, 1), @min(E + (nk + 15) / 16, nk));
         const tot_valid_ptr = st.offsets.slice(E, 1).ptr;
 
         // 1. Backward through weighted combine -> dy_perm, dtopk_w (handles padded pairs with p < 0)

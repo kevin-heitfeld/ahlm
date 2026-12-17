@@ -813,6 +813,8 @@ fn Driver(comptime M: type) type {
             }
         }
 
+        const KvCache = if (M == bdet.Model) bdet.KvCache else stackmod.KvCache;
+
         /// Autoregressively generate `n_seqs` replay/dream sequences of length `L` from `f(·; θ, act_ms)`
         /// continuing from pre-filled prompts in `out_bytes[r * L ..][0..prompt_len]` (`do_write = false`).
         /// Supports `prompt_len = 0` (BOS-only dreaming), `act_ms = null` (REM neocortical dreaming with
@@ -828,7 +830,8 @@ fn Driver(comptime M: type) type {
             cfg: f32,
             ref_params: ?ops.Buf,
             ref_params_f16: gpu.Buffer(u16),
-            kv: ?*stackmod.KvCache,
+            kv: ?*KvCache,
+            kv_ref: ?*KvCache,
             rng: *Rng,
             out_bytes: []u8,
             step_logits: []f32,
@@ -839,32 +842,62 @@ fn Driver(comptime M: type) type {
             const V: usize = 256;
             const max_b_model: usize = if (comptime M == bdet.Model) self.model.max_b else self.model.fm.max_streams;
             const b_cap = @min(@min(self.model.fm.max_streams, max_b_model), @min(self.model.max_n / L, step_logits.len / V));
-            const use_kv = (comptime M == gpt.Model) and cfg <= 0.0 and act_ms != null and kv != null;
+            const use_kv = kv != null and (cfg <= 0.0 or kv_ref != null);
             const b_gen_max = @max(@as(usize, 1), if (use_kv) @min(b_cap, kv.?.B_max) else b_cap);
 
             var start: usize = 0;
             while (start < R) {
                 const bc = @min(b_gen_max, R - start);
                 if (use_kv) {
-                    if (comptime M == gpt.Model) {
-                        try self.replicateMem(act_ms.?, bc);
-                        const kvp = kv.?;
-                        var step_toks: [32]i32 = undefined;
-                        std.debug.assert(bc <= step_toks.len);
-                        for (0..L) |pos| {
-                            for (0..bc) |b| {
-                                step_toks[b] = if (pos == 0) @intCast(cfgmod.bos) else out_bytes[(start + b) * L + pos - 1];
+                    const use_mem = act_ms != null;
+                    if (act_ms) |ams| {
+                        if (comptime M == bdet.Model) {
+                            try self.model.dev.copy(f32, self.model.fm.m_init.slice(0, ams.len), ams);
+                        } else {
+                            try self.replicateMem(ams, bc);
+                        }
+                    }
+                    const kvp = kv.?;
+                    var step_toks: [32]i32 = undefined;
+                    std.debug.assert(bc <= step_toks.len);
+                    for (0..L) |pos| {
+                        for (0..bc) |b| {
+                            step_toks[b] = if (pos == 0) @intCast(cfgmod.bos) else out_bytes[(start + b) * L + pos - 1];
+                        }
+                        try self.model.forwardDecodeStep(kvp, bc, pos, step_toks[0..bc], use_mem);
+                        if (pos >= prompt_len) {
+                            try self.model.dev.download(f32, step_logits[0 .. bc * V], self.model.logits.slice(0, bc * V));
+                        }
+                        if (cfg > 0.0) {
+                            const saved_p = self.model.params;
+                            const saved_p16 = self.model.opt.params_f16;
+                            if (ref_params) |rp| {
+                                self.model.params = rp;
+                                self.model.opt.params_f16 = ref_params_f16;
                             }
-                            try self.model.forwardDecodeStep(kvp, bc, pos, step_toks[0..bc], true);
+                            defer if (ref_params != null) {
+                                self.model.params = saved_p;
+                                self.model.opt.params_f16 = saved_p16;
+                                if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
+                            };
+                            try self.model.forwardDecodeStep(kv_ref.?, bc, pos, step_toks[0..bc], false);
                             if (pos >= prompt_len) {
-                                try self.model.dev.download(f32, step_logits[0 .. bc * V], self.model.logits.slice(0, bc * V));
+                                try self.model.dev.download(f32, ref_logits[0 .. bc * V], self.model.logits.slice(0, bc * V));
+                            }
+                        }
+                        if (pos >= prompt_len) {
+                            if (cfg > 0.0) {
+                                for (0..bc) |b| {
+                                    out_bytes[(start + b) * L + pos] = sampleContrastive(step_logits[b * V ..][0..V], ref_logits[b * V ..][0..V], cfg, temp, no_sep, rng);
+                                }
+                            } else {
                                 for (0..bc) |b| {
                                     out_bytes[(start + b) * L + pos] = sampleLogits(step_logits[b * V ..][0..V], temp, no_sep, rng);
                                 }
                             }
                         }
-                        self.gen_bytes += bc * L;
                     }
+                    self.gen_bytes += bc * L * (if (cfg > 0.0) @as(usize, 2) else 1);
                 } else {
                     for (prompt_len..L) |pos| {
                         const seq = pos + 1;
@@ -928,7 +961,7 @@ fn Driver(comptime M: type) type {
             const W = 2 * self.N;
             if (fm_state) |ms| {
                 const max_b_model: usize = if (comptime M == bdet.Model) self.model.max_b else self.model.fm.max_streams;
-                const b_ctx_max: usize = @min(@as(usize, 16), @min(@min(self.B, max_b_model), self.model.max_n / self.T));
+                const b_ctx_max: usize = @min(@as(usize, 16), @min(max_b_model, self.model.max_n / self.T));
                 const b_mem_max: usize = @min(@as(usize, 16), @min(@min(self.model.fm.max_streams, max_b_model), self.model.max_n / self.N));
                 var batch_idx: [16]usize = undefined;
 
@@ -1158,7 +1191,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     var dev = try gpu.Device.init(gpa, io);
     defer dev.deinit();
     if (!o.tf32) try dev.setTf32(false) else if (o.fp16) try dev.setFp16Tc(true);
-    var model = try M.init(gpa, &dev, c, B);
+    const B_alloc: usize = blk: {
+        if (uses_mem and comptime M == bdet.Model) {
+            if (dev.memInfo()) |mi| {
+                // Scale probe-eval & dream batch capacity with free VRAM (L4/T4/A100 -> 8, 4-8 GB -> 4)
+                // while keeping consolidation training mini-batch `b_step_max <= 2*B` bit-identical.
+                if (mi.free >= 8 * 1024 * 1024 * 1024) break :blk @max(B, 8);
+                if (mi.free >= 4 * 1024 * 1024 * 1024) break :blk @max(B, 4);
+            } else |_| {}
+        }
+        break :blk B;
+    };
+    var model = try M.init(gpa, &dev, c, B_alloc);
     defer model.deinit();
     const params_name = o.params_file orelse "params.bin";
     const params_raw = try readFile(gpa, io, "runs/{s}/{s}", .{ o.meta_run, params_name });
@@ -1169,11 +1213,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     @memcpy(std.mem.sliceAsBytes(params), params_raw);
     try model.setParams(params);
 
-    const inputs = try gpa.alloc(i32, B * T);
+    const inputs = try gpa.alloc(i32, B_alloc * T);
     defer gpa.free(inputs);
-    const targets = try gpa.alloc(i32, B * T);
+    const targets = try gpa.alloc(i32, B_alloc * T);
     defer gpa.free(targets);
-    const losses = try gpa.alloc(f32, B * T);
+    const losses = try gpa.alloc(f32, B_alloc * T);
     defer gpa.free(losses);
     var drv: Driver(M) = .{
         .gpa = gpa,
@@ -1211,11 +1255,16 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const b_step_max: usize = if (o.method == .consolidate) @min(2 * B, b_gen_cap) else 1;
     const A_anc: usize = if (o.method == .consolidate and o.anchor_seqs > 0) @min(o.anchor_seqs, if (b_step_max > 1) b_step_max - 1 else 0) else 0;
     const P_anc: usize = if (A_anc > 0) @max(@as(usize, 16), A_anc * 8) else 0;
-    var kv_cache: ?stackmod.KvCache = null;
+    const KvCacheT = if (comptime M == bdet.Model) bdet.KvCache else stackmod.KvCache;
+    var kv_cache: ?KvCacheT = null;
     defer if (kv_cache) |*kv| kv.deinit();
-    if (comptime M == gpt.Model) {
-        if (o.method == .consolidate) {
-            kv_cache = try model.initKvCache(b_step_max, L_rep);
+    var kv_ref_cache: ?KvCacheT = null;
+    defer if (kv_ref_cache) |*kv| kv.deinit();
+    if (o.method == .consolidate) {
+        const kv_b_max: usize = @max(@as(usize, 1), @min(b_gen_cap, @max(R_rep, P_anc)));
+        kv_cache = try model.initKvCache(kv_b_max, L_rep);
+        if (o.dream_cfg > 0.0) {
+            kv_ref_cache = try model.initKvCache(kv_b_max, L_rep);
         }
     }
     const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
@@ -1250,8 +1299,6 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     var anc_cursor_ctx: usize = 0;
     var anc_rng = Rng.derive(o.seed, 0x414E_4348_504F, 0);
     var con_anc_refreshes: u64 = 0;
-    const m_zero_anc: ?ops.Buf = if (P_anc > 0) try dev.allocZero(f32, c.mem.stateElems()) else null;
-    defer if (m_zero_anc) |mz| dev.free(mz);
     const is_sel = (o.release_mode == .selective or o.release_mode == .selective_cur);
     const bank_scales_d: ?ops.Buf = if (o.method == .consolidate and is_sel and c.mem.isRouted()) try dev.alloc(f32, c.mem.heads) else null;
     defer if (bank_scales_d) |bs| dev.free(bs);
@@ -1370,11 +1417,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const anc_mask_len: usize = if (is_dream) 0 else ws.tag_len;
     if (P_anc > 0) {
         for (anc_tags) |*tg| tg.* = @intCast(anc_rng.below(ws.tag_space));
-        const m_zero = m_zero_anc.?;
         for (anc_tags, 0..) |tg, r| ws.writeTag(tg, anc_bytes[r * L_rep ..][0..ws.tag_len], null);
         const half_anc = P_anc / 2;
-        try drv.generateReplay(half_anc, ws.tag_len, L_rep, o.replay_temp, true, m_zero, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[0 .. half_anc * L_rep], step_logits_h, ref_logits_h);
-        try drv.generateReplay(P_anc - half_anc, ws.tag_len, L_rep, o.replay_temp, false, m_zero, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[half_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
+        try drv.generateReplay(half_anc, ws.tag_len, L_rep, o.replay_temp, true, null, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, null, &anc_rng, anc_bytes[0 .. half_anc * L_rep], step_logits_h, ref_logits_h);
+        try drv.generateReplay(P_anc - half_anc, ws.tag_len, L_rep, o.replay_temp, false, null, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, null, &anc_rng, anc_bytes[half_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
         const al_pool = anc_logits_pool.?;
         const anc_mbs = (P_anc + b_step_max - 1) / b_step_max;
         try model.resetMem();
@@ -1453,11 +1499,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
                             }
                             for (anc_tags) |*tg| tg.* = @intCast(anc_rng.below(ws.tag_space));
-                            const m_zero = m_zero_anc.?;
                             for (anc_tags, 0..) |tg, r| ws.writeTag(tg, anc_bytes[r * L_rep ..][0..ws.tag_len], null);
                             const half_anc = P_anc / 2;
-                            try drv.generateReplay(half_anc, ws.tag_len, L_rep, o.replay_temp, true, m_zero, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[0 .. half_anc * L_rep], step_logits_h, ref_logits_h);
-                            try drv.generateReplay(P_anc - half_anc, ws.tag_len, L_rep, o.replay_temp, false, m_zero, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, &anc_rng, anc_bytes[half_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
+                            try drv.generateReplay(half_anc, ws.tag_len, L_rep, o.replay_temp, true, null, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, null, &anc_rng, anc_bytes[0 .. half_anc * L_rep], step_logits_h, ref_logits_h);
+                            try drv.generateReplay(P_anc - half_anc, ws.tag_len, L_rep, o.replay_temp, false, null, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, null, &anc_rng, anc_bytes[half_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
                             const al_pool = anc_logits_pool.?;
                             const anc_mbs = (P_anc + b_step_max - 1) / b_step_max;
                             try model.resetMem();
@@ -1505,17 +1550,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 }
                             }
                             const kv_ptr = if (kv_cache != null) &kv_cache.? else null;
+                            const kv_ref_ptr = if (kv_ref_cache != null) &kv_ref_cache.? else null;
                             if (o.dream_ref == .mix and n_gen > 1) {
                                 const n_nrem = (n_gen + 1) / 2;
                                 const n_rem = n_gen - n_nrem;
                                 // NREM hippocampal dreams: f(θ, M) contrastively guided against f(θ, 0).
-                                try drv.generateReplay(n_nrem, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, null, .{}, kv_ptr, &rng, rep_bytes[gen_start * L_rep .. (gen_start + n_nrem) * L_rep], step_logits_h, ref_logits_h);
+                                try drv.generateReplay(n_nrem, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, null, .{}, kv_ptr, kv_ref_ptr, &rng, rep_bytes[gen_start * L_rep .. (gen_start + n_nrem) * L_rep], step_logits_h, ref_logits_h);
                                 // REM neocortical dreams: f(θ, 0) contrastively guided against f(θ_0, 0).
-                                try drv.generateReplay(n_rem, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, null, o.dream_cfg, params_0, params_0_f16, kv_ptr, &rng, rep_bytes[(gen_start + n_nrem) * L_rep .. n_sel * L_rep], step_logits_h, ref_logits_h);
+                                try drv.generateReplay(n_rem, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, null, o.dream_cfg, params_0, params_0_f16, kv_ptr, kv_ref_ptr, &rng, rep_bytes[(gen_start + n_nrem) * L_rep .. n_sel * L_rep], step_logits_h, ref_logits_h);
                             } else {
                                 const ref_p = if (o.dream_ref == .init) params_0 else null;
                                 const ref_p16 = if (o.dream_ref == .init) params_0_f16 else gpu.Buffer(u16){};
-                                try drv.generateReplay(n_gen, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, ref_p, ref_p16, kv_ptr, &rng, rep_bytes[gen_start * L_rep .. n_sel * L_rep], step_logits_h, ref_logits_h);
+                                try drv.generateReplay(n_gen, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, ref_p, ref_p16, kv_ptr, kv_ref_ptr, &rng, rep_bytes[gen_start * L_rep .. n_sel * L_rep], step_logits_h, ref_logits_h);
                             }
                             con_gen_seqs += n_gen;
                             for (gen_start..n_sel) |r| {

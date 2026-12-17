@@ -18,6 +18,7 @@ pub const Kernels = struct {
     rmsnorm_fwd_f16: Kernel,
     rmsnorm_res_fwd: Kernel,
     rmsnorm_res_fwd_f16: Kernel,
+    rmsnorm_res_fwd_dual: Kernel,
     rmsnorm_bwd: Kernel,
     rope: Kernel,
     rope_bwd_f16: Kernel,
@@ -136,12 +137,20 @@ pub const Kernels = struct {
     moe_grouped_nn_f16: Kernel,
     moe_grouped_nt_f16: Kernel,
     moe_grouped_tn_f16: Kernel,
+    // N17 B-det O(L) KV-cached decode
+    attn_decode_step_var: Kernel,
+    bdet_route_step: Kernel,
+    bdet_pack_active: Kernel,
+    bdet_gather_act: Kernel,
+    bdet_ema_step: Kernel,
+    bdet_dechunk_step: Kernel,
+    moe_topic_ema_step: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);
         var k: Kernels = undefined;
         inline for (@typeInfo(Kernels).@"struct".field_names) |name| {
-            if (comptime std.mem.startsWith(u8, name, "attn_") and !std.mem.eql(u8, name, "attn_bwd_pre") and !std.mem.eql(u8, name, "attn_decode_step")) continue;
+            if (comptime std.mem.startsWith(u8, name, "attn_") and !std.mem.eql(u8, name, "attn_bwd_pre") and !std.mem.eql(u8, name, "attn_decode_step") and !std.mem.eql(u8, name, "attn_decode_step_var")) continue;
             @field(k, name) = try m.get(dev, name);
         }
         if (head_dim == 32) {

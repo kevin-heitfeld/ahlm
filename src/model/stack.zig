@@ -232,8 +232,7 @@ pub const Stack = struct {
             const x_out = self.xs[l + 1];
             if (f16_acts) {
                 if (self.moe != null) {
-                    try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
-                    try dev.launch(k.f32_to_f16_buf, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ a.h2.ptr, a.h2_f16.ptr, @as(i64, @intCast(N * d)), @as(f32, 1.0) });
+                    try dev.launch(k.rmsnorm_res_fwd_dual, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
                 } else {
                     try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
                 }
@@ -296,8 +295,7 @@ pub const Stack = struct {
             const x_out = self.xs[l + 1];
             if (f16_acts) {
                 if (self.moe != null) {
-                    try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
-                    try dev.launch(k.f32_to_f16_buf, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ a.h2.ptr, a.h2_f16.ptr, @as(i64, @intCast(N * d)), @as(f32, 1.0) });
+                    try dev.launch(k.rmsnorm_res_fwd_dual, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
                 } else {
                     try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
                 }
@@ -313,6 +311,81 @@ pub const Stack = struct {
             if (self.moe) |moe| {
                 const nv = if (dm.n_valid > 0) dm.n_valid else N;
                 try moe.forwardLayer(l, dev, k, P, a.h2, x_out, N, dm.ccount_ptr, dm.T, nv, dm.want_grad);
+            }
+            if (l + 1 == self.layers.len) {
+                try dev.launch(k.hpgm_add_inplace, add_grid, .{ 256, 1, 1 }, 0, .{ x_out.ptr, a.x_mid.ptr, ci(N * d) });
+            }
+        }
+    }
+
+    /// Single-position KV-cached forward step for `n_act` active sequences at variable per-sequence
+    /// cache slots (`seq_ids[0..n_act]`) and positions (`pos_arr[0..n_act]`), used by B-det chunk-level
+    /// `main` / `main_hi` stacks. Input must be in `xs[0][0..n_act*d]`; output in `xs[L][0..n_act*d]`.
+    pub fn forwardStepVar(
+        self: *Stack,
+        dev: *Device,
+        k: *const ops.Kernels,
+        P: Buf,
+        kv: *const KvCache,
+        layer_off: usize,
+        n_act: usize,
+        seq_ids: ops.IBuf,
+        pos_arr: ops.IBuf,
+        s_topic_kv: ?[]const Buf,
+    ) !void {
+        const dm = self.dims;
+        const N = n_act;
+        const d = dm.d;
+        const ff = dm.ff;
+        const H = dm.H;
+        const D = dm.D();
+        std.debug.assert(n_act > 0 and n_act <= kv.B_max and d == kv.d);
+        const nff = N * ff;
+        const gelu_grid = grid1((nff >> 2) + (nff & 3), 256);
+        const add_grid = grid1(((N * d) >> 2) + ((N * d) & 3), 256);
+        for (self.layers, self.acts, 0..) |lp, a, l| {
+            const x = self.xs[l];
+            const f16_acts = dev.fp16_tc and a.h1_f16.ptr != 0;
+            if (f16_acts) {
+                if (l == 0) {
+                    try dev.launch(k.rmsnorm_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, t(P, lp.g1).ptr, a.h1_f16.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                } else {
+                    try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.acts[l - 1].x_mid.ptr, x.ptr, t(P, lp.g1).ptr, x.ptr, a.h1_f16.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                }
+                try dev.gemmF16In(false, false, N, 3 * d, d, 1, a.h1_f16, 1.0, t(P, lp.wqkv), 1.0, 0, a.qkv);
+            } else {
+                if (l == 0) {
+                    try dev.launch(k.rmsnorm_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, t(P, lp.g1).ptr, a.h1.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                } else {
+                    try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.acts[l - 1].x_mid.ptr, x.ptr, t(P, lp.g1).ptr, x.ptr, a.h1.ptr, a.r1.ptr, ci(N), ci(d), dm.eps });
+                }
+                try dev.gemm(false, false, N, 3 * d, d, 1, a.h1, t(P, lp.wqkv), 0, a.qkv);
+            }
+            const kl = kv.k[layer_off + l];
+            const vl = kv.v[layer_off + l];
+            try dev.launch(k.attn_decode_step_var, .{ @intCast(H), @intCast(n_act), 1 }, .{ 32, 1, 1 }, 0, .{
+                a.qkv.ptr, kl.ptr, vl.ptr, a.o.ptr, seq_ids.ptr, pos_arr.ptr, ci(n_act), ci(kv.T_max), ci(H), ci(D), dm.rope_base, self.windows[l],
+            });
+            try dev.gemm(false, false, N, d, d, 1, a.o, t(P, lp.wo), 0, a.x_mid);
+            const x_out = self.xs[l + 1];
+            if (f16_acts) {
+                if (self.moe != null) {
+                    try dev.launch(k.rmsnorm_res_fwd_dual, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                } else {
+                    try dev.launch(k.rmsnorm_res_fwd_f16, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2_f16.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                }
+                try dev.gemmF16In(false, false, N, ff, d, 1, a.h2_f16, 1.0, t(P, lp.w1), 1.0, 0, a.a);
+                try dev.launch(k.gelu_fwd_f16, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u_f16.ptr, @as(i64, @intCast(nff)) });
+                try dev.gemmF16In(false, false, N, d, ff, 1, a.u_f16, 1.0, t(P, lp.w2), 1.0, 0, x_out);
+            } else {
+                try dev.launch(k.rmsnorm_res_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ x.ptr, a.x_mid.ptr, t(P, lp.g2).ptr, a.x_mid.ptr, a.h2.ptr, a.r2.ptr, ci(N), ci(d), dm.eps });
+                try dev.gemm(false, false, N, ff, d, 1, a.h2, t(P, lp.w1), 0, a.a);
+                try dev.launch(k.gelu_fwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, a.u.ptr, @as(i64, @intCast(nff)) });
+                try dev.gemm(false, false, N, d, ff, 1, a.u, t(P, lp.w2), 0, x_out);
+            }
+            if (self.moe) |moe| {
+                const st_buf: Buf = if (s_topic_kv) |stk| stk[l] else .{};
+                try moe.forwardStep(l, dev, k, P, a.h2, x_out, n_act, seq_ids, pos_arr, st_buf);
             }
             if (l + 1 == self.layers.len) {
                 try dev.launch(k.hpgm_add_inplace, add_grid, .{ 256, 1, 1 }, 0, .{ x_out.ptr, a.x_mid.ptr, ci(N * d) });
