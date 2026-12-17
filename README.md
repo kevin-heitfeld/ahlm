@@ -3340,3 +3340,24 @@ Open after M3:
   (`finA = 1.2357` vs `1.3479`) AND higher retention in all 4 quartiles (`η(end) = 0.147` vs `0.114`,
   `slowAll = +0.136` vs `+0.121`, `Q1 = +0.121` vs `+0.098`, `1.93×` `body_first` gap `+0.0310` vs
   `+0.0161`)**; see [the N16 256-expert & 1,024-article handoff report](docs/reports/persistent_learning_n16.md).
+- N17 (GPU speedups, out-of-domain continual transfer across arXiv/code/books with `< 0.0085` BPB Wikipedia
+  forgetting, & generative recall evaluation): commits `f0da477`, `d83c8b3`, and `20c997c` add zero-sync
+  grouped FP16 Tensor-Core `SlowMoE` kernels, `O(L)` KV-cached `B-det` decoding (`96.5×` fewer dream-generation
+  FLOPs: `2,941.2 TF → 30.5 TF`), VRAM-adaptive probe batching, and fused dual RMSNorm — cutting Colab L4
+  `256E` `w256` consolidation wall time **`4.57×`** (`4,078 s → 892 s`) and `FastMem` eval **`2.69×`**
+  (`507 s → 188 s`). Across **13 zero-retraining runs + 39 recall suites** on `n16-bdet384-hmoe256-enwiki-144k`
+  (`0 B` stored), `SlowMoE` consolidation (`ev2 + rel95 + α = 1.00`, `clip = 0.005`, `sparse-adamw`) transfers
+  directly to **3 completely unseen non-Wikipedia domains (`256` worlds / `2,080` docs each)**: slashing OOD
+  control BPB by **`−0.437` on arXiv**, **`−0.274` on Python code**, and **`−0.061` on PG-19 books** while
+  holding **held-out English Wikipedia forgetting (`256` unseen windows, `M = 0`) to `+0.0073..+0.0085` BPB
+  (`< 0.73 %`, `32×–57×` adaptation-to-forgetting ratio)**, AND delivering strong world-specific rare-entity
+  retention (`bf1_net = −0.036..−0.150` BPB, `17×–80×` `FastMem`, while `FastMem`-only saturates to `η ≈ 0`
+  on every domain). In `ahlm-bench recall` (`M = 0`, `FastMem` wiped), `slow` consistently wins **zero-context
+  rare-word completion (`Task B`)** across all 4 domains and all 4 quartiles (`bf1_top1`: `+1.19 pp` EnWiki,
+  `+2.49 pp` arXiv, `+4.95 pp` code, `+1.49 pp` books; `word_exact`: `+0.23..+0.87 pp`) and acquires OOD
+  generative syntax (LaTeX `$\displaystyle`, Python `(self)`/`return`, code `g4: 26.0 % → 62.6 %`), while
+  honestly exposing the **recognition-vs-free-recall gap (`Task A`)**: open-ended world-specific recall from
+  8-byte opaque tags (`#NNNNNN\n`) sits at `netRec ≈ 0.00 %` across all regimes and title-cued (`48 B`) recall
+  shows only marginal lift above `base` — identifying surprise-weighted / fact-focused consolidation and
+  content-addressable cue binding as the N18 frontier; see
+  [the N17 OOD transfer & generative recall report](docs/reports/persistent_learning_n17.md).
