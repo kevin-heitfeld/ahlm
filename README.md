@@ -3361,3 +3361,23 @@ Open after M3:
   shows only marginal lift above `base` — identifying surprise-weighted / fact-focused consolidation and
   content-addressable cue binding as the N18 frontier; see
   [the N17 OOD transfer & generative recall report](docs/reports/persistent_learning_n17.md).
+- N18 (free-recall ablations & sequential 4-domain lifelong learning `EnWiki → arXiv → Code → Books` over
+  `1,024` worlds / `8,224` docs): across 11 zero-retraining runs on `n16-bdet384-hmoe256-enwiki-144k` (commit
+  `f6085d6`), adding **`--consolidate-on-intro` (`0 B` stored)** fixes the `blocked` parity blind spot (where
+  `--consolidate-every 2` skipped 100 % of `doc 0` intro docs) and achieves a **strict universal Pareto win**
+  over N17 (`η(end): 0.353 → 0.380`, `slowAll: 0.388 → 0.407`, `bf1A: 1.5010 → 1.4906`, EnWiki forgetting
+  `+0.0035 → +0.0032`, greedy `48 B` recall `hits: 1.02 base / 1.03 N17 → 1.14`, `any_hit: 60.9 % → 64.5 %`,
+  `lcs: 23.6 → 24.9 B`). Controlled ablations decisively falsify surprise-thresholding (`--surp-thresh 1.5`
+  breaks probability calibration, halving `slowAll` to `0.201` and raising drift `7×`), wider `clip`
+  (`0.015–0.025` degrades both drift and free recall), and synthetic title-cue stitching (`--cur-title-cue`
+  corrupts byte-48 syntax transitions). On the **`1,024`-world (`16.8 MB`) 4-domain lifelong stream**
+  ([build_n18_multidomain.py](scripts/build_n18_multidomain.py)), **`0 B` interleaved `SlowMoE`** proves the
+  `256`-expert model has full capacity to hold **all 4 domains simultaneously** (`η(end) = 0.799`, `slowAll =
+  0.730`, `lost = 0.04`, `finA = 1.6094` vs `FM 1.7804`, `arXiv −0.438`, `Code −0.203`, `Books −0.048` BPB,
+  held-out EnWiki forgetting only **`+0.0049` BPB = `+0.42 %`**), while **strict sequential `EnWiki → arXiv →
+  Code → Books`** preserves EnWiki (`+0.0070` BPB forgetting) and Phase-4 Books plasticity (`−0.062`) but
+  reveals **OOD-to-OOD backward forgetting** (`arXiv` erodes `−0.398 → −0.075` = `81 %`, `Code` erodes `−0.256 →
+  −0.124` = `50 %`, `lost = 0.94`) caused by `anchor_refresh` drawing 100 % of anchors from Wikipedia-only
+  $\theta_0$ — pointing directly to N19 dual-anchor self-distillation ($\theta_0$ + rolling $\theta_{\text{self}}$
+  REM anchors) and per-expert stiffness; see
+  [the N18 free-recall & 4-domain lifelong report](docs/reports/persistent_learning_n18.md).
