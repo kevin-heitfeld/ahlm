@@ -423,20 +423,70 @@ pub const Model = struct {
         return self.opt.step(&self.k, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, h);
     }
 
-    /// N19 EWC-lite per-expert stiffness: computes `stiff_buf[l * E + e] = 1 / (1 + stiff * (rms_e / ref_scale)^2)`
+    /// N19/N20 EWC-lite per-expert stiffness: computes
+    ///   `r_e = rms_e / ref_scale`, `d_e = max(0, r_e - thresh)`, `stiff_buf[l*E+e] = 1 / (1 + stiff * d_e^power)`
     /// from each SlowMoE expert's RMS displacement `(p - p0)` across `(w1, w2)`.
-    pub fn computeMoeStiffness(self: *const Model, params_0: Buf, stiff_buf: Buf, stiff: f32, ref_scale: f32) !void {
+    pub fn computeMoeStiffness(self: *const Model, params_0: Buf, stiff_buf: Buf, stiff: f32, ref_scale: f32, thresh: f32, power: f32) !void {
         const E: usize = self.c.moe.experts;
         if (E == 0 or self.lay.moe.len == 0) return error.InvalidConfig;
         const n_exp: usize = @as(usize, self.c.d_model) * @as(usize, self.c.moe.d_exp);
-        const inv_ref_sq: f32 = 1.0 / (ref_scale * ref_scale);
+        const inv_ref: f32 = 1.0 / ref_scale;
         for (self.lay.moe, 0..) |lp, l| {
             try self.dev.launch(self.k.moe_expert_stiffness, .{ @intCast(E), 1, 1 }, .{ 256, 1, 1 }, 0, .{
                 t(self.params, lp.w1).ptr, t(params_0, lp.w1).ptr,
                 t(self.params, lp.w2).ptr, t(params_0, lp.w2).ptr,
-                stiff_buf.slice(l * E, E).ptr, ci(E), ci(n_exp), ci(n_exp), stiff, inv_ref_sq,
+                stiff_buf.slice(l * E, E).ptr, ci(E), ci(n_exp), ci(n_exp), stiff, inv_ref, thresh, power,
             });
         }
+    }
+
+    /// N20 drift-free tag-free semantic chunk embedding: runs ONLY the frozen lower encoder + boundary
+    /// router + lower `main` stack (before FastMem and SlowMoE) on `[BOS, body_bytes]` and mean-pools
+    /// chunk representations into `out_embed[0..d_model]`. Invariant to FastMem state M and SlowMoE updates.
+    pub fn extractEmbed(self: *Model, body_bytes: []const u8, out_embed: []f32) !void {
+        const d: usize = self.c.d_model;
+        std.debug.assert(out_embed.len == d);
+        @memset(out_embed, 0);
+        if (body_bytes.len == 0) return;
+        const L_body = @min(body_bytes.len, self.max_t - 1);
+        const L = L_body + 1;
+        var in_h: [1024]i32 = undefined;
+        std.debug.assert(L <= in_h.len);
+        in_h[0] = @intCast(@import("config.zig").bos);
+        for (0..L_body) |i| in_h[i + 1] = body_bytes[i];
+
+        const dev = self.dev;
+        const k = &self.k;
+        const P = self.params;
+        if (self.opt.params_f16.ptr != 0) dev.bindParamsShadow(P, self.opt.params_f16);
+        self.setShape(1, L);
+        try dev.upload(i32, self.inputs.slice(0, L), in_h[0..L]);
+        try dev.launch(k.embed_fwd, grid1(L * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, t(P, self.lay.emb).ptr, self.enc.input().ptr, ci(L), ci(d) });
+        try self.enc.forward(dev, k, P);
+        const h = self.enc.output();
+        try dev.gemm(false, false, L, d, d, 1, h, t(P, self.lay.wq), 0, self.qr);
+        try dev.gemm(false, false, L, d, d, 1, h, t(P, self.lay.wk), 0, self.kr);
+        try dev.launch(k.route_fwd, grid1(L * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qr.ptr, self.kr.ptr, self.prob.ptr, ci(1), ci(L), ci(d) });
+        try dev.launch(k.segment_scan, grid1(1, 64), .{ 64, 1, 1 }, 0, .{ self.prob.ptr, self.bnd.ptr, self.cid.ptr, self.cstart.ptr, self.ccount.ptr, ci(1), ci(L), ci(self.c.n_max) });
+        try dev.download(i32, self.host_counts[0..1], self.ccount.slice(0, 1));
+        const Tc: usize = @max(@as(usize, 1), @as(usize, @intCast(self.host_counts[0])));
+        self.main.dims.B = 1;
+        self.main.dims.T = Tc;
+        try dev.launch(k.gather_rows, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+        try self.main.forward(dev, k, P);
+
+        const tmp = try self.gpa.alloc(f32, Tc * d);
+        defer self.gpa.free(tmp);
+        try dev.download(f32, tmp, self.main.output().slice(0, Tc * d));
+        // Skip chunk 0 (BOS-anchored boundary chunk) when Tc > 1 for cleaner content-only pooling.
+        const c0: usize = if (Tc > 1) 1 else 0;
+        const cnt: f32 = @floatFromInt(Tc - c0);
+        for (c0..Tc) |ci_i| {
+            const row = tmp[ci_i * d ..][0..d];
+            for (0..d) |f_i| out_embed[f_i] += row[f_i];
+        }
+        const inv = 1.0 / cnt;
+        for (0..d) |f_i| out_embed[f_i] *= inv;
     }
 
     /// N19 per-expert stiffened sparse AdamW step for `consolidate_scope == .main_moe`:
@@ -1248,27 +1298,37 @@ test "B-det N19 per-expert stiffness dampens displaced experts and matches spars
     const stiff_d = try dev.alloc(f32, model.lay.moe.len * E);
     defer dev.free(stiff_d);
 
-    // Displace expert 0 by +0.0025 (exact ref_scale) while leaving experts 1..3 untouched.
+    // Displace expert 0 by +0.0025 (exact ref_scale) and expert 1 by +0.0005 (0.2*ref_scale), leaving 2..3 untouched.
     const p_init = try gpa.dupe(f32, p0_h);
     defer gpa.free(p_init);
     for (0..n_exp) |i| {
         p_init[lp.w1.off + i] += 0.0025;
         p_init[lp.w2.off + i] += 0.0025;
+        p_init[lp.w1.off + n_exp + i] += 0.0005;
+        p_init[lp.w2.off + n_exp + i] += 0.0005;
     }
     try model.setParams(p_init);
-    try model.computeMoeStiffness(p0_d, stiff_d, 8.0, 0.0025);
+    // Test 1: N20 thresholded stiffness (thresh = 0.5, power = 2.0):
+    //   expert 0 (r=1.0 -> d=0.5 -> scale=1/(1+8*0.25)=1/3), expert 1 (r=0.2 <= 0.5 -> scale=1.0!).
+    try model.computeMoeStiffness(p0_d, stiff_d, 8.0, 0.0025, 0.5, 2.0);
     var st_h: [4]f32 = undefined;
     try dev.download(f32, &st_h, stiff_d.slice(0, E));
-    try testing.expectApproxEqAbs(@as(f32, 1.0 / 9.0), st_h[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), st_h[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 1.0), st_h[1], 1e-6);
 
-    // Apply identical constant gradient to expert 0 and expert 1 (zero everywhere else).
+    // Test 2: N19 default (thresh = 0.0, power = 2.0) + exact 1/9x optimizer dampening.
+    try model.computeMoeStiffness(p0_d, stiff_d, 8.0, 0.0025, 0.0, 2.0);
+    try dev.download(f32, &st_h, stiff_d.slice(0, E));
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 9.0), st_h[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), st_h[2], 1e-6);
+
+    // Apply identical constant gradient to expert 0 and expert 2 (zero everywhere else).
     const g_h = try gpa.alloc(f32, model.paramTotal());
     defer gpa.free(g_h);
     @memset(g_h, 0);
     for (0..n_exp) |i| {
         g_h[lp.w1.off + i] = 0.01;
-        g_h[lp.w1.off + n_exp + i] = 0.01;
+        g_h[lp.w1.off + 2 * n_exp + i] = 0.01;
     }
     try dev.upload(f32, model.grads, g_h);
     const hp: ops.AdamW = .{ .lr = 1e-3, .weight_decay = 0.0, .clip = 10.0, .sparse = true };
@@ -1277,8 +1337,16 @@ test "B-det N19 per-expert stiffness dampens displaced experts and matches spars
     defer gpa.free(p_after);
     try model.getParams(p_after);
     const d0 = @abs(p_after[lp.w1.off] - p_init[lp.w1.off]);
-    const d1 = @abs(p_after[lp.w1.off + n_exp] - p_init[lp.w1.off + n_exp]);
     const d2 = @abs(p_after[lp.w1.off + 2 * n_exp] - p_init[lp.w1.off + 2 * n_exp]);
-    try testing.expectApproxEqRel(d1 / 9.0, d0, 1e-4);
-    try testing.expectEqual(@as(f32, 0.0), d2);
+    const d3 = @abs(p_after[lp.w1.off + 3 * n_exp] - p_init[lp.w1.off + 3 * n_exp]);
+    try testing.expectApproxEqRel(d2 / 9.0, d0, 1e-4);
+    try testing.expectEqual(@as(f32, 0.0), d3);
+
+    // Test 3: N20 drift-free tag-free extractEmbed produces identical vectors before/after SlowMoE change.
+    var emb1: [64]f32 = undefined;
+    var emb2: [64]f32 = undefined;
+    try model.extractEmbed("Quantum entanglement in superconducting qubits", &emb1);
+    try model.setParams(p0_h);
+    try model.extractEmbed("Quantum entanglement in superconducting qubits", &emb2);
+    for (emb1, emb2) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
 }

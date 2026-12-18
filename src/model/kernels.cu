@@ -4250,13 +4250,14 @@ extern "C" __global__ void moe_topic_ema_step(const float* h2, float* s_state, f
 // ================================================================ N19 Per-Expert Cumulative-Displacement Stiffness
 
 // One block (256 threads) per SlowMoE expert e in [0, E): computes RMS displacement from θ_0 across
-// (w1, w2) and outputs an EWC-lite per-expert LR multiplier:
-//   stiff_scale[e] = 1 / (1 + stiff * (rms_e / ref_scale)^2)
-// Untouched experts (rms_e == 0) stay at 1.0 (full plasticity); already-specialized experts stiffen smoothly.
+// (w1, w2) and outputs an EWC-lite per-expert LR multiplier (N19/N20):
+//   r_e = rms_e / ref_scale, d_e = max(0, r_e - thresh)
+//   stiff_scale[e] = 1 / (1 + stiff * d_e^power)
+// Experts with r_e <= thresh stay at 1.0 (full plasticity); specialized experts stiffen smoothly.
 extern "C" __global__ void moe_expert_stiffness(const float* p_w1, const float* p0_w1,
                                                 const float* p_w2, const float* p0_w2,
                                                 float* stiff_scale, int E, int n_w1, int n_w2,
-                                                float stiff, float inv_ref_sq) {
+                                                float stiff, float inv_ref, float thresh, float power) {
     int e = blockIdx.x;
     if (e >= E) return;
     int tid = threadIdx.x;
@@ -4279,8 +4280,15 @@ extern "C" __global__ void moe_expert_stiffness(const float* p_w1, const float* 
         float tot = sh[tid];
         for (int off = 4; off >= 1; off >>= 1) tot += __shfl_xor_sync(0xffu, tot, off);
         if (tid == 0) {
-            float mean_sq = tot / (float)(n_w1 + n_w2);
-            stiff_scale[e] = 1.f / (1.f + stiff * mean_sq * inv_ref_sq);
+            float rms = sqrtf(tot / (float)(n_w1 + n_w2));
+            float r = rms * inv_ref;
+            float d = r - thresh;
+            if (d <= 0.f) {
+                stiff_scale[e] = 1.f;
+            } else {
+                float dp = (power == 2.f) ? (d * d) : (power == 4.f ? (d * d * d * d) : powf(d, power));
+                stiff_scale[e] = 1.f / (1.f + stiff * dp);
+            }
         }
     }
 }

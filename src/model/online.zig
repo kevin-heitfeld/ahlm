@@ -635,17 +635,23 @@ pub const Options = struct {
     self_anchor_frac: f32 = 0.0,
     /// N19 contrastive guidance strength γ for θ_self REM anchor dreams (`f(θ_self, 0)` vs `f(θ_0, 0)`).
     self_anchor_cfg: f32 = 1.5,
-    /// N19 EWC-lite per-expert stiffness λ >= 0 (`scope=main_moe`): scales expert e's LR by
-    /// `1 / (1 + λ * (rms_e / ref)^2)` so already-specialized experts resist overwriting by new domains.
+    /// N19/N20 EWC-lite per-expert stiffness λ >= 0 (`scope=main_moe`): scales expert e's LR by
+    /// `1 / (1 + λ * max(0, rms_e/ref - thresh)^power)` so specialized experts resist overwriting.
     expert_stiff: f32 = 0.0,
+    /// N20 dead-zone threshold `r_0 >= 0` below which lightly-touched experts keep 1.0x plasticity.
+    expert_stiff_thresh: f32 = 0.0,
+    /// N20 stiffness wall exponent `p > 0` (default 2.0 = quadratic; 4.0 = sharp quartic wall).
+    expert_stiff_power: f32 = 2.0,
     /// N19 hybrid episodic memory capacity in episode slots (0 = off; honestly counted in `stored_bytes`).
     epi_cap: usize = 0,
     /// N19 bytes stored per episode in the hybrid episodic store (`ws.tag_len .. N`, default 256).
     epi_bytes: usize = 256,
     /// N19 episodic eviction policy (`intros` LRU per world, or `fifo` ring buffer).
     epi_policy: episodic.Policy = .intros,
-    /// N19 episodic retrieval key mode (`tag`, `content`, or `tag_or_content`).
+    /// N19/N20 episodic retrieval key mode (`tag`, `content`, `tag_or_content`, `embed`, `sem_lex`).
     epi_key: episodic.KeyMode = .tag,
+    /// N20 gate FastMem off (`M = 0`) whenever an episodic prefix hits (prevents saturated M interference).
+    epi_gate_fm: bool = false,
 };
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -1015,7 +1021,7 @@ fn Driver(comptime M: type) type {
 
         /// Score probes (forward only) in batches of B; results into `out`. `prefix[x]`, if given and
         /// not null, replaces the first half of probe ids[x] by that stream document (`retrieve`).
-        fn scoreProbes(self: *Self, ids: []const usize, results: []Tally, prefix: ?[]const ?usize, fm_state: ?ops.Buf, probes_info: []const ProbeInfo, epi_store: ?*const episodic.Store) !void {
+        fn scoreProbes(self: *Self, ids: []const usize, results: []Tally, prefix: ?[]const ?usize, fm_state: ?ops.Buf, probes_info: []const ProbeInfo, epi_store: ?*const episodic.Store, epi_gate_fm: bool) !void {
             const W = 2 * self.N;
             if (fm_state) |ms| {
                 const max_b_model: usize = if (comptime M == bdet.Model) self.model.max_b else self.model.fm.max_streams;
@@ -1109,7 +1115,7 @@ fn Driver(comptime M: type) type {
                             }
                         }
                         if (n == 0) break;
-                        try self.replicateMem(ms, n);
+                        if (epi_gate_fm) try self.model.resetMem() else try self.replicateMem(ms, n);
                         self.model.setShape(n, L_tot);
                         self.model.setMemMode(n, L_tot, false);
                         for (0..n) |b| {
@@ -1236,7 +1242,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.method == .consolidate) {
         const min_rep_len = if (uses_world_store) cue_len_cfg else ws.tag_len;
         const moe_ok = if (comptime M == bdet.Model) c.moe.enabled() else false;
-        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or o.self_anchor_frac < 0 or o.self_anchor_frac > 1 or o.self_anchor_cfg < 0 or o.expert_stiff < 0 or (o.expert_stiff > 0 and (o.consolidate_scope != .main_moe or !moe_ok)) or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
+        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or o.self_anchor_frac < 0 or o.self_anchor_frac > 1 or o.self_anchor_cfg < 0 or o.expert_stiff < 0 or o.expert_stiff_thresh < 0 or o.expert_stiff_power <= 0 or (o.expert_stiff > 0 and (o.consolidate_scope != .main_moe or !moe_ok)) or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
             std.log.err("invalid consolidation parameters", .{});
             return error.InvalidConfig;
         }
@@ -1402,6 +1408,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     }
     var con_stiff_mean_last: f64 = 1.0;
     var con_stiff_min_last: f64 = 1.0;
+    var con_stiff_free_last: f64 = 1.0;
 
     // N19 hybrid episodic store (optional; strictly causal, honestly counted in stored_bytes).
     var epi_store: ?episodic.Store = null;
@@ -1497,10 +1504,15 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
     if (uses_mem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b{s}, {d} B state)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), if (c.mem.soft_norm) " sn" else "", c.mem.storedBytes() });
-    if (o.method == .consolidate) try log.print(", consolidate every={d}{s} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2}/ref={d}/self={d:.2}@cfg{d:.1},cue={d}B{s}) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} surp_thr={d:.2} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1} clip={e:.1} stiff={d:.1}{s}", .{
-        o.consolidate_every, if (o.consolidate_on_intro) "+intro" else "", o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, o.anchor_refresh, o.self_anchor_frac, o.self_anchor_cfg, cue_len_cfg, if (o.cur_title_cue) "+tcue" else "", @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, o.surp_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd, o.anchor_clip, o.expert_stiff, if (o.sparse_adamw) " sparse-adamw" else "",
-    });
-    if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), es.storedBytes() });
+    if (o.method == .consolidate) {
+        try log.print(", consolidate every={d}{s} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2}/ref={d}/self={d:.2}@cfg{d:.1},cue={d}B{s}) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s}", .{
+            o.consolidate_every, if (o.consolidate_on_intro) "+intro" else "", o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, o.anchor_refresh, o.self_anchor_frac, o.self_anchor_cfg, cue_len_cfg, if (o.cur_title_cue) "+tcue" else "", @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope),
+        });
+        try log.print(" alpha={d:.2} temp={d:.2} kl_thr={d:.3} surp_thr={d:.2} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1} clip={e:.1} stiff={d:.1}(t={d:.2},p={d:.1}){s}", .{
+            o.distill_alpha, o.distill_temp, o.kl_thresh, o.surp_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd, o.anchor_clip, o.expert_stiff, o.expert_stiff_thresh, o.expert_stiff_power, if (o.sparse_adamw) " sparse-adamw" else "",
+        });
+    }
+    if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", es.storedBytes() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
     try log.flush();
@@ -1540,7 +1552,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const base = try arena.alloc(Tally, P);
     {
         for (0..P) |j| try ids.append(arena, j);
-        try drv.scoreProbes(ids.items, base, null, m_stream, probes, null);
+        try drv.scoreProbes(ids.items, base, null, m_stream, probes, null, false);
         eval_flops_bytes += P * T;
         @memcpy(cache, base);
         @memset(cache_version, drv.version);
@@ -1606,7 +1618,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 // followed by standard single-doc FastMem write on doc_i so FastMem M stays invariant.
                 const L_ep = hit.data.len;
                 const L_tot = L_ep + N;
-                try dev.copy(f32, model.fm.m_init.slice(0, ms.len), ms);
+                if (o.epi_gate_fm) try model.resetMem() else try dev.copy(f32, model.fm.m_init.slice(0, ms.len), ms);
                 model.setShape(1, L_tot);
                 model.setMemMode(1, L_tot, false);
                 drv.setPrefixDocSlot(0, hit.data, cur_doc_bytes_pre);
@@ -1920,17 +1932,20 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         if (comptime M == bdet.Model) {
                             if (moe_stiff_d) |sb| {
                                 const ref_sc: f32 = if (o.anchor_clip > 0) o.anchor_clip * 0.5 else 0.0025;
-                                try model.computeMoeStiffness(params_0.?, sb, o.expert_stiff, ref_sc);
+                                try model.computeMoeStiffness(params_0.?, sb, o.expert_stiff, ref_sc, o.expert_stiff_thresh, o.expert_stiff_power);
                                 if (con_cycles <= 5 or con_cycles % 16 == 0) {
                                     try dev.download(f32, moe_stiff_h, sb);
                                     var sm: f64 = 0;
                                     var smin: f64 = 1.0;
+                                    var n_free: usize = 0;
                                     for (moe_stiff_h) |v| {
                                         sm += v;
                                         smin = @min(smin, @as(f64, v));
+                                        if (v >= 0.90) n_free += 1;
                                     }
                                     con_stiff_mean_last = sm / @as(f64, @floatFromInt(moe_stiff_h.len));
                                     con_stiff_min_last = smin;
+                                    con_stiff_free_last = @as(f64, @floatFromInt(n_free)) / @as(f64, @floatFromInt(moe_stiff_h.len));
                                 }
                             }
                         }
@@ -2397,7 +2412,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 }
             }
             const epi_ptr: ?*const episodic.Store = if (epi_store) |*es| es else null;
-            try drv.scoreProbes(pending.items, tmp[0..pending.items.len], if (o.method == .retrieve) pre_ids.items else null, m_stream, probes, epi_ptr);
+            try drv.scoreProbes(pending.items, tmp[0..pending.items.len], if (o.method == .retrieve) pre_ids.items else null, m_stream, probes, epi_ptr, o.epi_gate_fm);
             eval_flops_bytes += pending.items.len * T;
             for (pending.items, 0..) |j, x| {
                 cache[j] = tmp[x];
@@ -2645,7 +2660,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             if (pv == .after or pv == .never) try slow_ids.append(arena, r.probe);
         }
         const slow_res = try arena.alloc(Tally, slow_ids.items.len);
-        try drv.scoreProbes(slow_ids.items, slow_res, null, m_zero, probes, null);
+        try drv.scoreProbes(slow_ids.items, slow_res, null, m_zero, probes, null, false);
         var slow_recs: std.ArrayList(Rec) = .empty;
         for (slow_ids.items, slow_res) |pid, t| try slow_recs.append(arena, .{ .event = final_ev, .probe = pid, .t = t });
         const sn_end = sumOf(slow_recs.items, probes, null, .never);
@@ -2801,8 +2816,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("self_anchor_frac", o.self_anchor_frac);
             try j.fieldFloat("self_anchor_cfg", o.self_anchor_cfg);
             try j.fieldFloat("expert_stiff", o.expert_stiff);
+            try j.fieldFloat("expert_stiff_thresh", o.expert_stiff_thresh);
+            try j.fieldFloat("expert_stiff_power", o.expert_stiff_power);
             try j.fieldFloat("expert_stiff_mean_scale", con_stiff_mean_last);
             try j.fieldFloat("expert_stiff_min_scale", con_stiff_min_last);
+            try j.fieldFloat("expert_stiff_free_frac", con_stiff_free_last);
             try j.fieldInt("cue_bytes", cue_len_cfg);
             try j.fieldFloat("dream_cfg", o.dream_cfg);
             try j.fieldStr("dream_ref", @tagName(o.dream_ref));
@@ -2832,6 +2850,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldInt("epi_bytes", es.epi_bytes);
             try j.fieldStr("policy", @tagName(es.policy));
             try j.fieldStr("key_mode", @tagName(es.key_mode));
+            try j.fieldBool("gate_fm", o.epi_gate_fm);
             try j.fieldInt("stored_slots", es.n);
             try j.fieldInt("stored_bytes", es.storedBytes());
             try j.fieldFloat("preq_hit_rate", if (epi_preq_later > 0) @as(f64, @floatFromInt(epi_preq_hits)) / @as(f64, @floatFromInt(epi_preq_later)) else 0.0);

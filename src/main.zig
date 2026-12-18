@@ -338,10 +338,13 @@ const Args = struct {
     self_anchor_frac: f32 = 0.0,
     self_anchor_cfg: f32 = 1.5,
     expert_stiff: f32 = 0.0,
+    expert_stiff_thresh: f32 = 0.0,
+    expert_stiff_power: f32 = 2.0,
     epi_cap: usize = 0,
     epi_bytes: usize = 256,
     epi_policy: []const u8 = "intros",
     epi_key: ?[]const u8 = null,
+    epi_gate_fm: bool = false,
     cue_bytes_given: bool = false,
     gen_bytes: usize = 192,
     recall_temp: f32 = 0.0,
@@ -451,6 +454,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--cur-title-cue")) {
             a.cur_title_cue = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--epi-gate-fm")) {
+            a.epi_gate_fm = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -712,6 +719,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.self_anchor_cfg = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--expert-stiff")) {
             a.expert_stiff = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--expert-stiff-thresh")) {
+            a.expert_stiff_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--expert-stiff-power")) {
+            a.expert_stiff_power = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-cap")) {
             a.epi_cap = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-bytes")) {
@@ -1191,6 +1202,8 @@ pub fn main(init: std.process.Init) !u8 {
             .self_anchor_frac = args.self_anchor_frac,
             .self_anchor_cfg = args.self_anchor_cfg,
             .expert_stiff = args.expert_stiff,
+            .expert_stiff_thresh = args.expert_stiff_thresh,
+            .expert_stiff_power = args.expert_stiff_power,
             .epi_cap = args.epi_cap,
             .epi_bytes = args.epi_bytes,
             .epi_policy = std.meta.stringToEnum(episodic.Policy, args.epi_policy) orelse {
@@ -1198,9 +1211,10 @@ pub fn main(init: std.process.Init) !u8 {
                 return 2;
             },
             .epi_key = if (args.epi_key) |ek| std.meta.stringToEnum(episodic.KeyMode, ek) orelse {
-                std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content)", .{ek});
+                std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content | embed | sem_lex)", .{ek});
                 return 2;
             } else .tag,
+            .epi_gate_fm = args.epi_gate_fm,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "recall")) {
@@ -1210,7 +1224,7 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         };
         const epi_km: ?episodic.KeyMode = if (args.epi_key) |ek| std.meta.stringToEnum(episodic.KeyMode, ek) orelse {
-            std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content)", .{ek});
+            std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content | embed | sem_lex)", .{ek});
             return 2;
         } else null;
         try recall.run(gpa, io, .{

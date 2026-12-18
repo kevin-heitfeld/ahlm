@@ -32,6 +32,10 @@ pub const KeyMode = enum(u8) {
     content = 1,
     /// Exact tag lookup first, falling back to content-addressable lookup.
     tag_or_content = 2,
+    /// N20 strictly tag-free frozen neural chunk-embedding lookup (int8 centered-cosine similarity).
+    embed = 3,
+    /// N20 strictly tag-free fused lexical 4-gram + neural embedding lookup.
+    sem_lex = 4,
 };
 
 pub const SlotMatch = struct {
@@ -135,6 +139,7 @@ pub const Store = struct {
     policy: Policy,
     key_mode: KeyMode,
     min_sim: f32 = 0.45,
+    min_embed_sim: f32 = 0.25,
     n: usize = 0,
     next: usize = 0,
     clock: u64 = 0,
@@ -148,6 +153,13 @@ pub const Store = struct {
     grams: [][]u32,
     gram_df: std.AutoHashMap(u32, u32),
     tag_map: std.AutoHashMap(u32, usize),
+    // N20 optional int8-quantized neural embeddings + online corpus mean for anisotropy removal
+    emb_dim: usize = 0,
+    emb_q: []i8 = &.{},
+    emb_scale: []f32 = &.{},
+    emb_valid: []bool = &.{},
+    emb_sum: []f64 = &.{},
+    emb_count: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, cap: usize, epi_bytes: usize, policy: Policy, key_mode: KeyMode) !Store {
         const data_buf = try gpa.alloc(u8, cap * epi_bytes);
@@ -186,6 +198,12 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        if (self.emb_dim > 0) {
+            self.gpa.free(self.emb_q);
+            self.gpa.free(self.emb_scale);
+            self.gpa.free(self.emb_valid);
+            self.gpa.free(self.emb_sum);
+        }
         for (self.grams[0..self.n]) |g| {
             if (g.len > 0) self.gpa.free(g);
         }
@@ -200,13 +218,76 @@ pub const Store = struct {
         self.gpa.free(self.data_buf);
     }
 
-    /// Conservative persistent storage cost (bytes): raw episode payload + tag/Bloom index metadata.
+    /// Allocate optional int8-quantized neural embedding table (`cap * dim` int8 + `cap` f32 scales).
+    pub fn initEmbeddings(self: *Store, dim: usize) !void {
+        if (dim == 0 or self.emb_dim == dim) return;
+        if (self.emb_dim > 0) {
+            self.gpa.free(self.emb_q);
+            self.gpa.free(self.emb_scale);
+            self.gpa.free(self.emb_valid);
+            self.gpa.free(self.emb_sum);
+        }
+        const eq = try self.gpa.alloc(i8, self.cap * dim);
+        errdefer self.gpa.free(eq);
+        const es = try self.gpa.alloc(f32, self.cap);
+        errdefer self.gpa.free(es);
+        const ev = try self.gpa.alloc(bool, self.cap);
+        errdefer self.gpa.free(ev);
+        const esum = try self.gpa.alloc(f64, dim);
+        errdefer self.gpa.free(esum);
+        @memset(eq, 0);
+        @memset(es, 0);
+        @memset(ev, false);
+        @memset(esum, 0);
+        self.emb_dim = dim;
+        self.emb_q = eq;
+        self.emb_scale = es;
+        self.emb_valid = ev;
+        self.emb_sum = esum;
+        self.emb_count = 0;
+    }
+
+    /// Quantize `vec[0..emb_dim]` to int8 in slot `slot` and maintain exact online corpus mean `emb_sum`.
+    pub fn setSlotEmbed(self: *Store, slot: usize, vec: []const f32) void {
+        const d = self.emb_dim;
+        std.debug.assert(d > 0 and vec.len == d and slot < self.cap);
+        if (self.emb_valid[slot]) {
+            const old_sc: f64 = self.emb_scale[slot];
+            const old_q = self.emb_q[slot * d ..][0..d];
+            for (0..d) |j| self.emb_sum[j] -= @as(f64, @floatFromInt(old_q[j])) * old_sc;
+            self.emb_count -= 1;
+            self.emb_valid[slot] = false;
+        }
+        var mx: f32 = 0;
+        for (vec) |v| mx = @max(mx, @abs(v));
+        const sc: f32 = if (mx > 1e-12) mx / 127.0 else 0.0;
+        const inv_sc: f32 = if (sc > 0.0) 1.0 / sc else 0.0;
+        const dst_q = self.emb_q[slot * d ..][0..d];
+        for (0..d) |j| {
+            const qf = std.math.clamp(@round(vec[j] * inv_sc), -127.0, 127.0);
+            const qi: i8 = @intFromFloat(qf);
+            dst_q[j] = qi;
+            self.emb_sum[j] += @as(f64, @floatFromInt(qi)) * @as(f64, sc);
+        }
+        self.emb_scale[slot] = sc;
+        self.emb_valid[slot] = true;
+        self.emb_count += 1;
+    }
+
+    pub fn slotBody(self: *const Store, s: usize) []const u8 {
+        const sl = self.slotSlice(s);
+        return if (sl.len > ws.tag_len) sl[ws.tag_len..] else sl[0..0];
+    }
+
+    /// Conservative persistent storage cost (bytes): raw episode payload + index metadata + int8 embeddings.
     pub fn storedBytes(self: *const Store) usize {
         if (self.cap == 0) return 0;
         const meta: usize = switch (self.key_mode) {
             .tag => 4,
             .content => 32,
             .tag_or_content => 36,
+            .embed => self.emb_dim + 4,
+            .sem_lex => 32 + self.emb_dim + 4,
         };
         return self.cap * (self.epi_bytes + meta);
     }
@@ -217,6 +298,14 @@ pub const Store = struct {
 
     fn writeSlot(self: *Store, slot: usize, is_occupied: bool, doc: []const u8, tag: u32) !void {
         if (is_occupied) {
+            if (self.emb_dim > 0 and self.emb_valid[slot]) {
+                const d = self.emb_dim;
+                const old_sc: f64 = self.emb_scale[slot];
+                const old_q = self.emb_q[slot * d ..][0..d];
+                for (0..d) |j| self.emb_sum[j] -= @as(f64, @floatFromInt(old_q[j])) * old_sc;
+                self.emb_count -= 1;
+                self.emb_valid[slot] = false;
+            }
             // Decrement DF of evicted slot's 4-grams and remove stale tag_map entry if it still points here.
             for (self.grams[slot]) |g| {
                 if (self.gram_df.getPtr(g)) |cnt| {
@@ -347,13 +436,163 @@ pub const Store = struct {
         return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_w / total_w };
     }
 
-    /// Dispatch query according to `self.key_mode` (when `.content`, `tag` is ignored completely).
-    pub fn query(self: *const Store, cue: []const u8, tag: ?u32) ?SlotMatch {
+    /// Strictly tag-free neural chunk-embedding lookup using online mean-centered cosine similarity.
+    pub fn queryEmbed(self: *const Store, q_vec: []const f32, thresh_override: ?f32) ?SlotMatch {
+        const d = self.emb_dim;
+        if (d == 0 or self.emb_count == 0 or q_vec.len != d) return null;
+        const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
+        var mu_buf: [1024]f32 = undefined;
+        var qc_buf: [1024]f32 = undefined;
+        std.debug.assert(d <= mu_buf.len);
+        const mu = mu_buf[0..d];
+        const qc = qc_buf[0..d];
+        var q_norm_sq: f64 = 0;
+        for (0..d) |j| {
+            const mj: f32 = @floatCast(self.emb_sum[j] * inv_n);
+            mu[j] = mj;
+            const c = q_vec[j] - mj;
+            qc[j] = c;
+            q_norm_sq += @as(f64, c) * @as(f64, c);
+        }
+        if (q_norm_sq <= 1e-12) return null;
+        const inv_qn: f64 = 1.0 / @sqrt(q_norm_sq);
+
+        const thresh: f32 = thresh_override orelse self.min_embed_sim;
+        var best_slot: ?usize = null;
+        var best_sim: f32 = thresh;
+        for (0..self.n) |s| {
+            if (!self.emb_valid[s]) continue;
+            const sc: f32 = self.emb_scale[s];
+            const sq = self.emb_q[s * d ..][0..d];
+            var dot: f64 = 0;
+            var s_norm_sq: f64 = 0;
+            for (0..d) |j| {
+                const vc = @as(f32, @floatFromInt(sq[j])) * sc - mu[j];
+                dot += @as(f64, qc[j]) * @as(f64, vc);
+                s_norm_sq += @as(f64, vc) * @as(f64, vc);
+            }
+            if (s_norm_sq <= 1e-12) continue;
+            const cos: f32 = @floatCast(dot * inv_qn / @sqrt(s_norm_sq));
+            if (cos >= best_sim and (best_slot == null or cos > best_sim)) {
+                best_sim = cos;
+                best_slot = s;
+            }
+        }
+        const s = best_slot orelse return null;
+        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_sim };
+    }
+
+    /// Strictly tag-free fused lexical 4-gram + centered-cosine neural embedding lookup.
+    pub fn querySemLex(self: *const Store, cue: []const u8, q_vec: ?[]const f32) ?SlotMatch {
+        if (self.n == 0) return null;
+        const d = self.emb_dim;
+        const has_emb = (d > 0 and self.emb_count > 0 and q_vec != null and q_vec.?.len == d);
+        if (!has_emb) return self.queryContent(cue);
+
+        // Prepare query 4-grams + IDF weights
+        var q_grams: [128]u32 = undefined;
+        var q_w: [128]f32 = undefined;
+        var u_n: usize = 0;
+        var total_w: f32 = 0;
+        if (cue.len >= ws.tag_len + 4) {
+            const body = cue[ws.tag_len..];
+            var q_n: usize = 0;
+            for (0..body.len - 3) |i| {
+                if (q_n >= q_grams.len) break;
+                if (pack4Lower(body[i..][0..4])) |g| {
+                    q_grams[q_n] = g;
+                    q_n += 1;
+                }
+            }
+            if (q_n > 0) {
+                std.sort.pdq(u32, q_grams[0..q_n], {}, std.sort.asc(u32));
+                for (q_grams[0..q_n]) |g| {
+                    if (u_n == 0 or q_grams[u_n - 1] != g) {
+                        q_grams[u_n] = g;
+                        u_n += 1;
+                    }
+                }
+                const n_docs_f: f64 = @floatFromInt(self.n + 2);
+                for (0..u_n) |k| {
+                    const df: f64 = @floatFromInt((self.gram_df.get(q_grams[k]) orelse 0) + 1);
+                    const w: f32 = @floatCast(@log(n_docs_f / df));
+                    q_w[k] = w;
+                    total_w += w;
+                }
+            }
+        }
+
+        // Prepare centered query embedding
+        const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
+        var mu_buf: [1024]f32 = undefined;
+        var qc_buf: [1024]f32 = undefined;
+        const mu = mu_buf[0..d];
+        const qc = qc_buf[0..d];
+        var q_norm_sq: f64 = 0;
+        const qv = q_vec.?;
+        for (0..d) |j| {
+            const mj: f32 = @floatCast(self.emb_sum[j] * inv_n);
+            mu[j] = mj;
+            const c = qv[j] - mj;
+            qc[j] = c;
+            q_norm_sq += @as(f64, c) * @as(f64, c);
+        }
+        const inv_qn: f64 = if (q_norm_sq > 1e-12) 1.0 / @sqrt(q_norm_sq) else 0.0;
+
+        var best_slot: ?usize = null;
+        var best_score: f32 = 0.0;
+        for (0..self.n) |s| {
+            var lex_sim: f32 = 0.0;
+            if (u_n > 0 and total_w > 1e-6) {
+                const bl = &self.blooms[s];
+                const sg = self.grams[s];
+                var matched: f32 = 0;
+                for (0..u_n) |k| {
+                    if (bloomHas(bl, q_grams[k]) and containsSorted(sg, q_grams[k])) matched += q_w[k];
+                }
+                lex_sim = matched / total_w;
+            }
+            var cos_pos: f32 = 0.0;
+            if (self.emb_valid[s] and inv_qn > 0.0) {
+                const sc: f32 = self.emb_scale[s];
+                const sq = self.emb_q[s * d ..][0..d];
+                var dot: f64 = 0;
+                var s_norm_sq: f64 = 0;
+                for (0..d) |j| {
+                    const vc = @as(f32, @floatFromInt(sq[j])) * sc - mu[j];
+                    dot += @as(f64, qc[j]) * @as(f64, vc);
+                    s_norm_sq += @as(f64, vc) * @as(f64, vc);
+                }
+                if (s_norm_sq > 1e-12) {
+                    const cos: f32 = @floatCast(dot * inv_qn / @sqrt(s_norm_sq));
+                    if (cos > 0.0) cos_pos = cos;
+                }
+            }
+            const score: f32 = 0.60 * lex_sim + 0.40 * cos_pos;
+            const passes = (lex_sim >= self.min_sim) or (cos_pos >= self.min_embed_sim + 0.05) or (score >= 0.30);
+            if (passes and (best_slot == null or score > best_score)) {
+                best_score = score;
+                best_slot = s;
+            }
+        }
+        const s = best_slot orelse return null;
+        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_score };
+    }
+
+    /// Dispatch query according to `self.key_mode` (when `.content`/`.embed`/`.sem_lex`, `tag` is ignored).
+    pub fn queryWithEmbed(self: *const Store, cue: []const u8, tag: ?u32, q_vec: ?[]const f32) ?SlotMatch {
         return switch (self.key_mode) {
             .tag => if (tag) |tg| self.queryTag(tg) else null,
             .content => self.queryContent(cue),
             .tag_or_content => (if (tag) |tg| self.queryTag(tg) else null) orelse self.queryContent(cue),
+            .embed => if (q_vec) |qv| self.queryEmbed(qv, null) else null,
+            .sem_lex => self.querySemLex(cue, q_vec),
         };
+    }
+
+    /// Convenience dispatch without neural embedding vector.
+    pub fn query(self: *const Store, cue: []const u8, tag: ?u32) ?SlotMatch {
+        return self.queryWithEmbed(cue, tag, null);
     }
 
     pub fn save(self: *const Store, io: Io, dir: Io.Dir, filename: []const u8) !void {
@@ -396,6 +635,8 @@ pub const Store = struct {
             0 => .tag,
             1 => .content,
             2 => .tag_or_content,
+            3 => .embed,
+            4 => .sem_lex,
             else => return error.BadDataFile,
         };
         if (n > cap or epi_bytes < ws.tag_len) return error.BadDataFile;
@@ -448,4 +689,21 @@ test "episodic Store: LRU intros eviction, tag lookup, and tag-free content retr
     try std.testing.expectEqual(@as(?SlotMatch, null), st.queryTag(222222));
     try std.testing.expect(st.queryTag(333333) != null);
     try std.testing.expectEqual(@as(usize, 2 * (128 + 32)), st.storedBytes());
+
+    // N20 int8 centered-cosine embedding test (with huge anisotropic common mean offset = +10.0!)
+    try st.initEmbeddings(8);
+    const e1 = [_]f32{ 11.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0 };
+    const e3 = [_]f32{ 10.0, 11.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0 };
+    const q1 = [_]f32{ 10.9, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0 };
+    const q_orth = [_]f32{ 10.0, 10.0, 11.0, 10.0, 10.0, 10.0, 10.0, 10.0 };
+    const s1 = st.tag_map.get(111111).?;
+    const s3 = st.tag_map.get(333333).?;
+    st.setSlotEmbed(s1, &e1);
+    st.setSlotEmbed(s3, &e3);
+    const em1 = st.queryEmbed(&q1, 0.25);
+    try std.testing.expect(em1 != null);
+    try std.testing.expectEqual(@as(u32, 111111), em1.?.tag);
+    try std.testing.expect(em1.?.sim > 0.9);
+    // Orthogonal query (same +10 anisotropic mean!) must be rejected after mean-centering!
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryEmbed(&q_orth, 0.25));
 }

@@ -707,11 +707,73 @@ fn runWithModel(
     var epi_rec_correct: usize = 0;
     var epi_ctrl_hits: usize = 0;
     var epi_prefix_len_a: usize = 0;
+
+    // N20 Task D: Cross-paragraph unseen-probe semantic retrieval benchmark (lexical vs neural embed vs fused)
+    const SemRetStat = struct {
+        rec_n: usize = 0,
+        rec_hits: usize = 0,
+        rec_correct: usize = 0,
+        ctrl_n: usize = 0,
+        ctrl_fp: usize = 0,
+        fn hitRate(s: @This()) f64 {
+            return if (s.rec_n == 0) 0 else @as(f64, @floatFromInt(s.rec_hits)) / @as(f64, @floatFromInt(s.rec_n));
+        }
+        fn prec(s: @This()) f64 {
+            return if (s.rec_hits == 0) 0 else @as(f64, @floatFromInt(s.rec_correct)) / @as(f64, @floatFromInt(s.rec_hits));
+        }
+        fn recallExact(s: @This()) f64 {
+            return if (s.rec_n == 0) 0 else @as(f64, @floatFromInt(s.rec_correct)) / @as(f64, @floatFromInt(s.rec_n));
+        }
+        fn fpRate(s: @This()) f64 {
+            return if (s.ctrl_n == 0) 0 else @as(f64, @floatFromInt(s.ctrl_fp)) / @as(f64, @floatFromInt(s.ctrl_n));
+        }
+    };
+    var sem_bench_active = false;
+    var sem_lit: [3]SemRetStat = @splat(.{}); // [0]=content, [1]=embed, [2]=sem_lex
+    var sem_xpara: [3]SemRetStat = @splat(.{});
+
     if (epi_store) |*es| {
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
+        const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex);
+        const q_emb_h = try gpa.alloc(f32, c.d_model);
+        defer gpa.free(q_emb_h);
+        if (tag_free_mode) {
+            // Populate frozen drift-free neural chunk embeddings (θ_0 lower layers) for every stored episode
+            try model.setParams(p0);
+            try es.initEmbeddings(c.d_model);
+            for (0..es.n) |s_i| {
+                try model.extractEmbed(es.slotBody(s_i), q_emb_h);
+                es.setSlotEmbed(s_i, q_emb_h);
+            }
+            sem_bench_active = true;
+        }
         for (world_refs, 0..) |wr, wi| {
-            const q_tag: ?u32 = if (es.key_mode == .content) null else (ws.parseTag(wr.cue) catch null);
-            if (es.query(wr.cue, q_tag)) |hm| {
+            const q_tag: ?u32 = if (tag_free_mode) null else (ws.parseTag(wr.cue) catch null);
+            var q_vec_opt: ?[]const f32 = null;
+            if (tag_free_mode and wr.cue.len > ws.tag_len) {
+                try model.extractEmbed(wr.cue[ws.tag_len..], q_emb_h);
+                q_vec_opt = q_emb_h;
+            }
+            if (sem_bench_active) {
+                const true_tag = ws.parseTag(wr.cue) catch std.math.maxInt(u32);
+                const m_lex = es.queryContent(wr.cue);
+                const m_emb = if (q_vec_opt) |qv| es.queryEmbed(qv, null) else null;
+                const m_fus = es.querySemLex(wr.cue, q_vec_opt);
+                const ms = [3]?episodic.SlotMatch{ m_lex, m_emb, m_fus };
+                for (ms, 0..) |hm, k_i| {
+                    if (wr.is_control) {
+                        sem_lit[k_i].ctrl_n += 1;
+                        if (hm != null) sem_lit[k_i].ctrl_fp += 1;
+                    } else {
+                        sem_lit[k_i].rec_n += 1;
+                        if (hm) |m_h| {
+                            sem_lit[k_i].rec_hits += 1;
+                            if (m_h.tag == true_tag) sem_lit[k_i].rec_correct += 1;
+                        }
+                    }
+                }
+            }
+            if (es.queryWithEmbed(wr.cue, q_tag, q_vec_opt)) |hm| {
                 const use_len = @min(hm.data.len, epi_prefix_len_a);
                 if (use_len > 0) {
                     world_epi[wi] = hm.data[0..use_len];
@@ -721,6 +783,44 @@ fn runWithModel(
                         epi_rec_hits += 1;
                         const true_tag = ws.parseTag(wr.cue) catch std.math.maxInt(u32);
                         if (hm.tag == true_tag) epi_rec_correct += 1;
+                    }
+                }
+            }
+        }
+        // Task D cross-paragraph unseen-probe retrieval: 1 unseen `after` probe per recurring world
+        // and 1 unseen `never` probe per control world (first 96 B with `#tag\n` stripped!).
+        if (sem_bench_active) {
+            var seen_rec_p = std.AutoHashMap(u64, void).init(arena);
+            var seen_ctrl_p = std.AutoHashMap(u64, void).init(arena);
+            const xpara_len: usize = @min(@as(usize, 96), N);
+            for (probes, 0..) |pr, pi| {
+                const is_rec_after = (pr.kind == .recurring and pr.variant == .after);
+                const is_ctrl_never = (pr.kind == .control and pr.variant == .never);
+                if (!is_rec_after and !is_ctrl_never) continue;
+                if (is_rec_after) {
+                    if (seen_rec_p.contains(pr.wid)) continue;
+                    try seen_rec_p.put(pr.wid, {});
+                } else {
+                    if (seen_ctrl_p.contains(pr.wid)) continue;
+                    try seen_ctrl_p.put(pr.wid, {});
+                }
+                const doc_b = probe[pi * T + N ..][0..xpara_len];
+                const true_tag = ws.parseTag(doc_b) catch std.math.maxInt(u32);
+                try model.extractEmbed(doc_b[ws.tag_len..], q_emb_h);
+                const m_lex = es.queryContent(doc_b);
+                const m_emb = es.queryEmbed(q_emb_h, null);
+                const m_fus = es.querySemLex(doc_b, q_emb_h);
+                const ms = [3]?episodic.SlotMatch{ m_lex, m_emb, m_fus };
+                for (ms, 0..) |hm, k_i| {
+                    if (is_ctrl_never) {
+                        sem_xpara[k_i].ctrl_n += 1;
+                        if (hm != null) sem_xpara[k_i].ctrl_fp += 1;
+                    } else {
+                        sem_xpara[k_i].rec_n += 1;
+                        if (hm) |m_h| {
+                            sem_xpara[k_i].rec_hits += 1;
+                            if (m_h.tag == true_tag) sem_xpara[k_i].rec_correct += 1;
+                        }
                     }
                 }
             }
@@ -769,9 +869,9 @@ fn runWithModel(
             picked += 1;
         }
     }
-    var show_gens = try arena.alloc([6][]u8, n_show);
+    var show_gens = try arena.alloc([7][]u8, n_show);
     for (0..n_show) |si| {
-        for (0..6) |ri| show_gens[si][ri] = &.{};
+        for (0..7) |ri| show_gens[si][ri] = &.{};
     }
 
     try log.print("recall '{s}' (meta '{s}', data '{s}/{s}'): {d} recurring worlds ({d:.1} distinctive target words/world), {d} controls, cue={d} B, gen={d} B, temp={d:.2}, samples={d}", .{
@@ -787,20 +887,22 @@ fn runWithModel(
 
     const RegimeCfg = struct { name: []const u8, use_end_params: bool, use_mem: bool, use_epi: bool, run: bool };
     const has_epi = epi_store != null;
-    const regime_cfgs = [6]RegimeCfg{
+    const regime_cfgs = [7]RegimeCfg{
         .{ .name = "base", .use_end_params = false, .use_mem = false, .use_epi = false, .run = true },
         .{ .name = "slow", .use_end_params = true, .use_mem = false, .use_epi = false, .run = params_changed },
         .{ .name = "fm", .use_end_params = false, .use_mem = true, .use_epi = false, .run = m_end_dev != null },
         .{ .name = "full", .use_end_params = true, .use_mem = true, .use_epi = false, .run = params_changed and m_end_dev != null },
         .{ .name = "epi", .use_end_params = false, .use_mem = false, .use_epi = true, .run = has_epi },
+        .{ .name = "slow_epi", .use_end_params = true, .use_mem = false, .use_epi = true, .run = has_epi and params_changed },
         .{ .name = "hybrid", .use_end_params = true, .use_mem = m_end_dev != null, .use_epi = true, .run = has_epi and (params_changed or m_end_dev != null) },
     };
-    var stats: [6]RegimeStats = .{
+    var stats: [7]RegimeStats = .{
         .{ .name = "base" },
         .{ .name = "slow" },
         .{ .name = "fm" },
         .{ .name = "full" },
         .{ .name = "epi" },
+        .{ .name = "slow_epi" },
         .{ .name = "hybrid" },
     };
 
@@ -826,10 +928,11 @@ fn runWithModel(
     var epi_b_len: usize = 0;
     if (epi_store) |*es| {
         epi_b_len = es.epi_bytes;
+        const tag_free_b = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex);
         for (0..after_probe_ids.items.len) |idx| {
             const pi = after_probe_ids.items[idx];
             const doc_b = probe[pi * T + N ..][0..N];
-            const hm: ?episodic.SlotMatch = if (es.key_mode == .content) null else blk: {
+            const hm: ?episodic.SlotMatch = if (tag_free_b) null else blk: {
                 const tg = ws.parseTag(doc_b) catch null;
                 break :blk if (tg) |t_id| es.queryTag(t_id) else null;
             };
@@ -1298,6 +1401,28 @@ fn runWithModel(
             try j.fieldFloat("task_b_hit_rate", if (after_probe_ids.items.len > 0) @as(f64, @floatFromInt(ap_hit_idx.items.len)) / @as(f64, @floatFromInt(after_probe_ids.items.len)) else 0.0);
             try j.endObject();
         }
+        if (sem_bench_active) {
+            const mnames = [3][]const u8{ "content", "embed", "sem_lex" };
+            try j.key("sem_bench");
+            try j.beginObject();
+            inline for (.{ .{ "literal_cue", sem_lit }, .{ "cross_para", sem_xpara } }) |pair| {
+                try j.key(pair[0]);
+                try j.beginObject();
+                for (mnames, 0..) |mn, k_i| {
+                    const st = pair[1][k_i];
+                    try j.key(mn);
+                    try j.beginObject();
+                    try j.fieldInt("rec_n", st.rec_n);
+                    try j.fieldFloat("hit_rate", st.hitRate());
+                    try j.fieldFloat("precision", st.prec());
+                    try j.fieldFloat("exact_recall", st.recallExact());
+                    try j.fieldFloat("ctrl_fp_rate", st.fpRate());
+                    try j.endObject();
+                }
+                try j.endObject();
+            }
+            try j.endObject();
+        }
         if (ef.active) {
             try j.key("cross_domain_forgetting");
             try j.beginObject();
@@ -1380,6 +1505,25 @@ fn runWithModel(
             st.bf1_q[2].top1Acc() * 100.0,
             st.bf1_q[3].top1Acc() * 100.0,
         });
+    }
+    if (sem_bench_active) {
+        const mnames = [3][]const u8{ "content", "embed", "sem_lex" };
+        try log.writeAll("Task D tag-free retrieval benchmark (literal 48B cue | cross-paragraph unseen 96B probe):\n");
+        for (mnames, 0..) |mn, k_i| {
+            const sl = sem_lit[k_i];
+            const sx = sem_xpara[k_i];
+            try log.print("  {s:<7}: lit hit={d:5.1}% exact={d:5.1}% prec={d:5.1}% fp={d:4.1}%  |  xpara hit={d:5.1}% exact={d:5.1}% prec={d:5.1}% fp={d:4.1}%\n", .{
+                mn,
+                sl.hitRate() * 100.0,
+                sl.recallExact() * 100.0,
+                sl.prec() * 100.0,
+                sl.fpRate() * 100.0,
+                sx.hitRate() * 100.0,
+                sx.recallExact() * 100.0,
+                sx.prec() * 100.0,
+                sx.fpRate() * 100.0,
+            });
+        }
     }
     if (ef.active) {
         try log.print("cross-domain forgetting ({s}, {d} val windows, M=0): all {d:.4} -> {d:.4} (delta {d:.4}), ctx {d:.4} -> {d:.4} (delta {d:.4}), never {d:.4} -> {d:.4} (delta {d:.4})\n", .{

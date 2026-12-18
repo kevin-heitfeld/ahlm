@@ -295,6 +295,37 @@ pub const Model = struct {
         try dev.launch(k.xent, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.logits.ptr, self.targets.ptr, self.loss_tok.ptr, ci(N), ci(c.vocab_out), gscale });
     }
 
+    /// N20 tag-free semantic embedding: mean-pools lower `stack.output()` on `[BOS, body_bytes]`.
+    pub fn extractEmbed(self: *Model, body_bytes: []const u8, out_embed: []f32) !void {
+        const d: usize = self.c.d_model;
+        std.debug.assert(out_embed.len == d);
+        @memset(out_embed, 0);
+        if (body_bytes.len == 0) return;
+        const L_body = @min(body_bytes.len, self.c.seq_len - 1);
+        const L = L_body + 1;
+        var in_h: [1024]i32 = undefined;
+        std.debug.assert(L <= in_h.len);
+        in_h[0] = @intCast(cfgmod.bos);
+        for (0..L_body) |i| in_h[i + 1] = body_bytes[i];
+        const dev = self.dev;
+        const k = &self.k;
+        const P = self.params;
+        if (self.opt.params_f16.ptr != 0) dev.bindParamsShadow(P, self.opt.params_f16);
+        self.setShape(1, L);
+        try dev.upload(i32, self.inputs.slice(0, L), in_h[0..L]);
+        try dev.launch(k.embed_fwd, grid1(L * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, t(P, self.lay.emb).ptr, self.stack.input().ptr, ci(L), ci(d) });
+        try self.stack.forward(dev, k, P);
+        const tmp = try self.gpa.alloc(f32, L * d);
+        defer self.gpa.free(tmp);
+        try dev.download(f32, tmp, self.stack.output().slice(0, L * d));
+        const inv = 1.0 / @as(f32, @floatFromInt(L_body));
+        for (1..L) |pos| {
+            const row = tmp[pos * d ..][0..d];
+            for (0..d) |f_i| out_embed[f_i] += row[f_i];
+        }
+        for (0..d) |f_i| out_embed[f_i] *= inv;
+    }
+
     /// Backward pass (after `forward(true)`): writes d(mean loss)/d(params) into `grads`.
     pub fn backward(self: *Model) !void {
         const z = perf.zone("gpt.backward");
