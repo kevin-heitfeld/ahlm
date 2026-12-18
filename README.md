@@ -3406,3 +3406,26 @@ Open after M3:
   `epi1024` (`98.7 %` precision across 1,024 worlds) reaches **`1.90` hits (`3.52× base`)** and **`31.4 B` LCS**,
   beating `epi` on all three OOD domains; see
   [the N19 lifelong retention & hybrid CLS report](docs/reports/persistent_learning_n19.md).
+- N20 (6-phase multi-pass lifelong revisit, thresholded/quartic stiffness, `slow_epi` gating & neural embedding
+  retrieval Task D): across 6 zero-retraining L4 runs on `n16-bdet384-hmoe256-enwiki-144k` (commit `dcbffd3`),
+  the new **6-phase multi-pass revisit benchmark `nt-revisit6-w768`** ([build_n20_revisit.py](scripts/build_n20_revisit.py):
+  `EnWiki₁ → arXiv₁ → Code₁ → Books₁ → arXiv₂ → Code₂`, `768` worlds / `6,168` docs, with `arXiv₂`/`Code₂`
+  100 % disjoint unseen papers/repos) proves **zero-shot forward transfer (`−0.1235..−0.1258` BPB on `arXiv₂`
+  opening intros after 2,048+ non-arXiv docs)** and **cumulative positive backward refresh**: under `0 B`
+  `dual50-stiff6`, `arXiv₁` retains `86 %` through `Code₁+Books₁`, jumps to **`−0.3848` (`115 %` of its original
+  peak!)** on `arXiv₂`, and holds **`95 %` (`−0.3640`)** through `Code₂`, `Code₁` refreshes to **`118 %`
+  (`−0.1753`)**, **`Books₁` shows zero forgetting across both revisit phases (`109 %` retained)**, and `EnWiki₁`
+  stays net-positive (`−0.0022`, held-out EnWiki forgetting only **`+0.0042` BPB = `+0.36 %`**) after 5 OOD
+  phases (`lost: 0.52 → 0.11`, `Mean6: −0.1686 → −0.1895`); combining the N20 sharp quartic wall
+  (`--expert-stiff 12 --expert-stiff-thresh 0.25 --expert-stiff-power 4`) + `epi256` + `--epi-gate-fm` reaches a
+  new **`Mean6 = −0.1938` BPB** record (`arXiv₁ −0.3759`, `arXiv₂ −0.4001`, `Books₁ −0.0340`). On `nt-seq4-w1024`,
+  thresholded/quartic stiffness sets new `0 B` records (`Mean4 = −0.1318`, `arXiv 85 %`, `Code 93 %`, `slowAll =
+  0.478`), while `expert_stiff_free_frac = 0.00` shows all 768 experts receive traffic over 8,224 docs. On unseen
+  EnWiki (`66 KB`), `--epi-gate-fm` (`slow_epi`) hits a new **tag-free `cue=48 B` record (`1.71` word hits,
+  `+68 %` over `base`, `+0.22` above `epi`, `77.3 %` any-hit, `29.8 B` LCS, `η(end) = 0.773`, `lost = 0.10`)**.
+  Two clean falsifications guide future work: (i) `slow_epi (M=0)` proves the 4-domain `cue=8 B` arXiv drop
+  (`0.19` vs `epi 1.07`) stems from `SlowMoE` (`θ_end`) rather than `FastMem` `M_end`; (ii) Task D proves frozen
+  `B-det` chunk embeddings (`embed`, `int8` centered cosine) carry `15×–38×` above-chance cross-paragraph semantic
+  signal (`5.9–7.0 %` EnWiki, `1.8–3.8 %` 4-domain) but need a contrastive InfoNCE projection head to control
+  false positives (`fp = 100 %` vs lexical `content` `98.7 %` precision / `6.2 %` FP); see
+  [the N20 multi-pass revisit & semantic retrieval report](docs/reports/persistent_learning_n20.md).
