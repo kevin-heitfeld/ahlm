@@ -3381,3 +3381,28 @@ Open after M3:
   $\theta_0$ — pointing directly to N19 dual-anchor self-distillation ($\theta_0$ + rolling $\theta_{\text{self}}$
   REM anchors) and per-expert stiffness; see
   [the N18 free-recall & 4-domain lifelong report](docs/reports/persistent_learning_n18.md).
+- N19 (curing sequential OOD-to-OOD backward forgetting at `0 B` + 3-timescale hybrid CLS for verbatim free
+  recall): across 7 zero-retraining L4 runs on `n16-bdet384-hmoe256-enwiki-144k` (commit `a43a3a3`), combining
+  **EWC-lite per-expert displacement stiffness** (`--expert-stiff 6.0`, GPU kernels `moe_expert_stiffness` +
+  `moe_adamw_stiff`) with **dual-anchor contrastive REM self-distillation** (`--self-anchor-frac 0.50
+  --self-anchor-cfg 1.5`, drawing 50 % immutable $\theta_0$ anchors + 50 % contrastive `f(θ_self,0)` vs
+  `f(θ_0,0)` REM dreams that spontaneously dream LaTeX + Python + Books at `0 B` stored) **cures sequential
+  OOD-to-OOD backward forgetting on `nt-seq4-w1024` (`EnWiki → arXiv → Code → Books`, `1,024` worlds / `16.8 MB`)**:
+  **arXiv end-of-stream retention jumps `4.2×` (`20 % → 84 %`, `−0.0990 → −0.3218` BPB)**, **Code retention jumps
+  `51 % → 92 %` (`−0.1269 → −0.1602` BPB)**, EnWiki stays net-positive (`−0.0014` BPB, `bf1_net = −0.0391` =
+  `100 %` of interleaved ceiling), **held-out EnWiki forgetting drops to `+0.0045` BPB (`+0.39 %`; `+0.0030`
+  under `stiff6` alone — lower than the interleaved control `+0.0049`!)**, `slowAll (M=0)` more than doubles
+  (`0.206 → 0.467`), `η(end)` jumps `2.85×` (`0.232 → 0.662`), and mean 4-domain gain reaches `−0.1306` BPB
+  (`76 %` of the interleaved ceiling `−0.1724`). Pairing `SlowMoE + FastMem` with a compact LRU
+  **`EpisodicStore`** ([episodic.zig](src/model/episodic.zig), `16–66 KB` honestly counted in `stored_bytes`)
+  solves verbatim free recall with **super-additive synergy (`hybrid > epi` and `hybrid > slow`)**: on unseen
+  EnWiki (`66 KB`), **100 % tag-free content-addressable `cue=48 B`** hits **`98.7 %` retrieval precision** and
+  lifts `hybrid` to **`1.61` word hits (`+58 %` over `base`, `+0.12` above `epi`)**, **`76.6 %` any-hit**
+  (`+5.5 pp` above `epi`), and `28.8 B` LCS; tag-addressed `body_first` reaches **`bf1 = 1.3387`, `72.30 %`
+  Top-1, `32.69 %` exact unseen entity spelling (`+7.43 pp` over `base`)**; and **tag-only `cue=8 B`** breaks the
+  N17/N18 `0.00 %` barrier (`+0.37 %` net recall, `1.36` hits, `66.0 %` any-hit). On `nt-seq4-w1024`, budgeted
+  `epi256` (`66 KB`, Q1–Q3 evicted) proves full 3-timescale CLS complementarity (`hybrid` retains `SlowMoE` on
+  evicted EnWiki/arXiv/Code + exact recall on cached Books, beating both `slow` and `epi`), while full tag-free
+  `epi1024` (`98.7 %` precision across 1,024 worlds) reaches **`1.90` hits (`3.52× base`)** and **`31.4 B` LCS**,
+  beating `epi` on all three OOD domains; see
+  [the N19 lifelong retention & hybrid CLS report](docs/reports/persistent_learning_n19.md).
