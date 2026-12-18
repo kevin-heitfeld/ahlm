@@ -3577,9 +3577,9 @@ extern "C" __global__ void moe_gather_rows(const float* h2, const int* pair_pos,
     x_perm[(long long)p * d + c] = h2[t * d + c];
 }
 
-// Weighted residual combine: x_out[t, c] += sum_a topk_w[t, a] * y_perm[pair_pos[t, a], c].
+// Weighted residual combine: x_out[t, c] += scale * sum_a topk_w[t, a] * y_perm[pair_pos[t, a], c].
 extern "C" __global__ void moe_combine_fwd(const float* y_perm, const int* pair_pos, const float* topk_w,
-                                           float* x_out, int N, int K, int d) {
+                                           float* x_out, int N, int K, int d, float scale) {
     long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long tot = (long long)N * d;
     if (idx >= tot) return;
@@ -3590,12 +3590,13 @@ extern "C" __global__ void moe_combine_fwd(const float* y_perm, const int* pair_
         int p = pair_pos[t * K + a];
         if (p >= 0) s += topk_w[t * K + a] * y_perm[(long long)p * d + c];
     }
-    x_out[idx] += s;
+    x_out[idx] += scale * s;
 }
 
 // Backward of moe_combine_fwd: 1 warp per (token, slot) pair.
 extern "C" __global__ void moe_combine_bwd(const float* dx_out, const float* y_perm, const int* pair_pos,
-                                           const float* topk_w, float* dy_perm, float* dtopk_w, int N, int K, int d) {
+                                           const float* topk_w, float* dy_perm, float* dtopk_w, int N, int K, int d,
+                                           float scale) {
     long long pair = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (pair >= (long long)N * K) return;
@@ -3605,7 +3606,7 @@ extern "C" __global__ void moe_combine_bwd(const float* dx_out, const float* y_p
         return;
     }
     long long t = pair / K;
-    float w = topk_w[pair];
+    float w = topk_w[pair] * scale;
     const float* dxr = dx_out + t * d;
     const float* yr = y_perm + (long long)p * d;
     float* dyr = dy_perm + (long long)p * d;
@@ -3617,7 +3618,7 @@ extern "C" __global__ void moe_combine_bwd(const float* dx_out, const float* y_p
         dot += dxv * yv;
     }
     dot = warp_sum(dot);
-    if (lane == 0) dtopk_w[pair] = dot;
+    if (lane == 0) dtopk_w[pair] = dot * scale;
 }
 
 // Scatter-add expert input gradients dx_perm back into dh2[t, c] (zero atomics).
@@ -4257,7 +4258,8 @@ extern "C" __global__ void moe_topic_ema_step(const float* h2, float* s_state, f
 extern "C" __global__ void moe_expert_stiffness(const float* p_w1, const float* p0_w1,
                                                 const float* p_w2, const float* p0_w2,
                                                 float* stiff_scale, int E, int n_w1, int n_w2,
-                                                float stiff, float inv_ref, float thresh, float power) {
+                                                float stiff, float inv_ref, float thresh, float power,
+                                                float unstiff) {
     int e = blockIdx.x;
     if (e >= E) return;
     int tid = threadIdx.x;
@@ -4283,13 +4285,77 @@ extern "C" __global__ void moe_expert_stiffness(const float* p_w1, const float* 
             float rms = sqrtf(tot / (float)(n_w1 + n_w2));
             float r = rms * inv_ref;
             float d = r - thresh;
-            if (d <= 0.f) {
-                stiff_scale[e] = 1.f;
-            } else {
+            float s = 1.f;
+            if (d > 0.f) {
                 float dp = (power == 2.f) ? (d * d) : (power == 4.f ? (d * d * d * d) : powf(d, power));
-                stiff_scale[e] = 1.f / (1.f + stiff * dp);
+                s = 1.f / (1.f + stiff * dp);
             }
+            stiff_scale[e] = s + unstiff * (1.f - s);
         }
+    }
+}
+
+// N21 Stiffness-aware free-expert steering gradient on router logits (1 warp per token):
+// Exact gradient of L_free = (reg_scale / n_live) * sum_{seq < n_live_seqs} sum_g probs[t,g] * (1 - stiff[g]).
+// Only touches the first `n_live_seqs` sequences in the batch (so θ_0 and θ_self anchor sequences stay untouched).
+extern "C" __global__ void moe_router_free_bwd(const float* probs, const float* stiff_scale, float* dlogits,
+                                               int N, int E, float reg_scale, int n_live_seqs,
+                                               const int* ccount, int doc_tc) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    int seq = warp / doc_tc;
+    if (seq >= n_live_seqs) return;
+    int pos = warp % doc_tc;
+    if (ccount != nullptr && pos >= ccount[seq]) return;
+    const float* pr = probs + (long long)warp * E;
+    float* dlr = dlogits + (long long)warp * E;
+    float mean_u = 0.f;
+    for (int g = lane; g < E; g += 32) {
+        mean_u += pr[g] * (1.f - stiff_scale[g]);
+    }
+    mean_u = warp_sum(mean_u);
+    int n_live_tok = (ccount != nullptr) ? (n_live_seqs * doc_tc) : (n_live_seqs * doc_tc);
+    if (ccount != nullptr) {
+        int s_tot = 0;
+        for (int s = 0; s < n_live_seqs; s++) s_tot += ccount[s];
+        if (s_tot > 0) n_live_tok = s_tot;
+    }
+    float sc = reg_scale / (float)max(1, n_live_tok);
+    for (int g = lane; g < E; g += 32) {
+        float u = 1.f - stiff_scale[g];
+        dlr[g] += sc * pr[g] * (u - mean_u);
+    }
+}
+
+// Sparse AdamW over a single topic-router tensor `wrt` (4-aligned) with scaled LR (`lr * router_lr_scale`)
+// and FP16 shadow sync, preserving zero-grad sparsity.
+extern "C" __global__ void moe_wrt_adamw(float* p, unsigned short* p16, const float* g, float* m, float* v,
+                                         const float* sq_ptr, long long n, float lr, float b1, float b2,
+                                         float eps, float wd, float bc1, float bc2, float clip) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n4 = n >> 2;
+    if (idx >= n4) return;
+    float4 gv = reinterpret_cast<const float4*>(g)[idx];
+    if (gv.x == 0.f && gv.y == 0.f && gv.z == 0.f && gv.w == 0.f && wd == 0.f) return;
+    float norm = sqrtf(sq_ptr[0]);
+    float gscale = (clip > 0.f && norm > clip) ? (clip / norm) : 1.f;
+    float ibc1 = 1.f / bc1, ibc2 = 1.f / bc2;
+    float4 pv = reinterpret_cast<float4*>(p)[idx];
+    float4 mv = reinterpret_cast<float4*>(m)[idx];
+    float4 vv = reinterpret_cast<float4*>(v)[idx];
+    adamw_elem_sparse(pv.x, gv.x, mv.x, vv.x, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.y, gv.y, mv.y, vv.y, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.z, gv.z, mv.z, vv.z, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.w, gv.w, mv.w, vv.w, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    reinterpret_cast<float4*>(p)[idx] = pv;
+    reinterpret_cast<float4*>(m)[idx] = mv;
+    reinterpret_cast<float4*>(v)[idx] = vv;
+    if (p16 != nullptr) {
+        uint2 out;
+        out.x = pack_f16x2(pv.x, pv.y);
+        out.y = pack_f16x2(pv.z, pv.w);
+        reinterpret_cast<uint2*>(p16)[idx] = out;
     }
 }
 

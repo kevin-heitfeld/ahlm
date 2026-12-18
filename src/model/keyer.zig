@@ -1,0 +1,1201 @@
+//! N21 Lightweight Contrastive Semantic Keyer (`SemanticKeyer` + `ahlm-bench keyer-train`).
+//!
+//! Trains a tiny (~132K-param, ~529 KB) 2-layer MLP projection head on top of frozen B-det
+//! lower-trunk chunk embeddings (`main.output()`, `d = 384`) using symmetric multi-view InfoNCE
+//! on `(intro, later_doc)` WorldStream pairs.
+//!
+//! Solves Task D cross-paragraph unseen-probe retrieval (where lexical 4-grams get ~0% recall
+//! and raw unsupervised LM embeddings suffer 100% false-positive rate) with zero backbone
+//! retraining and auto-calibrated false-positive thresholding on held-out unseen controls.
+
+const std = @import("std");
+const Io = std.Io;
+const gpu = @import("../gpu/device.zig");
+const cfgmod = @import("config.zig");
+const bdet = @import("bdet.zig");
+const bdet_cfg = @import("bdet_config.zig");
+const auxmod = @import("auxpred.zig");
+const fastmem = @import("fastmem.zig");
+const slowmoe = @import("slowmoe.zig");
+const Rng = @import("../core/rng.zig").Rng;
+const Json = @import("../core/json.zig").Writer;
+const ws = @import("../synth/worldstream.zig");
+
+const file_magic = "AHLK01\x00\x00";
+
+fn randNormal(r: *Rng) f64 {
+    const r1 = @max(1e-12, r.uniform());
+    const r2 = r.uniform();
+    return @sqrt(-2.0 * @log(r1)) * @cos(2.0 * std.math.pi * r2);
+}
+
+fn gelu(x: f32) f32 {
+    // Tanh GELU approximation (matches CUDA kernels.cu)
+    const k0: f32 = 0.7978845608;
+    const k1: f32 = 0.044715;
+    const u = k0 * (x + k1 * x * x * x);
+    return 0.5 * x * (1.0 + std.math.tanh(u));
+}
+
+fn geluDeriv(x: f32) f32 {
+    const k0: f32 = 0.7978845608;
+    const k1: f32 = 0.044715;
+    const x2 = x * x;
+    const u = k0 * (x + k1 * x * x2);
+    const th = std.math.tanh(u);
+    const sech2 = 1.0 - th * th;
+    const du = k0 * (1.0 + 3.0 * k1 * x2);
+    return 0.5 * (1.0 + th) + 0.5 * x * sech2 * du;
+}
+
+pub const Keyer = struct {
+    gpa: std.mem.Allocator,
+    d_in: usize,
+    d_hid: usize,
+    d_out: usize,
+    cal_thresh: f32 = 0.45,
+    cal_sem_lex: f32 = 0.45,
+    mean: []f32, // [d_in]
+    inv_std: []f32, // [d_in]
+    w1: []f32, // [d_in * d_hid]
+    b1: []f32, // [d_hid]
+    w2: []f32, // [d_hid * d_out]
+    b2: []f32, // [d_out]
+
+    pub fn init(gpa: std.mem.Allocator, d_in: usize, d_hid: usize, d_out: usize, seed: u64) !Keyer {
+        const mean = try gpa.alloc(f32, d_in);
+        errdefer gpa.free(mean);
+        const inv_std = try gpa.alloc(f32, d_in);
+        errdefer gpa.free(inv_std);
+        const w1 = try gpa.alloc(f32, d_in * d_hid);
+        errdefer gpa.free(w1);
+        const b1 = try gpa.alloc(f32, d_hid);
+        errdefer gpa.free(b1);
+        const w2 = try gpa.alloc(f32, d_hid * d_out);
+        errdefer gpa.free(w2);
+        const b2 = try gpa.alloc(f32, d_out);
+        errdefer gpa.free(b2);
+
+        @memset(mean, 0);
+        @memset(inv_std, 1);
+        @memset(b1, 0);
+        @memset(b2, 0);
+
+        var rng = Rng.init(seed);
+        const s1: f32 = @floatCast(@sqrt(2.0 / @as(f64, @floatFromInt(d_in))));
+        const s2: f32 = @floatCast(@sqrt(1.0 / @as(f64, @floatFromInt(d_hid))));
+        for (w1) |*v| v.* = @as(f32, @floatCast(randNormal(&rng))) * s1;
+        for (w2) |*v| v.* = @as(f32, @floatCast(randNormal(&rng))) * s2;
+
+        return .{
+            .gpa = gpa,
+            .d_in = d_in,
+            .d_hid = d_hid,
+            .d_out = d_out,
+            .mean = mean,
+            .inv_std = inv_std,
+            .w1 = w1,
+            .b1 = b1,
+            .w2 = w2,
+            .b2 = b2,
+        };
+    }
+
+    pub fn deinit(self: *Keyer) void {
+        self.gpa.free(self.mean);
+        self.gpa.free(self.inv_std);
+        self.gpa.free(self.w1);
+        self.gpa.free(self.b1);
+        self.gpa.free(self.w2);
+        self.gpa.free(self.b2);
+    }
+
+    pub fn paramCount(self: *const Keyer) usize {
+        return self.w1.len + self.b1.len + self.w2.len + self.b2.len;
+    }
+
+    /// Project a single raw `d_in`-dim chunk embedding to a unit-norm `d_out`-dim semantic key.
+    pub fn project(self: *const Keyer, raw: []const f32, out: []f32) void {
+        std.debug.assert(raw.len == self.d_in and out.len == self.d_out);
+        var xn_buf: [1024]f32 = undefined;
+        var h_buf: [1024]f32 = undefined;
+        std.debug.assert(self.d_in <= xn_buf.len and self.d_hid <= h_buf.len);
+        const xn = xn_buf[0..self.d_in];
+        const h = h_buf[0..self.d_hid];
+        for (0..self.d_in) |i| xn[i] = (raw[i] - self.mean[i]) * self.inv_std[i];
+        @memcpy(h, self.b1);
+        for (0..self.d_in) |i| {
+            const xi = xn[i];
+            const row = self.w1[i * self.d_hid ..][0..self.d_hid];
+            for (0..self.d_hid) |j| h[j] += xi * row[j];
+        }
+        for (0..self.d_hid) |j| h[j] = gelu(h[j]);
+        @memcpy(out, self.b2);
+        for (0..self.d_hid) |j| {
+            const hj = h[j];
+            const row = self.w2[j * self.d_out ..][0..self.d_out];
+            for (0..self.d_out) |k| out[k] += hj * row[k];
+        }
+        var nsq: f64 = 0;
+        for (out) |v| nsq += @as(f64, v) * @as(f64, v);
+        const inv_n: f32 = if (nsq > 1e-12) @floatCast(1.0 / @sqrt(nsq)) else 0.0;
+        for (out) |*v| v.* *= inv_n;
+    }
+
+    pub fn save(self: *const Keyer, io: Io, path: []const u8) !void {
+        if (std.fs.path.dirname(path)) |parent| {
+            try Io.Dir.cwd().createDirPath(io, parent);
+        }
+        var f = try Io.Dir.cwd().createFile(io, path, .{});
+        defer f.close(io);
+        var buf: [1 << 15]u8 = undefined;
+        var fw = f.writer(io, &buf);
+        const w = &fw.interface;
+        try w.writeAll(file_magic);
+        var hdr: [20]u8 = @splat(0);
+        std.mem.writeInt(u32, hdr[0..4], @intCast(self.d_in), .little);
+        std.mem.writeInt(u32, hdr[4..8], @intCast(self.d_hid), .little);
+        std.mem.writeInt(u32, hdr[8..12], @intCast(self.d_out), .little);
+        std.mem.writeInt(u32, hdr[12..16], @bitCast(self.cal_thresh), .little);
+        std.mem.writeInt(u32, hdr[16..20], @bitCast(self.cal_sem_lex), .little);
+        try w.writeAll(&hdr);
+        try w.writeAll(std.mem.sliceAsBytes(self.mean));
+        try w.writeAll(std.mem.sliceAsBytes(self.inv_std));
+        try w.writeAll(std.mem.sliceAsBytes(self.w1));
+        try w.writeAll(std.mem.sliceAsBytes(self.b1));
+        try w.writeAll(std.mem.sliceAsBytes(self.w2));
+        try w.writeAll(std.mem.sliceAsBytes(self.b2));
+        try w.flush();
+    }
+
+    pub fn load(gpa: std.mem.Allocator, io: Io, path: []const u8) !Keyer {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+        defer gpa.free(raw);
+        if (raw.len < 28 or !std.mem.eql(u8, raw[0..8], file_magic)) return error.BadDataFile;
+        const d_in: usize = std.mem.readInt(u32, raw[8..12], .little);
+        const d_hid: usize = std.mem.readInt(u32, raw[12..16], .little);
+        const d_out: usize = std.mem.readInt(u32, raw[16..20], .little);
+        const cal_thresh: f32 = @bitCast(std.mem.readInt(u32, raw[20..24], .little));
+        const cal_sem_lex: f32 = @bitCast(std.mem.readInt(u32, raw[24..28], .little));
+        if (d_in == 0 or d_hid == 0 or d_out == 0 or d_in > 1024 or d_hid > 1024 or d_out > 1024) return error.BadDataFile;
+        const n_floats = 2 * d_in + d_in * d_hid + d_hid + d_hid * d_out + d_out;
+        if (raw.len != 28 + n_floats * @sizeOf(f32)) return error.BadDataFile;
+        var k = try Keyer.init(gpa, d_in, d_hid, d_out, 1);
+        errdefer k.deinit();
+        k.cal_thresh = cal_thresh;
+        k.cal_sem_lex = cal_sem_lex;
+        var off: usize = 28;
+        inline for (.{ k.mean, k.inv_std, k.w1, k.b1, k.w2, k.b2 }) |sl| {
+            const nb = sl.len * @sizeOf(f32);
+            @memcpy(std.mem.sliceAsBytes(sl), raw[off..][0..nb]);
+            off += nb;
+        }
+        return k;
+    }
+
+    /// Copy trainable weights `(w1, b1, w2, b2)` from `src`.
+    fn copyWeightsFrom(self: *Keyer, src: *const Keyer) void {
+        @memcpy(self.w1, src.w1);
+        @memcpy(self.b1, src.b1);
+        @memcpy(self.w2, src.w2);
+        @memcpy(self.b2, src.b2);
+    }
+};
+
+pub const TrainConfig = struct {
+    steps: usize = 1500,
+    batch_size: usize = 128,
+    lr: f32 = 1e-3,
+    wd: f32 = 1e-2,
+    tau: f32 = 0.07,
+    target_fp: f32 = 0.03,
+    seed: u64 = 1,
+};
+
+pub const EvalMetrics = struct {
+    recall1: f64,
+    hit_rate: f64,
+    precision: f64,
+    exact_at_thresh: f64,
+    ctrl_fp: f64,
+    mean_pos_sim: f64,
+    mean_neg_max: f64,
+};
+
+pub const TrainResult = struct {
+    final_loss: f64,
+    best_step: usize,
+    val_xpara: EvalMetrics,
+    val_lit: EvalMetrics,
+    cal_thresh: f32,
+};
+
+fn dotF32(a: []const f32, b: []const f32) f32 {
+    var s: f32 = 0;
+    for (a, b) |x, y| s += x * y;
+    return s;
+}
+
+/// Evaluate retrieval accuracy & FP rate of `keyer` on a held-out store `store_raw` (`[M, d_in]`),
+/// positive queries `pos_raw` (`[M, d_in]`, matching index `0..M`), and unseen control queries
+/// `ctrl_raw` (`[C, d_in]`).
+pub fn evalSplit(
+    gpa: std.mem.Allocator,
+    keyer: *const Keyer,
+    store_raw: []const f32,
+    pos_raw: []const f32,
+    ctrl_raw: []const f32,
+    thresh: f32,
+) !EvalMetrics {
+    const d_in = keyer.d_in;
+    const d_out = keyer.d_out;
+    const M = store_raw.len / d_in;
+    const C = ctrl_raw.len / d_in;
+    const store_p = try gpa.alloc(f32, M * d_out);
+    defer gpa.free(store_p);
+    for (0..M) |i| keyer.project(store_raw[i * d_in ..][0..d_in], store_p[i * d_out ..][0..d_out]);
+
+    const q_p = try gpa.alloc(f32, d_out);
+    defer gpa.free(q_p);
+
+    var r1: usize = 0;
+    var hits: usize = 0;
+    var exact_t: usize = 0;
+    var pos_sim_sum: f64 = 0;
+    for (0..M) |i| {
+        keyer.project(pos_raw[i * d_in ..][0..d_in], q_p);
+        var best_j: usize = 0;
+        var best_s: f32 = -2.0;
+        for (0..M) |j| {
+            const s = dotF32(q_p, store_p[j * d_out ..][0..d_out]);
+            if (s > best_s) {
+                best_s = s;
+                best_j = j;
+            }
+        }
+        pos_sim_sum += dotF32(q_p, store_p[i * d_out ..][0..d_out]);
+        if (best_j == i) r1 += 1;
+        if (best_s >= thresh) {
+            hits += 1;
+            if (best_j == i) exact_t += 1;
+        }
+    }
+
+    var fp: usize = 0;
+    var neg_max_sum: f64 = 0;
+    for (0..C) |i| {
+        keyer.project(ctrl_raw[i * d_in ..][0..d_in], q_p);
+        var best_s: f32 = -2.0;
+        for (0..M) |j| {
+            const s = dotF32(q_p, store_p[j * d_out ..][0..d_out]);
+            if (s > best_s) best_s = s;
+        }
+        neg_max_sum += best_s;
+        if (best_s >= thresh) fp += 1;
+    }
+
+    const mf: f64 = @floatFromInt(@max(@as(usize, 1), M));
+    const cf: f64 = @floatFromInt(@max(@as(usize, 1), C));
+    return .{
+        .recall1 = @as(f64, @floatFromInt(r1)) / mf,
+        .hit_rate = @as(f64, @floatFromInt(hits)) / mf,
+        .precision = if (hits > 0) @as(f64, @floatFromInt(exact_t)) / @as(f64, @floatFromInt(hits)) else 0.0,
+        .exact_at_thresh = @as(f64, @floatFromInt(exact_t)) / mf,
+        .ctrl_fp = @as(f64, @floatFromInt(fp)) / cf,
+        .mean_pos_sim = pos_sim_sum / mf,
+        .mean_neg_max = neg_max_sum / cf,
+    };
+}
+
+/// Calibrate similarity threshold on held-out unseen control queries against `store_raw`
+/// so control false-positive rate is `<= target_fp` (with a small +0.01 safety margin).
+pub fn calibrateThreshold(
+    gpa: std.mem.Allocator,
+    keyer: *const Keyer,
+    store_raw: []const f32,
+    ctrl_raw: []const f32,
+    target_fp: f32,
+) !f32 {
+    const d_in = keyer.d_in;
+    const d_out = keyer.d_out;
+    const M = store_raw.len / d_in;
+    const C = ctrl_raw.len / d_in;
+    if (M == 0 or C == 0) return 0.45;
+    const store_p = try gpa.alloc(f32, M * d_out);
+    defer gpa.free(store_p);
+    for (0..M) |i| keyer.project(store_raw[i * d_in ..][0..d_in], store_p[i * d_out ..][0..d_out]);
+
+    const q_p = try gpa.alloc(f32, d_out);
+    defer gpa.free(q_p);
+    const max_sims = try gpa.alloc(f32, C);
+    defer gpa.free(max_sims);
+    for (0..C) |i| {
+        keyer.project(ctrl_raw[i * d_in ..][0..d_in], q_p);
+        var best_s: f32 = -2.0;
+        for (0..M) |j| {
+            const s = dotF32(q_p, store_p[j * d_out ..][0..d_out]);
+            if (s > best_s) best_s = s;
+        }
+        max_sims[i] = best_s;
+    }
+    std.sort.pdq(f32, max_sims, {}, std.sort.asc(f32));
+    const q_frac: f32 = std.math.clamp(1.0 - target_fp, 0.50, 0.995);
+    const idx: usize = @min(C - 1, @as(usize, @intFromFloat(@ceil(q_frac * @as(f32, @floatFromInt(C - 1))))));
+    return std.math.clamp(max_sims[idx] + 0.01, 0.25, 0.90);
+}
+
+/// Forward + exact analytical backward for one symmetric InfoNCE batch of `B` pairs `(A, P)`.
+/// Accumulates gradients into `(gw1, gb1, gw2, gb2)` (caller must zero them first) and returns mean loss.
+fn infoNceBatchGrad(
+    keyer: *const Keyer,
+    a_raw: []const f32, // [B * d_in]
+    p_raw: []const f32, // [B * d_in]
+    B: usize,
+    tau: f32,
+    gw1: []f32,
+    gb1: []f32,
+    gw2: []f32,
+    gb2: []f32,
+    scratch: *BatchScratch,
+) f64 {
+    const d_in = keyer.d_in;
+    const d_hid = keyer.d_hid;
+    const d_out = keyer.d_out;
+    const inv_tau: f32 = 1.0 / tau;
+
+    // Helper: forward both sides (side 0 = A, side 1 = P)
+    const sides_raw = [2][]const f32{ a_raw, p_raw };
+    for (0..2) |side| {
+        const src = sides_raw[side];
+        const xn = scratch.xn[side];
+        const pre = scratch.pre[side];
+        const h = scratch.h[side];
+        const y = scratch.y[side];
+        const u = scratch.u[side];
+        const inv_n = scratch.inv_norm[side];
+        for (0..B) |b| {
+            const r_b = src[b * d_in ..][0..d_in];
+            const xn_b = xn[b * d_in ..][0..d_in];
+            for (0..d_in) |i| xn_b[i] = (r_b[i] - keyer.mean[i]) * keyer.inv_std[i];
+            const pre_b = pre[b * d_hid ..][0..d_hid];
+            const h_b = h[b * d_hid ..][0..d_hid];
+            @memcpy(pre_b, keyer.b1);
+            for (0..d_in) |i| {
+                const xi = xn_b[i];
+                const wrow = keyer.w1[i * d_hid ..][0..d_hid];
+                for (0..d_hid) |j| pre_b[j] += xi * wrow[j];
+            }
+            for (0..d_hid) |j| h_b[j] = gelu(pre_b[j]);
+            const y_b = y[b * d_out ..][0..d_out];
+            const u_b = u[b * d_out ..][0..d_out];
+            @memcpy(y_b, keyer.b2);
+            for (0..d_hid) |j| {
+                const hj = h_b[j];
+                const wrow = keyer.w2[j * d_out ..][0..d_out];
+                for (0..d_out) |k| y_b[k] += hj * wrow[k];
+            }
+            var nsq: f64 = 0;
+            for (y_b) |v| nsq += @as(f64, v) * @as(f64, v);
+            const inorm: f32 = if (nsq > 1e-12) @floatCast(1.0 / @sqrt(nsq)) else 0.0;
+            inv_n[b] = inorm;
+            for (0..d_out) |k| u_b[k] = y_b[k] * inorm;
+        }
+    }
+
+    // Similarity matrix S[i, j] = (uA[i] . uP[j]) / tau
+    const S = scratch.sim[0 .. B * B];
+    const dS = scratch.dsim[0 .. B * B];
+    @memset(dS, 0);
+    for (0..B) |i| {
+        const ua = scratch.u[0][i * d_out ..][0..d_out];
+        for (0..B) |j| {
+            const up = scratch.u[1][j * d_out ..][0..d_out];
+            S[i * B + j] = dotF32(ua, up) * inv_tau;
+        }
+    }
+
+    const scale_ce: f32 = 0.5 / @as(f32, @floatFromInt(B));
+    var loss_tot: f64 = 0;
+
+    // Row-wise CE (A -> P)
+    for (0..B) |i| {
+        const row = S[i * B ..][0..B];
+        var mx: f32 = -std.math.inf(f32);
+        for (row) |v| mx = @max(mx, v);
+        var sum_e: f64 = 0;
+        for (row) |v| sum_e += @exp(@as(f64, v - mx));
+        const lse: f64 = @as(f64, mx) + @log(sum_e);
+        loss_tot += 0.5 * (lse - @as(f64, row[i]));
+        const inv_se: f64 = 1.0 / sum_e;
+        for (0..B) |j| {
+            const p: f32 = @floatCast(@exp(@as(f64, row[j] - mx)) * inv_se);
+            dS[i * B + j] += scale_ce * (p - (if (i == j) @as(f32, 1.0) else @as(f32, 0.0)));
+        }
+    }
+
+    // Col-wise CE (P -> A)
+    for (0..B) |j| {
+        var mx: f32 = -std.math.inf(f32);
+        for (0..B) |i| mx = @max(mx, S[i * B + j]);
+        var sum_e: f64 = 0;
+        for (0..B) |i| sum_e += @exp(@as(f64, S[i * B + j] - mx));
+        const lse: f64 = @as(f64, mx) + @log(sum_e);
+        loss_tot += 0.5 * (lse - @as(f64, S[j * B + j]));
+        const inv_se: f64 = 1.0 / sum_e;
+        for (0..B) |i| {
+            const p: f32 = @floatCast(@exp(@as(f64, S[i * B + j] - mx)) * inv_se);
+            dS[i * B + j] += scale_ce * (p - (if (i == j) @as(f32, 1.0) else @as(f32, 0.0)));
+        }
+    }
+
+    // Backprop to uA and uP
+    const duA = scratch.du[0][0 .. B * d_out];
+    const duP = scratch.du[1][0 .. B * d_out];
+    @memset(duA, 0);
+    @memset(duP, 0);
+    for (0..B) |i| {
+        const dua = duA[i * d_out ..][0..d_out];
+        const ua = scratch.u[0][i * d_out ..][0..d_out];
+        for (0..B) |j| {
+            const g = dS[i * B + j] * inv_tau;
+            const up = scratch.u[1][j * d_out ..][0..d_out];
+            const dup = duP[j * d_out ..][0..d_out];
+            for (0..d_out) |k| {
+                dua[k] += g * up[k];
+                dup[k] += g * ua[k];
+            }
+        }
+    }
+
+    // Backprop through L2 norm -> W2, b2 -> GELU -> W1, b1 for both sides
+    for (0..2) |side| {
+        const xn = scratch.xn[side];
+        const pre = scratch.pre[side];
+        const h = scratch.h[side];
+        const u = scratch.u[side];
+        const inv_n = scratch.inv_norm[side];
+        const du = scratch.du[side];
+        const dy = scratch.dy;
+        const dh = scratch.dh;
+        for (0..B) |b| {
+            const u_b = u[b * d_out ..][0..d_out];
+            const du_b = du[b * d_out ..][0..d_out];
+            const inorm = inv_n[b];
+            const dot_u = dotF32(u_b, du_b);
+            for (0..d_out) |k| {
+                const dyk = (du_b[k] - u_b[k] * dot_u) * inorm;
+                dy[k] = dyk;
+                gb2[k] += dyk;
+            }
+            const h_b = h[b * d_hid ..][0..d_hid];
+            const pre_b = pre[b * d_hid ..][0..d_hid];
+            for (0..d_hid) |j| {
+                const hj = h_b[j];
+                const wrow = keyer.w2[j * d_out ..][0..d_out];
+                const gwrow = gw2[j * d_out ..][0..d_out];
+                var s: f32 = 0;
+                for (0..d_out) |k| {
+                    gwrow[k] += hj * dy[k];
+                    s += wrow[k] * dy[k];
+                }
+                const dpre = s * geluDeriv(pre_b[j]);
+                dh[j] = dpre;
+                gb1[j] += dpre;
+            }
+            const xn_b = xn[b * d_in ..][0..d_in];
+            for (0..d_in) |i| {
+                const xi = xn_b[i];
+                const gwrow = gw1[i * d_hid ..][0..d_hid];
+                for (0..d_hid) |j| gwrow[j] += xi * dh[j];
+            }
+        }
+    }
+
+    return loss_tot / @as(f64, @floatFromInt(B));
+}
+
+const BatchScratch = struct {
+    gpa: std.mem.Allocator,
+    xn: [2][]f32,
+    pre: [2][]f32,
+    h: [2][]f32,
+    y: [2][]f32,
+    u: [2][]f32,
+    du: [2][]f32,
+    inv_norm: [2][]f32,
+    sim: []f32,
+    dsim: []f32,
+    dy: []f32,
+    dh: []f32,
+
+    fn init(gpa: std.mem.Allocator, max_b: usize, d_in: usize, d_hid: usize, d_out: usize) !BatchScratch {
+        var s: BatchScratch = undefined;
+        s.gpa = gpa;
+        for (0..2) |i| {
+            s.xn[i] = try gpa.alloc(f32, max_b * d_in);
+            s.pre[i] = try gpa.alloc(f32, max_b * d_hid);
+            s.h[i] = try gpa.alloc(f32, max_b * d_hid);
+            s.y[i] = try gpa.alloc(f32, max_b * d_out);
+            s.u[i] = try gpa.alloc(f32, max_b * d_out);
+            s.du[i] = try gpa.alloc(f32, max_b * d_out);
+            s.inv_norm[i] = try gpa.alloc(f32, max_b);
+        }
+        s.sim = try gpa.alloc(f32, max_b * max_b);
+        s.dsim = try gpa.alloc(f32, max_b * max_b);
+        s.dy = try gpa.alloc(f32, d_out);
+        s.dh = try gpa.alloc(f32, d_hid);
+        return s;
+    }
+
+    fn deinit(self: *BatchScratch) void {
+        for (0..2) |i| {
+            self.gpa.free(self.xn[i]);
+            self.gpa.free(self.pre[i]);
+            self.gpa.free(self.h[i]);
+            self.gpa.free(self.y[i]);
+            self.gpa.free(self.u[i]);
+            self.gpa.free(self.du[i]);
+            self.gpa.free(self.inv_norm[i]);
+        }
+        self.gpa.free(self.sim);
+        self.gpa.free(self.dsim);
+        self.gpa.free(self.dy);
+        self.gpa.free(self.dh);
+    }
+};
+
+fn adamwStep(p: []f32, g: []const f32, m: []f32, v: []f32, lr: f32, wd: f32, step: usize) void {
+    const b1: f32 = 0.9;
+    const b2: f32 = 0.999;
+    const eps: f32 = 1e-8;
+    const sf: f32 = @floatFromInt(step);
+    const bc1: f32 = 1.0 - std.math.pow(f32, b1, sf);
+    const bc2: f32 = 1.0 - std.math.pow(f32, b2, sf);
+    const step_size: f32 = lr / bc1;
+    const inv_bc2: f32 = 1.0 / bc2;
+    for (p, g, m, v) |*pv, gv, *mv, *vv| {
+        mv.* = b1 * mv.* + (1.0 - b1) * gv;
+        vv.* = b2 * vv.* + (1.0 - b2) * gv * gv;
+        const denom: f32 = @sqrt(vv.* * inv_bc2) + eps;
+        pv.* = pv.* * (1.0 - lr * wd) - step_size * (mv.* / denom);
+    }
+}
+
+/// Pure-CPU multi-view symmetric InfoNCE trainer over pre-extracted frozen `B-det` embeddings.
+///
+/// Layout:
+///   - `train_intros`: `[N_tr * d_in]` intro embeddings (`doc_0[8..256]`)
+///   - `train_views`:  `[N_tr * n_views * d_in]` positive view embeddings per world (e.g. lit48 + xpara96s + xpara248s)
+///   - `val_intros`, `val_lit`, `val_xpara`: `[N_val * d_in]` held-out recurring worlds
+///   - `val_ctrl`: `[N_ctrl * d_in]` held-out unseen negative control probes
+pub fn trainFromEmbeddings(
+    gpa: std.mem.Allocator,
+    keyer: *Keyer,
+    train_intros: []const f32,
+    train_views: []const f32,
+    n_views: usize,
+    val_intros: []const f32,
+    val_lit: []const f32,
+    val_xpara: []const f32,
+    val_ctrl: []const f32,
+    cfg: TrainConfig,
+) !TrainResult {
+    const d_in = keyer.d_in;
+    const d_hid = keyer.d_hid;
+    const d_out = keyer.d_out;
+    const N_tr = train_intros.len / d_in;
+    std.debug.assert(N_tr >= 2 and n_views >= 1);
+
+    // 1. Compute standardization stats (mean, inv_std) strictly on training embeddings
+    const sum = try gpa.alloc(f64, d_in);
+    defer gpa.free(sum);
+    const sumsq = try gpa.alloc(f64, d_in);
+    defer gpa.free(sumsq);
+    @memset(sum, 0);
+    @memset(sumsq, 0);
+    const total_tr_vecs = N_tr * (1 + n_views);
+    for (0..N_tr) |w| {
+        const r = train_intros[w * d_in ..][0..d_in];
+        for (0..d_in) |j| {
+            const v: f64 = r[j];
+            sum[j] += v;
+            sumsq[j] += v * v;
+        }
+        for (0..n_views) |vi| {
+            const rv = train_views[(w * n_views + vi) * d_in ..][0..d_in];
+            for (0..d_in) |j| {
+                const v: f64 = rv[j];
+                sum[j] += v;
+                sumsq[j] += v * v;
+            }
+        }
+    }
+    const inv_tot: f64 = 1.0 / @as(f64, @floatFromInt(total_tr_vecs));
+    for (0..d_in) |j| {
+        const mu = sum[j] * inv_tot;
+        const vr = @max(0.0, sumsq[j] * inv_tot - mu * mu);
+        keyer.mean[j] = @floatCast(mu);
+        keyer.inv_std[j] = @floatCast(1.0 / @sqrt(vr + 1e-4));
+    }
+
+    const B = @min(cfg.batch_size, N_tr);
+    var scratch = try BatchScratch.init(gpa, B, d_in, d_hid, d_out);
+    defer scratch.deinit();
+
+    const gw1 = try gpa.alloc(f32, keyer.w1.len);
+    defer gpa.free(gw1);
+    const gb1 = try gpa.alloc(f32, keyer.b1.len);
+    defer gpa.free(gb1);
+    const gw2 = try gpa.alloc(f32, keyer.w2.len);
+    defer gpa.free(gw2);
+    const gb2 = try gpa.alloc(f32, keyer.b2.len);
+    defer gpa.free(gb2);
+
+    const mw1 = try gpa.alloc(f32, keyer.w1.len);
+    defer gpa.free(mw1);
+    const vw1 = try gpa.alloc(f32, keyer.w1.len);
+    defer gpa.free(vw1);
+    const mb1 = try gpa.alloc(f32, keyer.b1.len);
+    defer gpa.free(mb1);
+    const vb1 = try gpa.alloc(f32, keyer.b1.len);
+    defer gpa.free(vb1);
+    const mw2 = try gpa.alloc(f32, keyer.w2.len);
+    defer gpa.free(mw2);
+    const vw2 = try gpa.alloc(f32, keyer.w2.len);
+    defer gpa.free(vw2);
+    const mb2 = try gpa.alloc(f32, keyer.b2.len);
+    defer gpa.free(mb2);
+    const vb2 = try gpa.alloc(f32, keyer.b2.len);
+    defer gpa.free(vb2);
+    @memset(mw1, 0);
+    @memset(vw1, 0);
+    @memset(mb1, 0);
+    @memset(vb1, 0);
+    @memset(mw2, 0);
+    @memset(vw2, 0);
+    @memset(mb2, 0);
+    @memset(vb2, 0);
+
+    const batch_a = try gpa.alloc(f32, B * d_in);
+    defer gpa.free(batch_a);
+    const batch_p = try gpa.alloc(f32, B * d_in);
+    defer gpa.free(batch_p);
+    const perm = try gpa.alloc(usize, N_tr);
+    defer gpa.free(perm);
+    for (0..N_tr) |i| perm[i] = i;
+
+    var best_keyer = try Keyer.init(gpa, d_in, d_hid, d_out, cfg.seed);
+    defer best_keyer.deinit();
+    best_keyer.copyWeightsFrom(keyer);
+    @memcpy(best_keyer.mean, keyer.mean);
+    @memcpy(best_keyer.inv_std, keyer.inv_std);
+    var best_score: f64 = -1.0;
+    var best_step: usize = 0;
+
+    var rng = Rng.init(cfg.seed ^ 0x4B45_5945_5201);
+    var cursor: usize = N_tr;
+    var last_loss: f64 = 0;
+    const eval_every: usize = @max(@as(usize, 1), cfg.steps / 15);
+    const warmup: usize = @max(@as(usize, 1), cfg.steps / 15);
+
+    for (1..cfg.steps + 1) |step| {
+        if (cursor + B > N_tr) {
+            rng.shuffle(usize, perm);
+            cursor = 0;
+        }
+        for (0..B) |b| {
+            const w = perm[cursor + b];
+            @memcpy(batch_a[b * d_in ..][0..d_in], train_intros[w * d_in ..][0..d_in]);
+            const vi: usize = @intCast(rng.below(n_views));
+            @memcpy(batch_p[b * d_in ..][0..d_in], train_views[(w * n_views + vi) * d_in ..][0..d_in]);
+        }
+        cursor += B;
+
+        @memset(gw1, 0);
+        @memset(gb1, 0);
+        @memset(gw2, 0);
+        @memset(gb2, 0);
+        last_loss = infoNceBatchGrad(keyer, batch_a, batch_p, B, cfg.tau, gw1, gb1, gw2, gb2, &scratch);
+
+        // Cosine LR with linear warmup
+        const lr: f32 = if (step <= warmup)
+            cfg.lr * (@as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(warmup)))
+        else blk: {
+            const prog = @as(f64, @floatFromInt(step - warmup)) / @as(f64, @floatFromInt(@max(@as(usize, 1), cfg.steps - warmup)));
+            break :blk @floatCast(@as(f64, cfg.lr) * (0.05 + 0.95 * 0.5 * (1.0 + @cos(std.math.pi * prog))));
+        };
+
+        adamwStep(keyer.w1, gw1, mw1, vw1, lr, cfg.wd, step);
+        adamwStep(keyer.b1, gb1, mb1, vb1, lr, 0.0, step);
+        adamwStep(keyer.w2, gw2, mw2, vw2, lr, cfg.wd, step);
+        adamwStep(keyer.b2, gb2, mb2, vb2, lr, 0.0, step);
+
+        if (val_intros.len > 0 and (step % eval_every == 0 or step == cfg.steps)) {
+            const vx = try evalSplit(gpa, keyer, val_intros, val_xpara, val_ctrl, 0.45);
+            const vl = try evalSplit(gpa, keyer, val_intros, val_lit, val_ctrl, 0.45);
+            const score = 0.75 * vx.recall1 + 0.25 * vl.recall1;
+            if (score > best_score) {
+                best_score = score;
+                best_step = step;
+                best_keyer.copyWeightsFrom(keyer);
+            }
+        }
+    }
+
+    if (val_intros.len > 0 and best_score >= 0.0) {
+        keyer.copyWeightsFrom(&best_keyer);
+    }
+
+    // Calibrate similarity threshold on held-out unseen controls
+    const cal_t = if (val_intros.len > 0 and val_ctrl.len > 0)
+        try calibrateThreshold(gpa, keyer, val_intros, val_ctrl, cfg.target_fp)
+    else
+        0.45;
+    keyer.cal_thresh = cal_t;
+    keyer.cal_sem_lex = cal_t;
+
+    const val_x = if (val_intros.len > 0) try evalSplit(gpa, keyer, val_intros, val_xpara, val_ctrl, cal_t) else EvalMetrics{
+        .recall1 = 0,
+        .hit_rate = 0,
+        .precision = 0,
+        .exact_at_thresh = 0,
+        .ctrl_fp = 0,
+        .mean_pos_sim = 0,
+        .mean_neg_max = 0,
+    };
+    const val_l = if (val_intros.len > 0) try evalSplit(gpa, keyer, val_intros, val_lit, val_ctrl, cal_t) else EvalMetrics{
+        .recall1 = 0,
+        .hit_rate = 0,
+        .precision = 0,
+        .exact_at_thresh = 0,
+        .ctrl_fp = 0,
+        .mean_pos_sim = 0,
+        .mean_neg_max = 0,
+    };
+
+    return .{
+        .final_loss = last_loss,
+        .best_step = best_step,
+        .val_xpara = val_x,
+        .val_lit = val_l,
+        .cal_thresh = cal_t,
+    };
+}
+
+pub const CliOptions = struct {
+    meta_run: []const u8,
+    params_file: ?[]const u8 = null,
+    data_dirs: []const u8, // comma-separated list of WorldStream package dirs
+    schedule: []const u8 = "blocked",
+    out_dir: []const u8, // output dir, e.g. runs/n21-keyer -> writes keyer.bin & summary.json
+    d_hid: usize = 256,
+    d_out: usize = 128,
+    epi_bytes: usize = 256,
+    steps: usize = 1500,
+    batch_size: usize = 128,
+    lr: f32 = 1e-3,
+    wd: f32 = 1e-2,
+    tau: f32 = 0.07,
+    target_fp: f32 = 0.03,
+    seed: u64 = 1,
+    tf32: bool = true,
+    fp16: bool = false,
+};
+
+fn readFileFmt(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: anytype) ![]u8 {
+    var buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, fmt, args);
+    return Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+}
+
+fn tryReadFileFmt(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: anytype) !?[]u8 {
+    var buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, fmt, args);
+    return Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+}
+
+/// CLI entrypoint (`ahlm-bench keyer-train`): extracts frozen B-det chunk embeddings from one or
+/// more WorldStream datasets, trains the contrastive MLP keyer, auto-calibrates on held-out
+/// controls, and writes `<out_dir>/keyer.bin` + `<out_dir>/summary.json`.
+pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Load meta run summary & construct frozen B-det model (matches recall.zig MetaSum layout)
+    const sum_txt = try readFileFmt(arena, io, "runs/{s}/summary.json", .{o.meta_run});
+    const MetaSummary = struct {
+        model: struct {
+            arch: []const u8 = "flat",
+            d_model: u32,
+            n_layers: u32 = 4,
+            n_heads: u32,
+            d_ff: u32,
+            seq_len: u32,
+            enc_layers: u32 = 1,
+            main_layers: u32 = 2,
+            dec_layers: u32 = 1,
+            enc_window: u32 = 31,
+            dec_window: u32 = 31,
+            n_max: u32 = 16,
+            target_ratio: f32 = 4,
+            ratio_weight: f32 = 0.03,
+            aux: ?auxmod.SummaryAux = null,
+            mem: ?fastmem.SummaryMem = null,
+            moe: ?slowmoe.SummaryMoe = null,
+        },
+    };
+    const ms = (try std.json.parseFromSliceLeaky(MetaSummary, arena, sum_txt, .{ .ignore_unknown_fields = true })).model;
+    if (!std.mem.eql(u8, ms.arch, "bdet")) {
+        std.log.err("keyer-train requires a B-det meta run (got arch '{s}')", .{ms.arch});
+        return error.InvalidConfig;
+    }
+
+    const c: bdet_cfg.BdetConfig = .{
+        .d_model = ms.d_model,
+        .n_heads = ms.n_heads,
+        .d_ff = ms.d_ff,
+        .seq_len = ms.seq_len,
+        .enc_layers = ms.enc_layers,
+        .main_layers = ms.main_layers,
+        .dec_layers = ms.dec_layers,
+        .enc_window = ms.enc_window,
+        .dec_window = ms.dec_window,
+        .n_max = ms.n_max,
+        .target_ratio = ms.target_ratio,
+        .ratio_weight = ms.ratio_weight,
+        .aux = try auxmod.SummaryAux.config(ms.aux),
+        .mem = fastmem.SummaryMem.toConfig(ms.mem),
+        .moe = slowmoe.SummaryMoe.toConfig(ms.moe),
+    };
+
+    var dev = try gpu.Device.init(gpa, io);
+    defer dev.deinit();
+    if (!o.tf32) try dev.setTf32(false) else if (o.fp16) try dev.setFp16Tc(true);
+    var model = try bdet.Model.init(gpa, &dev, c, 2);
+    defer model.deinit();
+
+    const p0_raw: []u8 = blk: {
+        if (o.params_file) |pf| break :blk try readFileFmt(gpa, io, "runs/{s}/{s}", .{ o.meta_run, pf });
+        if (try tryReadFileFmt(gpa, io, "runs/{s}/best_params.bin", .{o.meta_run})) |raw| break :blk raw;
+        break :blk try readFileFmt(gpa, io, "runs/{s}/params.bin", .{o.meta_run});
+    };
+    defer gpa.free(p0_raw);
+    if (p0_raw.len != model.paramTotal() * @sizeOf(f32)) return error.ParamMismatch;
+    const p0 = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p0);
+    @memcpy(std.mem.sliceAsBytes(p0), p0_raw);
+    try model.setParams(p0);
+
+    const d_in: usize = c.d_model;
+    const n_views: usize = 5; // [0]=lit48, [1]=doc1_96B, [2]=doc2_96B, [3]=doc3_96B, [4]=doc1_248B
+    var all_intros: std.ArrayList(f32) = .empty;
+    defer all_intros.deinit(gpa);
+    var all_views: std.ArrayList(f32) = .empty;
+    defer all_views.deinit(gpa);
+    var n_worlds_tot: usize = 0;
+
+    const emb_tmp = try gpa.alloc(f32, d_in);
+    defer gpa.free(emb_tmp);
+    const intro_len = @max(ws.tag_len + 16, o.epi_bytes);
+
+    var dir_it = std.mem.splitScalar(u8, o.data_dirs, ',');
+    while (dir_it.next()) |dir_raw| {
+        const dir = std.mem.trim(u8, dir_raw, " \t\r\n");
+        if (dir.len == 0) continue;
+        const dsum_txt = try readFileFmt(arena, io, "{s}/summary.json", .{dir});
+        const DSum = struct { ws_doc_len: u32 = 2048 };
+        const dsum = try std.json.parseFromSliceLeaky(DSum, arena, dsum_txt, .{ .ignore_unknown_fields = true });
+        const N: usize = dsum.ws_doc_len;
+        const stream = try readFileFmt(gpa, io, "{s}/stream_{s}.bytes", .{ dir, o.schedule });
+        defer gpa.free(stream);
+        const docs_txt = try readFileFmt(arena, io, "{s}/stream_{s}.docs.csv", .{ dir, o.schedule });
+
+        // Group document indices by recurring world id
+        const WorldDocs = struct { intro: ?usize = null, laters: [8]usize = @splat(0), n_later: usize = 0 };
+        var wmap = std.AutoHashMap(u64, WorldDocs).init(arena);
+        var worder: std.ArrayList(u64) = .empty;
+        var lines = std.mem.splitScalar(u8, docs_txt, '\n');
+        _ = lines.next(); // header
+        var doc_i: usize = 0;
+        while (lines.next()) |line_raw| {
+            const line = std.mem.trimEnd(u8, line_raw, "\r");
+            if (line.len == 0) continue;
+            var it = std.mem.splitScalar(u8, line, ',');
+            _ = it.next(); // doc
+            const wid_s = it.next() orelse continue;
+            const kind_s = it.next() orelse continue;
+            const k_s = it.next() orelse continue;
+            const wid = try std.fmt.parseInt(u64, wid_s, 10);
+            const k = try std.fmt.parseInt(usize, k_s, 10);
+            if (std.mem.eql(u8, kind_s, "recurring")) {
+                const gop = try wmap.getOrPut(wid);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .{};
+                    try worder.append(arena, wid);
+                }
+                if (k == 0) {
+                    gop.value_ptr.intro = doc_i;
+                } else if (gop.value_ptr.n_later < 8) {
+                    gop.value_ptr.laters[gop.value_ptr.n_later] = doc_i;
+                    gop.value_ptr.n_later += 1;
+                }
+            }
+            doc_i += 1;
+        }
+
+        for (worder.items) |wid| {
+            const wd = wmap.get(wid).?;
+            if (wd.intro == null or wd.n_later == 0) continue;
+            const intro_i = wd.intro.?;
+            const d0 = stream[intro_i * N ..][0..N];
+            const b0_end = @min(N, intro_len);
+            try model.extractEmbed(d0[ws.tag_len..b0_end], emb_tmp);
+            try all_intros.appendSlice(gpa, emb_tmp);
+
+            // View 0: literal 48B cue (bytes 8..48)
+            try model.extractEmbed(d0[ws.tag_len..@min(N, 48)], emb_tmp);
+            try all_views.appendSlice(gpa, emb_tmp);
+            // Views 1..3: cross-paragraph 96B probes (bytes 8..96) from later docs
+            for (0..3) |li| {
+                const di = wd.laters[li % wd.n_later];
+                const db = stream[di * N ..][0..N];
+                try model.extractEmbed(db[ws.tag_len..@min(N, 96)], emb_tmp);
+                try all_views.appendSlice(gpa, emb_tmp);
+            }
+            // View 4: longer cross-paragraph 248B probe (bytes 8..256)
+            {
+                const di = wd.laters[(wd.n_later - 1) % wd.n_later];
+                const db = stream[di * N ..][0..N];
+                try model.extractEmbed(db[ws.tag_len..@min(N, intro_len)], emb_tmp);
+                try all_views.appendSlice(gpa, emb_tmp);
+            }
+            n_worlds_tot += 1;
+        }
+    }
+
+    if (n_worlds_tot < 16) {
+        std.log.err("keyer-train found only {d} worlds (need >= 16)", .{n_worlds_tot});
+        return error.BadDataFile;
+    }
+
+    // Deterministic shuffled split: 80% train, 13% val-recurring, 7% val-unseen-controls
+    const order = try gpa.alloc(usize, n_worlds_tot);
+    defer gpa.free(order);
+    for (0..n_worlds_tot) |i| order[i] = i;
+    var shuf_rng = Rng.init(o.seed ^ 0x5350_4C49_5401);
+    shuf_rng.shuffle(usize, order);
+    const n_val_ctrl: usize = @max(@as(usize, 4), (n_worlds_tot * 7) / 100);
+    const n_val_rec: usize = @max(@as(usize, 8), (n_worlds_tot * 13) / 100);
+    const n_tr: usize = n_worlds_tot - n_val_ctrl - n_val_rec;
+
+    const tr_intros = try gpa.alloc(f32, n_tr * d_in);
+    defer gpa.free(tr_intros);
+    const tr_views = try gpa.alloc(f32, n_tr * n_views * d_in);
+    defer gpa.free(tr_views);
+    for (0..n_tr) |i| {
+        const w = order[i];
+        @memcpy(tr_intros[i * d_in ..][0..d_in], all_intros.items[w * d_in ..][0..d_in]);
+        @memcpy(tr_views[i * n_views * d_in ..][0 .. n_views * d_in], all_views.items[w * n_views * d_in ..][0 .. n_views * d_in]);
+    }
+    const vr_intros = try gpa.alloc(f32, n_val_rec * d_in);
+    defer gpa.free(vr_intros);
+    const vr_lit = try gpa.alloc(f32, n_val_rec * d_in);
+    defer gpa.free(vr_lit);
+    const vr_xpara = try gpa.alloc(f32, n_val_rec * d_in);
+    defer gpa.free(vr_xpara);
+    for (0..n_val_rec) |i| {
+        const w = order[n_tr + i];
+        @memcpy(vr_intros[i * d_in ..][0..d_in], all_intros.items[w * d_in ..][0..d_in]);
+        @memcpy(vr_lit[i * d_in ..][0..d_in], all_views.items[(w * n_views + 0) * d_in ..][0..d_in]);
+        @memcpy(vr_xpara[i * d_in ..][0..d_in], all_views.items[(w * n_views + 1) * d_in ..][0..d_in]);
+    }
+    const vc_xpara = try gpa.alloc(f32, n_val_ctrl * d_in);
+    defer gpa.free(vc_xpara);
+    for (0..n_val_ctrl) |i| {
+        const w = order[n_tr + n_val_rec + i];
+        @memcpy(vc_xpara[i * d_in ..][0..d_in], all_views.items[(w * n_views + 1) * d_in ..][0..d_in]);
+    }
+
+    var keyer = try Keyer.init(gpa, d_in, o.d_hid, o.d_out, o.seed);
+    defer keyer.deinit();
+    const res = try trainFromEmbeddings(gpa, &keyer, tr_intros, tr_views, n_views, vr_intros, vr_lit, vr_xpara, vc_xpara, .{
+        .steps = o.steps,
+        .batch_size = o.batch_size,
+        .lr = o.lr,
+        .wd = o.wd,
+        .tau = o.tau,
+        .target_fp = o.target_fp,
+        .seed = o.seed,
+    });
+
+    try Io.Dir.cwd().createDirPath(io, o.out_dir);
+    var pbuf: [512]u8 = undefined;
+    const bin_path = try std.fmt.bufPrint(&pbuf, "{s}/keyer.bin", .{o.out_dir});
+    try keyer.save(io, bin_path);
+
+    const sum_path = try std.fmt.bufPrint(&pbuf, "{s}/summary.json", .{o.out_dir});
+    {
+        var sf = try Io.Dir.cwd().createFile(io, sum_path, .{});
+        defer sf.close(io);
+        var sbuf: [8192]u8 = undefined;
+        var sfw = sf.writer(io, &sbuf);
+        var j: Json = .{ .w = &sfw.interface };
+        try j.beginObject();
+        try j.fieldStr("command", "keyer-train");
+        try j.fieldStr("meta_run", o.meta_run);
+        try j.fieldStr("data", o.data_dirs);
+        try j.fieldInt("d_in", d_in);
+        try j.fieldInt("d_hid", o.d_hid);
+        try j.fieldInt("d_out", o.d_out);
+        try j.fieldInt("params", keyer.paramCount());
+        try j.fieldInt("worlds_total", n_worlds_tot);
+        try j.fieldInt("worlds_train", n_tr);
+        try j.fieldInt("worlds_val_rec", n_val_rec);
+        try j.fieldInt("worlds_val_ctrl", n_val_ctrl);
+        try j.fieldInt("steps", o.steps);
+        try j.fieldInt("best_step", res.best_step);
+        try j.fieldFloat("final_loss", res.final_loss);
+        try j.fieldFloat("cal_thresh", res.cal_thresh);
+        try j.fieldFloat("val_lit_r1", res.val_lit.recall1);
+        try j.fieldFloat("val_lit_exact", res.val_lit.exact_at_thresh);
+        try j.fieldFloat("val_lit_prec", res.val_lit.precision);
+        try j.fieldFloat("val_lit_fp", res.val_lit.ctrl_fp);
+        try j.fieldFloat("val_xpara_r1", res.val_xpara.recall1);
+        try j.fieldFloat("val_xpara_exact", res.val_xpara.exact_at_thresh);
+        try j.fieldFloat("val_xpara_prec", res.val_xpara.precision);
+        try j.fieldFloat("val_xpara_fp", res.val_xpara.ctrl_fp);
+        try j.endObject();
+        try sfw.interface.writeByte('\n');
+        try sfw.interface.flush();
+    }
+
+    var out_buf: [4096]u8 = undefined;
+    var stdout_w = Io.File.stdout().writer(io, &out_buf);
+    const out = &stdout_w.interface;
+    try out.print(
+        "keyer-train: {d} worlds (tr={d}, val={d}, ctrl={d}), {d}->{d}->{d} ({d} params), loss={d:.4}, best_step={d}, cal_thresh={d:.3}\n" ++
+            "  val_lit48 : R@1={d:.1}% exact@th={d:.1}% prec={d:.1}% ctrl_fp={d:.1}%\n" ++
+            "  val_xpara : R@1={d:.1}% exact@th={d:.1}% prec={d:.1}% ctrl_fp={d:.1}% (pos={d:.3} vs neg_max={d:.3})\n" ++
+            "  saved: {s}/keyer.bin\n",
+        .{
+            n_worlds_tot,                  n_tr,                                 n_val_rec,                           n_val_ctrl,
+            d_in,                          o.d_hid,                              o.d_out,                             keyer.paramCount(),
+            res.final_loss,                res.best_step,                        res.cal_thresh,                      res.val_lit.recall1 * 100.0,
+            res.val_lit.exact_at_thresh * 100.0, res.val_lit.precision * 100.0, res.val_lit.ctrl_fp * 100.0,
+            res.val_xpara.recall1 * 100.0, res.val_xpara.exact_at_thresh * 100.0, res.val_xpara.precision * 100.0,    res.val_xpara.ctrl_fp * 100.0,
+            res.val_xpara.mean_pos_sim,    res.val_xpara.mean_neg_max,           o.out_dir,
+        },
+    );
+    try out.flush();
+}
+
+test "keyer: InfoNCE finite-difference gradient check and synthetic cross-view retrieval + calibration" {
+    const gpa = std.testing.allocator;
+    // 1. Finite-difference gradient verification on tiny MLP (d_in=6, d_hid=5, d_out=4, B=3)
+    var k = try Keyer.init(gpa, 6, 5, 4, 123);
+    defer k.deinit();
+    const B: usize = 3;
+    var rng = Rng.init(456);
+    var a_raw: [B * 6]f32 = undefined;
+    var p_raw: [B * 6]f32 = undefined;
+    for (&a_raw) |*v| v.* = @floatCast(randNormal(&rng));
+    for (&p_raw) |*v| v.* = @floatCast(randNormal(&rng));
+    var sc = try BatchScratch.init(gpa, B, 6, 5, 4);
+    defer sc.deinit();
+    var gw1: [30]f32 = @splat(0);
+    var gb1: [5]f32 = @splat(0);
+    var gw2: [20]f32 = @splat(0);
+    var gb2: [4]f32 = @splat(0);
+    _ = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, &gw1, &gb1, &gw2, &gb2, &sc);
+
+    const eps: f32 = 1e-3;
+    var tmp_g1: [30]f32 = undefined;
+    var tmp_b1: [5]f32 = undefined;
+    var tmp_g2: [20]f32 = undefined;
+    var tmp_b2: [4]f32 = undefined;
+    inline for (.{ .{ k.w1, &gw1 }, .{ k.b1, &gb1 }, .{ k.w2, &gw2 }, .{ k.b2, &gb2 } }) |pair| {
+        const param = pair[0];
+        const grad = pair[1];
+        for (0..param.len) |idx| {
+            const orig = param[idx];
+            param[idx] = orig + eps;
+            const lp = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc);
+            param[idx] = orig - eps;
+            const lm = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc);
+            param[idx] = orig;
+            const fd = (lp - lm) / (2.0 * eps);
+            try std.testing.expectApproxEqAbs(fd, @as(f64, grad[idx]), 2e-3);
+        }
+    }
+
+    // 2. End-to-end synthetic training: noisy anisotropic embeddings with a hidden semantic subspace
+    // (large distracting nuisance dimensions + shared latent topic across views)
+    const d_in: usize = 24;
+    const d_sem: usize = 8;
+    const N_tr: usize = 192;
+    const N_val: usize = 24;
+    const N_ctrl: usize = 24;
+    const tr_i = try gpa.alloc(f32, N_tr * d_in);
+    defer gpa.free(tr_i);
+    const tr_v = try gpa.alloc(f32, N_tr * 2 * d_in);
+    defer gpa.free(tr_v);
+    const vi_arr = try gpa.alloc(f32, N_val * d_in);
+    defer gpa.free(vi_arr);
+    const vl_arr = try gpa.alloc(f32, N_val * d_in);
+    defer gpa.free(vl_arr);
+    const vx_arr = try gpa.alloc(f32, N_val * d_in);
+    defer gpa.free(vx_arr);
+    const vc_arr = try gpa.alloc(f32, N_ctrl * d_in);
+    defer gpa.free(vc_arr);
+
+    var srng = Rng.init(999);
+    const makeVec = struct {
+        fn fill(dst: []f32, topic: []const f32, noise_sd: f64, r: *Rng) void {
+            for (0..dst.len) |j| {
+                // Dimensions 0..8 carry subtle topic signal; 8..24 carry 5x larger distracting noise + +10 offset!
+                dst[j] = if (j < d_sem)
+                    @floatCast(topic[j] + noise_sd * randNormal(r))
+                else
+                    @floatCast(10.0 + 5.0 * randNormal(r));
+            }
+        }
+    }.fill;
+
+    var topic: [d_sem]f32 = undefined;
+    for (0..N_tr) |w| {
+        for (&topic) |*t| t.* = @floatCast(randNormal(&srng));
+        makeVec(tr_i[w * d_in ..][0..d_in], &topic, 0.15, &srng);
+        makeVec(tr_v[(w * 2 + 0) * d_in ..][0..d_in], &topic, 0.15, &srng);
+        makeVec(tr_v[(w * 2 + 1) * d_in ..][0..d_in], &topic, 0.25, &srng);
+    }
+    for (0..N_val) |w| {
+        for (&topic) |*t| t.* = @floatCast(randNormal(&srng));
+        makeVec(vi_arr[w * d_in ..][0..d_in], &topic, 0.15, &srng);
+        makeVec(vl_arr[w * d_in ..][0..d_in], &topic, 0.15, &srng);
+        makeVec(vx_arr[w * d_in ..][0..d_in], &topic, 0.25, &srng);
+    }
+    for (0..N_ctrl) |w| {
+        for (&topic) |*t| t.* = @floatCast(randNormal(&srng));
+        makeVec(vc_arr[w * d_in ..][0..d_in], &topic, 0.25, &srng);
+    }
+
+    var kt = try Keyer.init(gpa, d_in, 32, 16, 7);
+    defer kt.deinit();
+    const res = try trainFromEmbeddings(gpa, &kt, tr_i, tr_v, 2, vi_arr, vl_arr, vx_arr, vc_arr, .{
+        .steps = 400,
+        .batch_size = 48,
+        .lr = 5e-3,
+        .wd = 2e-2,
+        .tau = 0.1,
+        .target_fp = 0.05,
+        .seed = 7,
+    });
+    // Must cleanly isolate the subtle 8D semantic subspace from the 5x louder 16D nuisance noise!
+    try std.testing.expect(res.val_xpara.recall1 >= 0.85);
+    try std.testing.expect(res.val_xpara.ctrl_fp <= 0.15);
+    try std.testing.expect(res.val_xpara.mean_pos_sim > res.val_xpara.mean_neg_max + 0.15);
+}

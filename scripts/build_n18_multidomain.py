@@ -97,6 +97,8 @@ def main():
     ap.add_argument("--schedules", default="blocked,interleaved", help="Comma-separated schedules")
     ap.add_argument("--data-seed", type=int, default=1)
     ap.add_argument("--stopwords", type=int, default=500)
+    ap.add_argument("--enwiki-shard-offset", type=int, default=20, help="EnWiki Parquet shard offset (default 20)")
+    ap.add_argument("--ood-shard-offset", type=int, default=0, help="OOD Parquet shard offset (default 0)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -135,7 +137,7 @@ def main():
                 payload_len=payload_len,
                 need_rec=need_rec,
                 target_articles=max(target_per_domain, 2500),
-                shard_offset=20,
+                shard_offset=args.enwiki_shard_offset,
                 min_long_needed=max(512, W_d + 64),
             )
         else:
@@ -145,7 +147,7 @@ def main():
                 payload_len=payload_len,
                 need_rec=need_rec,
                 target_articles=target_per_domain,
-                shard_offset=0,
+                shard_offset=args.ood_shard_offset,
                 min_long_needed=max(512, W_d + 64),
             )
         r_a, e_a, c_a, f_a, sw = partition_domain(

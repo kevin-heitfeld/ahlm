@@ -24,6 +24,7 @@ const entropy = @import("model/entropy.zig");
 const online = @import("model/online.zig");
 const recall = @import("model/recall.zig");
 const episodic = @import("model/episodic.zig");
+const keyer = @import("model/keyer.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -75,12 +76,19 @@ const usage =
     \\           --replay-recent N (0: auto R/2)  --cur-per-step  --cur-slices N (1)  --save-final
     \\           --epi-cap N (0: off)  --epi-bytes B (256)  --epi-policy intros|fifo (intros)
     \\           --epi-key tag|content|tag_or_content|embed|sem_lex (tag)  --epi-gate-fm
+    \\           --epi-moe-scale X (1.0)  --epi-copy-anchor  --revision-unstiff X (0.0)
+    \\           --router-adapt  --router-free-reg X (0.0)  --router-lr-scale X (0.5)  --router-clip X (0.0)
     \\           --out NAME (default META-S-METHOD)
-    \\  recall   7-regime generative recall & rare-entity/cross-paragraph evaluator (N17–N20, GPU):
+    \\  recall   7-regime generative recall, Task D & belief-revision evaluator (N17–N21, GPU):
     \\           --run ONLINE_RUN  [--params FILE]  [--out NAME (recall)]  [--cue-bytes N (48)]
     \\           [--gen-bytes N (192)]  [--temp T (0.0: greedy)]  [--samples N (1)]  [--eval-data DIR]
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
-    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex]  [--seed S]
+    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex]  [--epi-keyer PATH]
+    \\           [--epi-embed-thresh X]  [--epi-moe-scale X (1.0)]  [--seed S]
+    \\  keyer-train  train N21 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
+    \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
+    \\           [--keyer-hid N (256)]  [--keyer-out N (128)]  [--steps N (1500)]  [--batch N (128)]
+    \\           [--lr X (1e-3)]  [--wd X (1e-2)]  [--keyer-tau X (0.07)]  [--target-fp X (0.03)]
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
     \\           options: --contexts 1,4,16,64,256,1024  --docs N (default 64)  --stride S (score every S-th byte, default 1)  --out DIR
@@ -362,6 +370,21 @@ const Args = struct {
     epi_policy: []const u8 = "intros",
     epi_key: ?[]const u8 = null,
     epi_gate_fm: bool = false,
+    epi_moe_scale: f32 = 1.0,
+    epi_copy_anchor: bool = false,
+    epi_keyer: ?[]const u8 = null,
+    epi_embed_thresh: ?f32 = null,
+    router_adapt: bool = false,
+    router_free_reg: f32 = 0.0,
+    router_lr_scale: f32 = 0.5,
+    router_clip: f32 = 0.0,
+    revision_unstiff: f32 = 0.0,
+    keyer_hid: usize = 256,
+    keyer_out: usize = 128,
+    keyer_tau: f32 = 0.07,
+    target_fp: f32 = 0.03,
+    batch_given: bool = false,
+    steps_given: bool = false,
     cue_bytes_given: bool = false,
     gen_bytes: usize = 192,
     recall_temp: f32 = 0.0,
@@ -477,6 +500,14 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.epi_gate_fm = true;
             continue;
         }
+        if (std.mem.eql(u8, opt, "--epi-copy-anchor")) {
+            a.epi_copy_anchor = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--router-adapt")) {
+            a.router_adapt = true;
+            continue;
+        }
         if (i + 1 >= argv.len) {
             std.log.err("missing value for option '{s}'", .{opt});
             return error.InvalidArgs;
@@ -526,10 +557,12 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.layer_window = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--batch")) {
             a.batch = try parseInt(usize, opt, val);
+            a.batch_given = true;
         } else if (std.mem.eql(u8, opt, "--grad-accum")) {
             a.grad_accum = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--steps")) {
             a.steps = try parseInt(usize, opt, val);
+            a.steps_given = true;
         } else if (std.mem.eql(u8, opt, "--warmup")) {
             a.warmup = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--lr")) {
@@ -748,6 +781,28 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.epi_policy = val;
         } else if (std.mem.eql(u8, opt, "--epi-key")) {
             a.epi_key = val;
+        } else if (std.mem.eql(u8, opt, "--epi-keyer")) {
+            a.epi_keyer = val;
+        } else if (std.mem.eql(u8, opt, "--epi-embed-thresh")) {
+            a.epi_embed_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
+            a.epi_moe_scale = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--router-free-reg")) {
+            a.router_free_reg = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--router-lr-scale")) {
+            a.router_lr_scale = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--router-clip")) {
+            a.router_clip = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--revision-unstiff")) {
+            a.revision_unstiff = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--keyer-hid")) {
+            a.keyer_hid = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--keyer-out")) {
+            a.keyer_out = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--keyer-tau")) {
+            a.keyer_tau = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--target-fp")) {
+            a.target_fp = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
             a.cue_bytes = try parseInt(usize, opt, val);
             a.cue_bytes_given = true;
@@ -1232,6 +1287,13 @@ pub fn main(init: std.process.Init) !u8 {
                 return 2;
             } else .tag,
             .epi_gate_fm = args.epi_gate_fm,
+            .epi_moe_scale = args.epi_moe_scale,
+            .epi_copy_anchor = args.epi_copy_anchor,
+            .router_adapt = args.router_adapt,
+            .router_free_reg = args.router_free_reg,
+            .router_lr_scale = args.router_lr_scale,
+            .router_clip = args.router_clip,
+            .revision_unstiff = args.revision_unstiff,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "recall")) {
@@ -1257,10 +1319,35 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_bytes = args.epi_bytes,
             .epi_policy = epi_pol,
             .epi_key = epi_km,
+            .epi_keyer = args.epi_keyer,
+            .epi_embed_thresh = args.epi_embed_thresh,
+            .epi_moe_scale = args.epi_moe_scale,
             .seed = args.seed,
             .tf32 = args.tf32,
             .fp16 = args.fp16,
         }, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "keyer-train")) {
+        const out_dir = args.out orelse "runs/n21-keyer";
+        try keyer.runCli(gpa, io, .{
+            .meta_run = args.run,
+            .params_file = args.params_file,
+            .data_dirs = args.data,
+            .schedule = args.schedules orelse "blocked",
+            .out_dir = out_dir,
+            .d_hid = args.keyer_hid,
+            .d_out = args.keyer_out,
+            .epi_bytes = args.epi_bytes,
+            .steps = if (args.steps_given) args.steps else 1500,
+            .batch_size = if (args.batch_given) args.batch else 128,
+            .lr = args.lr,
+            .wd = args.wd,
+            .tau = args.keyer_tau,
+            .target_fp = args.target_fp,
+            .seed = args.seed,
+            .tf32 = args.tf32,
+            .fp16 = args.fp16,
+        });
         return 0;
     } else if (std.mem.eql(u8, args.command, "ends")) {
         const out_run = args.out orelse {
@@ -1579,6 +1666,7 @@ test {
     _ = @import("model/gradbias.zig");
     _ = @import("model/train.zig");
     _ = @import("model/episodic.zig");
+    _ = @import("model/keyer.zig");
     _ = @import("model/online.zig");
     _ = @import("model/recall.zig");
 }

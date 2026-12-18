@@ -423,10 +423,11 @@ pub const Model = struct {
         return self.opt.step(&self.k, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, h);
     }
 
-    /// N19/N20 EWC-lite per-expert stiffness: computes
-    ///   `r_e = rms_e / ref_scale`, `d_e = max(0, r_e - thresh)`, `stiff_buf[l*E+e] = 1 / (1 + stiff * d_e^power)`
+    /// N19–N21 EWC-lite per-expert stiffness: computes
+    ///   `r_e = rms_e / ref_scale`, `d_e = max(0, r_e - thresh)`,
+    ///   `s_e = 1 / (1 + stiff * d_e^power)`, `stiff_buf[l*E+e] = s_e + unstiff * (1 - s_e)`
     /// from each SlowMoE expert's RMS displacement `(p - p0)` across `(w1, w2)`.
-    pub fn computeMoeStiffness(self: *const Model, params_0: Buf, stiff_buf: Buf, stiff: f32, ref_scale: f32, thresh: f32, power: f32) !void {
+    pub fn computeMoeStiffnessEx(self: *const Model, params_0: Buf, stiff_buf: Buf, stiff: f32, ref_scale: f32, thresh: f32, power: f32, unstiff: f32) !void {
         const E: usize = self.c.moe.experts;
         if (E == 0 or self.lay.moe.len == 0) return error.InvalidConfig;
         const n_exp: usize = @as(usize, self.c.d_model) * @as(usize, self.c.moe.d_exp);
@@ -435,8 +436,26 @@ pub const Model = struct {
             try self.dev.launch(self.k.moe_expert_stiffness, .{ @intCast(E), 1, 1 }, .{ 256, 1, 1 }, 0, .{
                 t(self.params, lp.w1).ptr, t(params_0, lp.w1).ptr,
                 t(self.params, lp.w2).ptr, t(params_0, lp.w2).ptr,
-                stiff_buf.slice(l * E, E).ptr, ci(E), ci(n_exp), ci(n_exp), stiff, inv_ref, thresh, power,
+                stiff_buf.slice(l * E, E).ptr, ci(E), ci(n_exp), ci(n_exp), stiff, inv_ref, thresh, power, unstiff,
             });
+        }
+    }
+
+    pub fn computeMoeStiffness(self: *const Model, params_0: Buf, stiff_buf: Buf, stiff: f32, ref_scale: f32, thresh: f32, power: f32) !void {
+        return self.computeMoeStiffnessEx(params_0, stiff_buf, stiff, ref_scale, thresh, power, 0.0);
+    }
+
+    /// N21 residual scale on SlowMoE combine (`1.0` = full; `< 1.0` = damped on episodic prefix hits).
+    pub fn setMoeScale(self: *Model, scale: f32) void {
+        if (self.moe) |*mo| mo.moe_scale = scale;
+    }
+
+    /// N21 configure transient stiffness-aware free-expert repulsion on live sequences during consolidation backward.
+    pub fn setMoeFreeReg(self: *Model, reg: f32, stiff_buf: ?Buf, live_seqs: usize) void {
+        if (self.moe) |*mo| {
+            mo.free_reg = reg;
+            mo.free_stiff = stiff_buf;
+            mo.free_live_seqs = live_seqs;
         }
     }
 
@@ -489,10 +508,10 @@ pub const Model = struct {
         for (0..d) |f_i| out_embed[f_i] *= inv;
     }
 
-    /// N19 per-expert stiffened sparse AdamW step for `consolidate_scope == .main_moe`:
-    /// updates ONLY SlowMoE `(w1, w2)` tensors with effective LR `hp.lr * stiff_buf[l * E + e]`,
-    /// preserving zero-gradient sparsity and FP16 shadow weights.
-    pub fn optimizerStepMoeStiff(self: *Model, hp: ops.AdamW, stiff_buf: Buf) !f32 {
+    /// N19–N21 per-expert stiffened sparse AdamW step for `consolidate_scope == .main_moe`:
+    /// updates SlowMoE `(w1, w2)` tensors with effective LR `hp.lr * stiff_buf[l * E + e]`,
+    /// and optionally updates topic router `wrt` with `hp.lr * router_lr_scale` when `allow_wrt` is true.
+    pub fn optimizerStepMoeStiffEx(self: *Model, hp: ops.AdamW, stiff_buf: Buf, allow_wrt: bool, router_lr_scale: f32) !f32 {
         const z = perf.zone("bdet.optimizer");
         defer z.end();
         const E: usize = self.c.moe.experts;
@@ -525,10 +544,30 @@ pub const Model = struct {
                     hp.clip,
                 });
             }
+            if (allow_wrt and lp.wrt.len() > 0) {
+                const ten = lp.wrt;
+                const n = ten.len();
+                const p16_ptr: u64 = if (self.opt.params_f16.ptr != 0) self.opt.params_f16.slice(ten.off, n).ptr else 0;
+                const wd: f32 = if (ten.decay) hp.weight_decay else 0;
+                try dev.launch(self.k.moe_wrt_adamw, grid1(n >> 2, 256), .{ 256, 1, 1 }, 0, .{
+                    t(self.params, ten).ptr, p16_ptr,
+                    t(self.grads, ten).ptr,  t(self.adam_m, ten).ptr,
+                    t(self.adam_v, ten).ptr, self.scalar.ptr,
+                    @as(i64, @intCast(n)),   hp.lr * router_lr_scale,
+                    hp.beta1,                hp.beta2,
+                    hp.eps,                  wd,
+                    bc1,                     bc2,
+                    hp.clip,
+                });
+            }
         }
         var sq: [1]f32 = undefined;
         try dev.download(f32, &sq, self.scalar);
         return @sqrt(sq[0]);
+    }
+
+    pub fn optimizerStepMoeStiff(self: *Model, hp: ops.AdamW, stiff_buf: Buf) !f32 {
+        return self.optimizerStepMoeStiffEx(hp, stiff_buf, false, 1.0);
     }
 
     pub fn takeGradNormSum(self: *Model) !f64 {
@@ -615,9 +654,9 @@ pub const Model = struct {
     }
 
     /// Zero all gradients except the routed SlowMoE expert weights (`w1`, `w2`) in `main_hi`,
-    /// freezing 100% of the shared dense model (emb, enc, router, main, FastMem, shared FFNs,
-    /// attention, dec, gf, wout) AND freezing SlowMoE routers (`wr`) so routing cannot drift.
-    pub fn zeroNonMoeGrads(self: *Model) !void {
+    /// freezing 100% of the shared dense model AND `wr`; when `allow_wrt` is true (N21 `--router-adapt`),
+    /// preserves gradients on the causal topic router `wrt` so new OOD domains can steer toward free experts.
+    pub fn zeroNonMoeGradsEx(self: *Model, allow_wrt: bool) !void {
         if (self.lay.moe.len == 0) return error.InvalidConfig;
         if (self.lay.moe_off > 0) try self.dev.zero(f32, self.grads.slice(0, self.lay.moe_off));
         if (self.lay.aux_off < self.lay.total) {
@@ -625,7 +664,34 @@ pub const Model = struct {
         }
         for (self.lay.moe) |lp| {
             try self.dev.zero(f32, self.grads.slice(lp.wr.off, lp.wr.len()));
-            if (lp.wrt.len() > 0) try self.dev.zero(f32, self.grads.slice(lp.wrt.off, lp.wrt.len()));
+            if (!allow_wrt and lp.wrt.len() > 0) try self.dev.zero(f32, self.grads.slice(lp.wrt.off, lp.wrt.len()));
+        }
+    }
+
+    pub fn zeroNonMoeGrads(self: *Model) !void {
+        return self.zeroNonMoeGradsEx(false);
+    }
+
+    /// N21 per-tensor L_inf trust-region clip around `params_0` when `router_clip` differs from `anchor_clip`.
+    pub fn clipMoeParams(self: *Model, params_0: Buf, expert_clip: f32, router_clip: f32) !void {
+        for (self.lay.moe) |lp| {
+            if (expert_clip > 0) {
+                inline for (.{ lp.w1, lp.w2 }) |ten| {
+                    const n = ten.len();
+                    const p16_ptr: u64 = if (self.opt.params_f16.ptr != 0) self.opt.params_f16.slice(ten.off, n).ptr else 0;
+                    try self.dev.launch(self.k.anchor_clip, grid1(n, 256), .{ 256, 1, 1 }, 0, .{
+                        t(self.params, ten).ptr, p16_ptr, t(params_0, ten).ptr, @as(i64, @intCast(n)), expert_clip,
+                    });
+                }
+            }
+            if (router_clip > 0 and lp.wrt.len() > 0) {
+                const ten = lp.wrt;
+                const n = ten.len();
+                const p16_ptr: u64 = if (self.opt.params_f16.ptr != 0) self.opt.params_f16.slice(ten.off, n).ptr else 0;
+                try self.dev.launch(self.k.anchor_clip, grid1(n, 256), .{ 256, 1, 1 }, 0, .{
+                    t(self.params, ten).ptr, p16_ptr, t(params_0, ten).ptr, @as(i64, @intCast(n)), router_clip,
+                });
+            }
         }
     }
 
@@ -1349,4 +1415,109 @@ test "B-det N19 per-expert stiffness dampens displaced experts and matches spars
     try model.setParams(p0_h);
     try model.extractEmbed("Quantum entanglement in superconducting qubits", &emb2);
     for (emb1, emb2) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+
+    // Test 4: N21 belief-revision unstiffening blends 1/9 -> 1/9 + 0.5*(8/9) = 5/9
+    try model.setParams(p_init);
+    try model.computeMoeStiffnessEx(p0_d, stiff_d, 8.0, 0.0025, 0.0, 2.0, 0.5);
+    try dev.download(f32, &st_h, stiff_d.slice(0, E));
+    try testing.expectApproxEqAbs(@as(f32, 5.0 / 9.0), st_h[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), st_h[2], 1e-6);
+}
+
+test "B-det N21 SlowMoE residual scaling and stiffness-aware topic-router free-expert adaptation" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+    const c: bc.BdetConfig = .{
+        .d_model = 64,
+        .n_heads = 2,
+        .d_ff = 128,
+        .enc_layers = 1,
+        .main_layers = 2,
+        .dec_layers = 1,
+        .enc_window = 7,
+        .dec_window = 7,
+        .n_max = 4,
+        .seq_len = 16,
+        .mem = .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .layer = 1 },
+        .moe = .{ .experts = 4, .topk = 2, .d_exp = 16, .topic_ema = 0.25 },
+    };
+    var model = try Model.init(gpa, &dev, c, 2);
+    defer model.deinit();
+    const p0_h = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p0_h);
+    model.initParams(p0_h, 0x2121);
+    try model.setParams(p0_h);
+
+    const inputs = [_]i32{ 256, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o' };
+    const targets = [_]i32{ 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p' };
+    try model.resetMem();
+    model.setShape(1, 16);
+    model.setMemMode(1, 16, false);
+    try model.setBatch(&inputs, &targets);
+
+    // 1. Verify setMoeScale(0.0) matches zeroed SlowMoE w2 output exactly
+    model.setMoeScale(0.0);
+    try model.forward(false);
+    const log_s0 = try gpa.alloc(f32, 16 * 256);
+    defer gpa.free(log_s0);
+    try dev.download(f32, log_s0, model.logits.slice(0, 16 * 256));
+
+    const p_z = try gpa.dupe(f32, p0_h);
+    defer gpa.free(p_z);
+    for (model.lay.moe) |lp| @memset(p_z[lp.w2.off..][0..lp.w2.len()], 0);
+    try model.setParams(p_z);
+    model.setMoeScale(1.0);
+    try model.forward(false);
+    const log_z = try gpa.alloc(f32, 16 * 256);
+    defer gpa.free(log_z);
+    try dev.download(f32, log_z, model.logits.slice(0, 16 * 256));
+    for (log_s0, log_z) |a, b| try testing.expectApproxEqAbs(a, b, 1e-4);
+
+    // 2. Verify stiffness-aware free-expert repulsion shifts topic-router mass onto free experts (2, 3)
+    try model.setParams(p0_h);
+    const E: usize = c.moe.experts;
+    const stiff_d = try dev.alloc(f32, model.lay.moe.len * E);
+    defer dev.free(stiff_d);
+    const stiff_h = [_]f32{ 0.1, 0.1, 1.0, 1.0 }; // experts 0,1 stiff (occupied), 2,3 free!
+    try dev.upload(f32, stiff_d, &stiff_h);
+
+    try model.forward(false);
+    const probs_before = try gpa.alloc(f32, model.Tc * E);
+    defer gpa.free(probs_before);
+    try dev.download(f32, probs_before, model.moe.?.layers[0].probs.slice(0, model.Tc * E));
+    var free_mass_before: f64 = 0;
+    for (0..model.Tc) |t_i| free_mass_before += probs_before[t_i * E + 2] + probs_before[t_i * E + 3];
+
+    // Zero output logits grad so ONLY free-expert steering drives wrt!
+    try dev.zero(f32, model.logits);
+    model.setMoeFreeReg(1.0, stiff_d, 1);
+    try model.backward();
+    model.setMoeFreeReg(0.0, null, 0);
+    try model.zeroNonMoeGradsEx(true);
+
+    const hp: ops.AdamW = .{ .lr = 2e-2, .weight_decay = 0.0, .clip = 10.0, .sparse = true };
+    _ = try model.optimizerStepMoeStiffEx(hp, stiff_d, true, 1.0);
+    const p_after = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p_after);
+    try model.getParams(p_after);
+
+    // wr and dense params must be 100% frozen; wrt must have moved!
+    const lp = model.lay.moe[0];
+    var wr_diff: f32 = 0;
+    for (0..lp.wr.len()) |i| wr_diff = @max(wr_diff, @abs(p_after[lp.wr.off + i] - p0_h[lp.wr.off + i]));
+    var wrt_diff: f32 = 0;
+    for (0..lp.wrt.len()) |i| wrt_diff = @max(wrt_diff, @abs(p_after[lp.wrt.off + i] - p0_h[lp.wrt.off + i]));
+    try testing.expectEqual(@as(f32, 0.0), wr_diff);
+    try testing.expect(wrt_diff > 1e-3);
+
+    // Re-run forward: probability mass on free experts (2, 3) must strictly increase!
+    try model.forward(false);
+    const probs_after = try gpa.alloc(f32, model.Tc * E);
+    defer gpa.free(probs_after);
+    try dev.download(f32, probs_after, model.moe.?.layers[0].probs.slice(0, model.Tc * E));
+    var free_mass_after: f64 = 0;
+    for (0..model.Tc) |t_i| free_mass_after += probs_after[t_i * E + 2] + probs_after[t_i * E + 3];
+    try testing.expect(free_mass_after > free_mass_before + 0.05);
 }

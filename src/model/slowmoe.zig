@@ -187,6 +187,14 @@ pub const SlowMoE = struct {
     cursor: IBuf, // [E]
     host_f: []f32, // [E]
     host_p: []f32, // [E]
+    /// N21 residual scale on SlowMoE output combine (`1.0` normal; `< 1.0` when damped on episodic prefix hits).
+    moe_scale: f32 = 1.0,
+    /// N21 optional stiffness-aware free-expert steering strength for live consolidation sequences (`0.0` = off).
+    free_reg: f32 = 0.0,
+    /// Device buffer `[L * E]` of per-expert stiffness scales (`0..1`), set transiently during consolidation backward.
+    free_stiff: ?Buf = null,
+    /// Number of leading sequences in the current batch that receive free-expert repulsion (excludes anchor slots).
+    free_live_seqs: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, arena: *ops.DevArena, dev: *Device, c: MoeConfig, d: usize, max_n: usize, params: []const MoeLayerParams) !SlowMoE {
         const E: usize = c.experts;
@@ -353,7 +361,7 @@ pub const SlowMoE = struct {
 
         // 6. Weighted residual combine into x_out
         try dev.launch(k.moe_combine_fwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{
-            st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, x_out.ptr, ci(N), ci(K), ci(d),
+            st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, x_out.ptr, ci(N), ci(K), ci(d), self.moe_scale,
         });
     }
 
@@ -440,7 +448,7 @@ pub const SlowMoE = struct {
         }
 
         try dev.launch(k.moe_combine_fwd, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
-            st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, x_out.ptr, ci(n_act), ci(K), ci(d),
+            st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, x_out.ptr, ci(n_act), ci(K), ci(d), self.moe_scale,
         });
     }
 
@@ -472,7 +480,7 @@ pub const SlowMoE = struct {
 
         // 1. Backward through weighted combine -> dy_perm, dtopk_w (handles padded pairs with p < 0)
         try dev.launch(k.moe_combine_bwd, grid1(nk * 32, 256), .{ 256, 1, 1 }, 0, .{
-            dx_out.ptr, st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, self.dy_perm.ptr, self.dtopk_w.ptr, ci(N), ci(K), ci(d),
+            dx_out.ptr, st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, self.dy_perm.ptr, self.dtopk_w.ptr, ci(N), ci(K), ci(d), self.moe_scale,
         });
 
         // 2. Re-gather x_perm from h2 (avoids storing per-layer x_perm across all layers)
@@ -530,6 +538,14 @@ pub const SlowMoE = struct {
             ci(K),           self.c.balance_weight, ccount_ptr, ci(doc_tc),
             ci(st.n_valid),
         });
+        if (self.free_reg > 0.0 and self.free_live_seqs > 0) {
+            if (self.free_stiff) |fs| {
+                try dev.launch(k.moe_router_free_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
+                    st.probs.ptr, fs.slice(l * E, E).ptr, self.dr_logits.ptr, ci(N), ci(E),
+                    self.free_reg, ci(self.free_live_seqs), ccount_ptr, ci(doc_tc),
+                });
+            }
+        }
         if (self.c.topic_ema > 0) {
             const B_cur = N / doc_tc;
             try dev.launch(k.moe_topic_ema_fwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{

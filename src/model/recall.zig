@@ -31,6 +31,7 @@ const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
 const slowmoe = @import("slowmoe.zig");
 const episodic = @import("episodic.zig");
+const keyer = @import("keyer.zig");
 const Json = @import("../core/json.zig").Writer;
 const Rng = @import("../core/rng.zig").Rng;
 const ws = @import("../synth/worldstream.zig");
@@ -61,6 +62,12 @@ pub const Options = struct {
     epi_policy: episodic.Policy = .intros,
     /// N19 optional retrieval key mode override (`tag`, `content`, or `tag_or_content`).
     epi_key: ?episodic.KeyMode = null,
+    /// N21 optional trained contrastive SemanticKeyer binary (`keyer.bin`) for `embed` / `sem_lex`.
+    epi_keyer: ?[]const u8 = null,
+    /// N21 optional cosine similarity threshold override for `embed` / `sem_lex` (null = use keyer calibrated or default 0.25).
+    epi_embed_thresh: ?f32 = null,
+    /// N21 SlowMoE residual scale on episodic prefix hits (`1.0` = full, `0.0..0.5` = damped).
+    epi_moe_scale: f32 = 1.0,
     seed: u64 = 1,
     tf32: bool = true,
     fp16: bool = false,
@@ -195,10 +202,12 @@ fn sampleLogits(logits: []const f32, temp: f32, rng: *Rng) u8 {
 const WorldRef = struct {
     wid: u64,
     is_control: bool,
+    is_revised: bool = false,
     quartile: usize, // 0..3 for recurring, 4 for control
     cue: []const u8,
     unseen_ref: []const u8,
     target_words: std.StringHashMap(void),
+    stale_words: std.StringHashMap(void),
     ref_4grams: std.AutoHashMap(u32, void),
 };
 
@@ -302,6 +311,32 @@ const Bf1Agg = struct {
     }
 };
 
+const RevAgg = struct {
+    rev_n: u64 = 0,
+    rev_new_hits: f64 = 0,
+    rev_stale_hits: f64 = 0,
+    rev_win_new: u64 = 0,
+    rev_win_stale: u64 = 0,
+    stable_n: u64 = 0,
+    stable_hits: f64 = 0,
+
+    fn newHits(self: RevAgg) f64 {
+        return if (self.rev_n == 0) 0 else self.rev_new_hits / @as(f64, @floatFromInt(self.rev_n));
+    }
+    fn staleHits(self: RevAgg) f64 {
+        return if (self.rev_n == 0) 0 else self.rev_stale_hits / @as(f64, @floatFromInt(self.rev_n));
+    }
+    fn winNewRate(self: RevAgg) f64 {
+        return if (self.rev_n == 0) 0 else @as(f64, @floatFromInt(self.rev_win_new)) / @as(f64, @floatFromInt(self.rev_n));
+    }
+    fn winStaleRate(self: RevAgg) f64 {
+        return if (self.rev_n == 0) 0 else @as(f64, @floatFromInt(self.rev_win_stale)) / @as(f64, @floatFromInt(self.rev_n));
+    }
+    fn stableHits(self: RevAgg) f64 {
+        return if (self.stable_n == 0) 0 else self.stable_hits / @as(f64, @floatFromInt(self.stable_n));
+    }
+};
+
 const RegimeStats = struct {
     name: []const u8,
     active: bool = false,
@@ -310,6 +345,7 @@ const RegimeStats = struct {
     gen_ctrl: GenAgg = .{},
     bf1_all: Bf1Agg = .{},
     bf1_q: [4]Bf1Agg = @splat(.{}),
+    rev: RevAgg = .{},
 };
 
 const EvalForgetting = struct {
@@ -526,18 +562,36 @@ fn runWithModel(
     const W_ctrl = ctrl_wids.items.len;
     const W_tot = W_rec + W_ctrl;
 
-    // Assemble per-world cue & unseen reference text
+    // Assemble per-world cue & unseen reference text (detecting belief-revision intros when k == 0 recurs)
     const world_refs = try arena.alloc(WorldRef, W_tot);
     var ref_builders = try arena.alloc(std.ArrayList(u8), W_tot);
-    for (0..W_tot) |w| ref_builders[w] = .empty;
+    var stale_builders = try arena.alloc(std.ArrayList(u8), W_tot);
+    const is_revised = try arena.alloc(bool, W_tot);
+    for (0..W_tot) |w| {
+        ref_builders[w] = .empty;
+        stale_builders[w] = .empty;
+        is_revised[w] = false;
+    }
     var world_cues = try arena.alloc(?[]const u8, W_tot);
     @memset(world_cues, null);
+    var n_revised_worlds: usize = 0;
 
     for (docs, 0..) |d, i| {
         if (d.kind != .recurring) continue;
         const wi = rec_idx_map.get(d.wid).?;
         const doc_b = stream[i * N ..][0..N];
         if (d.k == 0) {
+            if (world_cues[wi] != null) {
+                // N21 belief revision: save prior Version A reference as stale, reset to Version B!
+                if (!is_revised[wi]) {
+                    is_revised[wi] = true;
+                    n_revised_worlds += 1;
+                }
+                stale_builders[wi].clearRetainingCapacity();
+                try stale_builders[wi].appendSlice(arena, world_cues[wi].?[ws.tag_len..]);
+                try stale_builders[wi].appendSlice(arena, ref_builders[wi].items);
+                ref_builders[wi].clearRetainingCapacity();
+            }
             world_cues[wi] = doc_b[0..o.cue_bytes];
             try ref_builders[wi].appendSlice(arena, doc_b[o.cue_bytes..N]);
         } else {
@@ -594,6 +648,19 @@ fn runWithModel(
         }
         if (!is_ctrl) total_tgt_words += tgt.count();
 
+        var stale_w = std.StringHashMap(void).init(arena);
+        if (is_revised[w]) {
+            var raw_stale = std.StringHashMap(void).init(arena);
+            try extractWords(arena, stale_builders[w].items, 5, &raw_stale);
+            var sit = raw_stale.keyIterator();
+            while (sit.next()) |kp| {
+                const word = kp.*;
+                if (cue_words.contains(word) or tgt.contains(word)) continue;
+                if ((df_map.get(word) orelse 0) > max_df) continue;
+                try stale_w.put(word, {});
+            }
+        }
+
         var g4 = std.AutoHashMap(u32, void).init(arena);
         const uref = ref_builders[w].items;
         if (uref.len >= 4) {
@@ -602,10 +669,12 @@ fn runWithModel(
         world_refs[w] = .{
             .wid = if (is_ctrl) ctrl_wids.items[w - W_rec] else rec_wids.items[w],
             .is_control = is_ctrl,
+            .is_revised = is_revised[w],
             .quartile = q,
             .cue = cue_s,
             .unseen_ref = uref,
             .target_words = tgt,
+            .stale_words = stale_w,
             .ref_4grams = g4,
         };
     }
@@ -732,18 +801,38 @@ fn runWithModel(
     var sem_lit: [3]SemRetStat = @splat(.{}); // [0]=content, [1]=embed, [2]=sem_lex
     var sem_xpara: [3]SemRetStat = @splat(.{});
 
+    var sem_keyer: ?keyer.Keyer = if (o.epi_keyer) |kp| try keyer.Keyer.load(gpa, io, kp) else null;
+    defer if (sem_keyer) |*sk| sk.deinit();
+
     if (epi_store) |*es| {
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
         const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex);
-        const q_emb_h = try gpa.alloc(f32, c.d_model);
-        defer gpa.free(q_emb_h);
+        const raw_emb_h = try gpa.alloc(f32, c.d_model);
+        defer gpa.free(raw_emb_h);
+        const emb_dim: usize = if (sem_keyer) |*sk| blk: {
+            if (sk.d_in != c.d_model) return error.ParamMismatch;
+            break :blk sk.d_out;
+        } else c.d_model;
+        const proj_emb_h = try gpa.alloc(f32, emb_dim);
+        defer gpa.free(proj_emb_h);
         if (tag_free_mode) {
             // Populate frozen drift-free neural chunk embeddings (θ_0 lower layers) for every stored episode
             try model.setParams(p0);
-            try es.initEmbeddings(c.d_model);
+            try es.initEmbeddings(emb_dim);
+            if (sem_keyer) |*sk| {
+                es.emb_precentered = true;
+                es.min_embed_sim = o.epi_embed_thresh orelse sk.cal_thresh;
+            } else if (o.epi_embed_thresh) |th| {
+                es.min_embed_sim = th;
+            }
             for (0..es.n) |s_i| {
-                try model.extractEmbed(es.slotBody(s_i), q_emb_h);
-                es.setSlotEmbed(s_i, q_emb_h);
+                try model.extractEmbed(es.slotBody(s_i), raw_emb_h);
+                if (sem_keyer) |*sk| {
+                    sk.project(raw_emb_h, proj_emb_h);
+                    es.setSlotEmbed(s_i, proj_emb_h);
+                } else {
+                    es.setSlotEmbed(s_i, raw_emb_h);
+                }
             }
             sem_bench_active = true;
         }
@@ -751,8 +840,13 @@ fn runWithModel(
             const q_tag: ?u32 = if (tag_free_mode) null else (ws.parseTag(wr.cue) catch null);
             var q_vec_opt: ?[]const f32 = null;
             if (tag_free_mode and wr.cue.len > ws.tag_len) {
-                try model.extractEmbed(wr.cue[ws.tag_len..], q_emb_h);
-                q_vec_opt = q_emb_h;
+                try model.extractEmbed(wr.cue[ws.tag_len..], raw_emb_h);
+                if (sem_keyer) |*sk| {
+                    sk.project(raw_emb_h, proj_emb_h);
+                    q_vec_opt = proj_emb_h;
+                } else {
+                    q_vec_opt = raw_emb_h;
+                }
             }
             if (sem_bench_active) {
                 const true_tag = ws.parseTag(wr.cue) catch std.math.maxInt(u32);
@@ -806,10 +900,14 @@ fn runWithModel(
                 }
                 const doc_b = probe[pi * T + N ..][0..xpara_len];
                 const true_tag = ws.parseTag(doc_b) catch std.math.maxInt(u32);
-                try model.extractEmbed(doc_b[ws.tag_len..], q_emb_h);
+                try model.extractEmbed(doc_b[ws.tag_len..], raw_emb_h);
+                const q_xp: []const f32 = if (sem_keyer) |*sk| blk: {
+                    sk.project(raw_emb_h, proj_emb_h);
+                    break :blk proj_emb_h;
+                } else raw_emb_h;
                 const m_lex = es.queryContent(doc_b);
-                const m_emb = es.queryEmbed(q_emb_h, null);
-                const m_fus = es.querySemLex(doc_b, q_emb_h);
+                const m_emb = es.queryEmbed(q_xp, null);
+                const m_fus = es.querySemLex(doc_b, q_xp);
                 const ms = [3]?episodic.SlotMatch{ m_lex, m_emb, m_fus };
                 for (ms, 0..) |hm, k_i| {
                     if (is_ctrl_never) {
@@ -1009,6 +1107,18 @@ fn runWithModel(
                     } else {
                         stats[ri].gen_all.add(wr.target_words.count(), hits, wrong_wr.target_words.count(), w_hits, lcs, w_lcs, g4, w_g4);
                         stats[ri].gen_q[wr.quartile].add(wr.target_words.count(), hits, wrong_wr.target_words.count(), w_hits, lcs, w_lcs, g4, w_g4);
+                        if (n_revised_worlds > 0) {
+                            if (wr.is_revised) {
+                                const shits = try countWordHits(gen_s, &wr.stale_words, null, null);
+                                stats[ri].rev.rev_n += 1;
+                                stats[ri].rev.rev_new_hits += @floatFromInt(hits);
+                                stats[ri].rev.rev_stale_hits += @floatFromInt(shits);
+                                if (hits > shits) stats[ri].rev.rev_win_new += 1 else if (shits > hits) stats[ri].rev.rev_win_stale += 1;
+                            } else {
+                                stats[ri].rev.stable_n += 1;
+                                stats[ri].rev.stable_hits += @floatFromInt(hits);
+                            }
+                        }
                         if (samp == 0) {
                             for (0..n_show) |si| {
                                 if (sample_worlds[si] == wi) {
@@ -1023,6 +1133,10 @@ fn runWithModel(
 
             // Pass A2: worlds WITH retrieved episodic prefix [ep (epi_prefix_len_a), cue (cue_bytes), gen (gen_bytes)]
             if (rc.use_epi and epi_hit_worlds.items.len > 0) {
+                if (comptime M == bdet.Model) {
+                    if (rc.use_end_params) model.setMoeScale(o.epi_moe_scale);
+                }
+                defer if (comptime M == bdet.Model) model.setMoeScale(1.0);
                 const ep_len = epi_prefix_len_a;
                 const L_ep_tot = ep_len + L_tot;
                 var h0: usize = 0;
@@ -1069,6 +1183,18 @@ fn runWithModel(
                         } else {
                             stats[ri].gen_all.add(wr.target_words.count(), hits, wrong_wr.target_words.count(), w_hits, lcs, w_lcs, g4, w_g4);
                             stats[ri].gen_q[wr.quartile].add(wr.target_words.count(), hits, wrong_wr.target_words.count(), w_hits, lcs, w_lcs, g4, w_g4);
+                            if (n_revised_worlds > 0) {
+                                if (wr.is_revised) {
+                                    const shits = try countWordHits(gen_s, &wr.stale_words, null, null);
+                                    stats[ri].rev.rev_n += 1;
+                                    stats[ri].rev.rev_new_hits += @floatFromInt(hits);
+                                    stats[ri].rev.rev_stale_hits += @floatFromInt(shits);
+                                    if (hits > shits) stats[ri].rev.rev_win_new += 1 else if (shits > hits) stats[ri].rev.rev_win_stale += 1;
+                                } else {
+                                    stats[ri].rev.stable_n += 1;
+                                    stats[ri].rev.stable_hits += @floatFromInt(hits);
+                                }
+                            }
                             if (samp == 0) {
                                 for (0..n_show) |si| {
                                     if (sample_worlds[si] == wi) {
@@ -1170,6 +1296,10 @@ fn runWithModel(
 
         // Pass B2: probes WITH strictly causal episodic prefix [ep (epi_b_len), unseen_probe (N)]
         if (rc.use_epi and ap_hit_idx.items.len > 0) {
+            if (comptime M == bdet.Model) {
+                if (rc.use_end_params) model.setMoeScale(o.epi_moe_scale);
+            }
+            defer if (comptime M == bdet.Model) model.setMoeScale(1.0);
             const L_ep = epi_b_len;
             const L_tot_b = L_ep + N;
             const b_probe_epi: usize = @max(@as(usize, 1), @min(b_probe, model.max_n / L_tot_b));
@@ -1399,6 +1529,30 @@ fn runWithModel(
             try j.fieldFloat("task_a_rec_precision", if (epi_rec_hits > 0) @as(f64, @floatFromInt(epi_rec_correct)) / @as(f64, @floatFromInt(epi_rec_hits)) else 0.0);
             try j.fieldFloat("task_a_ctrl_fp_rate", if (W_ctrl > 0) @as(f64, @floatFromInt(epi_ctrl_hits)) / @as(f64, @floatFromInt(W_ctrl)) else 0.0);
             try j.fieldFloat("task_b_hit_rate", if (after_probe_ids.items.len > 0) @as(f64, @floatFromInt(ap_hit_idx.items.len)) / @as(f64, @floatFromInt(after_probe_ids.items.len)) else 0.0);
+            try j.fieldFloat("epi_moe_scale", o.epi_moe_scale);
+            try j.fieldFloat("min_embed_sim", es.min_embed_sim);
+            if (o.epi_keyer) |kp| try j.fieldStr("epi_keyer", kp);
+            try j.endObject();
+        }
+        if (n_revised_worlds > 0) {
+            try j.key("belief_revision");
+            try j.beginObject();
+            try j.fieldInt("revised_worlds", n_revised_worlds);
+            try j.fieldInt("stable_worlds", W_rec - n_revised_worlds);
+            try j.key("regimes");
+            try j.beginObject();
+            for (stats) |st| {
+                if (!st.active) continue;
+                try j.key(st.name);
+                try j.beginObject();
+                try j.fieldFloat("new_hits", st.rev.newHits());
+                try j.fieldFloat("stale_hits", st.rev.staleHits());
+                try j.fieldFloat("override_win_rate", st.rev.winNewRate());
+                try j.fieldFloat("stale_win_rate", st.rev.winStaleRate());
+                try j.fieldFloat("stable_hits", st.rev.stableHits());
+                try j.endObject();
+            }
+            try j.endObject();
             try j.endObject();
         }
         if (sem_bench_active) {
@@ -1505,6 +1659,16 @@ fn runWithModel(
             st.bf1_q[2].top1Acc() * 100.0,
             st.bf1_q[3].top1Acc() * 100.0,
         });
+    }
+    if (n_revised_worlds > 0) {
+        try log.print("Belief revision override ({d} revised worlds, {d} unchanged stable worlds):\n", .{ n_revised_worlds, W_rec - n_revised_worlds });
+        try log.writeAll("  regime   new_hits  stale_hits  override_win%  stale_win%  stable_hits\n");
+        for (stats) |st| {
+            if (!st.active) continue;
+            try log.print("  {s:<6}   {d:6.2}    {d:6.2}       {d:5.1}%         {d:5.1}%      {d:6.2}\n", .{
+                st.name, st.rev.newHits(), st.rev.staleHits(), st.rev.winNewRate() * 100.0, st.rev.winStaleRate() * 100.0, st.rev.stableHits(),
+            });
+        }
     }
     if (sem_bench_active) {
         const mnames = [3][]const u8{ "content", "embed", "sem_lex" };

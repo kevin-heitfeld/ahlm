@@ -153,8 +153,11 @@ pub const Store = struct {
     grams: [][]u32,
     gram_df: std.AutoHashMap(u32, u32),
     tag_map: std.AutoHashMap(u32, usize),
-    // N20 optional int8-quantized neural embeddings + online corpus mean for anisotropy removal
+    // N20/N21 optional int8-quantized neural embeddings + online corpus mean for anisotropy removal
     emb_dim: usize = 0,
+    /// When true (N21 trained contrastive SemanticKeyer), vectors are already standardized & unit-norm;
+    /// skip online mean-subtraction and use calibrated threshold directly in `querySemLex`.
+    emb_precentered: bool = false,
     emb_q: []i8 = &.{},
     emb_scale: []f32 = &.{},
     emb_valid: []bool = &.{},
@@ -448,7 +451,7 @@ pub const Store = struct {
         const qc = qc_buf[0..d];
         var q_norm_sq: f64 = 0;
         for (0..d) |j| {
-            const mj: f32 = @floatCast(self.emb_sum[j] * inv_n);
+            const mj: f32 = if (self.emb_precentered) 0.0 else @floatCast(self.emb_sum[j] * inv_n);
             mu[j] = mj;
             const c = q_vec[j] - mj;
             qc[j] = c;
@@ -522,7 +525,7 @@ pub const Store = struct {
             }
         }
 
-        // Prepare centered query embedding
+        // Prepare query embedding (mean-centered for raw LM embeddings; unit-norm direct for trained keyer)
         const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
         var mu_buf: [1024]f32 = undefined;
         var qc_buf: [1024]f32 = undefined;
@@ -531,7 +534,7 @@ pub const Store = struct {
         var q_norm_sq: f64 = 0;
         const qv = q_vec.?;
         for (0..d) |j| {
-            const mj: f32 = @floatCast(self.emb_sum[j] * inv_n);
+            const mj: f32 = if (self.emb_precentered) 0.0 else @floatCast(self.emb_sum[j] * inv_n);
             mu[j] = mj;
             const c = qv[j] - mj;
             qc[j] = c;
@@ -568,8 +571,14 @@ pub const Store = struct {
                     if (cos > 0.0) cos_pos = cos;
                 }
             }
-            const score: f32 = 0.60 * lex_sim + 0.40 * cos_pos;
-            const passes = (lex_sim >= self.min_sim) or (cos_pos >= self.min_embed_sim + 0.05) or (score >= 0.30);
+            const passes = if (self.emb_precentered)
+                (lex_sim >= self.min_sim) or (cos_pos >= self.min_embed_sim)
+            else
+                (lex_sim >= self.min_sim) or (cos_pos >= self.min_embed_sim + 0.05) or (0.60 * lex_sim + 0.40 * cos_pos >= 0.30);
+            const score: f32 = if (self.emb_precentered)
+                (if (lex_sim >= self.min_sim) 1.0 + lex_sim + 0.25 * cos_pos else cos_pos)
+            else
+                0.60 * lex_sim + 0.40 * cos_pos;
             if (passes and (best_slot == null or score > best_score)) {
                 best_score = score;
                 best_slot = s;
