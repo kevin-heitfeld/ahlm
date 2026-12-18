@@ -30,6 +30,7 @@ const ops = @import("ops.zig");
 const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
 const slowmoe = @import("slowmoe.zig");
+const episodic = @import("episodic.zig");
 const Json = @import("../core/json.zig").Writer;
 const Rng = @import("../core/rng.zig").Rng;
 const ws = @import("../synth/worldstream.zig");
@@ -52,6 +53,14 @@ pub const Options = struct {
     samples: usize = 1,
     /// Optional held-out dataset directory (e.g. `data/nt-enwiki-360k`) for cross-domain forgetting check.
     eval_data: ?[]const u8 = null,
+    /// N19 optional episodic capacity override (0 = auto-load `episodic_final.bin` if present; >0 = build from stream).
+    epi_cap: usize = 0,
+    /// N19 bytes per episode when building episodic store via `--epi-cap`.
+    epi_bytes: usize = 256,
+    /// N19 episodic eviction policy (`intros` or `fifo`) when building via `--epi-cap`.
+    epi_policy: episodic.Policy = .intros,
+    /// N19 optional retrieval key mode override (`tag`, `content`, or `tag_or_content`).
+    epi_key: ?episodic.KeyMode = null,
     seed: u64 = 1,
     tf32: bool = true,
     fp16: bool = false,
@@ -666,6 +675,58 @@ fn runWithModel(
         }
     }
 
+    // Load or construct optional N19 EpisodicStore (`episodic_final.bin` or `--epi-cap K`)
+    var epi_store: ?episodic.Store = null;
+    defer if (epi_store) |*es| es.deinit();
+    if (o.epi_cap > 0) {
+        if (o.epi_bytes < ws.tag_len or o.epi_bytes > N) {
+            std.log.err("invalid recall --epi-bytes {d} (must be in [{d}, {d}])", .{ o.epi_bytes, ws.tag_len, N });
+            return error.InvalidConfig;
+        }
+        var es = try episodic.Store.init(gpa, o.epi_cap, o.epi_bytes, o.epi_policy, o.epi_key orelse .tag_or_content);
+        errdefer es.deinit();
+        for (docs, 0..) |d, i| {
+            const doc_b = stream[i * N ..][0..N];
+            const tg = try ws.parseTag(doc_b);
+            try es.add(doc_b, tg, d.k == 0);
+        }
+        epi_store = es;
+    } else {
+        var ep_buf: [512]u8 = undefined;
+        const ep_path = try std.fmt.bufPrint(&ep_buf, "runs/{s}/episodic_final.bin", .{o.online_run});
+        epi_store = episodic.Store.load(gpa, io, ep_path, o.epi_key) catch |e| switch (e) {
+            error.FileNotFound => null,
+            else => return e,
+        };
+    }
+
+    // Pre-resolve episodic Task A & Task B matches and retrieval accuracy diagnostics
+    const world_epi = try arena.alloc(?[]const u8, W_tot);
+    @memset(world_epi, null);
+    var epi_rec_hits: usize = 0;
+    var epi_rec_correct: usize = 0;
+    var epi_ctrl_hits: usize = 0;
+    var epi_prefix_len_a: usize = 0;
+    if (epi_store) |*es| {
+        epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
+        for (world_refs, 0..) |wr, wi| {
+            const q_tag: ?u32 = if (es.key_mode == .content) null else (ws.parseTag(wr.cue) catch null);
+            if (es.query(wr.cue, q_tag)) |hm| {
+                const use_len = @min(hm.data.len, epi_prefix_len_a);
+                if (use_len > 0) {
+                    world_epi[wi] = hm.data[0..use_len];
+                    if (wr.is_control) {
+                        epi_ctrl_hits += 1;
+                    } else {
+                        epi_rec_hits += 1;
+                        const true_tag = ws.parseTag(wr.cue) catch std.math.maxInt(u32);
+                        if (hm.tag == true_tag) epi_rec_correct += 1;
+                    }
+                }
+            }
+        }
+    }
+
     // Check if θ_end differs from θ_0 (for FastMem-only runs θ_end == θ_0)
     var params_changed = false;
     for (p0, p_end) |a, b| {
@@ -676,18 +737,20 @@ fn runWithModel(
     }
 
     const max_b_model: usize = if (comptime M == bdet.Model) model.max_b else model.fm.max_streams;
+    const L_kv_max: usize = if (epi_store != null) @min(T, epi_prefix_len_a + L_tot) else L_tot;
     const b_gen: usize = @max(@as(usize, 1), @min(@as(usize, 16), @min(max_b_model, model.max_n / L_tot)));
-    var kv = try model.initKvCache(b_gen, L_tot);
+    const b_gen_epi: usize = @max(@as(usize, 1), @min(b_gen, model.max_n / L_kv_max));
+    var kv = try model.initKvCache(b_gen, L_kv_max);
     defer kv.deinit();
 
     const step_logits_h = try gpa.alloc(f32, b_gen * 256);
     defer gpa.free(step_logits_h);
     const b_probe: usize = @max(@as(usize, 1), @min(@as(usize, 8), @min(max_b_model, model.max_n / N)));
-    const inputs_h = try gpa.alloc(i32, @max(B_alloc * T, b_probe * N));
+    const inputs_h = try gpa.alloc(i32, @max(B_alloc * T, b_probe * T));
     defer gpa.free(inputs_h);
-    const targets_h = try gpa.alloc(i32, @max(B_alloc * T, b_probe * N));
+    const targets_h = try gpa.alloc(i32, @max(B_alloc * T, b_probe * T));
     defer gpa.free(targets_h);
-    const losses_h = try gpa.alloc(f32, @max(B_alloc * T, b_probe * N));
+    const losses_h = try gpa.alloc(f32, @max(B_alloc * T, b_probe * T));
     defer gpa.free(losses_h);
     const probe_logits_h = try gpa.alloc(f32, b_probe * N * 256);
     defer gpa.free(probe_logits_h);
@@ -706,33 +769,80 @@ fn runWithModel(
             picked += 1;
         }
     }
-    var show_gens = try arena.alloc([4][]u8, n_show);
+    var show_gens = try arena.alloc([6][]u8, n_show);
     for (0..n_show) |si| {
-        for (0..4) |ri| show_gens[si][ri] = &.{};
+        for (0..6) |ri| show_gens[si][ri] = &.{};
     }
 
-    try log.print("recall '{s}' (meta '{s}', data '{s}/{s}'): {d} recurring worlds ({d:.1} distinctive target words/world), {d} controls, cue={d} B, gen={d} B, temp={d:.2}, samples={d}\n", .{
+    try log.print("recall '{s}' (meta '{s}', data '{s}/{s}'): {d} recurring worlds ({d:.1} distinctive target words/world), {d} controls, cue={d} B, gen={d} B, temp={d:.2}, samples={d}", .{
         o.online_run, meta_run, data_dir, sch, W_rec, @as(f64, @floatFromInt(total_tgt_words)) / @as(f64, @floatFromInt(W_rec)), W_ctrl, o.cue_bytes, o.gen_bytes, o.temp, o.samples,
     });
+    if (epi_store) |*es| {
+        try log.print(", episodic(cap={d}x{d}B {s}/{s}, {d} B; rec_hit={d}/{d} correct={d}, ctrl_fp={d}/{d})", .{
+            es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), es.storedBytes(), epi_rec_hits, W_rec, epi_rec_correct, epi_ctrl_hits, W_ctrl,
+        });
+    }
+    try log.writeAll("\n");
     try log.flush();
 
-    const RegimeCfg = struct { name: []const u8, use_end_params: bool, use_mem: bool, run: bool };
-    const regime_cfgs = [4]RegimeCfg{
-        .{ .name = "base", .use_end_params = false, .use_mem = false, .run = true },
-        .{ .name = "slow", .use_end_params = true, .use_mem = false, .run = params_changed },
-        .{ .name = "fm", .use_end_params = false, .use_mem = true, .run = m_end_dev != null },
-        .{ .name = "full", .use_end_params = true, .use_mem = true, .run = params_changed and m_end_dev != null },
+    const RegimeCfg = struct { name: []const u8, use_end_params: bool, use_mem: bool, use_epi: bool, run: bool };
+    const has_epi = epi_store != null;
+    const regime_cfgs = [6]RegimeCfg{
+        .{ .name = "base", .use_end_params = false, .use_mem = false, .use_epi = false, .run = true },
+        .{ .name = "slow", .use_end_params = true, .use_mem = false, .use_epi = false, .run = params_changed },
+        .{ .name = "fm", .use_end_params = false, .use_mem = true, .use_epi = false, .run = m_end_dev != null },
+        .{ .name = "full", .use_end_params = true, .use_mem = true, .use_epi = false, .run = params_changed and m_end_dev != null },
+        .{ .name = "epi", .use_end_params = false, .use_mem = false, .use_epi = true, .run = has_epi },
+        .{ .name = "hybrid", .use_end_params = true, .use_mem = m_end_dev != null, .use_epi = true, .run = has_epi and (params_changed or m_end_dev != null) },
     };
-    var stats: [4]RegimeStats = .{
+    var stats: [6]RegimeStats = .{
         .{ .name = "base" },
         .{ .name = "slow" },
         .{ .name = "fm" },
         .{ .name = "full" },
+        .{ .name = "epi" },
+        .{ .name = "hybrid" },
     };
 
     const gen_buf = try gpa.alloc(u8, b_gen * o.gen_bytes);
     defer gpa.free(gen_buf);
     var step_toks: [32]i32 = undefined;
+
+    // Pre-split world indices into episodic hits (fixed prefix len `epi_prefix_len_a`) and misses (prefix len 0)
+    var epi_hit_worlds: std.ArrayList(usize) = .empty;
+    var epi_miss_worlds: std.ArrayList(usize) = .empty;
+    for (0..W_tot) |wi| {
+        if (world_epi[wi] != null and world_epi[wi].?.len == epi_prefix_len_a) {
+            try epi_hit_worlds.append(arena, wi);
+        } else {
+            try epi_miss_worlds.append(arena, wi);
+        }
+    }
+
+    // Pre-split Task B `after` probes into episodic hits (strictly causal tag lookup when key_mode != .content) and misses
+    var ap_hit_idx: std.ArrayList(usize) = .empty;
+    var ap_hit_ep: std.ArrayList([]const u8) = .empty;
+    var ap_miss_idx: std.ArrayList(usize) = .empty;
+    var epi_b_len: usize = 0;
+    if (epi_store) |*es| {
+        epi_b_len = es.epi_bytes;
+        for (0..after_probe_ids.items.len) |idx| {
+            const pi = after_probe_ids.items[idx];
+            const doc_b = probe[pi * T + N ..][0..N];
+            const hm: ?episodic.SlotMatch = if (es.key_mode == .content) null else blk: {
+                const tg = ws.parseTag(doc_b) catch null;
+                break :blk if (tg) |t_id| es.queryTag(t_id) else null;
+            };
+            if (hm) |m_ep| {
+                if (m_ep.data.len == epi_b_len) {
+                    try ap_hit_idx.append(arena, idx);
+                    try ap_hit_ep.append(arena, m_ep.data);
+                    continue;
+                }
+            }
+            try ap_miss_idx.append(arena, idx);
+        }
+    }
 
     for (regime_cfgs, 0..) |rc, ri| {
         if (!rc.run) continue;
@@ -753,12 +863,15 @@ fn runWithModel(
         // ---- Task A: O(L) KV-cached autoregressive generative recall ----
         var rng = Rng.derive(o.seed, 0x5245_4341_4C4C, 0);
         for (0..o.samples) |samp| {
-            var w0: usize = 0;
-            while (w0 < W_tot) {
-                const bc = @min(b_gen, W_tot - w0);
+            // Pass A1: worlds without episodic prefix (all worlds when !rc.use_epi, else epi_miss_worlds)
+            const n_plain = if (rc.use_epi) epi_miss_worlds.items.len else W_tot;
+            var idx0: usize = 0;
+            while (idx0 < n_plain) {
+                const bc = @min(b_gen, n_plain - idx0);
                 for (0..L_tot) |pos| {
                     for (0..bc) |b| {
-                        const wr = &world_refs[w0 + b];
+                        const wi = if (rc.use_epi) epi_miss_worlds.items[idx0 + b] else (idx0 + b);
+                        const wr = &world_refs[wi];
                         step_toks[b] = if (pos == 0)
                             @intCast(cfgmod.bos)
                         else if (pos <= o.cue_bytes)
@@ -775,7 +888,7 @@ fn runWithModel(
                     }
                 }
                 for (0..bc) |b| {
-                    const wi = w0 + b;
+                    const wi = if (rc.use_epi) epi_miss_worlds.items[idx0 + b] else (idx0 + b);
                     const wr = &world_refs[wi];
                     const gen_s = gen_buf[b * o.gen_bytes ..][0..o.gen_bytes];
                     const wrong_i: usize = if (wr.is_control) (wi - W_rec) % W_rec else (wi + @max(@as(usize, 1), W_rec / 2)) % W_rec;
@@ -802,15 +915,78 @@ fn runWithModel(
                         }
                     }
                 }
-                w0 += bc;
+                idx0 += bc;
+            }
+
+            // Pass A2: worlds WITH retrieved episodic prefix [ep (epi_prefix_len_a), cue (cue_bytes), gen (gen_bytes)]
+            if (rc.use_epi and epi_hit_worlds.items.len > 0) {
+                const ep_len = epi_prefix_len_a;
+                const L_ep_tot = ep_len + L_tot;
+                var h0: usize = 0;
+                while (h0 < epi_hit_worlds.items.len) {
+                    const bc = @min(b_gen_epi, epi_hit_worlds.items.len - h0);
+                    for (0..L_ep_tot) |pos| {
+                        for (0..bc) |b| {
+                            const wi = epi_hit_worlds.items[h0 + b];
+                            const wr = &world_refs[wi];
+                            const ep = world_epi[wi].?;
+                            step_toks[b] = if (pos == 0)
+                                @intCast(cfgmod.bos)
+                            else if (pos <= ep_len)
+                                ep[pos - 1]
+                            else if (pos <= ep_len + o.cue_bytes)
+                                wr.cue[pos - ep_len - 1]
+                            else
+                                gen_buf[b * o.gen_bytes + (pos - ep_len - o.cue_bytes - 1)];
+                        }
+                        try model.forwardDecodeStep(&kv, bc, pos, step_toks[0..bc], use_mem);
+                        if (pos >= ep_len + o.cue_bytes) {
+                            try dev.download(f32, step_logits_h[0 .. bc * 256], model.logits.slice(0, bc * 256));
+                            for (0..bc) |b| {
+                                gen_buf[b * o.gen_bytes + (pos - ep_len - o.cue_bytes)] = sampleLogits(step_logits_h[b * 256 ..][0..256], o.temp, &rng);
+                            }
+                        }
+                    }
+                    for (0..bc) |b| {
+                        const wi = epi_hit_worlds.items[h0 + b];
+                        const wr = &world_refs[wi];
+                        const gen_s = gen_buf[b * o.gen_bytes ..][0..o.gen_bytes];
+                        const wrong_i: usize = if (wr.is_control) (wi - W_rec) % W_rec else (wi + @max(@as(usize, 1), W_rec / 2)) % W_rec;
+                        const wrong_wr = &world_refs[wrong_i];
+
+                        const hits = try countWordHits(gen_s, &wr.target_words, null, null);
+                        const w_hits = try countWordHits(gen_s, &wrong_wr.target_words, null, null);
+                        const lcs = longestCommonSubstr(gen_s, wr.unseen_ref, &wr.ref_4grams);
+                        const w_lcs = longestCommonSubstr(gen_s, wrong_wr.unseen_ref, &wrong_wr.ref_4grams);
+                        const g4 = gram4Precision(gen_s, &wr.ref_4grams);
+                        const w_g4 = gram4Precision(gen_s, &wrong_wr.ref_4grams);
+
+                        if (wr.is_control) {
+                            stats[ri].gen_ctrl.add(wr.target_words.count(), hits, wrong_wr.target_words.count(), w_hits, lcs, w_lcs, g4, w_g4);
+                        } else {
+                            stats[ri].gen_all.add(wr.target_words.count(), hits, wrong_wr.target_words.count(), w_hits, lcs, w_lcs, g4, w_g4);
+                            stats[ri].gen_q[wr.quartile].add(wr.target_words.count(), hits, wrong_wr.target_words.count(), w_hits, lcs, w_lcs, g4, w_g4);
+                            if (samp == 0) {
+                                for (0..n_show) |si| {
+                                    if (sample_worlds[si] == wi) {
+                                        show_gens[si][ri] = try arena.dupe(u8, gen_s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    h0 += bc;
+                }
             }
         }
 
-        // ---- Task B: Zero-context `body_first` forced completion on recurring `after` probes ----
-        const n_ap = after_probe_ids.items.len;
+        // ---- Task B: Zero-context (or strictly causal episodic-prefix) `body_first` completion on unseen `after` probes ----
+        const inv_ln2: f64 = 1.0 / @log(@as(f64, 2.0));
+        // Pass B1: probes without episodic prefix (all probes when !rc.use_epi, else ap_miss_idx)
+        const n_ap_plain = if (rc.use_epi) ap_miss_idx.items.len else after_probe_ids.items.len;
         var p0_idx: usize = 0;
-        while (p0_idx < n_ap) {
-            const bn = @min(b_probe, n_ap - p0_idx);
+        while (p0_idx < n_ap_plain) {
+            const bn = @min(b_probe, n_ap_plain - p0_idx);
             if (use_mem) {
                 const mb = m_end_dev.?;
                 const se = mb.len;
@@ -821,7 +997,8 @@ fn runWithModel(
             model.setShape(bn, N);
             if (c.mem.enabled()) model.setMemMode(bn, N, false);
             for (0..bn) |b| {
-                const pi = after_probe_ids.items[p0_idx + b];
+                const a_i = if (rc.use_epi) ap_miss_idx.items[p0_idx + b] else (p0_idx + b);
+                const pi = after_probe_ids.items[a_i];
                 const doc_b = probe[pi * T + N ..][0..N];
                 const in_b = inputs_h[b * N ..][0..N];
                 const tg_b = targets_h[b * N ..][0..N];
@@ -836,10 +1013,10 @@ fn runWithModel(
             try model.getLosses(losses_h[0 .. bn * N]);
             try dev.download(f32, probe_logits_h[0 .. bn * N * 256], model.logits.slice(0, bn * N * 256));
 
-            const inv_ln2: f64 = 1.0 / @log(@as(f64, 2.0));
             for (0..bn) |b| {
-                const pi = after_probe_ids.items[p0_idx + b];
-                const q = after_probe_q.items[p0_idx + b];
+                const a_i = if (rc.use_epi) ap_miss_idx.items[p0_idx + b] else (p0_idx + b);
+                const pi = after_probe_ids.items[a_i];
+                const q = after_probe_q.items[a_i];
                 const cls_b = probe_cls[pi * T + N ..][0..N];
                 const doc_b = probe[pi * T + N ..][0..N];
                 const loss_b = losses_h[b * N ..][0..N];
@@ -850,7 +1027,6 @@ fn runWithModel(
                         t += 1;
                         continue;
                     }
-                    // Found start of a `body_first` rare word run
                     const w_start = t;
                     while (t < N and (cls_b[t] & 15) == @intFromEnum(ws.Class.body_first)) : (t += 1) {}
                     const w_end = t;
@@ -887,6 +1063,96 @@ fn runWithModel(
                 }
             }
             p0_idx += bn;
+        }
+
+        // Pass B2: probes WITH strictly causal episodic prefix [ep (epi_b_len), unseen_probe (N)]
+        if (rc.use_epi and ap_hit_idx.items.len > 0) {
+            const L_ep = epi_b_len;
+            const L_tot_b = L_ep + N;
+            const b_probe_epi: usize = @max(@as(usize, 1), @min(b_probe, model.max_n / L_tot_b));
+            var h0: usize = 0;
+            while (h0 < ap_hit_idx.items.len) {
+                const bn = @min(b_probe_epi, ap_hit_idx.items.len - h0);
+                if (use_mem) {
+                    const mb = m_end_dev.?;
+                    const se = mb.len;
+                    for (0..bn) |b| try dev.copy(f32, model.fm.m_init.slice(b * se, se), mb);
+                } else if (c.mem.enabled()) {
+                    try model.resetMem();
+                }
+                model.setShape(bn, L_tot_b);
+                if (c.mem.enabled()) model.setMemMode(bn, L_tot_b, false);
+                for (0..bn) |b| {
+                    const a_i = ap_hit_idx.items[h0 + b];
+                    const pi = after_probe_ids.items[a_i];
+                    const ep = ap_hit_ep.items[h0 + b];
+                    const doc_b = probe[pi * T + N ..][0..N];
+                    const in_b = inputs_h[b * L_tot_b ..][0..L_tot_b];
+                    const tg_b = targets_h[b * L_tot_b ..][0..L_tot_b];
+                    in_b[0] = @intCast(cfgmod.bos);
+                    for (0..L_tot_b) |t| {
+                        const x: u8 = if (t < L_ep) ep[t] else doc_b[t - L_ep];
+                        tg_b[t] = if (t < L_ep) -1 else x;
+                        if (t + 1 < L_tot_b) in_b[t + 1] = x;
+                    }
+                }
+                try model.setBatch(inputs_h[0 .. bn * L_tot_b], targets_h[0 .. bn * L_tot_b]);
+                try model.forward(false);
+                try model.getLosses(losses_h[0 .. bn * L_tot_b]);
+                for (0..bn) |b| {
+                    try dev.download(f32, probe_logits_h[b * N * 256 ..][0 .. N * 256], model.logits.slice((b * L_tot_b + L_ep) * 256, N * 256));
+                }
+                for (0..bn) |b| {
+                    const a_i = ap_hit_idx.items[h0 + b];
+                    const pi = after_probe_ids.items[a_i];
+                    const q = after_probe_q.items[a_i];
+                    const cls_b = probe_cls[pi * T + N ..][0..N];
+                    const doc_b = probe[pi * T + N ..][0..N];
+                    const loss_b = losses_h[b * L_tot_b + L_ep ..][0..N];
+
+                    var t: usize = 1;
+                    while (t < N) {
+                        if ((cls_b[t] & 15) != @intFromEnum(ws.Class.body_first)) {
+                            t += 1;
+                            continue;
+                        }
+                        const w_start = t;
+                        while (t < N and (cls_b[t] & 15) == @intFromEnum(ws.Class.body_first)) : (t += 1) {}
+                        const w_end = t;
+                        var suffix_all_exact = true;
+                        for (w_start..w_end) |pos| {
+                            const tgt: usize = doc_b[pos];
+                            const lrow = probe_logits_h[(b * N + pos) * 256 ..][0..256];
+                            const tgt_v = lrow[tgt];
+                            var better: usize = 0;
+                            for (lrow) |v| {
+                                if (v > tgt_v) better += 1;
+                            }
+                            const is_top1 = (better == 0);
+                            const is_top5 = (better < 5);
+                            const bits = @as(f64, loss_b[pos]) * inv_ln2;
+                            stats[ri].bf1_all.bytes += 1;
+                            stats[ri].bf1_all.bits += bits;
+                            if (is_top1) stats[ri].bf1_all.top1 += 1;
+                            if (is_top5) stats[ri].bf1_all.top5 += 1;
+                            stats[ri].bf1_q[q].bytes += 1;
+                            stats[ri].bf1_q[q].bits += bits;
+                            if (is_top1) stats[ri].bf1_q[q].top1 += 1;
+                            if (is_top5) stats[ri].bf1_q[q].top5 += 1;
+                            if (pos > w_start and !is_top1) suffix_all_exact = false;
+                        }
+                        if (w_end - w_start >= 4) {
+                            stats[ri].bf1_all.words_total += 1;
+                            stats[ri].bf1_q[q].words_total += 1;
+                            if (suffix_all_exact) {
+                                stats[ri].bf1_all.words_exact += 1;
+                                stats[ri].bf1_q[q].words_exact += 1;
+                            }
+                        }
+                    }
+                }
+                h0 += bn;
+            }
         }
     }
 
@@ -1017,6 +1283,21 @@ fn runWithModel(
         }
         try j.endObject();
 
+        if (epi_store) |*es| {
+            try j.key("episodic");
+            try j.beginObject();
+            try j.fieldInt("cap", es.cap);
+            try j.fieldInt("epi_bytes", es.epi_bytes);
+            try j.fieldStr("policy", @tagName(es.policy));
+            try j.fieldStr("key_mode", @tagName(es.key_mode));
+            try j.fieldInt("stored_slots", es.n);
+            try j.fieldInt("stored_bytes", es.storedBytes());
+            try j.fieldFloat("task_a_rec_hit_rate", @as(f64, @floatFromInt(epi_rec_hits)) / @as(f64, @floatFromInt(W_rec)));
+            try j.fieldFloat("task_a_rec_precision", if (epi_rec_hits > 0) @as(f64, @floatFromInt(epi_rec_correct)) / @as(f64, @floatFromInt(epi_rec_hits)) else 0.0);
+            try j.fieldFloat("task_a_ctrl_fp_rate", if (W_ctrl > 0) @as(f64, @floatFromInt(epi_ctrl_hits)) / @as(f64, @floatFromInt(W_ctrl)) else 0.0);
+            try j.fieldFloat("task_b_hit_rate", if (after_probe_ids.items.len > 0) @as(f64, @floatFromInt(ap_hit_idx.items.len)) / @as(f64, @floatFromInt(after_probe_ids.items.len)) else 0.0);
+            try j.endObject();
+        }
         if (ef.active) {
             try j.key("cross_domain_forgetting");
             try j.beginObject();

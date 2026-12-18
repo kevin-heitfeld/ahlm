@@ -23,6 +23,7 @@ const gradbias = @import("model/gradbias.zig");
 const entropy = @import("model/entropy.zig");
 const online = @import("model/online.zig");
 const recall = @import("model/recall.zig");
+const episodic = @import("model/episodic.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -329,11 +330,18 @@ const Args = struct {
     moe_bal_ema: f32 = 0.01,
     moe_topic_ema: f32 = 0.0,
     moe_topic_only: bool = false,
-    // N17 weight export & generative recall evaluator
+    // N17/N18/N19 weight export, generative recall, dual-anchor, expert stiffness, hybrid episodic
     save_final: bool = false,
     surp_thresh: f32 = 0.0,
     consolidate_on_intro: bool = false,
     cur_title_cue: bool = false,
+    self_anchor_frac: f32 = 0.0,
+    self_anchor_cfg: f32 = 1.5,
+    expert_stiff: f32 = 0.0,
+    epi_cap: usize = 0,
+    epi_bytes: usize = 256,
+    epi_policy: []const u8 = "intros",
+    epi_key: ?[]const u8 = null,
     cue_bytes_given: bool = false,
     gen_bytes: usize = 192,
     recall_temp: f32 = 0.0,
@@ -698,6 +706,20 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.kl_thresh = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--surp-thresh")) {
             a.surp_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--self-anchor-frac")) {
+            a.self_anchor_frac = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--self-anchor-cfg")) {
+            a.self_anchor_cfg = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--expert-stiff")) {
+            a.expert_stiff = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-cap")) {
+            a.epi_cap = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-bytes")) {
+            a.epi_bytes = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-policy")) {
+            a.epi_policy = val;
+        } else if (std.mem.eql(u8, opt, "--epi-key")) {
+            a.epi_key = val;
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
             a.cue_bytes = try parseInt(usize, opt, val);
             a.cue_bytes_given = true;
@@ -1166,10 +1188,31 @@ pub fn main(init: std.process.Init) !u8 {
             .surp_thresh = args.surp_thresh,
             .consolidate_on_intro = args.consolidate_on_intro,
             .cur_title_cue = args.cur_title_cue,
+            .self_anchor_frac = args.self_anchor_frac,
+            .self_anchor_cfg = args.self_anchor_cfg,
+            .expert_stiff = args.expert_stiff,
+            .epi_cap = args.epi_cap,
+            .epi_bytes = args.epi_bytes,
+            .epi_policy = std.meta.stringToEnum(episodic.Policy, args.epi_policy) orelse {
+                std.log.err("unknown --epi-policy '{s}' (intros | fifo)", .{args.epi_policy});
+                return 2;
+            },
+            .epi_key = if (args.epi_key) |ek| std.meta.stringToEnum(episodic.KeyMode, ek) orelse {
+                std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content)", .{ek});
+                return 2;
+            } else .tag,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "recall")) {
         const n_samp: usize = if (std.mem.eql(u8, args.samples, "1,16,128")) 1 else parseInt(usize, "--samples", args.samples) catch return 2;
+        const epi_pol = std.meta.stringToEnum(episodic.Policy, args.epi_policy) orelse {
+            std.log.err("unknown --epi-policy '{s}' (intros | fifo)", .{args.epi_policy});
+            return 2;
+        };
+        const epi_km: ?episodic.KeyMode = if (args.epi_key) |ek| std.meta.stringToEnum(episodic.KeyMode, ek) orelse {
+            std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content)", .{ek});
+            return 2;
+        } else null;
         try recall.run(gpa, io, .{
             .online_run = args.run,
             .params_file = args.params_file,
@@ -1179,6 +1222,10 @@ pub fn main(init: std.process.Init) !u8 {
             .temp = args.recall_temp,
             .samples = n_samp,
             .eval_data = args.eval_data,
+            .epi_cap = args.epi_cap,
+            .epi_bytes = args.epi_bytes,
+            .epi_policy = epi_pol,
+            .epi_key = epi_km,
             .seed = args.seed,
             .tf32 = args.tf32,
             .fp16 = args.fp16,
@@ -1500,6 +1547,7 @@ test {
     _ = @import("model/segments.zig");
     _ = @import("model/gradbias.zig");
     _ = @import("model/train.zig");
+    _ = @import("model/episodic.zig");
     _ = @import("model/online.zig");
     _ = @import("model/recall.zig");
 }

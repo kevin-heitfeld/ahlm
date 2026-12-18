@@ -46,6 +46,7 @@ const ops = @import("ops.zig");
 const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
 const slowmoe = @import("slowmoe.zig");
+const episodic = @import("episodic.zig");
 const train = @import("train.zig");
 const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
@@ -629,6 +630,22 @@ pub const Options = struct {
     /// N18 cue-to-fact consolidation: store each world's `cue_bytes`-byte opening title cue (honestly
     /// counted in `stored_bytes`) and prefix all live-doc slices with it so body facts bind to the title.
     cur_title_cue: bool = false,
+    /// N19 dual-anchor self-distillation: fraction of refreshed anchor pool drawn from current θ_self
+    /// (M = 0, contrastively guided against θ_0) to prevent OOD-to-OOD backward forgetting (0 = θ_0 only).
+    self_anchor_frac: f32 = 0.0,
+    /// N19 contrastive guidance strength γ for θ_self REM anchor dreams (`f(θ_self, 0)` vs `f(θ_0, 0)`).
+    self_anchor_cfg: f32 = 1.5,
+    /// N19 EWC-lite per-expert stiffness λ >= 0 (`scope=main_moe`): scales expert e's LR by
+    /// `1 / (1 + λ * (rms_e / ref)^2)` so already-specialized experts resist overwriting by new domains.
+    expert_stiff: f32 = 0.0,
+    /// N19 hybrid episodic memory capacity in episode slots (0 = off; honestly counted in `stored_bytes`).
+    epi_cap: usize = 0,
+    /// N19 bytes stored per episode in the hybrid episodic store (`ws.tag_len .. N`, default 256).
+    epi_bytes: usize = 256,
+    /// N19 episodic eviction policy (`intros` LRU per world, or `fifo` ring buffer).
+    epi_policy: episodic.Policy = .intros,
+    /// N19 episodic retrieval key mode (`tag`, `content`, or `tag_or_content`).
+    epi_key: episodic.KeyMode = .tag,
 };
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -832,6 +849,20 @@ fn Driver(comptime M: type) type {
             self.setSingleDocSlot(0, doc);
         }
 
+        /// Fill batch slot `b` (stride `L_tot = prefix.len + N`) with `[prefix, doc]`, masking `prefix` targets.
+        fn setPrefixDocSlot(self: *Self, b: usize, prefix: []const u8, doc: []const u8) void {
+            const L_ep = prefix.len;
+            const L_tot = L_ep + self.N;
+            const in = self.inputs[b * L_tot ..][0..L_tot];
+            const tg = self.targets[b * L_tot ..][0..L_tot];
+            in[0] = @intCast(cfgmod.bos);
+            for (0..L_tot) |t| {
+                const x: u8 = if (t < L_ep) prefix[t] else doc[t - L_ep];
+                tg[t] = if (t < L_ep) -1 else x;
+                if (t + 1 < L_tot) in[t + 1] = x;
+            }
+        }
+
         /// Replicate a single FastMem state `ms` across `n_streams` slots in `model.fm.m_init`.
         fn replicateMem(self: *Self, ms: ops.Buf, n_streams: usize) !void {
             const se = ms.len;
@@ -984,7 +1015,7 @@ fn Driver(comptime M: type) type {
 
         /// Score probes (forward only) in batches of B; results into `out`. `prefix[x]`, if given and
         /// not null, replaces the first half of probe ids[x] by that stream document (`retrieve`).
-        fn scoreProbes(self: *Self, ids: []const usize, results: []Tally, prefix: ?[]const ?usize, fm_state: ?ops.Buf, probes_info: []const ProbeInfo) !void {
+        fn scoreProbes(self: *Self, ids: []const usize, results: []Tally, prefix: ?[]const ?usize, fm_state: ?ops.Buf, probes_info: []const ProbeInfo, epi_store: ?*const episodic.Store) !void {
             const W = 2 * self.N;
             if (fm_state) |ms| {
                 const max_b_model: usize = if (comptime M == bdet.Model) self.model.max_b else self.model.fm.max_streams;
@@ -1022,16 +1053,19 @@ fn Driver(comptime M: type) type {
                     self.bytes_scored += n * self.N;
                 }
 
-                // Pass 2: batched after / never probes (replicated M = ms, length N)
+                // Pass 2a: batched after / never probes WITHOUT episodic prefix (replicated M = ms, length N)
                 pos = 0;
                 while (pos < ids.len) {
                     var n: usize = 0;
                     while (pos < ids.len and n < b_mem_max) : (pos += 1) {
                         const p = ids[pos];
-                        if (probes_info[p].variant != .ctx and probes_info[p].variant != .ctx_control) {
-                            batch_idx[n] = pos;
-                            n += 1;
+                        if (probes_info[p].variant == .ctx or probes_info[p].variant == .ctx_control) continue;
+                        if (epi_store) |es| {
+                            const tg = ws.parseTag(self.probe[p * W + self.N ..][0..self.N]) catch null;
+                            if (tg != null and es.queryTag(tg.?) != null) continue;
                         }
+                        batch_idx[n] = pos;
+                        n += 1;
                     }
                     if (n == 0) break;
                     try self.replicateMem(ms, n);
@@ -1050,6 +1084,48 @@ fn Driver(comptime M: type) type {
                         results[orig] = self.tallyAt(b * self.N, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
                     }
                     self.bytes_scored += n * self.N;
+                }
+
+                // Pass 2b: batched after / never probes WITH strictly causal episodic prefix (replicated M = ms, length L_ep + N)
+                if (epi_store) |es| {
+                    const L_ep = es.epi_bytes;
+                    const L_tot = L_ep + self.N;
+                    const b_epi_max: usize = @max(@as(usize, 1), @min(@as(usize, 16), @min(@min(self.model.fm.max_streams, max_b_model), self.model.max_n / L_tot)));
+                    var ep_slices: [16][]const u8 = undefined;
+                    pos = 0;
+                    while (pos < ids.len) {
+                        var n: usize = 0;
+                        while (pos < ids.len and n < b_epi_max) : (pos += 1) {
+                            const p = ids[pos];
+                            if (probes_info[p].variant == .ctx or probes_info[p].variant == .ctx_control) continue;
+                            const tg = ws.parseTag(self.probe[p * W + self.N ..][0..self.N]) catch null;
+                            const m_ep = if (tg) |t_id| es.queryTag(t_id) else null;
+                            if (m_ep) |hit| {
+                                if (hit.data.len == L_ep) {
+                                    batch_idx[n] = pos;
+                                    ep_slices[n] = hit.data;
+                                    n += 1;
+                                }
+                            }
+                        }
+                        if (n == 0) break;
+                        try self.replicateMem(ms, n);
+                        self.model.setShape(n, L_tot);
+                        self.model.setMemMode(n, L_tot, false);
+                        for (0..n) |b| {
+                            const p = ids[batch_idx[b]];
+                            self.setPrefixDocSlot(b, ep_slices[b], self.probe[p * W + self.N ..][0..self.N]);
+                        }
+                        try self.model.setBatch(self.inputs[0 .. n * L_tot], self.targets[0 .. n * L_tot]);
+                        try self.model.forward(false);
+                        try self.model.getLosses(self.losses[0 .. n * L_tot]);
+                        for (0..n) |b| {
+                            const orig = batch_idx[b];
+                            const p = ids[orig];
+                            results[orig] = self.tallyAt(b * L_tot + L_ep, self.probe_nll[p * W + self.N ..], self.probe_cls[p * W + self.N ..]);
+                        }
+                        self.bytes_scored += n * self.N;
+                    }
                 }
                 return;
             }
@@ -1159,10 +1235,15 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const cue_len_cfg: usize = if (uses_world_store) @max(ws.tag_len, @min(o.cue_bytes, max_cue_bytes)) else 0;
     if (o.method == .consolidate) {
         const min_rep_len = if (uses_world_store) cue_len_cfg else ws.tag_len;
-        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
+        const moe_ok = if (comptime M == bdet.Model) c.moe.enabled() else false;
+        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or o.self_anchor_frac < 0 or o.self_anchor_frac > 1 or o.self_anchor_cfg < 0 or o.expert_stiff < 0 or (o.expert_stiff > 0 and (o.consolidate_scope != .main_moe or !moe_ok)) or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
             std.log.err("invalid consolidation parameters", .{});
             return error.InvalidConfig;
         }
+    }
+    if (o.epi_cap > 0 and (o.epi_bytes < ws.tag_len or o.epi_bytes > N)) {
+        std.log.err("invalid episodic store parameters: epi_bytes={d} (must be in [{d}, {d}])", .{ o.epi_bytes, ws.tag_len, N });
+        return error.InvalidConfig;
     }
     const sch = o.schedule;
 
@@ -1287,14 +1368,19 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     defer if (kv_cache) |*kv| kv.deinit();
     var kv_ref_cache: ?KvCacheT = null;
     defer if (kv_ref_cache) |*kv| kv.deinit();
+    const n_self_anc: usize = if (P_anc > 0 and o.self_anchor_frac > 0.0)
+        @min(P_anc, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(P_anc)) * @as(f64, o.self_anchor_frac)))))
+    else
+        0;
+    const n_base_anc: usize = P_anc - n_self_anc;
     if (o.method == .consolidate) {
         const kv_b_max: usize = @max(@as(usize, 1), @min(b_gen_cap, @max(R_rep, P_anc)));
         kv_cache = try model.initKvCache(kv_b_max, L_rep);
-        if (o.dream_cfg > 0.0) {
+        if (o.dream_cfg > 0.0 or (n_self_anc > 0 and o.self_anchor_cfg > 0.0)) {
             kv_ref_cache = try model.initKvCache(kv_b_max, L_rep);
         }
     }
-    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
+    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.expert_stiff > 0 or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
     var params_0: ?ops.Buf = null;
     defer if (params_0) |p0| dev.free(p0);
     var params_0_f16: gpu.Buffer(u16) = .{};
@@ -1307,6 +1393,26 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try dev.copy(u16, params_0_f16, model.opt.params_f16);
         }
     }
+    var moe_stiff_d: ?ops.Buf = null;
+    defer if (moe_stiff_d) |sb| dev.free(sb);
+    const moe_stiff_len: usize = if (comptime M == bdet.Model) (if (o.method == .consolidate and o.expert_stiff > 0 and c.moe.enabled()) model.lay.moe.len * @as(usize, c.moe.experts) else 0) else 0;
+    const moe_stiff_h = try arena.alloc(f32, moe_stiff_len);
+    if (moe_stiff_len > 0) {
+        moe_stiff_d = try dev.alloc(f32, moe_stiff_len);
+    }
+    var con_stiff_mean_last: f64 = 1.0;
+    var con_stiff_min_last: f64 = 1.0;
+
+    // N19 hybrid episodic store (optional; strictly causal, honestly counted in stored_bytes).
+    var epi_store: ?episodic.Store = null;
+    defer if (epi_store) |*es| es.deinit();
+    if (uses_mem and o.epi_cap > 0) {
+        epi_store = try episodic.Store.init(gpa, o.epi_cap, o.epi_bytes, o.epi_policy, o.epi_key);
+    }
+    var epi_preq_hits: u64 = 0;
+    var epi_preq_later: u64 = 0;
+    var epi_probe_hits: u64 = 0;
+    var epi_probe_queries: u64 = 0;
     var teacher_logits_all: ?ops.Buf = null;
     defer if (teacher_logits_all) |tl| dev.free(tl);
     var anc_logits_pool: ?ops.Buf = null;
@@ -1324,6 +1430,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const anc_tags = try arena.alloc(u32, P_anc);
     var anc_cursor_body: usize = 0;
     var anc_cursor_ctx: usize = 0;
+    var anc_cursor_base: usize = 0;
+    var anc_cursor_self: usize = 0;
+    var anc_self_acc: f64 = 0;
+    var anc_has_self_pool: bool = false;
     var anc_rng = Rng.derive(o.seed, 0x414E_4348_504F, 0);
     var con_anc_refreshes: u64 = 0;
     const is_sel = (o.release_mode == .selective or o.release_mode == .selective_cur);
@@ -1387,9 +1497,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.data_dir != null) try log.print(", stream from {s}", .{data});
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
     if (uses_mem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b{s}, {d} B state)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), if (c.mem.soft_norm) " sn" else "", c.mem.storedBytes() });
-    if (o.method == .consolidate) try log.print(", consolidate every={d}{s} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2}/ref={d},cue={d}B{s}) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} surp_thr={d:.2} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1} clip={e:.1}{s}", .{
-        o.consolidate_every, if (o.consolidate_on_intro) "+intro" else "", o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, o.anchor_refresh, cue_len_cfg, if (o.cur_title_cue) "+tcue" else "", @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, o.surp_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd, o.anchor_clip, if (o.sparse_adamw) " sparse-adamw" else "",
+    if (o.method == .consolidate) try log.print(", consolidate every={d}{s} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2}/ref={d}/self={d:.2}@cfg{d:.1},cue={d}B{s}) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s} alpha={d:.2} temp={d:.2} kl_thr={d:.3} surp_thr={d:.2} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1} clip={e:.1} stiff={d:.1}{s}", .{
+        o.consolidate_every, if (o.consolidate_on_intro) "+intro" else "", o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, o.anchor_refresh, o.self_anchor_frac, o.self_anchor_cfg, cue_len_cfg, if (o.cur_title_cue) "+tcue" else "", @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope), o.distill_alpha, o.distill_temp, o.kl_thresh, o.surp_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd, o.anchor_clip, o.expert_stiff, if (o.sparse_adamw) " sparse-adamw" else "",
     });
+    if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), es.storedBytes() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
     try log.flush();
@@ -1413,6 +1524,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     // prefix a cached result was scored with
     const cache_pre = try arena.alloc(?usize, P);
     @memset(cache_pre, null);
+    const cache_epi_gen = try arena.alloc(u64, P);
+    @memset(cache_epi_gen, 0);
     var pre_ids: std.ArrayList(?usize) = .empty;
     var rng = Rng.derive(o.seed, 0x4F4E_4C49_4E45, 0);
     var seen: usize = 0;
@@ -1427,7 +1540,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const base = try arena.alloc(Tally, P);
     {
         for (0..P) |j| try ids.append(arena, j);
-        try drv.scoreProbes(ids.items, base, null, m_stream, probes);
+        try drv.scoreProbes(ids.items, base, null, m_stream, probes, null);
         eval_flops_bytes += P * T;
         @memcpy(cache, base);
         @memset(cache_version, drv.version);
@@ -1479,16 +1592,52 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         if (uses_mem) {
             // Strictly causal prequential scoring + persistent fast-memory write on document i (length N).
             const ms = m_stream.?;
-            try dev.copy(f32, model.fm.m_init.slice(0, ms.len), ms);
-            model.setShape(1, N);
-            model.setMemMode(1, N, true);
-            drv.setSingleDoc(drv.streamDoc(i));
-            try model.setBatch(inputs[0..N], targets[0..N]);
-            try model.forward(false);
-            try model.getLosses(losses[0..N]);
-            preq[i] = drv.tallyAt(0, stream_nll[i * N ..], stream_cls[i * N ..]);
-            try model.commitMem(1);
-            try dev.copy(f32, ms, model.fm.m_init.slice(0, ms.len));
+            const cur_doc_bytes_pre = drv.streamDoc(i);
+            const cur_tag_pre = try ws.parseTag(cur_doc_bytes_pre);
+            const cur_is_intro_pre = hasHeader(stream_cls[i * N ..][0..N]);
+            const preq_epi_hit: ?episodic.SlotMatch = if (epi_store) |*es| blk: {
+                if (docs[i].k > 0) epi_preq_later += 1;
+                const hm = es.queryTag(cur_tag_pre);
+                if (hm != null and docs[i].k > 0) epi_preq_hits += 1;
+                break :blk hm;
+            } else null;
+            if (preq_epi_hit) |hit| {
+                // Strictly causal episodic-assisted prequential score on [ep, doc_i] (do_write = false),
+                // followed by standard single-doc FastMem write on doc_i so FastMem M stays invariant.
+                const L_ep = hit.data.len;
+                const L_tot = L_ep + N;
+                try dev.copy(f32, model.fm.m_init.slice(0, ms.len), ms);
+                model.setShape(1, L_tot);
+                model.setMemMode(1, L_tot, false);
+                drv.setPrefixDocSlot(0, hit.data, cur_doc_bytes_pre);
+                try model.setBatch(inputs[0..L_tot], targets[0..L_tot]);
+                try model.forward(false);
+                try model.getLosses(losses[0..L_tot]);
+                preq[i] = drv.tallyAt(L_ep, stream_nll[i * N ..], stream_cls[i * N ..]);
+
+                try dev.copy(f32, model.fm.m_init.slice(0, ms.len), ms);
+                model.setShape(1, N);
+                model.setMemMode(1, N, true);
+                drv.setSingleDoc(cur_doc_bytes_pre);
+                try model.setBatch(inputs[0..N], targets[0..N]);
+                try model.forward(false);
+                try model.commitMem(1);
+                try dev.copy(f32, ms, model.fm.m_init.slice(0, ms.len));
+            } else {
+                try dev.copy(f32, model.fm.m_init.slice(0, ms.len), ms);
+                model.setShape(1, N);
+                model.setMemMode(1, N, true);
+                drv.setSingleDoc(cur_doc_bytes_pre);
+                try model.setBatch(inputs[0..N], targets[0..N]);
+                try model.forward(false);
+                try model.getLosses(losses[0..N]);
+                preq[i] = drv.tallyAt(0, stream_nll[i * N ..], stream_cls[i * N ..]);
+                try model.commitMem(1);
+                try dev.copy(f32, ms, model.fm.m_init.slice(0, ms.len));
+            }
+            if (epi_store) |*es| {
+                try es.add(cur_doc_bytes_pre, cur_tag_pre, cur_is_intro_pre);
+            }
             drv.version += 1;
 
             if (o.method == .consolidate) {
@@ -1515,49 +1664,114 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         selectReplayTags(seen_worlds.items, o.consolidate_min_docs, o.replay_recent, &rng, rep_tags, rep_scratch);
                     if (n_sel > 0) {
                         con_cycles += 1;
-                        // N14 periodic refresh of θ_0 functional anchor pool (prevents memorizing static 3 KB pool).
+                        // N14/N19 periodic refresh of functional anchor pool:
+                        //   [0 .. n_base_anc)     : immutable θ_0 (M = 0) protecting base Wikipedia
+                        //   [n_base_anc .. P_anc) : rolling θ_self (M = 0, contrastively guided vs θ_0)
+                        //                           pinning previously learned OOD domains (arXiv, Code, ...)
                         if (P_anc > 0 and o.anchor_refresh > 0 and con_cycles > 1 and (con_cycles - 1) % o.anchor_refresh == 0) {
-                            const saved_p = model.params;
-                            const saved_p16 = model.opt.params_f16;
-                            model.params = params_0.?;
-                            model.opt.params_f16 = params_0_f16;
-                            if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
-                            defer {
-                                model.params = saved_p;
-                                model.opt.params_f16 = saved_p16;
-                                if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
-                            }
+                            const kv_ptr_anc = if (kv_cache != null) &kv_cache.? else null;
+                            const kv_ref_anc = if (kv_ref_cache != null) &kv_ref_cache.? else null;
+                            const al_pool = anc_logits_pool.?;
                             for (anc_tags) |*tg| tg.* = @intCast(anc_rng.below(ws.tag_space));
                             for (anc_tags, 0..) |tg, r| ws.writeTag(tg, anc_bytes[r * L_rep ..][0..ws.tag_len], null);
-                            const half_anc = P_anc / 2;
-                            try drv.generateReplay(half_anc, ws.tag_len, L_rep, o.replay_temp, true, null, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, null, &anc_rng, anc_bytes[0 .. half_anc * L_rep], step_logits_h, ref_logits_h);
-                            try drv.generateReplay(P_anc - half_anc, ws.tag_len, L_rep, o.replay_temp, false, null, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, null, &anc_rng, anc_bytes[half_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
-                            const al_pool = anc_logits_pool.?;
-                            const anc_mbs = (P_anc + b_step_max - 1) / b_step_max;
-                            try model.resetMem();
-                            for (0..anc_mbs) |mb| {
-                                const s0 = mb * b_step_max;
-                                const bn = @min(b_step_max, P_anc - s0);
-                                model.setShape(bn, L_rep);
-                                model.setMemMode(bn, L_rep, false);
-                                for (0..bn) |b| {
-                                    const seq_b = anc_bytes[(s0 + b) * L_rep ..][0..L_rep];
-                                    const in_b = inputs[b * L_rep ..][0..L_rep];
-                                    const tg_b = targets[b * L_rep ..][0..L_rep];
-                                    in_b[0] = @intCast(cfgmod.bos);
-                                    for (0..L_rep) |t| {
-                                        tg_b[t] = if (t < anc_mask_len) -1 else seq_b[t];
-                                        if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
-                                    }
+
+                            if (n_base_anc > 0) {
+                                const saved_p = model.params;
+                                const saved_p16 = model.opt.params_f16;
+                                model.params = params_0.?;
+                                model.opt.params_f16 = params_0_f16;
+                                if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
+                                defer {
+                                    model.params = saved_p;
+                                    model.opt.params_f16 = saved_p16;
+                                    if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
                                 }
-                                try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
-                                try model.forward(false);
-                                con_teacher_bytes += bn * L_rep;
-                                try dev.copy(f32, al_pool.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
+                                const half_base = n_base_anc / 2;
+                                if (half_base > 0) {
+                                    try drv.generateReplay(half_base, ws.tag_len, L_rep, o.replay_temp, true, null, 0.0, null, .{}, kv_ptr_anc, null, &anc_rng, anc_bytes[0 .. half_base * L_rep], step_logits_h, ref_logits_h);
+                                }
+                                if (n_base_anc > half_base) {
+                                    try drv.generateReplay(n_base_anc - half_base, ws.tag_len, L_rep, o.replay_temp, false, null, 0.0, null, .{}, kv_ptr_anc, null, &anc_rng, anc_bytes[half_base * L_rep .. n_base_anc * L_rep], step_logits_h, ref_logits_h);
+                                }
+                                const base_mbs = (n_base_anc + b_step_max - 1) / b_step_max;
+                                try model.resetMem();
+                                for (0..base_mbs) |mb| {
+                                    const s0 = mb * b_step_max;
+                                    const bn = @min(b_step_max, n_base_anc - s0);
+                                    model.setShape(bn, L_rep);
+                                    model.setMemMode(bn, L_rep, false);
+                                    for (0..bn) |b| {
+                                        const seq_b = anc_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                        const in_b = inputs[b * L_rep ..][0..L_rep];
+                                        const tg_b = targets[b * L_rep ..][0..L_rep];
+                                        in_b[0] = @intCast(cfgmod.bos);
+                                        for (0..L_rep) |t| {
+                                            tg_b[t] = if (t < anc_mask_len) -1 else seq_b[t];
+                                            if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                        }
+                                    }
+                                    try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
+                                    try model.forward(false);
+                                    con_teacher_bytes += bn * L_rep;
+                                    try dev.copy(f32, al_pool.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
+                                }
                             }
+
+                            if (n_self_anc > 0) {
+                                const half_self = n_self_anc / 2;
+                                const s_off0 = n_base_anc;
+                                const s_off1 = n_base_anc + half_self;
+                                const ref_p = if (o.self_anchor_cfg > 0.0) params_0 else null;
+                                const ref_p16 = if (o.self_anchor_cfg > 0.0) params_0_f16 else gpu.Buffer(u16){};
+                                if (half_self > 0) {
+                                    try drv.generateReplay(half_self, ws.tag_len, L_rep, o.replay_temp, true, null, o.self_anchor_cfg, ref_p, ref_p16, kv_ptr_anc, kv_ref_anc, &anc_rng, anc_bytes[s_off0 * L_rep .. s_off1 * L_rep], step_logits_h, ref_logits_h);
+                                }
+                                if (n_self_anc > half_self) {
+                                    try drv.generateReplay(n_self_anc - half_self, ws.tag_len, L_rep, o.replay_temp, false, null, o.self_anchor_cfg, ref_p, ref_p16, kv_ptr_anc, kv_ref_anc, &anc_rng, anc_bytes[s_off1 * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
+                                }
+                                const self_mbs = (n_self_anc + b_step_max - 1) / b_step_max;
+                                try model.resetMem();
+                                for (0..self_mbs) |mb| {
+                                    const rel0 = mb * b_step_max;
+                                    const s0 = n_base_anc + rel0;
+                                    const bn = @min(b_step_max, n_self_anc - rel0);
+                                    model.setShape(bn, L_rep);
+                                    model.setMemMode(bn, L_rep, false);
+                                    for (0..bn) |b| {
+                                        const seq_b = anc_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                        const in_b = inputs[b * L_rep ..][0..L_rep];
+                                        const tg_b = targets[b * L_rep ..][0..L_rep];
+                                        in_b[0] = @intCast(cfgmod.bos);
+                                        for (0..L_rep) |t| {
+                                            tg_b[t] = if (t < anc_mask_len) -1 else seq_b[t];
+                                            if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                        }
+                                    }
+                                    try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
+                                    try model.forward(false);
+                                    con_teacher_bytes += bn * L_rep;
+                                    try dev.copy(f32, al_pool.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
+                                }
+                                anc_has_self_pool = true;
+                            }
+
                             anc_cursor_body = 0;
                             anc_cursor_ctx = 0;
+                            anc_cursor_base = 0;
+                            anc_cursor_self = 0;
                             con_anc_refreshes += 1;
+                            if (n_self_anc > 0 and (con_anc_refreshes <= 4 or con_anc_refreshes % 8 == 0)) {
+                                var rem_txt: [56]u8 = undefined;
+                                const rlen = @min(rem_txt.len, L_rep);
+                                for (0..rlen) |ri| {
+                                    const ch = anc_bytes[n_base_anc * L_rep + ri];
+                                    rem_txt[ri] = if (ch >= 32 and ch < 127) ch else if (ch == '\n') '|' else '?';
+                                }
+                                try log.print("  anchor refresh #{d} (doc {d}, base={d}, self={d}): self_rem=\"{s}\"\n", .{
+                                    con_anc_refreshes, i + 1, n_base_anc, n_self_anc, rem_txt[0..rlen],
+                                });
+                                try log.flush();
+                            }
                         }
                         // 1. Build replay batch: current doc slices (slots 0..gen_start-1) + cue-prompted replay or zero-storage BOS dreaming.
                         const gen_start: usize = if (has_cur) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
@@ -1702,7 +1916,24 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
 
                         // 3. Slow-weight distillation steps (M = 0, FastMem params frozen).
                         // When A_anc > 0, each mini-batch mixes b_rep replay sequences with A_anc
-                        // immutable θ_0 anchor sequences so every gradient step preserves Δnever/Δctx.
+                        // functional-anchor sequences (θ_0, or dual θ_0 + θ_self REM when self_anchor_frac > 0).
+                        if (comptime M == bdet.Model) {
+                            if (moe_stiff_d) |sb| {
+                                const ref_sc: f32 = if (o.anchor_clip > 0) o.anchor_clip * 0.5 else 0.0025;
+                                try model.computeMoeStiffness(params_0.?, sb, o.expert_stiff, ref_sc);
+                                if (con_cycles <= 5 or con_cycles % 16 == 0) {
+                                    try dev.download(f32, moe_stiff_h, sb);
+                                    var sm: f64 = 0;
+                                    var smin: f64 = 1.0;
+                                    for (moe_stiff_h) |v| {
+                                        sm += v;
+                                        smin = @min(smin, @as(f64, v));
+                                    }
+                                    con_stiff_mean_last = sm / @as(f64, @floatFromInt(moe_stiff_h.len));
+                                    con_stiff_min_last = smin;
+                                }
+                            }
+                        }
                         var last_gn: f32 = 0;
                         const b_rep_step = @max(@as(usize, 1), b_step_max - A_anc);
                         var rep_cursor: usize = 0;
@@ -1773,18 +2004,40 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const half_anc = P_anc / 2;
                                 for (0..A_anc) |a| {
                                     const b = bn_rep + a;
-                                    // Alternate body-only [0..half_anc) and header+body [half_anc..P_anc) anchors,
-                                    // skipping any anchor tag already seen in the stream (strictly causal).
-                                    const use_body = ((a + step) % 2 == 0);
-                                    const pool_off: usize = if (use_body) 0 else half_anc;
-                                    const pool_len: usize = if (use_body) half_anc else P_anc - half_anc;
-                                    const cur_ptr = if (use_body) &anc_cursor_body else &anc_cursor_ctx;
-                                    var a_idx = pool_off + (cur_ptr.* % pool_len);
-                                    cur_ptr.* += 1;
-                                    var tries: usize = 1;
-                                    while (seen_world_idx.contains(anc_tags[a_idx]) and tries < pool_len) : (tries += 1) {
+                                    var a_idx: usize = 0;
+                                    if (anc_has_self_pool and n_self_anc > 0) {
+                                        const use_self: bool = if (n_base_anc == 0) true else blk: {
+                                            anc_self_acc += @as(f64, o.self_anchor_frac);
+                                            if (anc_self_acc >= 1.0) {
+                                                anc_self_acc -= 1.0;
+                                                break :blk true;
+                                            }
+                                            break :blk false;
+                                        };
+                                        const pool_off: usize = if (use_self) n_base_anc else 0;
+                                        const pool_len: usize = if (use_self) n_self_anc else n_base_anc;
+                                        const cur_ptr = if (use_self) &anc_cursor_self else &anc_cursor_base;
                                         a_idx = pool_off + (cur_ptr.* % pool_len);
                                         cur_ptr.* += 1;
+                                        var tries: usize = 1;
+                                        while (seen_world_idx.contains(anc_tags[a_idx]) and tries < pool_len) : (tries += 1) {
+                                            a_idx = pool_off + (cur_ptr.* % pool_len);
+                                            cur_ptr.* += 1;
+                                        }
+                                    } else {
+                                        // Alternate body-only [0..half_anc) and header+body [half_anc..P_anc) anchors,
+                                        // skipping any anchor tag already seen in the stream (strictly causal).
+                                        const use_body = ((a + step) % 2 == 0);
+                                        const pool_off: usize = if (use_body) 0 else half_anc;
+                                        const pool_len: usize = if (use_body) half_anc else P_anc - half_anc;
+                                        const cur_ptr = if (use_body) &anc_cursor_body else &anc_cursor_ctx;
+                                        a_idx = pool_off + (cur_ptr.* % pool_len);
+                                        cur_ptr.* += 1;
+                                        var tries: usize = 1;
+                                        while (seen_world_idx.contains(anc_tags[a_idx]) and tries < pool_len) : (tries += 1) {
+                                            a_idx = pool_off + (cur_ptr.* % pool_len);
+                                            cur_ptr.* += 1;
+                                        }
                                     }
                                     const seq_b = anc_bytes[a_idx * L_rep ..][0..L_rep];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
@@ -1858,7 +2111,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             }
                             updates += 1;
                             hp.lr = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;
-                            last_gn = try model.optimizerStep(hp);
+                            last_gn = if (comptime M == bdet.Model)
+                                (if (moe_stiff_d) |sb| try model.optimizerStepMoeStiff(hp, sb) else try model.optimizerStep(hp))
+                            else
+                                try model.optimizerStep(hp);
                             // N13 decoupled post-AdamW anchor decay toward θ_0 (preserves idle SlowMoE experts).
                             if (params_0) |p0| {
                                 if (o.anchor_wd > 0) {
@@ -2120,17 +2376,28 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                     null;
                 // fastmem / consolidate: ctx / ctx_control probes use M=0, so they only invalidate when θ changes
                 const is_ctx_probe = uses_mem and (probes[j].variant == .ctx or probes[j].variant == .ctx_control);
+                const epi_gen: u64 = if (!is_ctx_probe and epi_store != null) blk: {
+                    const tg = ws.parseTag(probe[j * T + N ..][0..N]) catch null;
+                    const hm = if (tg) |t_id| epi_store.?.queryTag(t_id) else null;
+                    if (probes[j].variant == .after) {
+                        epi_probe_queries += 1;
+                        if (hm != null) epi_probe_hits += 1;
+                    }
+                    break :blk if (hm) |m_hit| m_hit.gen else 0;
+                } else 0;
                 const stale = if (is_ctx_probe)
                     cache_theta_version[j] != drv.theta_version
                 else
-                    (cache_version[j] != drv.version or !std.meta.eql(cache_pre[j], pre));
+                    (cache_version[j] != drv.version or !std.meta.eql(cache_pre[j], pre) or cache_epi_gen[j] != epi_gen);
                 if (stale) {
                     try pending.append(arena, j);
                     try pre_ids.append(arena, pre);
                     cache_pre[j] = pre;
+                    cache_epi_gen[j] = epi_gen;
                 }
             }
-            try drv.scoreProbes(pending.items, tmp[0..pending.items.len], if (o.method == .retrieve) pre_ids.items else null, m_stream, probes);
+            const epi_ptr: ?*const episodic.Store = if (epi_store) |*es| es else null;
+            try drv.scoreProbes(pending.items, tmp[0..pending.items.len], if (o.method == .retrieve) pre_ids.items else null, m_stream, probes, epi_ptr);
             eval_flops_bytes += pending.items.len * T;
             for (pending.items, 0..) |j, x| {
                 cache[j] = tmp[x];
@@ -2378,7 +2645,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             if (pv == .after or pv == .never) try slow_ids.append(arena, r.probe);
         }
         const slow_res = try arena.alloc(Tally, slow_ids.items.len);
-        try drv.scoreProbes(slow_ids.items, slow_res, null, m_zero, probes);
+        try drv.scoreProbes(slow_ids.items, slow_res, null, m_zero, probes, null);
         var slow_recs: std.ArrayList(Rec) = .empty;
         for (slow_ids.items, slow_res) |pid, t| try slow_recs.append(arena, .{ .event = final_ev, .probe = pid, .t = t });
         const sn_end = sumOf(slow_recs.items, probes, null, .never);
@@ -2488,10 +2755,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         }
         try j.fieldFloat("prequential_flops", fwd * @as(f64, @floatFromInt(S * T)));
         try j.fieldFloat("probe_eval_flops", fwd * @as(f64, @floatFromInt(eval_flops_bytes)));
-        // replay buffer, fast memory persistent state (+ tag/cue tracker only for gen/gen_cur), plus same-world buffer
+        // replay buffer, fast memory persistent state (+ tag/cue tracker only for gen/gen_cur), episodic store, plus same-world buffer
         const world_meta_bytes: usize = if (uses_world_store) 12 + (cue_len_cfg - ws.tag_len) else 0;
+        const epi_stored: usize = if (epi_store) |*es| es.storedBytes() else 0;
         const stored = (if (uses_mem) c.mem.storedBytes() else 0) +
             (if (o.method == .consolidate and uses_world_store) seen_worlds.items.len * world_meta_bytes else 0) +
+            epi_stored +
             (if (o.method == .replay or o.method == .retrieve) o.replay_docs * N else 0) +
             (if (own_preq) last_of.count() * N else 0);
         try j.fieldInt("stored_bytes", stored);
@@ -2529,6 +2798,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("surp_thresh", o.surp_thresh);
             try j.fieldBool("consolidate_on_intro", o.consolidate_on_intro);
             try j.fieldBool("cur_title_cue", o.cur_title_cue);
+            try j.fieldFloat("self_anchor_frac", o.self_anchor_frac);
+            try j.fieldFloat("self_anchor_cfg", o.self_anchor_cfg);
+            try j.fieldFloat("expert_stiff", o.expert_stiff);
+            try j.fieldFloat("expert_stiff_mean_scale", con_stiff_mean_last);
+            try j.fieldFloat("expert_stiff_min_scale", con_stiff_min_last);
             try j.fieldInt("cue_bytes", cue_len_cfg);
             try j.fieldFloat("dream_cfg", o.dream_cfg);
             try j.fieldStr("dream_ref", @tagName(o.dream_ref));
@@ -2549,6 +2823,19 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("slow_only_eta_late_half", slow_eta_late);
             try j.fieldFloat("slow_only_mean_F", slow_mean_f);
             try j.fieldFloat("slow_only_never_drift_end", slow_drift_end);
+            try j.endObject();
+        }
+        if (epi_store) |*es| {
+            try j.key("episodic");
+            try j.beginObject();
+            try j.fieldInt("cap", es.cap);
+            try j.fieldInt("epi_bytes", es.epi_bytes);
+            try j.fieldStr("policy", @tagName(es.policy));
+            try j.fieldStr("key_mode", @tagName(es.key_mode));
+            try j.fieldInt("stored_slots", es.n);
+            try j.fieldInt("stored_bytes", es.storedBytes());
+            try j.fieldFloat("preq_hit_rate", if (epi_preq_later > 0) @as(f64, @floatFromInt(epi_preq_hits)) / @as(f64, @floatFromInt(epi_preq_later)) else 0.0);
+            try j.fieldFloat("probe_hit_rate", if (epi_probe_queries > 0) @as(f64, @floatFromInt(epi_probe_hits)) / @as(f64, @floatFromInt(epi_probe_queries)) else 0.0);
             try j.endObject();
         }
 
@@ -2649,6 +2936,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             var fw = f.writer(io, &wb);
             try fw.interface.writeAll(std.mem.sliceAsBytes(mh));
             try fw.interface.flush();
+        }
+        if (epi_store) |*es| {
+            try es.save(io, dir, "episodic_final.bin");
         }
     }
 

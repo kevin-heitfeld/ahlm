@@ -4246,3 +4246,75 @@ extern "C" __global__ void moe_topic_ema_step(const float* h2, float* s_state, f
     s_state[soff] = s;
     s_out[idx] = s;
 }
+
+// ================================================================ N19 Per-Expert Cumulative-Displacement Stiffness
+
+// One block (256 threads) per SlowMoE expert e in [0, E): computes RMS displacement from θ_0 across
+// (w1, w2) and outputs an EWC-lite per-expert LR multiplier:
+//   stiff_scale[e] = 1 / (1 + stiff * (rms_e / ref_scale)^2)
+// Untouched experts (rms_e == 0) stay at 1.0 (full plasticity); already-specialized experts stiffen smoothly.
+extern "C" __global__ void moe_expert_stiffness(const float* p_w1, const float* p0_w1,
+                                                const float* p_w2, const float* p0_w2,
+                                                float* stiff_scale, int E, int n_w1, int n_w2,
+                                                float stiff, float inv_ref_sq) {
+    int e = blockIdx.x;
+    if (e >= E) return;
+    int tid = threadIdx.x;
+    __shared__ float sh[8];
+    float ss = 0.f;
+    long long base1 = (long long)e * n_w1;
+    for (int i = tid; i < n_w1; i += blockDim.x) {
+        float d = p_w1[base1 + i] - p0_w1[base1 + i];
+        ss += d * d;
+    }
+    long long base2 = (long long)e * n_w2;
+    for (int i = tid; i < n_w2; i += blockDim.x) {
+        float d = p_w2[base2 + i] - p0_w2[base2 + i];
+        ss += d * d;
+    }
+    ss = warp_sum(ss);
+    if ((tid & 31) == 0) sh[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 8) {
+        float tot = sh[tid];
+        for (int off = 4; off >= 1; off >>= 1) tot += __shfl_xor_sync(0xffu, tot, off);
+        if (tid == 0) {
+            float mean_sq = tot / (float)(n_w1 + n_w2);
+            stiff_scale[e] = 1.f / (1.f + stiff * mean_sq * inv_ref_sq);
+        }
+    }
+}
+
+// Sparse AdamW over a single SlowMoE expert tensor (w1 or w2, layout [E, elem_per_exp], 4-aligned),
+// multiplying the step size by per-expert `stiff_scale[e]` while preserving zero-grad sparsity and FP16 shadows.
+extern "C" __global__ void moe_adamw_stiff(float* p, unsigned short* p16, const float* g, float* m, float* v,
+                                           const float* sq_ptr, const float* stiff_scale,
+                                           long long n, long long elem_per_exp, float lr, float b1, float b2,
+                                           float eps, float wd, float bc1, float bc2, float clip) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n4 = n >> 2;
+    if (idx >= n4) return;
+    float4 gv = reinterpret_cast<const float4*>(g)[idx];
+    if (gv.x == 0.f && gv.y == 0.f && gv.z == 0.f && gv.w == 0.f && wd == 0.f) return;
+    int e = (int)((idx << 2) / elem_per_exp);
+    float lr_e = lr * stiff_scale[e];
+    float norm = sqrtf(sq_ptr[0]);
+    float gscale = (clip > 0.f && norm > clip) ? (clip / norm) : 1.f;
+    float ibc1 = 1.f / bc1, ibc2 = 1.f / bc2;
+    float4 pv = reinterpret_cast<float4*>(p)[idx];
+    float4 mv = reinterpret_cast<float4*>(m)[idx];
+    float4 vv = reinterpret_cast<float4*>(v)[idx];
+    adamw_elem_sparse(pv.x, gv.x, mv.x, vv.x, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.y, gv.y, mv.y, vv.y, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.z, gv.z, mv.z, vv.z, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.w, gv.w, mv.w, vv.w, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    reinterpret_cast<float4*>(p)[idx] = pv;
+    reinterpret_cast<float4*>(m)[idx] = mv;
+    reinterpret_cast<float4*>(v)[idx] = vv;
+    if (p16 != nullptr) {
+        uint2 out;
+        out.x = pack_f16x2(pv.x, pv.y);
+        out.y = pack_f16x2(pv.z, pv.w);
+        reinterpret_cast<uint2*>(p16)[idx] = out;
+    }
+}

@@ -145,6 +145,9 @@ pub const Kernels = struct {
     bdet_ema_step: Kernel,
     bdet_dechunk_step: Kernel,
     moe_topic_ema_step: Kernel,
+    // N19 Per-expert cumulative-displacement stiffness
+    moe_expert_stiffness: Kernel,
+    moe_adamw_stiff: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);

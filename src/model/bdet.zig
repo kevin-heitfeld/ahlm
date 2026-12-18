@@ -423,6 +423,64 @@ pub const Model = struct {
         return self.opt.step(&self.k, self.params, self.grads, self.adam_m, self.adam_v, self.scalar, self.step, h);
     }
 
+    /// N19 EWC-lite per-expert stiffness: computes `stiff_buf[l * E + e] = 1 / (1 + stiff * (rms_e / ref_scale)^2)`
+    /// from each SlowMoE expert's RMS displacement `(p - p0)` across `(w1, w2)`.
+    pub fn computeMoeStiffness(self: *const Model, params_0: Buf, stiff_buf: Buf, stiff: f32, ref_scale: f32) !void {
+        const E: usize = self.c.moe.experts;
+        if (E == 0 or self.lay.moe.len == 0) return error.InvalidConfig;
+        const n_exp: usize = @as(usize, self.c.d_model) * @as(usize, self.c.moe.d_exp);
+        const inv_ref_sq: f32 = 1.0 / (ref_scale * ref_scale);
+        for (self.lay.moe, 0..) |lp, l| {
+            try self.dev.launch(self.k.moe_expert_stiffness, .{ @intCast(E), 1, 1 }, .{ 256, 1, 1 }, 0, .{
+                t(self.params, lp.w1).ptr, t(params_0, lp.w1).ptr,
+                t(self.params, lp.w2).ptr, t(params_0, lp.w2).ptr,
+                stiff_buf.slice(l * E, E).ptr, ci(E), ci(n_exp), ci(n_exp), stiff, inv_ref_sq,
+            });
+        }
+    }
+
+    /// N19 per-expert stiffened sparse AdamW step for `consolidate_scope == .main_moe`:
+    /// updates ONLY SlowMoE `(w1, w2)` tensors with effective LR `hp.lr * stiff_buf[l * E + e]`,
+    /// preserving zero-gradient sparsity and FP16 shadow weights.
+    pub fn optimizerStepMoeStiff(self: *Model, hp: ops.AdamW, stiff_buf: Buf) !f32 {
+        const z = perf.zone("bdet.optimizer");
+        defer z.end();
+        const E: usize = self.c.moe.experts;
+        if (E == 0 or self.lay.moe.len == 0) return error.InvalidConfig;
+        const dev = self.dev;
+        if (self.opt.params_f16.ptr != 0) dev.bindParamsShadow(self.params, self.opt.params_f16);
+        self.step += 1;
+        try dev.zero(f32, self.scalar);
+        const nl = if (self.c.aux.probe) self.lay.aux_off else self.grads.len;
+        try dev.launch(self.k.sumsq, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.grads.ptr, @as(i64, @intCast(nl)), self.scalar.ptr });
+        const s: f32 = @floatFromInt(self.step);
+        const bc1 = 1 - std.math.pow(f32, hp.beta1, s);
+        const bc2 = 1 - std.math.pow(f32, hp.beta2, s);
+        const elem_per_exp: i64 = @intCast(@as(usize, self.c.d_model) * @as(usize, self.c.moe.d_exp));
+        for (self.lay.moe, 0..) |lp, l| {
+            const st_l = stiff_buf.slice(l * E, E);
+            inline for (.{ lp.w1, lp.w2 }) |ten| {
+                const n = ten.len();
+                const p16_ptr: u64 = if (self.opt.params_f16.ptr != 0) self.opt.params_f16.slice(ten.off, n).ptr else 0;
+                const wd: f32 = if (ten.decay) hp.weight_decay else 0;
+                try dev.launch(self.k.moe_adamw_stiff, grid1(n >> 2, 256), .{ 256, 1, 1 }, 0, .{
+                    t(self.params, ten).ptr, p16_ptr,
+                    t(self.grads, ten).ptr,  t(self.adam_m, ten).ptr,
+                    t(self.adam_v, ten).ptr, self.scalar.ptr,
+                    st_l.ptr,                @as(i64, @intCast(n)),
+                    elem_per_exp,            hp.lr,
+                    hp.beta1,                hp.beta2,
+                    hp.eps,                  wd,
+                    bc1,                     bc2,
+                    hp.clip,
+                });
+            }
+        }
+        var sq: [1]f32 = undefined;
+        try dev.download(f32, &sq, self.scalar);
+        return @sqrt(sq[0]);
+    }
+
     pub fn takeGradNormSum(self: *Model) !f64 {
         return self.opt.takeGradNormSum();
     }
@@ -1154,4 +1212,73 @@ test "B-det forwardDecodeStep matches full forward with FastMem and SlowMoE" {
         const tol: f32 = if (mode.fp16) 5e-3 else 1e-4;
         try testing.expect(max_err < tol);
     }
+}
+
+test "B-det N19 per-expert stiffness dampens displaced experts and matches sparse AdamW at stiff=0" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+    const c: bc.BdetConfig = .{
+        .d_model = 64,
+        .n_heads = 2,
+        .d_ff = 128,
+        .enc_layers = 1,
+        .main_layers = 2,
+        .dec_layers = 1,
+        .enc_window = 7,
+        .dec_window = 7,
+        .n_max = 4,
+        .seq_len = 16,
+        .mem = .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .layer = 1 },
+        .moe = .{ .experts = 4, .topk = 2, .d_exp = 16 },
+    };
+    var model = try Model.init(gpa, &dev, c, 1);
+    defer model.deinit();
+    const p0_h = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p0_h);
+    model.initParams(p0_h, 0x1919);
+    const p0_d = try dev.alloc(f32, model.paramTotal());
+    defer dev.free(p0_d);
+    try dev.upload(f32, p0_d, p0_h);
+
+    const lp = model.lay.moe[0];
+    const n_exp: usize = @as(usize, c.d_model) * @as(usize, c.moe.d_exp);
+    const E: usize = c.moe.experts;
+    const stiff_d = try dev.alloc(f32, model.lay.moe.len * E);
+    defer dev.free(stiff_d);
+
+    // Displace expert 0 by +0.0025 (exact ref_scale) while leaving experts 1..3 untouched.
+    const p_init = try gpa.dupe(f32, p0_h);
+    defer gpa.free(p_init);
+    for (0..n_exp) |i| {
+        p_init[lp.w1.off + i] += 0.0025;
+        p_init[lp.w2.off + i] += 0.0025;
+    }
+    try model.setParams(p_init);
+    try model.computeMoeStiffness(p0_d, stiff_d, 8.0, 0.0025);
+    var st_h: [4]f32 = undefined;
+    try dev.download(f32, &st_h, stiff_d.slice(0, E));
+    try testing.expectApproxEqAbs(@as(f32, 1.0 / 9.0), st_h[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), st_h[1], 1e-6);
+
+    // Apply identical constant gradient to expert 0 and expert 1 (zero everywhere else).
+    const g_h = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g_h);
+    @memset(g_h, 0);
+    for (0..n_exp) |i| {
+        g_h[lp.w1.off + i] = 0.01;
+        g_h[lp.w1.off + n_exp + i] = 0.01;
+    }
+    try dev.upload(f32, model.grads, g_h);
+    const hp: ops.AdamW = .{ .lr = 1e-3, .weight_decay = 0.0, .clip = 10.0, .sparse = true };
+    _ = try model.optimizerStepMoeStiff(hp, stiff_d);
+    const p_after = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p_after);
+    try model.getParams(p_after);
+    const d0 = @abs(p_after[lp.w1.off] - p_init[lp.w1.off]);
+    const d1 = @abs(p_after[lp.w1.off + n_exp] - p_init[lp.w1.off + n_exp]);
+    const d2 = @abs(p_after[lp.w1.off + 2 * n_exp] - p_init[lp.w1.off + 2 * n_exp]);
+    try testing.expectApproxEqRel(d1 / 9.0, d0, 1e-4);
+    try testing.expectEqual(@as(f32, 0.0), d2);
 }
