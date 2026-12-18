@@ -1,0 +1,184 @@
+# AHLM Persistent Learning & Continual Adaptation Synthesis (N1–N20)
+
+> **Scope:** Consolidated capstone summary of the AHLM continual-learning research arc (N1–N20), following the M2–M4 hierarchical byte-modeling study ([hierarchy_at_small_scale.md](hierarchy_at_small_scale.md)).
+> **Primary backbone (N16–N20):** `n16-bdet384-hmoe256-enwiki-144k` — `145.1M`-parameter byte-level `B-det 2/6/2` (`d = 384`, routed `FastMem 127 KB`, `256 × 2 × 128` hybrid-topic `SlowMoE`, `0.78%` active experts/chunk), trained for `< 1` epoch (`144k` steps, `360k` unique English Wikipedia articles) to `val = 1.1397` BPB. Every N17–N20 result below runs **zero retraining** on top of this single Wikipedia checkpoint.
+
+---
+
+## 1. Architecture: 3-Timescale Complementary Learning Systems (CLS)
+
+AHLM operates directly on raw UTF-8 bytes (`V = 256`, no tokenizer) and separates memory across three complementary timescales inspired by neuroscience's Complementary Learning Systems (CLS) theory:
+
+```mermaid
+flowchart LR
+    B["Raw UTF-8 Bytes (V=256)"] --> ENC["B-det Byte Encoder (2L, W=31) + Learned Chunking"]
+    ENC --> MAINLO["Main Trunk Lo (3L)"]
+    MAINLO --> FM["Timescale 1: FastMem (127 KB)\nSparse Top-2 Gated Delta-Rule\n0-FLOP One-Shot Online State M"]
+    FM --> MAINHI["Main Trunk Hi (3L) + Timescale 2: SlowMoE (256E, top-2)\nHybrid Local+Topic Routing, 0.78% Active\nParametric Lifelong Consolidation (0 B Stored)"]
+    MAINHI --> DEC["B-det Byte Decoder (2L, W=31)"]
+    B -. "Optional Timescale 3 (16-66 KB)\nTag / Tag-Free IDF 4-Gram / Embed" .-> EPI["EpisodicStore (Compact LRU)\nVerbatim Prefix Conditioning"]
+    EPI -. "Exact Cue-Matched Context" .-> ENC
+```
+
+| Timescale / Module | Implementation | State / Storage | Update Mechanism | Role |
+|---|---|---|---|---|
+| **Byte Hierarchy (`B-det`)** | [bdet.zig](../../src/model/bdet.zig), [bdet_config.zig](../../src/model/bdet_config.zig) | Frozen backbone weights (`θ_0`) | Pretrained only (frozen during online adaptation) | Learned dynamic byte chunking (`~3.7–4.2 B/chunk`), `O(L)` KV-cached autoregressive decoding |
+| **1. Fast Working Memory (`FastMem`)** | [fastmem.zig](../../src/model/fastmem.zig) | `127 KB` fixed associative matrix `M` (`fp16`) | Test-time gated delta-rule (`0` backprop FLOPs) | Immediate 1-shot entity/world absorption (`18–20×` lead-vs-body write selectivity); gradually released via `rel95` once consolidated |
+| **2. Slow Parametric Memory (`SlowMoE`)** | [slowmoe.zig](../../src/model/slowmoe.zig), [online.zig](../../src/model/online.zig) | **`0 B` extra storage** (`256E × 2 × 128` sparse FFN experts in `main_hi`) | Online CLS consolidation (`--consolidate-scope main-moe`): live-doc + `FastMem`-teacher replay + `L_∞` trust region (`--anchor-clip`) + active-only `--sparse-adamw` + dual-anchor contrastive REM + per-expert stiffness | Durable cross-domain & lifelong adaptation (`1,024+` docs, 4–6 sequential domains) with `< 0.45%` held-out Wikipedia forgetting |
+| **3. Compact Episodic Index (`EpisodicStore`)** | [episodic.zig](../../src/model/episodic.zig), [recall.zig](../../src/model/recall.zig) | Optional **`16–66 KB`** bounded LRU (`64–256` slots × `256 B`, honestly counted in `stored_bytes`) | Online LRU insertion (`intros`), tag or 100% tag-free IDF 4-gram + 256-bit Bloom lookup | Exact verbatim entity spelling & open-ended free recall (`98.7%` retrieval precision), super-additive with `SlowMoE` (`slow_epi`) |
+
+---
+
+## 2. Research Arc: N4 → N20 Progression
+
+| Phase | Focus & Core Mechanism | Key Quantitative Breakthrough | Report |
+|---|---|---|---|
+| **N2–N4** | `WorldStream` benchmark (`doclex`, exact oracle) + sparse routed gated delta-rule `FastMem` | `3–8×` over B0 OGD (`η̄ = 0.20–0.24`, `91.9%` 64-doc retention, `0` online train FLOPs, `F ≤ 0.0003`) | [N4](persistent_learning_n4.md) |
+| **N5** | First CLS generative replay + soft-KL consolidation into slow weights | Proved `FastMem → slow` transfer without raw docs + functional `θ_0` anchoring (`10–25×` less drift); exposed dense-capacity ceiling | [N5](persistent_learning_n5.md) |
+| **N6** | Natural-text transfer on unmodified WikiText-103 (`nt-wiki`) | `B-det + FastMem` beats Flat by `−0.0626` BPB at `−42%` FLOPs, `100%` 64-doc retention, `15×` write selectivity; dense OGD drifts `+0.06..+0.44` BPB | [N6](persistent_learning_n6.md) |
+| **N7** | `SlowMoE` (`32E`, `42M`) + frozen-backbone `--consolidate-scope main-moe` | First **zero-forgetting, zero-drift, raw-BPB-improving** slow-weight continual learning on natural English (`slowEnd +0.032`, `sDrf −0.0006`) | [N7](persistent_learning_n7.md) |
+| **N8** | Hybrid Local+Topic routing (`64E`, `81.5M`, `3.1%` active) | `3.3–4.2×` over pure topic routing; `slowEnd +0.113..+0.136`, `early > late`, `ctxD +0.0004`, beats `FastMem` on all 3 schedules | [N8](persistent_learning_n8.md) |
+| **N9** | Zero-storage `BOS`-only dreaming (`--replay-mode dream-cur`, `0 B` cues) | Removed all stored text cues; `slowEnd +0.223`, `lost = −0.17`, `netRawM0 −0.00206` BPB even with `--anchor-seqs 0` | [N9](persistent_learning_n9.md) |
+| **N10** | Sub-`1.20` BPB scaling (`1.1943`), `256`-article (`2,080`-doc) stress test, `FastMem` release | Diagnosed late-epoch `FastMem` atrophy; on `256` articles `SlowMoE` holds `Q1 = 7.6× FastMem` (`sDrf +0.0002`) | [N10](persistent_learning_n10.md) |
+| **N11** | `a100 + release` handoff & `< 1`-epoch authentic English Wikipedia (`265k` articles) | Interleaved `w256` `2.6× FastMem` (`lost = −0.01`); 1-epoch `nt-enwiki` cures overfitting & `FastMem` atrophy (`20×` selectivity) | [N11](persistent_learning_n11.md) |
+| **N12** | Multi-slice live consolidation (`--cur-slices 3`) + `128E` `SlowMoE` (`113.2M`) | `3×` `slowEnd`, `5.3×` `η(τ)`; **key root-cause discovery**: coupled `--anchor-wd` before AdamW erases idle experts at full `lr` | [N12](persistent_learning_n12.md) |
+| **N13** | Decoupled post-AdamW `anchor_decay` diagnostic | Confirmed idle-expert erasure (`lost: 0.73 → 0.08`), while proving coupled `anchor_wd` had been acting as an accidental trust-region clamp | [N13](persistent_learning_n13.md) |
+| **N14** | Hard `L_∞` `--anchor-clip 0.005` + `--sparse-adamw` + `--anchor-refresh 16` | Eliminated N13 drift (`sDrf = 0.0000`) while unlocking **`12–35×` higher `SlowMoE` retention** (`w64` `slowAll +0.404`, `w256` `blk/int +0.209/+0.177`) | [N14](persistent_learning_n14.md) |
+| **N15** | `1,024`-article (`16.8 MB`) zero-leakage stream + `rel95` handoff + 3-schedule proof | Beats `FastMem` `4.1×` (`blk`) & `5.5×` (`int`) over `8,224` docs; `rel95` cures `M`-saturation drift (`drf −0.0008`), beats `FM` on every raw metric | [N15](persistent_learning_n15.md) |
+| **N16** | `256E` `SlowMoE` (`145.1M`, `0.78%` active) trained to **`val = 1.1397` BPB** | All-time perplexity record (`−0.1155` BPB vs `128E`); strict Pareto dominance over `FM` on all 3 schedules & `1,024` unseen articles | [N16](persistent_learning_n16.md) |
+| **N17** | `4.57×` GPU speedup (`O(L)` KV-cache + grouped FP16 `SlowMoE`) + OOD transfer + `recall` | **`−0.437` arXiv, `−0.274` Python code, `−0.061` Books** (`0 B`, `< +0.0085` EnWiki forgetting); exposed recognition-vs-free-recall gap (`Task A`) | [N17](persistent_learning_n17.md) |
+| **N18** | `--consolidate-on-intro` + free-recall ablations + 4-domain `nt-seq4-w1024` (`16.8 MB`) | Strict Pareto win from intro-parity fix; interleaved proves 4-domain capacity (`η 0.799`); sequential exposes OOD-to-OOD backward forgetting (`arXiv 20%`) | [N18](persistent_learning_n18.md) |
+| **N19** | Dual-anchor contrastive REM (`cfg=1.5`) + EWC-lite `--expert-stiff` + LRU `EpisodicStore` | **Cures sequential OOD forgetting (`0 B`)**: arXiv `20% → 84%`, Code `51% → 92%`, `dEnW +0.0045`; tag-free `EpisodicStore` (`66 KB`) achieves `98.7%` precision & super-additive free recall | [N19](persistent_learning_n19.md) |
+| **N20** | 6-phase multi-pass revisit (`nt-revisit6-w768`) + quartic stiffness + `slow_epi` + Task D embed | **Zero-shot forward transfer (`−0.1258`)** & **cumulative backward refresh (`arXiv₁ 115%`, `Code₁ 118%`, `Books₁ 109%`)**; `slow_epi` record **`1.71` hits (`+68%`)**; Task D neural embed diagnostic | [N20](persistent_learning_n20.md) |
+
+---
+
+## 3. Verified Headline Results
+
+All results below use the frozen Wikipedia-pretrained `n16-bdet384-hmoe256-enwiki-144k` checkpoint (`145.1M` params) with **zero retraining**.
+
+### 3.1 Single-Domain Zero-Storage OOD Continual Transfer (N17, `0 B` extra)
+
+Each stream contains `256` unseen worlds (`2,080` docs, `~4.2 MB`) from a completely non-Wikipedia domain:
+
+| Target Domain | Control BPB Gain (`dCtrl`) | Rare Entity Net (`bf1_net`, `M=0`) | Ratio vs `FastMem` | Held-Out EnWiki Forgetting (`256` unseen windows, `M=0`) | Gain / Forgetting Ratio | Task B `bf1_top1` Gain (`M=0`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **arXiv (LaTeX/Math)** | **`−0.437` BPB** | **`−0.150` BPB** | `80×` | `+0.0077` BPB (`+0.67%`) | **`57×`** | `+2.49 pp` |
+| **Python Code** | **`−0.274` BPB** | **`−0.075` BPB** | `35×` | `+0.0085` BPB (`+0.73%`) | **`32×`** | `+4.95 pp` |
+| **PG-19 Books** | **`−0.061` BPB** | **`−0.036` BPB** | `17×` | `+0.0073` BPB (`+0.63%`) | `8.4×` | `+1.49 pp` |
+| **Unseen EnWiki (N18)** | `−0.003` BPB | **`−0.039` BPB** | `8×` | `+0.0032` BPB (`+0.28%`) | — | `+1.19 pp` |
+
+### 3.2 Strict Sequential 4-Domain Lifelong Learning (`nt-seq4-w1024`, `EnWiki → arXiv → Code → Books`, `1,024` worlds / `8,224` docs / `16.8 MB`)
+
+| Configuration | Extra Storage | EnWiki (P1) | arXiv (P2) Ret. | Code (P3) Ret. | Books (P4) | Mean 4-Dom Gain | `slowAll (M=0)` | `η(end)` | Held-Out EnWiki Drift (`dEnW`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `interleaved` (capacity ceiling, N18) | `0 B` | `−0.0005` | `−0.4384` | `−0.2030` | `−0.0478` | `−0.1724` | `0.730` | `0.799` | `+0.0049` (`+0.42%`) |
+| N18 baseline (`c005-blk`, `θ_0`-only anchor) | `0 B` | `+0.0043` | `−0.0990` (`20%`) | `−0.1269` (`51%`) | `−0.0628` | `−0.0711` | `0.206` | `0.232` | `+0.0070` (`+0.60%`) |
+| N19 `stiff6` (`--expert-stiff 6`) | `0 B` | `−0.0030` | `−0.2968` (`78%`) | `−0.1531` (`88%`) | `−0.0376` | `−0.1226` | `0.433` | `0.620` | **`+0.0030` (`+0.26%`)** |
+| N19 `dual50-stiff6` (50% REM `cfg=1.5` + `stiff=6`) | `0 B` | `−0.0014` | `−0.3218` (`84%`) | `−0.1602` (`92%`) | `−0.0389` | `−0.1306` | `0.467` | `0.662` | `+0.0045` (`+0.39%`) |
+| **N20 `t35-p2` / `t25-p4` (thresholded/quartic wall)** | **`0 B`** | **`−0.0014`** | **`−0.3249` (`85%`)** | **`−0.1619` (`93%`)** | **`−0.0391`** | **`−0.1318`** | **`0.478`** | **`0.677`** | **`+0.0048` (`+0.41%`)** |
+
+### 3.3 6-Phase Multi-Pass Lifelong Revisit (`nt-revisit6-w768`, `EnWiki₁ → arXiv₁ → Code₁ → Books₁ → arXiv₂ → Code₂`, `768` worlds / `6,168` docs / `12.6 MB`)
+
+`arXiv₂` and `Code₂` are 100% disjoint unseen papers/repositories introduced after `2,048+` docs of intervening domains:
+
+| Configuration | Extra Storage | Zero-Shot Forward (`arXiv₂` first 16 intros) | `arXiv₁` End Ret. (Refresh on `arXiv₂`) | `Code₁` End Refresh | `Books₁` Ret. (Across 2 Revisits) | `EnWiki₁` End | `Mean6` BPB Gain | `lost` | Held-Out `dEnW` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| N18 baseline (`c005`) | `0 B` | `−0.1008` | `−0.3036` | `−0.1712` | `−0.0170` (`44%`) | `+0.0029` | `−0.1686` | `0.52` | `+0.0071` |
+| **N20 `dual50-stiff6`** | **`0 B`** | **`−0.1235`** | **`−0.3640` (`95%` / `115%` peak)** | **`−0.1753` (`118%`)** | **`−0.0315` (`109%`)** | **`−0.0022`** | **`−0.1895`** | **`0.11`** | **`+0.0042` (`+0.36%`)** |
+| **N20 `t25-p4-hybrid` (`epi256 + gate-fm`)** | **`66 KB`** | **`−0.1258`** | **`−0.3759`** | **`−0.1757`** | **`−0.0340` (`115%`)** | **`−0.0019`** | **`−0.1938`** | **`0.10`** | `+0.0046` (`+0.40%`) |
+
+### 3.4 3-Timescale Hybrid CLS & Verbatim Free Recall (`ahlm-bench recall`, N19–N20)
+
+| Benchmark & Cue Mode | Regime | Extra Storage | Retrieval Prec. / FP | Word Hits (vs `base`) | Any-Hit % | Mean LCS | Notable Milestone |
+|---|---|---:|---:|---:|---:|---:|---|
+| EnWiki `w256`, **100% tag-free `cue=48 B`** (`content`) | `base` | `0 B` | — | `1.02` | `60.9%` | `23.6 B` | Pretrained baseline |
+| EnWiki `w256`, **100% tag-free `cue=48 B`** (`content`) | `epi` (`θ_0 + Epi`) | `66 KB` | `98.7%` / `6.2%` | `1.49` (`+46%`) | `71.1%` | `27.8 B` | Pure episodic RAG |
+| EnWiki `w256`, **100% tag-free `cue=48 B`** (`content`) | `hybrid` (`θ_end + M + Epi`) | `66 KB` | `98.7%` / `6.2%` | `1.61` (`+58%`) | `76.6%` | `28.8 B` | Super-additive CLS (`+0.12` > `epi`) |
+| EnWiki `w256`, **100% tag-free `cue=48 B`** (`content`) | **`slow_epi` (`--epi-gate-fm`, `M=0`)** | **`66 KB`** | **`98.7%` / `6.2%`** | **`1.71` (`+68%`)** | **`77.3%`** | **`29.8 B`** | **All-time record (`+0.22` > `epi`, `η(end)=0.773`, `lost=0.10`)** |
+| EnWiki `w256`, tag-only `cue=8 B` (`#NNNNNN\n`) | `slow_epi` (`M=0`) | `66 KB` | `100.0%` / `0.0%` | **`1.42`** (ctrl `0.10`) | **`68.4%`** | `24.6 B` | Breaks N17/N18 `0.00%` tag-only barrier (`+0.37%` netRec) |
+| EnWiki `w256`, Task B rare-entity (`body_first`) | `slow_epi` (`M=0`) | `66 KB` | `100.0%` / `0.0%` | `bf1 1.3384` | `top1 72.33%` | — | **`32.80%` exact unseen entity spelling (`+7.54 pp` vs `base`)** |
+| `nt-seq4-w1024`, **100% tag-free `cue=48 B`** (`epi1024`) | `hybrid` (`θ_end + M + Epi`) | `262 KB` | `98.7%` / `2.4%` | **`1.90` (`3.52× base`)** | `74.3%` | **`31.4 B`** | Beats `epi` on all 3 OOD domains (`arXiv`, `Code`, `Books`) |
+
+---
+
+## 4. Scientific Scorecard: Solved, Cleanly Falsified, and Open Frontiers
+
+### Solved
+1. **Zero-forgetting parametric continual learning on real natural language (`0 B` extra storage):** Sparse `SlowMoE` (`256E`, `0.78%` active) + frozen backbone (`main-moe`) + `L_∞` `--anchor-clip` + `--sparse-adamw` + fresh `--anchor-refresh` retains knowledge over `1,024` unseen Wikipedia articles (`16.8 MB`) with `≤ 0.0008` BPB drift (`< 0.1%`).
+2. **True zero-storage OOD continual adaptation:** A Wikipedia-only byte model adapts on-the-fly to LaTeX/arXiv (`−0.437` BPB), Python code (`−0.274` BPB), and PG-19 books (`−0.061` BPB) with `< 0.73%` held-out Wikipedia forgetting.
+3. **Sequential OOD-to-OOD backward forgetting & lifelong multi-pass revisit (`0 B`):** Combining EWC-lite per-expert displacement stiffness (`--expert-stiff`) with dual-anchor contrastive REM self-distillation (`--self-anchor-frac 0.50 --self-anchor-cfg 1.5`) raises sequential 4-domain arXiv retention `4.2×` (`20% → 85%`) and Code `51% → 93%`, and produces zero-shot forward transfer (`−0.1258`) plus positive backward refresh (`arXiv₁ 115%`, `Code₁ 118%`, `Books₁ 109%`, `dEnW +0.36%`) across 6 sequential phases.
+4. **Two-timescale `FastMem → SlowMoE` handoff:** `FastMem` absorbs 1-shot facts at `0` backprop FLOPs while `rel95` prevents `M`-saturation drift once `SlowMoE` consolidates them.
+5. **Verbatim free recall & 3-timescale CLS complementarity:** Pairing `SlowMoE` with a bounded `16–66 KB` tag-free `EpisodicStore` yields `98.7%` retrieval precision and super-additive free recall (`slow_epi > hybrid > epi > slow > base`) while preserving evicted domains parametrically in `SlowMoE`.
+6. **Practical GPU efficiency from scratch (Zig + CUDA/NVRTC):** Zero-sync grouped FP16 Tensor-Core `SlowMoE` + exact `O(L)` KV-cached `B-det` decoding cut end-to-end consolidation wall time **`4.57×`** (`96.5×` fewer dream FLOPs).
+
+### Cleanly Falsified (Do Not Retry Without a Structural Change)
+- **Unsupervised single-level HPGM beating matched-compute `B-det` on short synthetic benchmarks (M4):** Causal boundary priors make unsupervised boundary discovery expensive, and `R_z` collapses after boundary release ([hierarchy_at_small_scale.md](hierarchy_at_small_scale.md)).
+- **Coupled `--anchor-wd` inside AdamW (N12) vs. unclamped decoupled decay (N13):** Coupled weight decay erases idle `SlowMoE` experts at full `lr`; removing it without a hard trust region causes catastrophic manifold drift (`+0.14..+0.51` BPB) and fake `η > 1` artifacts. Hard `--anchor-clip` + `--sparse-adamw` is strictly superior to both.
+- **Hard surprise-thresholded consolidation (`--surp-thresh 1.5`, N18):** Breaks token-level probability calibration, halving `slowAll` and raising drift `7×`.
+- **Wider trust-region clips (`--anchor-clip 0.015–0.025`, N18) & synthetic title-cue stitching (`--cur-title-cue`, N18):** Wider clips raise drift and hurt free recall; spliced title cues corrupt byte-48 syntax transitions.
+- **Uncontrasted self-anchors (`--self-anchor-cfg 0.0`, N19):** Without contrastive guidance against `θ_0`, `θ_self` dreams `100%` Wikipedia and fails to protect OOD domains (`arXiv` stays eroded); `cfg = 1.5` spontaneously dreams LaTeX + Python + Books.
+- **Purely unsupervised frozen `B-det` chunk embeddings for Task D cross-paragraph retrieval (N20):** Frozen `embed` (`int8` centered cosine) carries real semantic signal (`15×–38×` above chance: `5.9–7.0%` EnWiki, `1.8–3.8%` 4-domain vs `0.0–0.2%` lexical) but suffers `100%` false-positive rate on unaligned queries without a contrastive InfoNCE projection head.
+- **`FastMem`-blaming hypothesis for 4-domain `cue=8 B` arXiv drop (N20):** `slow_epi (M=0)` proved the arXiv `cue=8 B` drop (`0.19` vs `epi 1.07`) comes from `SlowMoE` (`θ_end`) over-emitting learned LaTeX boilerplate after an episodic prefix, not from `FastMem` `M_end`.
+
+### Open Research Frontiers (N21+)
+1. **Trained lightweight contrastive semantic keyer (`InfoNCE` head on frozen `B-det` features):** Close Task D cross-paragraph paraphrase retrieval without breaking lexical precision (`98.7%` prec / `< 6%` FP).
+2. **Router specialization & hard expert partitioning:** Because uniform top-2 routing touched `100%` of the `768` experts over `8,224` docs (`expert_stiff_free_frac = 0.00`), domain-aware or orthogonal expert routing could keep newly opened experts strictly untouched by prior domains and push sequential 4-domain retention from `76%` toward the `100%` interleaved ceiling.
+3. **Fixing `SlowMoE` + `EpisodicStore` calibration on short OOD prompts (`cue=8 B` arXiv):** Dampen or gate `SlowMoE` residual scale when a high-confidence episodic prefix is already in-context.
+4. **Scaling beyond `145M` & true multi-task reasoning/instruction benchmarks:** Test whether 3-timescale CLS (`FastMem + SlowMoE + EpisodicStore`) transfers cleanly to multi-billion-parameter backbones, coding agents, and multi-hop QA.
+
+---
+
+## 5. Recommended CLI Recipes (Zero Retraining)
+
+All commands assume the `ReleaseFast` binary (`zig build -Doptimize=ReleaseFast`) and the pretrained `n16-bdet384-hmoe256-enwiki-144k` checkpoint.
+
+### A. Flagship `0 B` Zero-Storage Parametric Lifelong Consolidation (N19/N20)
+```sh
+ahlm-bench online \
+  --run n16-bdet384-hmoe256-enwiki-144k \
+  --data data/nt-seq4-w1024 --schedule blocked \
+  --method consolidate --consolidate-scope main-moe \
+  --consolidate-every 2 --consolidate-on-intro --consolidate-steps 6 \
+  --replay-mode dream-cur --cur-per-step --cur-slices 3 --replay-seqs 4 --replay-len 192 \
+  --distill-alpha 1.0 --lr 5e-5 --anchor-clip 0.005 --sparse-adamw \
+  --anchor-seqs 2 --anchor-weight 4.0 --anchor-refresh 16 \
+  --self-anchor-frac 0.50 --self-anchor-cfg 1.5 \
+  --expert-stiff 12.0 --expert-stiff-thresh 0.25 --expert-stiff-power 4.0 \
+  --release-mode uniform --release-decay 0.95 --save-final \
+  --out my-lifelong-0b
+```
+
+### B. Flagship `66 KB` 3-Timescale Hybrid CLS (`SlowMoE + FastMem + Tag-Free EpisodicStore`)
+Add the following flags to Recipe A (and evaluate generative recall afterward):
+```sh
+  --epi-cap 256 --epi-bytes 256 --epi-policy intros --epi-key content --epi-gate-fm
+```
+```sh
+ahlm-bench recall \
+  --run my-lifelong-hybrid --data data/nt-seq4-w1024 --schedule blocked \
+  --cue-bytes 48 --gen-bytes 192 --temp 0.0 \
+  --epi-cap 256 --epi-bytes 256 --epi-policy intros --epi-key content
+```
+
+### Dataset Builders & Colab Harness
+- Single-domain Wikipedia + OOD (`arXiv`, `code`, `books`): [scripts/build_n6_wiki.py](../../scripts/build_n6_wiki.py)
+- Sequential 4-domain `nt-seq4-w1024`: [scripts/build_n18_multidomain.py](../../scripts/build_n18_multidomain.py)
+- 6-phase multi-pass revisit `nt-revisit6-w768`: [scripts/build_n20_revisit.py](../../scripts/build_n20_revisit.py)
+- Google Colab L4 runner & packaging: [colab/ahlm.ipynb](../../colab/ahlm.ipynb), [colab/README.md](../../colab/README.md)
+
+---
+
+## 6. Complete Report & Design Index
+
+### Research Planning Documents ([docs/planning/](../planning/))
+- [ahlm_research_roadmap_and_mathematical_foundation.html](../planning/ahlm_research_roadmap_and_mathematical_foundation.html) — Problem statement, causality rules, metrics
+- [ahlm_hpgm_architecture_b_v0.2.html](../planning/ahlm_hpgm_architecture_b_v0.2.html) — HPGM latent-hierarchy specification
+- [ahlm_persistent_learning_v0.1.html](../planning/ahlm_persistent_learning_v0.1.html) — Persistent learning problem, WorldStream spec, gates G4–G7
+
+### Experimental Reports ([docs/reports/](.))
+- **Hierarchy (M2–M4):** [hierarchy_at_small_scale.md](hierarchy_at_small_scale.md) — Learned byte hierarchies at small scale (negative HPGM result + `doclex16` `B-det` win)
+- **FastMem (N2–N4):** [persistent_learning_n4.md](persistent_learning_n4.md) — WorldStream, OGD/retrieval baselines, sparse routed gated delta-rule `FastMem`
+- **CLS Consolidation & Natural Text (N5–N9):** [N5](persistent_learning_n5.md) (generative replay) · [N6](persistent_learning_n6.md) (WikiText-103 transfer) · [N7](persistent_learning_n7.md) (`SlowMoE` zero-drift) · [N8](persistent_learning_n8.md) (hybrid topic `64E`) · [N9](persistent_learning_n9.md) (zero-storage dreaming)
+- **Long-Horizon Scaling & Trust-Region Discovery (N10–N16):** [N10](persistent_learning_n10.md) (`256`-article stress test) · [N11](persistent_learning_n11.md) (1-epoch EnWiki + handoff) · [N12](persistent_learning_n12.md) (`128E` + coupled-`anchor_wd` discovery) · [N13](persistent_learning_n13.md) (decoupled decay diagnostic) · [N14](persistent_learning_n14.md) (`--anchor-clip` + `--sparse-adamw`) · [N15](persistent_learning_n15.md) (`1,024`-article `16.8 MB` proof) · [N16](persistent_learning_n16.md) (`256E` `1.1397` BPB record)
+- **OOD Lifelong Transfer, Multi-Pass Revisit & 3-Timescale Hybrid CLS (N17–N20):** [N17](persistent_learning_n17.md) (`4.57×` speedup + OOD + `recall`) · [N18](persistent_learning_n18.md) (`--consolidate-on-intro` + `nt-seq4-w1024`) · [N19](persistent_learning_n19.md) (dual-anchor REM + stiffness + `EpisodicStore`) · [N20](persistent_learning_n20.md) (6-phase revisit + quartic stiffness + `slow_epi` + Task D embed)

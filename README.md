@@ -1,24 +1,42 @@
 # AHLM — Adaptive Hierarchical Language Modeling
 
-AHLM is a research project on language models that start from raw bytes and learn their own
-variable-length, multi-level representations. The current model family is **HPGM**
-(Hierarchical Predictive Generative Model, "Architecture B"). It is a causal hierarchical
-semi-Markov latent-variable model: coarse latent events are generated first and condition
-finer ones, every level learns its own durations, and bytes are only the final realisation.
+AHLM is a from-scratch Zig + CUDA research project studying two open problems of modern
+Transformers on **raw UTF-8 bytes** (`V = 256`, no tokenizer):
 
-> Status: research prototype. Nothing in this repository is a validated result yet.
->
-> Consolidated result of M2–M4 and the long-range tests:
-> [Learned hierarchies for byte-level language models at small scale: a negative result](docs/reports/hierarchy_at_small_scale.md).
->
-> Consolidated result of N2–N4 (WorldStream, B0 OGD / retrieval baselines, and sparse routed gated delta-rule FastMem):
-> [Persistent learning without forgetting via sparse routed fast memory (N4)](docs/reports/persistent_learning_n4.md).
+1. **Learned multi-level byte hierarchies (M2–M4):** deterministic dynamic chunking (`B-det`) vs.
+   causal semi-Markov latent hierarchies (`HPGM`).
+2. **Lifelong continual & one-shot learning without catastrophic forgetting (N1–N20):** a
+   **3-timescale Complementary Learning Systems (CLS)** architecture combining `B-det` dynamic
+   chunking, `0`-FLOP routed gated delta-rule **`FastMem`**, sparse hybrid-topic **`SlowMoE`**
+   (`256` experts, `0.78%` active) with trust-region/stiffness/contrastive-REM consolidation, and
+   an optional compact LRU **`EpisodicStore`** (`16–66 KB`).
 
-The design and the research plan live in [docs/planning/](docs/planning/):
+> **Start here — Consolidated Research Reports:**
+> - **Persistent Learning & Continual Adaptation Synthesis (N1–N20):**
+>   [docs/reports/persistent_learning_summary.md](docs/reports/persistent_learning_summary.md)
+>   *(architecture, master results table, solved vs. cleanly falsified hypotheses, CLI recipes, and complete N4–N20 report index)*
+> - **Learned Hierarchies at Small Scale (M2–M4 & `doclex16`):**
+>   [docs/reports/hierarchy_at_small_scale.md](docs/reports/hierarchy_at_small_scale.md)
+
+## Headline Results (N16–N20, Zero Retraining)
+
+All continual-learning results below run **zero retraining** on a single Wikipedia-only `145.1M`-param
+byte-level checkpoint (`n16-bdet384-hmoe256-enwiki-144k`: `B-det 2/6/2`, `d = 384`, `127 KB` routed
+`FastMem`, `256 × 2 × 128` hybrid-topic `SlowMoE`, `< 1` epoch English Wikipedia, **`val = 1.1397` BPB**):
+
+| Capability / Benchmark | Mechanism & Extra Storage | Verified Headline Result | Report |
+|---|---|---|---|
+| **Long-horizon Wikipedia** (`1,024` unseen articles, `16.8 MB`) | `SlowMoE` + `rel95` (`0 B` extra) | `4.1–5.5×` `FastMem` (`finA = 1.2357`), zero drift (`sDrf ≤ +0.0008`), beats `FM` on all 3 schedules | [N15](docs/reports/persistent_learning_n15.md) · [N16](docs/reports/persistent_learning_n16.md) |
+| **Zero-storage OOD transfer** (`arXiv`, `Python code`, `PG-19 books`) | `SlowMoE` (`0 B` extra) | **`−0.437` arXiv**, **`−0.274` code**, **`−0.061` books** with **`< +0.0085` BPB (`< 0.73%`)** held-out EnWiki forgetting (`32×–57×` gain/forgetting) | [N17](docs/reports/persistent_learning_n17.md) |
+| **Strict sequential 4-domain** (`EnWiki → arXiv → Code → Books`, `16.8 MB`) | Dual-anchor contrastive REM (`cfg=1.5`) + thresholded/quartic `--expert-stiff` (`0 B` extra) | **arXiv ret. `20% → 85%` (`−0.325`)**, **Code `51% → 93%` (`−0.162`)**, `Mean4 = −0.1318`, held-out EnWiki drift **`+0.0045` (`+0.39%`)** | [N18](docs/reports/persistent_learning_n18.md) · [N19](docs/reports/persistent_learning_n19.md) · [N20](docs/reports/persistent_learning_n20.md) |
+| **6-phase multi-pass revisit** (`EnWiki₁ → arXiv₁ → Code₁ → Books₁ → arXiv₂ → Code₂`) | `dual50-stiff6` (`0 B`) / quartic + `epi256` (`66 KB`) | **Zero-shot forward transfer `−0.1258`** on unseen `arXiv₂`; **positive backward refresh (`arXiv₁ 115%`, `Code₁ 118%`, `Books₁ 109%`)**, `Mean6 = −0.1938`, `dEnW = +0.36%` | [N20](docs/reports/persistent_learning_n20.md) |
+| **Verbatim free recall** (100% tag-free `cue=48 B`, unseen EnWiki & 4-domain) | 3-timescale CLS (`SlowMoE + FastMem + EpisodicStore`, `66 KB`, `--epi-gate-fm`) | **`98.7%` retrieval precision (`6.2%` FP)**; `slow_epi` record **`1.71` hits (`+68%` vs `base`, `+0.22` vs `epi`)**, `77.3%` any-hit, `32.80%` exact unseen entity spelling | [N19](docs/reports/persistent_learning_n19.md) · [N20](docs/reports/persistent_learning_n20.md) |
+
+The original design and research plans live in [docs/planning/](docs/planning/):
 
 - [ahlm_research_roadmap_and_mathematical_foundation.html](docs/planning/ahlm_research_roadmap_and_mathematical_foundation.html) (v0.1: problem definition, positioning, causality rules, metrics)
 - [ahlm_hpgm_architecture_b_v0.2.html](docs/planning/ahlm_hpgm_architecture_b_v0.2.html) (v0.2: HPGM model, ELBO, compute-aware objective, experiment plan and roadmap; supersedes the architecture and roadmap parts of v0.1)
-- [ahlm_persistent_learning_v0.1.html](docs/planning/ahlm_persistent_learning_v0.1.html) (next research line: one-shot and continual learning without forgetting in the flat byte model, WorldStream benchmark with exact references, fast memory + consolidation, gates G4–G7); benchmark built: [WorldStream](#persistent-learning-the-worldstream-benchmark-n2)
+- [ahlm_persistent_learning_v0.1.html](docs/planning/ahlm_persistent_learning_v0.1.html) (persistent learning line: one-shot and continual learning without forgetting, WorldStream benchmark with exact references, fast memory + consolidation, gates G4–G7); benchmark built: [WorldStream](#persistent-learning-the-worldstream-benchmark-n2)
 
 ## Engineering constraints
 
@@ -27,25 +45,24 @@ The design and the research plan live in [docs/planning/](docs/planning/):
   cuBLAS; all loaded at runtime, so the build itself needs no CUDA SDK). There are no other
   libraries; only the Zig standard library is used.
 - Performance is considered from the start. CPU code uses SIMD (`@Vector`) and multithreading,
-  GPU code uses CUDA kernels and cuBLAS, and the code is instrumented
+  GPU code uses CUDA kernels (grouped FP16 Tensor-Core `SlowMoE`, `O(L)` KV-cached `B-det`
+  decoding, TF32/FP16 Flash-style attention) and cuBLAS, and the code is instrumented
   ([src/core/perf.zig](src/core/perf.zig)) and profiled with VTune / WPR+WPA.
 - Results must be reproducible. All randomness comes from our own seeded generators
   ([src/core/rng.zig](src/core/rng.zig)), not from `std.Random`, so data stays identical
   across thread counts, machines and Zig releases.
 
-## Roadmap (v0.2)
+## Roadmap & Status
 
-| Milestone | Content | Status |
+| Track / Milestone | Content | Status |
 |---|---|---|
-| M1 | Formal specification review (Propositions 1–3, estimators, preregistered gates) | open |
-| **M2** | **Synthetic HSMM benchmark: generator, exact likelihood, ground truth, oracle posteriors, presets** | **complete** (primary E0 source: `ambiguous`) |
-| **M3** | **Baselines: flat and windowed byte models, B-det (E1, E2)** | **in progress**: GPU stack, E1 model and first BPB(W) sweep done, see [M3](#m3-byte-model-baselines) |
-| **M4** | **HPGM with one latent level (E0, E3, E4; gates G0, G1)** | **closed, negative result**: model, verification and evaluation tools done; with true segments the model beats B-det (1.320 vs 1.343); straight-through had the wrong sign and is replaced by a score-function gradient; from scratch the boundaries become a side channel (with lookahead) or carry nothing (without), and B-det wins at matched compute (12k steps: 1.310 vs 1.314 with a labelled start); with the true segments B-res wins (1.306 at 63 % of the FLOPs); unsupervised lexicon segmentation and self-training close the gap to 0.010 (1.320) but not further, because unsupervised boundaries are expensive under the causal prior: **G1 not met**, option 2 closed; v0.2 fallback A (auxiliary multi-horizon latent prediction): no gain on B-det, 0.0021 ± 0.0006 on flat W = 256 over 3 seeds, below the 0.003 gate; see [the conclusion](#architecture-a-round-2-seeds-colab-t4-gate-not-met-m4-closed) |
-| M5 | Multilevel and adaptive depth (E5, E6; gate G2) | — |
-| M6 | Constraint study: decoder window, B-strict/B-res, compute price (E7) | — |
-| M7 | Generation and prompting (E8; gate G3) | — |
-| M8 | Scaling and comparison with BLT / H-Net | — |
-| M9 | Publication | — |
+| **M2** | Synthetic HSMM benchmark (`ambiguous`, `topics`, `doclex`, exact likelihood & oracle posteriors) | **complete** |
+| **M3** | Byte-model baselines: flat windowed Transformers and deterministic chunking (`B-det`) | **complete** (`B-det` beats flat on `doclex16` & natural English at `−42%` FLOPs) |
+| **M4** | HPGM with one latent level (`B-res` / `B-strict`, gates G0–G1, fallback Architecture A) | **closed, negative result** at small scale ([hierarchy report](docs/reports/hierarchy_at_small_scale.md)) |
+| **N2–N4** | `WorldStream` benchmark + sparse routed gated delta-rule `FastMem` (`0` online train FLOPs) | **complete** (`3–8×` over OGD, `91.9%` 64-doc retention; [N4](docs/reports/persistent_learning_n4.md)) |
+| **N5–N16** | Natural-text transfer (`WikiText-103` → 1-epoch English Wikipedia), `256E` hybrid `SlowMoE` (`1.1397` BPB), zero-storage dream consolidation, `L_∞` `--anchor-clip` + `--sparse-adamw`, `1,024`-article (`16.8 MB`) handoff | **complete** ([N5](docs/reports/persistent_learning_n5.md)–[N16](docs/reports/persistent_learning_n16.md)) |
+| **N17–N20** | `4.57×` GPU speedups, OOD continual transfer (`arXiv`/`Code`/`Books`), sequential 4-domain & 6-phase revisit (`dual50-stiff` / quartic wall), compact `EpisodicStore` & `slow_epi` verbatim free recall, Task D neural embed diagnostic | **complete** ([synthesis](docs/reports/persistent_learning_summary.md), [N17](docs/reports/persistent_learning_n17.md)–[N20](docs/reports/persistent_learning_n20.md)) |
+| **N21+** | Contrastive `InfoNCE` semantic keyer for Task D, domain-partitioned `SlowMoE` routing, `SlowMoE` residual gating with episodic context, scaling beyond `145M` | **open frontier** |
 
 ## Build and test
 
@@ -58,8 +75,8 @@ zig build run -Doptimize=ReleaseFast -- help
 
 GPU support: Windows (nvcuda.dll; NVRTC and cuBLAS from `%CUDA_PATH%\bin\x64`) and Linux
 (libcuda.so.1; NVRTC and cuBLAS from `$CUDA_PATH/lib64`, default `/usr/local/cuda`). TF32
-tensor cores are used on sm_80+; older GPUs use strict f32. Training on Google Colab:
-[colab/README.md](colab/README.md).
+tensor cores are used on sm_80+; older GPUs use strict f32. Training and online sweeps on Google
+Colab: [colab/README.md](colab/README.md) and [colab/ahlm.ipynb](colab/ahlm.ipynb).
 
 Build options:
 
@@ -79,36 +96,55 @@ development machine its MSVC host compiler is too new for CUDA 13.2.
 ```
 build.zig
 src/
-  main.zig              CLI (ahlm-bench): gen | wsgen | sample | score | perf | presets | train
+  main.zig              CLI (ahlm-bench): gen | wsgen | train | online | recall | eval | generate | ...
   core/
     rng.zig             SplitMix64 + xoshiro256**, deterministic stream derivation
     parallel.zig        parallel-for over items with dynamic scheduling
     perf.zig            TSC-based instrumentation zones and counters
     json.zig            minimal JSON writer
-  synth/                M2 synthetic benchmark
-    source.zig          source definition (single source of truth for all probabilities)
+  synth/                M2 / N2 synthetic benchmarks & exact references
+    source.zig          HSMM source definition (single source of truth for all probabilities)
     sampler.zig         ancestral sampler + per-byte ground-truth labels
     doclex.zig          per-document lexicon source: pool, header code, exact scoring
     worldstream.zig     WorldStream: worlds, tags, windows, streams, probes, exact scoring
     wsbench.zig         WorldStream package generation (`wsgen`)
     forward.zig         exact likelihood (semi-Markov forward), brute-force verifier
     posterior.zig       exact posterior boundary marginals (forward-backward), brute-force verifier
+    window.zig          exact context-limited BPB(W) reference
+    lagoracle.zig       fixed-lag causal oracle boundary F1
     stats.zig           per-level statistics, histograms, oracle boundary metrics
     bench.zig           split generation, scoring and file output
   gpu/                  CUDA runtime layer
-    api.zig             dynamic bindings: driver API, NVRTC, cuBLAS (Windows LoadLibrary)
+    api.zig             dynamic bindings: driver API, NVRTC, cuBLAS (Windows/Linux)
     device.zig          context, memory, NVRTC compile + cubin cache, launches, GEMM, GPU profiler
-  model/                M3 byte-model baselines
-    config.zig          architecture config, flat parameter layout, initialisation
-    ref.zig             f64 CPU reference (forward + manual backward), finite-difference test
-    kernels.cu          CUDA kernels (attention, RMSNorm, RoPE, GELU, cross-entropy, AdamW, ...)
-    gpt.zig             GPU model: forward, backward, optimiser; checked against ref.zig
-    train.zig           training driver and evaluation against the true BPB
-    hpgm_config.zig     M4: HPGM (one latent level) config, parameter layout, FLOPs
-    ref_hpgm.zig        f64 reference of HPGM (forward, ELBO, manual backward), finite-difference tests
-    hpgm.zig            GPU HPGM model; checked against ref_hpgm.zig
-    segments.zig        `segments` (learned vs. true boundaries) and `iwae` (importance-weighted bounds)
-docs/planning/          research planning documents
+  model/                Byte Transformers, B-det, HPGM, FastMem, SlowMoE, CLS & EpisodicStore
+    config.zig          flat Transformer config, parameter layout, initialisation
+    bdet_config.zig     B-det learned byte-chunking config (with FastMem & SlowMoE)
+    hpgm_config.zig     M4 HPGM (one latent level) config, parameter layout, FLOPs
+    kernels.cu          CUDA kernels (attention, RoPE, RMSNorm, grouped FP16 SlowMoE, stiffness, AdamW)
+    ops.zig             shared GPU tensor ops & block primitives
+    stack.zig           transformer layer stack with optional FastMem & SlowMoE
+    fastmem.zig         N4 sparse routed gated delta-rule associative memory (fp16/f32/int8)
+    slowmoe.zig         N7–N20 hybrid local+topic sparse SlowMoE FFN experts (up to 256E)
+    episodic.zig        N19–N20 compact LRU EpisodicStore (tag, tag-free IDF 4-gram + Bloom, int8 embed)
+    gpt.zig             flat GPU model + O(L) KV-cache + chunk embedding extraction
+    bdet.zig            B-det GPU model + O(L) KV-cached decoding + chunk embedding extraction
+    hpgm.zig            HPGM GPU model
+    auxpred.zig         Architecture A auxiliary multi-horizon latent prediction
+    ref.zig / ref_bdet.zig / ref_hpgm.zig   f64 CPU references & finite-difference verifiers
+    train.zig           pretraining driver, resumable checkpoints, evaluation
+    online.zig          N2–N20 online learning & CLS consolidation (dual-anchor REM, stiffness, EpisodicStore)
+    recall.zig          N17–N20 7-regime generative recall & Task A/B/D evaluator (`ahlm-bench recall`)
+    generate.zig / chunks.zig / segments.zig / entropy.zig / gradbias.zig   analysis & sampling tools
+scripts/
+  build_n6_wiki.py          natural-text WorldStream builder (WikiText-103, EnWiki, arXiv, code, PG-19 books)
+  build_n18_multidomain.py  4-domain lifelong stream builder (`nt-seq4-w1024`)
+  build_n20_revisit.py      6-phase multi-pass revisit stream builder (`nt-revisit6-w768`)
+colab/
+  ahlm.ipynb / pack.sh / jobs-*.sh   Colab L4 training & online-sweep harness
+docs/
+  planning/             original v0.1–v0.2 research planning documents
+  reports/              consolidated synthesis (`persistent_learning_summary.md`) + M2–M4 & N4–N20 reports
 ```
 
 ## M2: synthetic HSMM benchmark

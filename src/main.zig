@@ -1,5 +1,5 @@
-//! ahlm-bench: command-line entry point for the AHLM synthetic HSMM benchmark (M2) and the
-//! byte-model baselines (M3).
+//! ahlm-bench: command-line entry point for AHLM synthetic benchmarks (M2), byte-model
+//! baselines / HPGM (M3–M4), and 3-timescale CLS continual learning & recall (N2–N20).
 
 const std = @import("std");
 const Io = std.Io;
@@ -58,16 +58,29 @@ const usage =
     \\           previous stream document, the same world's previous document, or per document
     \\           the same world with probability --ctx-prob, 0.5)  --data DIR (stream package,
     \\           default the meta run's; another data seed gives tuning worlds)
-    \\           N5 consolidation (--method consolidate, CLS generative replay + KL distillation):
-    \\           --consolidate-every C (8)  --consolidate-steps K (4)  --replay-seqs R (8)
-    \\           --replay-len L (512)  --replay-temp T (1.0)  --replay-mode gen|gen-cur (gen)
+    \\           N5–N20 consolidation (--method consolidate, 3-timescale CLS replay, stiffness & EpisodicStore):
+    \\           --consolidate-every C (8)  --consolidate-on-intro  --consolidate-steps K (4)
+    \\           --replay-seqs R (8)  --replay-len L (512)  --replay-temp T (1.0)
+    \\           --replay-mode gen|gen-cur|cur|dream|dream-cur (gen)  --cue-bytes N (8)
+    \\           --dream-cfg X (0.0)  --dream-ref slow|init|mix (slow)  --replay-no-sep
     \\           --distill-alpha A (0.0: pure KL, 1.0: pure CE)  --distill-temp T (1.0)
-    \\           --consolidate-scope all|upper (all; FastMem always frozen)
-    \\           --release-mode none|uniform|selective (none)  --release-decay G (0.5)
-    \\           --consolidate-min-docs M (1)  --anchor-wd L (0.0)  --anchor-clip D (0.0)  --sparse-adamw  --replay-no-sep
+    \\           --kl-thresh X (0.0)  --surp-thresh X (0.0)  --cur-title-cue
+    \\           --consolidate-scope all|upper|upper-ffn|main-ffn|main-moe (all; FastMem always frozen)
+    \\           --release-mode none|uniform|selective|selective-cur (none)  --release-decay G (0.5)
+    \\           --consolidate-min-docs M (1)  --anchor-wd L (0.0)  --anchor-clip D (0.0)  --sparse-adamw
     \\           --anchor-seqs A (0: θ_0 anchor seqs/step)  --anchor-weight W (1.0)  --anchor-refresh N (0: static)
-    \\           --lower-anchor-wd L (0.0)  --replay-recent N (0: auto R/2)  --cur-per-step
+    \\           --self-anchor-frac F (0.0: contrastive REM anchor fraction)  --self-anchor-cfg X (1.5)
+    \\           --expert-stiff S (0.0: EWC-lite SlowMoE stiffness)  --expert-stiff-thresh T (0.0)
+    \\           --expert-stiff-power P (2.0)  --lower-anchor-wd L (0.0)
+    \\           --replay-recent N (0: auto R/2)  --cur-per-step  --cur-slices N (1)  --save-final
+    \\           --epi-cap N (0: off)  --epi-bytes B (256)  --epi-policy intros|fifo (intros)
+    \\           --epi-key tag|content|tag_or_content|embed|sem_lex (tag)  --epi-gate-fm
     \\           --out NAME (default META-S-METHOD)
+    \\  recall   7-regime generative recall & rare-entity/cross-paragraph evaluator (N17–N20, GPU):
+    \\           --run ONLINE_RUN  [--params FILE]  [--out NAME (recall)]  [--cue-bytes N (48)]
+    \\           [--gen-bytes N (192)]  [--temp T (0.0: greedy)]  [--samples N (1)]  [--eval-data DIR]
+    \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
+    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex]  [--seed S]
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
     \\           options: --contexts 1,4,16,64,256,1024  --docs N (default 64)  --stride S (score every S-th byte, default 1)  --out DIR
@@ -149,6 +162,10 @@ const usage =
     \\         --mem-layer N (insert after layer N, 0 = L/2) --mem-bb X (write-gate bias init, -2.0)
     \\         --mem-reset N (WorldStream mini-stream reset docs, default 96; 2 = Rung-1 pairs)
     \\         --mem-reset-sched LIST (curriculum of reset horizons, e.g. 2,4,8,16,32,96)
+    \\  SlowMoE (N7–N20 sparse routed slow FFN experts in B-det main_hi; slowmoe.zig):
+    \\         --moe-experts E (0 = off; e.g. 32, 64, 128, 256)  --moe-topk K (2)  --moe-dff D (192)
+    \\         --moe-bal X (0.01)  --moe-bal-ema X (0.01)  --moe-topic-ema L (0 = local only; e.g. 0.02)
+    \\         --moe-topic-only (disable local routing term)
     \\  HPGM:  --enc-layers --main-layers --dec-layers --window --n-max as for B-det, and
     \\         --post-layers N (posterior encoder, default 1) --post-window W (default: --window)
     \\         --d-z N (latent dimension, 32) --d-hazard N (hazard MLP width, 256)
