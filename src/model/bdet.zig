@@ -463,8 +463,9 @@ pub const Model = struct {
         }
     }
 
-    /// N22 capture settled causal topic-EMA vectors (`s_topic`) across `main_hi` layers for `doc_bytes`.
-    pub fn extractTopicMeans(self: *Model, doc_bytes: []const u8, out_topics: [][]f32) !void {
+    /// N22–N24 capture settled causal topic-EMA vectors (`s_topic`) across `main_hi` layers for `doc_bytes`
+    /// and return mean bits-per-byte over bytes `16..L_use` (`M = 0`, `AddonMoE = off`) at zero extra forward FLOPs.
+    pub fn extractTopicMeans(self: *Model, doc_bytes: []const u8, out_topics: [][]f32) !f32 {
         if (self.moe == null or self.c.moe.topic_ema <= 0.0) return error.InvalidConfig;
         const mo = &self.moe.?;
         const prev_ad = if (mo.addon) |ad| ad.active else false;
@@ -479,7 +480,9 @@ pub const Model = struct {
         var in_h: [512]i32 = undefined;
         var tg_h: [512]i32 = @splat(-1);
         in_h[0] = @intCast(@import("config.zig").bos);
+        const start_b: usize = @min(@as(usize, 16), L_use / 4);
         for (0..L_use) |i| {
+            tg_h[i] = if (i >= start_b) doc_bytes[i] else -1;
             if (i + 1 < L_use) in_h[i + 1] = doc_bytes[i];
         }
         try self.resetMem();
@@ -487,6 +490,15 @@ pub const Model = struct {
         self.setMemMode(1, L_use, false);
         try self.setBatch(in_h[0..L_use], tg_h[0..L_use]);
         try self.forward(false);
+        var loss_h: [512]f32 = undefined;
+        try self.getLosses(loss_h[0..L_use]);
+        var sum_nats: f64 = 0;
+        var cnt: usize = 0;
+        for (start_b..L_use) |i| {
+            sum_nats += loss_h[i];
+            cnt += 1;
+        }
+        return if (cnt > 0) @floatCast(sum_nats / (@as(f64, @floatFromInt(cnt)) * std.math.ln2)) else 0.0;
     }
 
     /// N21 configure transient stiffness-aware free-expert repulsion on live sequences during consolidation backward.

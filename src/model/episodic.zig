@@ -163,6 +163,10 @@ pub const Store = struct {
     key_mode: KeyMode,
     min_sim: f32 = 0.45,
     min_embed_sim: f32 = 0.25,
+    /// N24 strong multi-entity threshold (normalized by `single_rare = log((N+2)/2)`).
+    min_ent_strong: f32 = 1.75,
+    /// N24 neural `lo_hi` cosine corroboration threshold for single rare entity in `queryEntSem` Tier 3.
+    min_ent_cos: f32 = 0.35,
     n: usize = 0,
     next: usize = 0,
     clock: u64 = 0,
@@ -738,7 +742,7 @@ pub const Store = struct {
             }
             if (dup) continue;
             const idf: f32 = @floatCast(@log(n_docs_f / @as(f64, @floatFromInt(df + 1))));
-            const lbonus: f32 = 1.0 + 0.06 * @as(f32, @floatFromInt(@min(len - 5, 10)));
+            const lbonus: f32 = 1.0 + 0.02 * @as(f32, @floatFromInt(@min(len - 5, 7)));
             qw_h[q_n] = h;
             qw_w[q_n] = idf * lbonus;
             q_n += 1;
@@ -746,7 +750,7 @@ pub const Store = struct {
         if (q_n == 0) return null;
 
         const single_rare: f32 = @floatCast(@log(n_docs_f / 2.0));
-        const thresh: f32 = 1.25 * single_rare;
+        const thresh: f32 = self.min_ent_strong * single_rare;
         var best_slot: ?usize = null;
         var best_sc: f32 = thresh;
         for (0..self.n) |s| {
@@ -771,10 +775,10 @@ pub const Store = struct {
         return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_sc / @max(@as(f32, 1e-4), single_rare) };
     }
 
-    /// N23 strictly tag-free 4-tier fusion:
+    /// N23/N24 strictly tag-free 4-tier fusion:
     ///   1. Literal 4-gram overlap (`lex_sim >= min_sim`)
-    ///   2. Strong multi-entity / ultra-rare entity match (`ent_idf >= 1.30 * single_rare`)
-    ///   3. Entity × Neural cross-corroboration (`ent_idf >= 0.80 * single_rare` AND `cos_lo_hi >= 0.12`)
+    ///   2. Strong multi-entity match (`ent_norm >= min_ent_strong`, default 1.75 -> >= 2 rare entities)
+    ///   3. Entity × Neural cross-corroboration (`ent_norm >= 0.85` AND `cos_lo_hi >= min_ent_cos`, default 0.35)
     ///   4. Pure `lo_hi` contrastive neural fallback (`cos_lo_hi >= min_embed_sim`)
     pub fn queryEntSem(self: *const Store, cue: []const u8, q_vec: ?[]const f32) ?SlotMatch {
         if (self.n == 0) return null;
@@ -809,7 +813,7 @@ pub const Store = struct {
                 }
                 if (dup) continue;
                 const idf: f32 = @floatCast(@log(n_docs_f / @as(f64, @floatFromInt(df + 1))));
-                const lbonus: f32 = 1.0 + 0.06 * @as(f32, @floatFromInt(@min(len - 5, 10)));
+                const lbonus: f32 = 1.0 + 0.02 * @as(f32, @floatFromInt(@min(len - 5, 7)));
                 qw_h[q_n] = h;
                 qw_w[q_n] = idf * lbonus;
                 q_n += 1;
@@ -867,8 +871,8 @@ pub const Store = struct {
                 if (s_nsq > 1e-12) cos_v = @floatCast(dot * inv_qn / @sqrt(s_nsq));
             }
             const ent_norm = ent_idf * inv_sr;
-            const pass_strong_ent = (ent_norm >= 1.30);
-            const pass_corrob = (ent_norm >= 0.80 and (!has_emb or cos_v >= 0.12));
+            const pass_strong_ent = (ent_norm >= self.min_ent_strong);
+            const pass_corrob = (ent_norm >= 0.85 and (!has_emb or cos_v >= self.min_ent_cos));
             const pass_sem = (has_emb and cos_v >= self.min_embed_sim);
             if (!pass_strong_ent and !pass_corrob and !pass_sem) continue;
             const score: f32 = if (pass_strong_ent or pass_corrob)
@@ -1062,9 +1066,14 @@ test "episodic Store N23: salient-entity accumulation and entity x neural cross-
     try std.testing.expect(m_ent != null);
     try std.testing.expectEqual(@as(u32, 100001), m_ent.?.tag);
 
-    // Single rare entity + positive neural cosine (+0.30 < cal_thresh 0.65): corroborated by ent_sem!
+    // Single rare entity alone must NOT pass strong multi-entity queryEntity (lbonus <= 1.14 < 1.75)
     const xpara_one = "#999999\nThe telescope detected faint Perovskite dust bands in orbit.";
-    const q_good = [_]f32{ 0.0, 0.0, 0.0, 0.30, 0.95, 0.0, 0.0, 0.0 }; // cos with slot 100004 = 0.30 >= 0.12
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryEntity(xpara_one));
+    // Weak neural cosine (+0.15 < min_ent_cos 0.35) must be rejected by calibrated ent_sem!
+    const q_weak = [_]f32{ 0.0, 0.0, 0.0, 0.15, 0.9887, 0.0, 0.0, 0.0 };
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryEntSem(xpara_one, &q_weak));
+    // Single rare entity + strong neural cosine (+0.40 >= 0.35, < cal_thresh 0.65): corroborated by ent_sem!
+    const q_good = [_]f32{ 0.0, 0.0, 0.0, 0.40, 0.9165, 0.0, 0.0, 0.0 }; // cos with slot 100004 = 0.40 >= 0.35
     const m_ok = st.queryEntSem(xpara_one, &q_good);
     try std.testing.expect(m_ok != null);
     try std.testing.expectEqual(@as(u32, 100004), m_ok.?.tag);

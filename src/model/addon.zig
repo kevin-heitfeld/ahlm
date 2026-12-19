@@ -51,6 +51,9 @@ pub const AddonConfig = struct {
     id_norm: f32 = 0.0,
     /// N23 optional per-slot quartic displacement stiffness (`1 / (1 + stiff * max(0, rms(B_m)/ref - 0.25)^4)`, 0 = off).
     slot_stiff: f32 = 0.0,
+    /// N24 optional OOD surprisal gate for slot claiming: docs with base BPB (`M=0, Addon=off`) `< claim_bpb`
+    /// are treated as in-distribution and do not claim or shift AddonMoE slots (`0.0` = off; e.g. `1.55`).
+    claim_bpb: f32 = 0.0,
 
     pub fn enabled(c: AddonConfig) bool {
         return c.experts > 0;
@@ -62,7 +65,7 @@ pub const AddonConfig = struct {
             c.nov_thresh > 0.0 and c.nov_thresh <= 1.0 and
             c.gate_lo >= 0.0 and c.gate_hi > c.gate_lo and c.gate_hi <= 1.0 and
             c.proto_ema >= 0.0 and c.proto_ema <= 1.0 and c.clip >= 0.0 and c.lr_scale > 0.0 and
-            c.id_norm >= 0.0 and c.slot_stiff >= 0.0;
+            c.id_norm >= 0.0 and c.slot_stiff >= 0.0 and c.claim_bpb >= 0.0;
         if (!ok) return error.InvalidConfig;
     }
 };
@@ -291,11 +294,11 @@ pub const AddonMoE = struct {
         try self.dev.upload(f32, self.slot_scales_d, self.slot_scales_h);
     }
 
-    /// Observe per-layer document topic vectors `doc_topics[l][0..d]`:
-    /// subtracts `mu0[l]` when centered, skips claiming inside the EnWiki dead-zone (`id_norm`),
-    /// and if `max_cos < nov_thresh` (measured on layer 0) and free slots remain, claims a brand-new
-    /// untouched slot `m* = n_claimed`; otherwise gently EMA-updates the winning prototype while young.
-    pub fn observeAndMaybeClaim(self: *AddonMoE, doc_topics: []const []const f32) !struct { slot: usize, cos: f32, rel_norm: f32, claimed_new: bool, in_dist_skip: bool } {
+    /// Observe per-layer document topic vectors `doc_topics[l][0..d]` and base surprisal `doc_bpb`:
+    /// subtracts `mu0[l]` when centered, skips claiming when `doc_bpb < claim_bpb` or inside the EnWiki
+    /// dead-zone (`id_norm`), and if `max_cos < nov_thresh` (measured on layer 0) and free slots remain,
+    /// claims a brand-new untouched slot `m* = n_claimed`; otherwise gently EMA-updates the winning prototype while young.
+    pub fn observeAndMaybeClaim(self: *AddonMoE, doc_topics: []const []const f32, doc_bpb: f32) !struct { slot: usize, cos: f32, rel_norm: f32, claimed_new: bool, in_dist_skip: bool } {
         std.debug.assert(doc_topics.len == self.n_layers);
         const d = self.d;
         const M: usize = self.c.experts;
@@ -312,6 +315,9 @@ pub const AddonMoE = struct {
         const norm0: f32 = @floatCast(@sqrt(nsq0));
         const rel_norm: f32 = if (use_mu0 and self.sigma0_h[0] > 1e-6) norm0 / self.sigma0_h[0] else 1.0;
         if (norm0 <= 1e-6) return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .in_dist_skip = true };
+        if (self.c.claim_bpb > 0.0 and doc_bpb < self.c.claim_bpb) {
+            return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .in_dist_skip = true };
+        }
         if (use_mu0 and self.c.id_norm > 0.0 and rel_norm < self.c.id_norm) {
             return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .in_dist_skip = true };
         }
@@ -581,15 +587,15 @@ test "AddonMoE: zero-init identity, novelty slot claiming, exact backward gradie
     t0[0] = 1.0;
     var t1: [d]f32 = @splat(0);
     t1[1] = 1.0;
-    const r0 = try am.observeAndMaybeClaim(&.{&t0});
-    const r1 = try am.observeAndMaybeClaim(&.{&t1});
+    const r0 = try am.observeAndMaybeClaim(&.{&t0}, 2.0);
+    const r1 = try am.observeAndMaybeClaim(&.{&t1}, 2.0);
     try std.testing.expectEqual(@as(usize, 0), r0.slot);
     try std.testing.expect(r0.claimed_new);
     try std.testing.expectEqual(@as(usize, 1), r1.slot);
     try std.testing.expect(r1.claimed_new);
     try std.testing.expectEqual(@as(usize, 2), am.n_claimed);
     // Re-observing t0 must route back to slot 0 without claiming a 3rd slot!
-    const r0b = try am.observeAndMaybeClaim(&.{&t0});
+    const r0b = try am.observeAndMaybeClaim(&.{&t0}, 2.0);
     try std.testing.expectEqual(@as(usize, 0), r0b.slot);
     try std.testing.expect(!r0b.claimed_new);
 
@@ -716,6 +722,7 @@ test "AddonMoE N23: mean-centering removes anisotropy, radial EnWiki dead-zone z
         .center = true,
         .id_norm = 1.2,
         .slot_stiff = 12.0,
+        .claim_bpb = 1.5,
         .clip = 0.05,
     }, 1, d, N, 99);
     defer am.deinit();
@@ -728,18 +735,23 @@ test "AddonMoE N23: mean-centering removes anisotropy, radial EnWiki dead-zone z
     // In-distribution EnWiki sample: norm(v - mu0) = 0.5 < 1.2 -> must be skipped (0 slots claimed!)
     var s_id: [d]f32 = mu0;
     s_id[1] = 0.5;
-    const obs_id = try am.observeAndMaybeClaim(&.{&s_id});
+    const obs_id = try am.observeAndMaybeClaim(&.{&s_id}, 2.0);
     try std.testing.expect(obs_id.in_dist_skip);
     try std.testing.expectEqual(@as(usize, 0), am.n_claimed);
 
-    // Two OOD domains sharing the huge +10.0 mean on axis 0, differing orthogonally on axes 1 and 2
-    // (raw uncentered cos = 100/104 = 0.96, but centered cos = 0.0!)
+    // High-norm EnWiki outlier with low surprisal (bpb = 1.2 < claim_bpb 1.5): must ALSO be skipped!
     var s_ood1: [d]f32 = mu0;
     s_ood1[1] = 2.0; // rel_norm = 2.0 >= 1.2
+    const obs_low_bpb = try am.observeAndMaybeClaim(&.{&s_ood1}, 1.2);
+    try std.testing.expect(obs_low_bpb.in_dist_skip);
+    try std.testing.expectEqual(@as(usize, 0), am.n_claimed);
+
+    // Two OOD domains (bpb = 2.2 >= 1.5) sharing the huge +10.0 mean on axis 0, differing orthogonally on axes 1 and 2
+    // (raw uncentered cos = 100/104 = 0.96, but centered cos = 0.0!)
     var s_ood2: [d]f32 = mu0;
     s_ood2[2] = 2.0; // rel_norm = 2.0 >= 1.2
-    const o1 = try am.observeAndMaybeClaim(&.{&s_ood1});
-    const o2 = try am.observeAndMaybeClaim(&.{&s_ood2});
+    const o1 = try am.observeAndMaybeClaim(&.{&s_ood1}, 2.2);
+    const o2 = try am.observeAndMaybeClaim(&.{&s_ood2}, 2.2);
     try std.testing.expect(o1.claimed_new and o1.slot == 0);
     try std.testing.expect(o2.claimed_new and o2.slot == 1);
     try std.testing.expectEqual(@as(usize, 2), am.n_claimed);

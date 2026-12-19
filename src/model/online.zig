@@ -1455,7 +1455,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const n_base_anc: usize = P_anc - n_self_anc;
     if (o.method == .consolidate) {
         const kv_b_max: usize = @max(@as(usize, 1), @min(b_gen_cap, @max(R_rep, P_anc)));
-        kv_cache = try model.initKvCache(kv_b_max, L_rep);
+        const kv_t_max: usize = if (comptime M == bdet.Model) (if (o.addon.enabled() and o.addon.center) @max(L_rep, @min(@as(usize, 512) + ws.tag_len, N)) else L_rep) else L_rep;
+        kv_cache = try model.initKvCache(kv_b_max, kv_t_max);
         if (o.dream_cfg > 0.0 or (n_self_anc > 0 and o.self_anchor_cfg > 0.0) or o.revision_unlearn > 0.0) {
             kv_ref_cache = try model.initKvCache(kv_b_max, L_rep);
         }
@@ -1618,7 +1619,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}{s} moe={d:.2} da={d:.2}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", if (o.epi_copy_anchor) "+copyAnc" else "", o.epi_moe_scale, o.epi_delta_alpha, es.storedBytes() });
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
-    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} idn={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", o.addon.id_norm, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
+    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} idn={d:.2} cbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", o.addon.id_norm, o.addon.claim_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
     try log.flush();
@@ -1704,49 +1705,60 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         }
         try log.print("anchor    pre-generated {d} θ_0 anchor seqs x {d} B (body + header/ctx)\n", .{ P_anc, L_rep });
         try log.flush();
-        // N23 calibrate AddonMoE pretrained EnWiki topic mean `mu_0` & centered RMS norm `sigma_0` on t=0 θ_0 anchors (0 B stream data).
-        if (comptime M == bdet.Model) {
-            if (addon_moe) |*am| if (o.addon.center) {
-                const n_cal = @min(P_anc, @as(usize, 16));
-                const L_hi = model.lay.moe.len;
-                const d_m: usize = c.d_model;
-                const cal_vecs = try arena.alloc([][]f32, n_cal);
-                const mu_acc = try arena.alloc([]f32, L_hi);
-                const sig_h = try arena.alloc(f32, L_hi);
+    }
+    // N23/N24 calibrate AddonMoE pretrained EnWiki topic mean `mu_0` & centered RMS norm `sigma_0`
+    // on 16 t=0 θ_0 anchor rollouts at matched 512 B body length (0 B stream data).
+    if (comptime M == bdet.Model) {
+        if (addon_moe) |*am| if (o.addon.center) {
+            const n_cal: usize = 16;
+            const L_cal: usize = @min(@as(usize, 512) + ws.tag_len, N);
+            const cal_bytes = try gpa.alloc(u8, n_cal * L_cal);
+            defer gpa.free(cal_bytes);
+            for (0..n_cal) |ri| {
+                const tg: u32 = @intCast(anc_rng.below(ws.tag_space));
+                ws.writeTag(tg, cal_bytes[ri * L_cal ..][0..ws.tag_len], null);
+            }
+            try drv.generateReplay(n_cal, ws.tag_len, L_cal, o.replay_temp, true, null, 0.0, null, .{}, if (kv_cache != null) &kv_cache.? else null, null, &anc_rng, cal_bytes, step_logits_h, ref_logits_h);
+            const L_hi = model.lay.moe.len;
+            const d_m: usize = c.d_model;
+            const cal_vecs = try arena.alloc([][]f32, n_cal);
+            const mu_acc = try arena.alloc([]f32, L_hi);
+            const sig_h = try arena.alloc(f32, L_hi);
+            for (0..L_hi) |l| {
+                mu_acc[l] = try arena.alloc(f32, d_m);
+                @memset(mu_acc[l], 0);
+            }
+            var bpb_sum: f64 = 0;
+            for (0..n_cal) |ri| {
+                cal_vecs[ri] = try arena.alloc([]f32, L_hi);
+                for (0..L_hi) |l| cal_vecs[ri][l] = try arena.alloc(f32, d_m);
+                const seq_r = cal_bytes[ri * L_cal ..][0..L_cal];
+                const bpb_r = try model.extractTopicMeans(seq_r[ws.tag_len..], cal_vecs[ri]);
+                bpb_sum += bpb_r;
                 for (0..L_hi) |l| {
-                    mu_acc[l] = try arena.alloc(f32, d_m);
-                    @memset(mu_acc[l], 0);
+                    for (0..d_m) |ci_i| mu_acc[l][ci_i] += cal_vecs[ri][l][ci_i];
                 }
+            }
+            const inv_cal: f32 = 1.0 / @as(f32, @floatFromInt(n_cal));
+            for (0..L_hi) |l| {
+                for (0..d_m) |ci_i| mu_acc[l][ci_i] *= inv_cal;
+                var sum_sq: f64 = 0;
                 for (0..n_cal) |ri| {
-                    cal_vecs[ri] = try arena.alloc([]f32, L_hi);
-                    for (0..L_hi) |l| cal_vecs[ri][l] = try arena.alloc(f32, d_m);
-                    const seq_r = anc_bytes[ri * L_rep ..][0..L_rep];
-                    try model.extractTopicMeans(seq_r[ws.tag_len..], cal_vecs[ri]);
-                    for (0..L_hi) |l| {
-                        for (0..d_m) |ci_i| mu_acc[l][ci_i] += cal_vecs[ri][l][ci_i];
+                    var nsq: f64 = 0;
+                    for (0..d_m) |ci_i| {
+                        const dv = cal_vecs[ri][l][ci_i] - mu_acc[l][ci_i];
+                        nsq += @as(f64, dv) * @as(f64, dv);
                     }
+                    sum_sq += nsq;
                 }
-                const inv_cal: f32 = 1.0 / @as(f32, @floatFromInt(n_cal));
-                for (0..L_hi) |l| {
-                    for (0..d_m) |ci_i| mu_acc[l][ci_i] *= inv_cal;
-                    var sum_sq: f64 = 0;
-                    for (0..n_cal) |ri| {
-                        var nsq: f64 = 0;
-                        for (0..d_m) |ci_i| {
-                            const dv = cal_vecs[ri][l][ci_i] - mu_acc[l][ci_i];
-                            nsq += @as(f64, dv) * @as(f64, dv);
-                        }
-                        sum_sq += nsq;
-                    }
-                    sig_h[l] = @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(n_cal))));
-                }
-                var mu_ptrs: [16][]const f32 = undefined;
-                for (0..L_hi) |l| mu_ptrs[l] = mu_acc[l];
-                try am.setBaselineMean(mu_ptrs[0..L_hi], sig_h);
-                try log.print("addon     calibrated t=0 EnWiki baseline μ_0 on {d} θ_0 anchors (layer0 σ_0={d:.3})\n", .{ n_cal, sig_h[0] });
-                try log.flush();
-            };
-        }
+                sig_h[l] = @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(n_cal))));
+            }
+            var mu_ptrs: [16][]const f32 = undefined;
+            for (0..L_hi) |l| mu_ptrs[l] = mu_acc[l];
+            try am.setBaselineMean(mu_ptrs[0..L_hi], sig_h);
+            try log.print("addon     calibrated t=0 EnWiki {d}B baseline μ_0 on {d} θ_0 anchors (layer0 σ_0={d:.3}, mean bpb_0={d:.3})\n", .{ L_cal - ws.tag_len, n_cal, sig_h[0], bpb_sum / @as(f64, @floatFromInt(n_cal)) });
+            try log.flush();
+        };
     }
 
     for (0..S) |i| {
@@ -1860,19 +1872,19 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         selectReplayTags(seen_worlds.items, o.consolidate_min_docs, o.replay_recent, &rng, rep_tags, rep_scratch);
                     if (n_sel > 0) {
                         con_cycles += 1;
-                        // N22/N23 observe centered causal topic vector, claim a new AddonMoE domain slot if novel, and update slot stiffness
+                        // N22–N24 observe centered causal topic vector + base surprisal, claim a new AddonMoE domain slot if OOD & novel, and update slot stiffness
                         if (comptime M == bdet.Model) {
                             if (addon_moe) |*am| {
-                                try model.extractTopicMeans(cur_doc_bytes[ws.tag_len..], addon_topics_h);
+                                const doc_bpb = try model.extractTopicMeans(cur_doc_bytes[ws.tag_len..], addon_topics_h);
                                 var t_ptrs: [16][]const f32 = undefined;
                                 std.debug.assert(addon_topics_h.len <= t_ptrs.len);
                                 for (addon_topics_h, 0..) |sl, l| t_ptrs[l] = sl;
-                                const obs = try am.observeAndMaybeClaim(t_ptrs[0..addon_topics_h.len]);
+                                const obs = try am.observeAndMaybeClaim(t_ptrs[0..addon_topics_h.len], doc_bpb);
                                 if (obs.in_dist_skip) {
                                     addon_id_skips += 1;
                                 } else if (obs.claimed_new) {
-                                    try log.print("  addon claim slot #{d}/{d} at doc {d} (max_cos={d:.3}, rel_norm={d:.2})\n", .{
-                                        obs.slot + 1, o.addon.experts, i + 1, obs.cos, obs.rel_norm,
+                                    try log.print("  addon claim slot #{d}/{d} at doc {d} (max_cos={d:.3}, rel_norm={d:.2}, bpb={d:.2})\n", .{
+                                        obs.slot + 1, o.addon.experts, i + 1, obs.cos, obs.rel_norm, doc_bpb,
                                     });
                                     try log.flush();
                                 }
@@ -3204,6 +3216,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("lr_scale", o.addon.lr_scale);
             try j.fieldBool("center", o.addon.center);
             try j.fieldFloat("id_norm", o.addon.id_norm);
+            try j.fieldFloat("claim_bpb", o.addon.claim_bpb);
             try j.fieldFloat("slot_stiff", o.addon.slot_stiff);
             try j.fieldInt("in_dist_skips", addon_id_skips);
             try j.key("slot_uses");

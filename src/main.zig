@@ -80,15 +80,16 @@ const usage =
     \\           --revision-unstiff X (0.0)  --revision-unlearn X (0.0)
     \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.45)
     \\           --addon-gate-lo L (0.35)  --addon-gate-hi H (0.60)  --addon-clip C (0.05)  --addon-lr-scale S (4.0)
-    \\           --addon-no-center  --addon-id-norm X (0.0)  --addon-slot-stiff X (0.0)
+    \\           --addon-no-center  --addon-id-norm X (0.0)  --addon-claim-bpb B (0.0)  --addon-slot-stiff X (0.0)
     \\           --router-adapt  --router-free-reg X (0.0)  --router-lr-scale X (0.5)  --router-clip X (0.0)
     \\           --out NAME (default META-S-METHOD)
-    \\  recall   7-regime generative recall, Task D & belief-revision evaluator (N17–N22, GPU):
+    \\  recall   7-regime generative recall, Task D & belief-revision evaluator (N17–N24, GPU):
     \\           --run ONLINE_RUN  [--params FILE]  [--out NAME (recall)]  [--cue-bytes N (48)]
     \\           [--gen-bytes N (192)]  [--temp T (0.0: greedy)]  [--samples N (1)]  [--eval-data DIR]
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
     \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem]  [--epi-keyer PATH]
-    \\           [--epi-embed-thresh X]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--seed S]
+    \\           [--epi-embed-thresh X]  [--epi-ent-thresh X (1.75)]  [--epi-ent-cos X (0.35)]
+    \\           [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--seed S]
     \\  keyer-train  train N21/N22 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
     \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-hid N (256)]  [--keyer-out N (128)]
@@ -380,6 +381,8 @@ const Args = struct {
     epi_copy_anchor: bool = false,
     epi_keyer: ?[]const u8 = null,
     epi_embed_thresh: ?f32 = null,
+    epi_ent_thresh: ?f32 = null,
+    epi_ent_cos: ?f32 = null,
     router_adapt: bool = false,
     router_free_reg: f32 = 0.0,
     router_lr_scale: f32 = 0.5,
@@ -401,6 +404,7 @@ const Args = struct {
     addon_lr_scale: f32 = 4.0,
     addon_center: bool = true,
     addon_id_norm: f32 = 0.0,
+    addon_claim_bpb: f32 = 0.0,
     addon_slot_stiff: f32 = 0.0,
     batch_given: bool = false,
     steps_given: bool = false,
@@ -808,6 +812,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.epi_keyer = val;
         } else if (std.mem.eql(u8, opt, "--epi-embed-thresh")) {
             a.epi_embed_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-ent-thresh")) {
+            a.epi_ent_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-ent-cos")) {
+            a.epi_ent_cos = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
             a.epi_moe_scale = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-delta-alpha")) {
@@ -850,6 +858,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.addon_lr_scale = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-id-norm")) {
             a.addon_id_norm = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-claim-bpb")) {
+            a.addon_claim_bpb = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-slot-stiff")) {
             a.addon_slot_stiff = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
@@ -1334,7 +1344,7 @@ pub fn main(init: std.process.Init) !u8 {
                 return 2;
             },
             .epi_key = if (args.epi_key) |ek| std.meta.stringToEnum(episodic.KeyMode, ek) orelse {
-                std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content | embed | sem_lex)", .{ek});
+                std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content | embed | sem_lex | ent_sem)", .{ek});
                 return 2;
             } else .tag,
             .epi_gate_fm = args.epi_gate_fm,
@@ -1357,6 +1367,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .lr_scale = args.addon_lr_scale,
                 .center = args.addon_center,
                 .id_norm = args.addon_id_norm,
+                .claim_bpb = args.addon_claim_bpb,
                 .slot_stiff = args.addon_slot_stiff,
             },
         }, out);
@@ -1368,7 +1379,7 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         };
         const epi_km: ?episodic.KeyMode = if (args.epi_key) |ek| std.meta.stringToEnum(episodic.KeyMode, ek) orelse {
-            std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content | embed | sem_lex)", .{ek});
+            std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content | embed | sem_lex | ent_sem)", .{ek});
             return 2;
         } else null;
         try recall.run(gpa, io, .{
@@ -1386,6 +1397,8 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_key = epi_km,
             .epi_keyer = args.epi_keyer,
             .epi_embed_thresh = args.epi_embed_thresh,
+            .epi_ent_thresh = args.epi_ent_thresh,
+            .epi_ent_cos = args.epi_ent_cos,
             .epi_moe_scale = args.epi_moe_scale,
             .epi_delta_alpha = args.epi_delta_alpha,
             .seed = args.seed,

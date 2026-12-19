@@ -67,6 +67,10 @@ pub const Options = struct {
     epi_keyer: ?[]const u8 = null,
     /// N21 optional cosine similarity threshold override for `embed` / `sem_lex` (null = use keyer calibrated or default 0.25).
     epi_embed_thresh: ?f32 = null,
+    /// N24 optional strong multi-entity threshold override for `entity` / `ent_sem` (default 1.75).
+    epi_ent_thresh: ?f32 = null,
+    /// N24 optional neural cosine corroboration threshold override for `ent_sem` Tier 3 (default 0.35).
+    epi_ent_cos: ?f32 = null,
     /// N21 SlowMoE residual scale on episodic prefix hits (`1.0` = full, `0.0..0.5` = damped).
     epi_moe_scale: f32 = 1.0,
     /// N22 delta-interpolated SlowMoE on episodic prefix hits (`θ_epi = θ_0 + α(θ_end − θ_0)`).
@@ -821,6 +825,8 @@ fn runWithModel(
     defer if (sem_keyer) |*sk| sk.deinit();
 
     if (epi_store) |*es| {
+        if (o.epi_ent_thresh) |et| es.min_ent_strong = et;
+        if (o.epi_ent_cos) |ec| es.min_ent_cos = ec;
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
         const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem);
         const emode: u8 = if (sem_keyer) |*sk| sk.embed_mode else 0;
@@ -1592,6 +1598,8 @@ fn runWithModel(
             try j.fieldFloat("epi_moe_scale", o.epi_moe_scale);
             try j.fieldFloat("epi_delta_alpha", o.epi_delta_alpha);
             try j.fieldFloat("min_embed_sim", es.min_embed_sim);
+            try j.fieldFloat("min_ent_strong", es.min_ent_strong);
+            try j.fieldFloat("min_ent_cos", es.min_ent_cos);
             if (o.epi_keyer) |kp| try j.fieldStr("epi_keyer", kp);
             if (sem_keyer) |*sk| try j.fieldInt("keyer_embed_mode", sk.embed_mode);
             try j.endObject();
