@@ -1,7 +1,7 @@
-# AHLM Persistent Learning & Continual Adaptation Synthesis (N1–N20)
+# AHLM Persistent Learning & Continual Adaptation Synthesis (N1–N21)
 
-> **Scope:** Consolidated capstone summary of the AHLM continual-learning research arc (N1–N20), following the M2–M4 hierarchical byte-modeling study ([hierarchy_at_small_scale.md](hierarchy_at_small_scale.md)).
-> **Primary backbone (N16–N20):** `n16-bdet384-hmoe256-enwiki-144k` — `145.1M`-parameter byte-level `B-det 2/6/2` (`d = 384`, routed `FastMem 127 KB`, `256 × 2 × 128` hybrid-topic `SlowMoE`, `0.78%` active experts/chunk), trained for `< 1` epoch (`144k` steps, `360k` unique English Wikipedia articles) to `val = 1.1397` BPB. Every N17–N20 result below runs **zero retraining** on top of this single Wikipedia checkpoint.
+> **Scope:** Consolidated capstone summary of the AHLM continual-learning research arc (N1–N21), following the M2–M4 hierarchical byte-modeling study ([hierarchy_at_small_scale.md](hierarchy_at_small_scale.md)).
+> **Primary backbone (N16–N21):** `n16-bdet384-hmoe256-enwiki-144k` — `145.1M`-parameter byte-level `B-det 2/6/2` (`d = 384`, routed `FastMem 127 KB`, `256 × 2 × 128` hybrid-topic `SlowMoE`, `0.78%` active experts/chunk), trained for `< 1` epoch (`144k` steps, `360k` unique English Wikipedia articles) to `val = 1.1397` BPB. Every N17–N21 result below runs **zero retraining** on top of this single Wikipedia checkpoint.
 
 ---
 
@@ -50,6 +50,7 @@ flowchart LR
 | **N18** | `--consolidate-on-intro` + free-recall ablations + 4-domain `nt-seq4-w1024` (`16.8 MB`) | Strict Pareto win from intro-parity fix; interleaved proves 4-domain capacity (`η 0.799`); sequential exposes OOD-to-OOD backward forgetting (`arXiv 20%`) | [N18](persistent_learning_n18.md) |
 | **N19** | Dual-anchor contrastive REM (`cfg=1.5`) + EWC-lite `--expert-stiff` + LRU `EpisodicStore` | **Cures sequential OOD forgetting (`0 B`)**: arXiv `20% → 84%`, Code `51% → 92%`, `dEnW +0.0045`; tag-free `EpisodicStore` (`66 KB`) achieves `98.7%` precision & super-additive free recall | [N19](persistent_learning_n19.md) |
 | **N20** | 6-phase multi-pass revisit (`nt-revisit6-w768`) + quartic stiffness + `slow_epi` + Task D embed | **Zero-shot forward transfer (`−0.1258`)** & **cumulative backward refresh (`arXiv₁ 115%`, `Code₁ 118%`, `Books₁ 109%`)**; `slow_epi` record **`1.71` hits (`+68%`)**; Task D neural embed diagnostic | [N20](persistent_learning_n20.md) |
+| **N21** | Contrastive InfoNCE keyer (`131K`), `--router-adapt`, `--epi-copy-anchor` / `--epi-moe-scale`, `WorldStream-Mutable` + `--revision-unstiff` | **InfoNCE keyer cuts FP `100% → 6–19%`** (`78.5%` EnWiki any-hit, `3×` smaller keys); **`--epi-copy-anchor`** sets 4-dom record (`Mean4 −0.1320`, `Code 94.2%`, `dEnW +0.33%`); **`--revision-unstiff 0.75`** boosts revised `v2` `+35%` & flips `v2 > v1` (`35:1–67:1` hybrid override); falsified soft router repulsion & total-MoE damping | [N21](persistent_learning_n21.md) |
 
 ---
 
@@ -119,13 +120,14 @@ Each stream contains `256` unseen worlds (`2,080` docs, `~4.2 MB`) from a comple
 - **Wider trust-region clips (`--anchor-clip 0.015–0.025`, N18) & synthetic title-cue stitching (`--cur-title-cue`, N18):** Wider clips raise drift and hurt free recall; spliced title cues corrupt byte-48 syntax transitions.
 - **Uncontrasted self-anchors (`--self-anchor-cfg 0.0`, N19):** Without contrastive guidance against `θ_0`, `θ_self` dreams `100%` Wikipedia and fails to protect OOD domains (`arXiv` stays eroded); `cfg = 1.5` spontaneously dreams LaTeX + Python + Books.
 - **Purely unsupervised frozen `B-det` chunk embeddings for Task D cross-paragraph retrieval (N20):** Frozen `embed` (`int8` centered cosine) carries real semantic signal (`15×–38×` above chance: `5.9–7.0%` EnWiki, `1.8–3.8%` 4-domain vs `0.0–0.2%` lexical) but suffers `100%` false-positive rate on unaligned queries without a contrastive InfoNCE projection head.
-- **`FastMem`-blaming hypothesis for 4-domain `cue=8 B` arXiv drop (N20):** `slow_epi (M=0)` proved the arXiv `cue=8 B` drop (`0.19` vs `epi 1.07`) comes from `SlowMoE` (`θ_end`) over-emitting learned LaTeX boilerplate after an episodic prefix, not from `FastMem` `M_end`.
+- **`FastMem`-blaming hypothesis for 4-domain `cue=8 B` arXiv drop (N20) & total-MoE scaling (N21):** `slow_epi (M=0)` proved the arXiv `cue=8 B` drop (`0.19` vs `epi 1.07`) comes from `SlowMoE` (`θ_end`); N21 `--epi-moe-scale 0.25` confirmed `4.7×` arXiv recovery (`0.89`), while proving scaling *total* `SlowMoE(θ_end)` toward `0` ablates pretrained `θ_0` capacity (`+0.35..+0.60` BPB) — delta-interpolation `θ_0 + α(θ_end − θ_0)` is required instead.
+- **Soft free-expert repulsion on the pretrained `W_{r,topic}` router (`--router-adapt --router-free-reg`, N21):** Frozen local routing (`h_2 W_r`) still fills all 768 experts (`stfFr = 0.00`), while pushing `W_{r,topic}` degrades 4-domain `Mean4` (`−0.1309 → −0.1126 → −0.0967`) and raises EnWiki drift (`+0.0053 → +0.0079`).
 
-### Open Research Frontiers (N21+)
-1. **Trained lightweight contrastive semantic keyer (`InfoNCE` head on frozen `B-det` features):** Close Task D cross-paragraph paraphrase retrieval without breaking lexical precision (`98.7%` prec / `< 6%` FP).
-2. **Router specialization & hard expert partitioning:** Because uniform top-2 routing touched `100%` of the `768` experts over `8,224` docs (`expert_stiff_free_frac = 0.00`), domain-aware or orthogonal expert routing could keep newly opened experts strictly untouched by prior domains and push sequential 4-domain retention from `76%` toward the `100%` interleaved ceiling.
-3. **Fixing `SlowMoE` + `EpisodicStore` calibration on short OOD prompts (`cue=8 B` arXiv):** Dampen or gate `SlowMoE` residual scale when a high-confidence episodic prefix is already in-context.
-4. **Scaling beyond `145M` & true multi-task reasoning/instruction benchmarks:** Test whether 3-timescale CLS (`FastMem + SlowMoE + EpisodicStore`) transfers cleanly to multi-billion-parameter backbones, coding agents, and multi-hop QA.
+### Open Research Frontiers (N22+)
+1. **Delta-interpolated episodic `SlowMoE` gating (`θ_epi = θ_0 + α (θ_end − θ_0)`):** Combine `--epi-copy-anchor` (`Code 94.2%`, `dEnW +0.33%`) with delta-only damping on episodic hits so arXiv `cue=8 B` recovers without ablating `θ_0`'s pretrained `SlowMoE`.
+2. **Deeper multi-chunk contrastive keyer (`main_hi(θ_0)` + `10k+` pairs):** N21's lower-trunk `131K` InfoNCE keyer cut FP `100% → 6–19%` and hit `97–100%` literal precision, while hitting a `12%` val R@1 cross-paragraph ceiling on `96 B` prefixes; deeper `main_hi(θ_0)` representations + larger pair budgets target `> 50%` Task D recall.
+3. **Zero-initialized additive residual/LoRA expert banks:** Close the remaining `24%` sequential-vs.-interleaved gap without mutating the pretrained router.
+4. **Active parametric unlearning & scale-up beyond `145M`:** Extend `--revision-unstiff` with targeted stale-fact suppression and test 3-timescale CLS on larger multi-domain reasoning/agent benchmarks.
 
 ---
 
@@ -181,4 +183,4 @@ ahlm-bench recall \
 - **FastMem (N2–N4):** [persistent_learning_n4.md](persistent_learning_n4.md) — WorldStream, OGD/retrieval baselines, sparse routed gated delta-rule `FastMem`
 - **CLS Consolidation & Natural Text (N5–N9):** [N5](persistent_learning_n5.md) (generative replay) · [N6](persistent_learning_n6.md) (WikiText-103 transfer) · [N7](persistent_learning_n7.md) (`SlowMoE` zero-drift) · [N8](persistent_learning_n8.md) (hybrid topic `64E`) · [N9](persistent_learning_n9.md) (zero-storage dreaming)
 - **Long-Horizon Scaling & Trust-Region Discovery (N10–N16):** [N10](persistent_learning_n10.md) (`256`-article stress test) · [N11](persistent_learning_n11.md) (1-epoch EnWiki + handoff) · [N12](persistent_learning_n12.md) (`128E` + coupled-`anchor_wd` discovery) · [N13](persistent_learning_n13.md) (decoupled decay diagnostic) · [N14](persistent_learning_n14.md) (`--anchor-clip` + `--sparse-adamw`) · [N15](persistent_learning_n15.md) (`1,024`-article `16.8 MB` proof) · [N16](persistent_learning_n16.md) (`256E` `1.1397` BPB record)
-- **OOD Lifelong Transfer, Multi-Pass Revisit & 3-Timescale Hybrid CLS (N17–N20):** [N17](persistent_learning_n17.md) (`4.57×` speedup + OOD + `recall`) · [N18](persistent_learning_n18.md) (`--consolidate-on-intro` + `nt-seq4-w1024`) · [N19](persistent_learning_n19.md) (dual-anchor REM + stiffness + `EpisodicStore`) · [N20](persistent_learning_n20.md) (6-phase revisit + quartic stiffness + `slow_epi` + Task D embed)
+- **OOD Lifelong Transfer, Multi-Pass Revisit, Belief Revision & 3-Timescale Hybrid CLS (N17–N21):** [N17](persistent_learning_n17.md) (`4.57×` speedup + OOD + `recall`) · [N18](persistent_learning_n18.md) (`--consolidate-on-intro` + `nt-seq4-w1024`) · [N19](persistent_learning_n19.md) (dual-anchor REM + stiffness + `EpisodicStore`) · [N20](persistent_learning_n20.md) (6-phase revisit + quartic stiffness + `slow_epi` + Task D embed) · [N21](persistent_learning_n21.md) (InfoNCE keyer + router adapt + `--epi-copy-anchor` + `WorldStream-Mutable` belief revision)

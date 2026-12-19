@@ -61,8 +61,8 @@ The original design and research plans live in [docs/planning/](docs/planning/):
 | **M4** | HPGM with one latent level (`B-res` / `B-strict`, gates G0–G1, fallback Architecture A) | **closed, negative result** at small scale ([hierarchy report](docs/reports/hierarchy_at_small_scale.md)) |
 | **N2–N4** | `WorldStream` benchmark + sparse routed gated delta-rule `FastMem` (`0` online train FLOPs) | **complete** (`3–8×` over OGD, `91.9%` 64-doc retention; [N4](docs/reports/persistent_learning_n4.md)) |
 | **N5–N16** | Natural-text transfer (`WikiText-103` → 1-epoch English Wikipedia), `256E` hybrid `SlowMoE` (`1.1397` BPB), zero-storage dream consolidation, `L_∞` `--anchor-clip` + `--sparse-adamw`, `1,024`-article (`16.8 MB`) handoff | **complete** ([N5](docs/reports/persistent_learning_n5.md)–[N16](docs/reports/persistent_learning_n16.md)) |
-| **N17–N20** | `4.57×` GPU speedups, OOD continual transfer (`arXiv`/`Code`/`Books`), sequential 4-domain & 6-phase revisit (`dual50-stiff` / quartic wall), compact `EpisodicStore` & `slow_epi` verbatim free recall, Task D neural embed diagnostic | **complete** ([synthesis](docs/reports/persistent_learning_summary.md), [N17](docs/reports/persistent_learning_n17.md)–[N20](docs/reports/persistent_learning_n20.md)) |
-| **N21+** | Contrastive `InfoNCE` semantic keyer for Task D, domain-partitioned `SlowMoE` routing, `SlowMoE` residual gating with episodic context, scaling beyond `145M` | **open frontier** |
+| **N17–N21** | `4.57×` GPU speedups, OOD continual transfer (`arXiv`/`Code`/`Books`), sequential 4-domain & 6-phase revisit, compact `EpisodicStore`, InfoNCE keyer, `--epi-copy-anchor`, `WorldStream-Mutable` belief revision & `--revision-unstiff` | **complete** ([synthesis](docs/reports/persistent_learning_summary.md), [N17](docs/reports/persistent_learning_n17.md)–[N21](docs/reports/persistent_learning_n21.md)) |
+| **N22+** | Delta-interpolated episodic `SlowMoE` (`θ_0 + α Δθ`), deeper `main_hi` contrastive keyer, zero-init additive LoRA-MoE expert banks, scaling beyond `145M` | **open frontier** |
 
 ## Build and test
 
