@@ -145,11 +145,16 @@ pub const Kernels = struct {
     bdet_ema_step: Kernel,
     bdet_dechunk_step: Kernel,
     moe_topic_ema_step: Kernel,
-    // N19–N21 Per-expert cumulative-displacement stiffness & topic-router free-expert adaptation
+    // N19–N22 Per-expert stiffness, topic-router adaptation, delta-lerp & AddonMoE domain bank
     moe_expert_stiffness: Kernel,
     moe_adamw_stiff: Kernel,
     moe_router_free_bwd: Kernel,
     moe_wrt_adamw: Kernel,
+    lerp_params: Kernel,
+    addon_route_fwd: Kernel,
+    addon_ffn_fwd: Kernel,
+    addon_ffn_bwd: Kernel,
+    addon_adamw_sparse: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);

@@ -21,7 +21,13 @@ const Rng = @import("../core/rng.zig").Rng;
 const Json = @import("../core/json.zig").Writer;
 const ws = @import("../synth/worldstream.zig");
 
-const file_magic = "AHLK01\x00\x00";
+const file_magic_prefix = "AHLK01";
+
+pub const EmbedMode = enum(u8) {
+    lo = 0,
+    hi = 1,
+    lo_hi = 2,
+};
 
 fn randNormal(r: *Rng) f64 {
     const r1 = @max(1e-12, r.uniform());
@@ -53,6 +59,7 @@ pub const Keyer = struct {
     d_in: usize,
     d_hid: usize,
     d_out: usize,
+    embed_mode: u8 = 0, // 0=lo, 1=hi, 2=lo_hi (stored in magic byte 6)
     cal_thresh: f32 = 0.45,
     cal_sem_lex: f32 = 0.45,
     mean: []f32, // [d_in]
@@ -151,7 +158,8 @@ pub const Keyer = struct {
         var buf: [1 << 15]u8 = undefined;
         var fw = f.writer(io, &buf);
         const w = &fw.interface;
-        try w.writeAll(file_magic);
+        var magic_hdr: [8]u8 = .{ 'A', 'H', 'L', 'K', '0', '1', self.embed_mode, 0 };
+        try w.writeAll(&magic_hdr);
         var hdr: [20]u8 = @splat(0);
         std.mem.writeInt(u32, hdr[0..4], @intCast(self.d_in), .little);
         std.mem.writeInt(u32, hdr[4..8], @intCast(self.d_hid), .little);
@@ -171,7 +179,8 @@ pub const Keyer = struct {
     pub fn load(gpa: std.mem.Allocator, io: Io, path: []const u8) !Keyer {
         const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
         defer gpa.free(raw);
-        if (raw.len < 28 or !std.mem.eql(u8, raw[0..8], file_magic)) return error.BadDataFile;
+        if (raw.len < 28 or !std.mem.eql(u8, raw[0..6], file_magic_prefix)) return error.BadDataFile;
+        const embed_mode: u8 = raw[6];
         const d_in: usize = std.mem.readInt(u32, raw[8..12], .little);
         const d_hid: usize = std.mem.readInt(u32, raw[12..16], .little);
         const d_out: usize = std.mem.readInt(u32, raw[16..20], .little);
@@ -182,6 +191,7 @@ pub const Keyer = struct {
         if (raw.len != 28 + n_floats * @sizeOf(f32)) return error.BadDataFile;
         var k = try Keyer.init(gpa, d_in, d_hid, d_out, 1);
         errdefer k.deinit();
+        k.embed_mode = embed_mode;
         k.cal_thresh = cal_thresh;
         k.cal_sem_lex = cal_sem_lex;
         var off: usize = 28;
@@ -208,6 +218,7 @@ pub const TrainConfig = struct {
     lr: f32 = 1e-3,
     wd: f32 = 1e-2,
     tau: f32 = 0.07,
+    dropout: f32 = 0.15,
     target_fp: f32 = 0.03,
     seed: u64 = 1,
 };
@@ -352,6 +363,8 @@ fn infoNceBatchGrad(
     p_raw: []const f32, // [B * d_in]
     B: usize,
     tau: f32,
+    dropout: f32,
+    drop_rng: ?*Rng,
     gw1: []f32,
     gb1: []f32,
     gw2: []f32,
@@ -362,6 +375,9 @@ fn infoNceBatchGrad(
     const d_hid = keyer.d_hid;
     const d_out = keyer.d_out;
     const inv_tau: f32 = 1.0 / tau;
+    const use_drop = (dropout > 0.0 and dropout < 0.99 and drop_rng != null);
+    const keep_p: f64 = 1.0 - @as(f64, dropout);
+    const drop_scale: f32 = if (use_drop) @floatCast(1.0 / keep_p) else 1.0;
 
     // Helper: forward both sides (side 0 = A, side 1 = P)
     const sides_raw = [2][]const f32{ a_raw, p_raw };
@@ -370,6 +386,7 @@ fn infoNceBatchGrad(
         const xn = scratch.xn[side];
         const pre = scratch.pre[side];
         const h = scratch.h[side];
+        const dmask = scratch.dmask[side];
         const y = scratch.y[side];
         const u = scratch.u[side];
         const inv_n = scratch.inv_norm[side];
@@ -379,13 +396,18 @@ fn infoNceBatchGrad(
             for (0..d_in) |i| xn_b[i] = (r_b[i] - keyer.mean[i]) * keyer.inv_std[i];
             const pre_b = pre[b * d_hid ..][0..d_hid];
             const h_b = h[b * d_hid ..][0..d_hid];
+            const dm_b = dmask[b * d_hid ..][0..d_hid];
             @memcpy(pre_b, keyer.b1);
             for (0..d_in) |i| {
                 const xi = xn_b[i];
                 const wrow = keyer.w1[i * d_hid ..][0..d_hid];
                 for (0..d_hid) |j| pre_b[j] += xi * wrow[j];
             }
-            for (0..d_hid) |j| h_b[j] = gelu(pre_b[j]);
+            for (0..d_hid) |j| {
+                const m: f32 = if (use_drop) (if (drop_rng.?.uniform() < keep_p) drop_scale else 0.0) else 1.0;
+                dm_b[j] = m;
+                h_b[j] = gelu(pre_b[j]) * m;
+            }
             const y_b = y[b * d_out ..][0..d_out];
             const u_b = u[b * d_out ..][0..d_out];
             @memcpy(y_b, keyer.b2);
@@ -489,6 +511,7 @@ fn infoNceBatchGrad(
             }
             const h_b = h[b * d_hid ..][0..d_hid];
             const pre_b = pre[b * d_hid ..][0..d_hid];
+            const dm_b = scratch.dmask[side][b * d_hid ..][0..d_hid];
             for (0..d_hid) |j| {
                 const hj = h_b[j];
                 const wrow = keyer.w2[j * d_out ..][0..d_out];
@@ -498,7 +521,7 @@ fn infoNceBatchGrad(
                     gwrow[k] += hj * dy[k];
                     s += wrow[k] * dy[k];
                 }
-                const dpre = s * geluDeriv(pre_b[j]);
+                const dpre = s * dm_b[j] * geluDeriv(pre_b[j]);
                 dh[j] = dpre;
                 gb1[j] += dpre;
             }
@@ -519,6 +542,7 @@ const BatchScratch = struct {
     xn: [2][]f32,
     pre: [2][]f32,
     h: [2][]f32,
+    dmask: [2][]f32,
     y: [2][]f32,
     u: [2][]f32,
     du: [2][]f32,
@@ -535,6 +559,7 @@ const BatchScratch = struct {
             s.xn[i] = try gpa.alloc(f32, max_b * d_in);
             s.pre[i] = try gpa.alloc(f32, max_b * d_hid);
             s.h[i] = try gpa.alloc(f32, max_b * d_hid);
+            s.dmask[i] = try gpa.alloc(f32, max_b * d_hid);
             s.y[i] = try gpa.alloc(f32, max_b * d_out);
             s.u[i] = try gpa.alloc(f32, max_b * d_out);
             s.du[i] = try gpa.alloc(f32, max_b * d_out);
@@ -552,6 +577,7 @@ const BatchScratch = struct {
             self.gpa.free(self.xn[i]);
             self.gpa.free(self.pre[i]);
             self.gpa.free(self.h[i]);
+            self.gpa.free(self.dmask[i]);
             self.gpa.free(self.y[i]);
             self.gpa.free(self.u[i]);
             self.gpa.free(self.du[i]);
@@ -715,7 +741,7 @@ pub fn trainFromEmbeddings(
         @memset(gb1, 0);
         @memset(gw2, 0);
         @memset(gb2, 0);
-        last_loss = infoNceBatchGrad(keyer, batch_a, batch_p, B, cfg.tau, gw1, gb1, gw2, gb2, &scratch);
+        last_loss = infoNceBatchGrad(keyer, batch_a, batch_p, B, cfg.tau, cfg.dropout, &rng, gw1, gb1, gw2, gb2, &scratch);
 
         // Cosine LR with linear warmup
         const lr: f32 = if (step <= warmup)
@@ -790,12 +816,14 @@ pub const CliOptions = struct {
     out_dir: []const u8, // output dir, e.g. runs/n21-keyer -> writes keyer.bin & summary.json
     d_hid: usize = 256,
     d_out: usize = 128,
+    embed_mode: EmbedMode = .lo_hi,
     epi_bytes: usize = 256,
     steps: usize = 1500,
     batch_size: usize = 128,
     lr: f32 = 1e-3,
     wd: f32 = 1e-2,
     tau: f32 = 0.07,
+    dropout: f32 = 0.15,
     target_fp: f32 = 0.03,
     seed: u64 = 1,
     tf32: bool = true,
@@ -890,7 +918,9 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
     @memcpy(std.mem.sliceAsBytes(p0), p0_raw);
     try model.setParams(p0);
 
-    const d_in: usize = c.d_model;
+    const emode: u8 = @intFromEnum(o.embed_mode);
+    const has_hi = (model.main_hi != null and c.mem.enabled());
+    const d_in: usize = if (o.embed_mode == .lo_hi and has_hi) 2 * @as(usize, c.d_model) else @as(usize, c.d_model);
     const n_views: usize = 5; // [0]=lit48, [1]=doc1_96B, [2]=doc2_96B, [3]=doc3_96B, [4]=doc1_248B
     var all_intros: std.ArrayList(f32) = .empty;
     defer all_intros.deinit(gpa);
@@ -953,24 +983,24 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
             const intro_i = wd.intro.?;
             const d0 = stream[intro_i * N ..][0..N];
             const b0_end = @min(N, intro_len);
-            try model.extractEmbed(d0[ws.tag_len..b0_end], emb_tmp);
+            try model.extractEmbedMode(d0[ws.tag_len..b0_end], emode, emb_tmp);
             try all_intros.appendSlice(gpa, emb_tmp);
 
             // View 0: literal 48B cue (bytes 8..48)
-            try model.extractEmbed(d0[ws.tag_len..@min(N, 48)], emb_tmp);
+            try model.extractEmbedMode(d0[ws.tag_len..@min(N, 48)], emode, emb_tmp);
             try all_views.appendSlice(gpa, emb_tmp);
             // Views 1..3: cross-paragraph 96B probes (bytes 8..96) from later docs
             for (0..3) |li| {
                 const di = wd.laters[li % wd.n_later];
                 const db = stream[di * N ..][0..N];
-                try model.extractEmbed(db[ws.tag_len..@min(N, 96)], emb_tmp);
+                try model.extractEmbedMode(db[ws.tag_len..@min(N, 96)], emode, emb_tmp);
                 try all_views.appendSlice(gpa, emb_tmp);
             }
             // View 4: longer cross-paragraph 248B probe (bytes 8..256)
             {
                 const di = wd.laters[(wd.n_later - 1) % wd.n_later];
                 const db = stream[di * N ..][0..N];
-                try model.extractEmbed(db[ws.tag_len..@min(N, intro_len)], emb_tmp);
+                try model.extractEmbedMode(db[ws.tag_len..@min(N, intro_len)], emode, emb_tmp);
                 try all_views.appendSlice(gpa, emb_tmp);
             }
             n_worlds_tot += 1;
@@ -1022,12 +1052,14 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
 
     var keyer = try Keyer.init(gpa, d_in, o.d_hid, o.d_out, o.seed);
     defer keyer.deinit();
+    keyer.embed_mode = emode;
     const res = try trainFromEmbeddings(gpa, &keyer, tr_intros, tr_views, n_views, vr_intros, vr_lit, vr_xpara, vc_xpara, .{
         .steps = o.steps,
         .batch_size = o.batch_size,
         .lr = o.lr,
         .wd = o.wd,
         .tau = o.tau,
+        .dropout = o.dropout,
         .target_fp = o.target_fp,
         .seed = o.seed,
     });
@@ -1051,6 +1083,8 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
         try j.fieldInt("d_in", d_in);
         try j.fieldInt("d_hid", o.d_hid);
         try j.fieldInt("d_out", o.d_out);
+        try j.fieldStr("embed_mode", @tagName(o.embed_mode));
+        try j.fieldFloat("dropout", o.dropout);
         try j.fieldInt("params", keyer.paramCount());
         try j.fieldInt("worlds_total", n_worlds_tot);
         try j.fieldInt("worlds_train", n_tr);
@@ -1110,7 +1144,7 @@ test "keyer: InfoNCE finite-difference gradient check and synthetic cross-view r
     var gb1: [5]f32 = @splat(0);
     var gw2: [20]f32 = @splat(0);
     var gb2: [4]f32 = @splat(0);
-    _ = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, &gw1, &gb1, &gw2, &gb2, &sc);
+    _ = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, 0.0, null, &gw1, &gb1, &gw2, &gb2, &sc);
 
     const eps: f32 = 1e-3;
     var tmp_g1: [30]f32 = undefined;
@@ -1123,9 +1157,9 @@ test "keyer: InfoNCE finite-difference gradient check and synthetic cross-view r
         for (0..param.len) |idx| {
             const orig = param[idx];
             param[idx] = orig + eps;
-            const lp = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc);
+            const lp = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, 0.0, null, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc);
             param[idx] = orig - eps;
-            const lm = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc);
+            const lm = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, 0.0, null, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc);
             param[idx] = orig;
             const fd = (lp - lm) / (2.0 * eps);
             try std.testing.expectApproxEqAbs(fd, @as(f64, grad[idx]), 2e-3);

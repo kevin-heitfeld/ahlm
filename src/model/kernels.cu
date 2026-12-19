@@ -4392,3 +4392,200 @@ extern "C" __global__ void moe_adamw_stiff(float* p, unsigned short* p16, const 
         reinterpret_cast<uint2*>(p16)[idx] = out;
     }
 }
+
+
+// N22 Delta-interpolated parameters: dst[i] = p0[i] + alpha * (p1[i] - p0[i]), keeping p16 shadow synced.
+extern "C" __global__ void lerp_params(float* dst, unsigned short* dst16, const float* p0, const float* p1,
+                                       long long n, float alpha) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float b = p0[i];
+        float v = b + alpha * (p1[i] - b);
+        dst[i] = v;
+        if (dst16 != nullptr) dst16[i] = (unsigned short)(pack_f16x2(v, 0.f) & 0xffffu);
+    }
+}
+
+// N22 Zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`):
+// Route each token t using unit-normalized causal topic vector `s_topic[t, 0..d]` against `protos[0..n_claimed, d]`.
+extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* protos, int* slot_out, float* gate_out,
+                                           int N, int d, int n_claimed, float gate_lo, float inv_gate_span,
+                                           const int* ccount, int doc_tc) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= N) return;
+    if (n_claimed <= 0 || (ccount != nullptr && (warp % doc_tc) >= ccount[warp / doc_tc])) {
+        if (lane == 0) {
+            slot_out[warp] = -1;
+            gate_out[warp] = 0.f;
+        }
+        return;
+    }
+    const float* sr = s_topic + (long long)warp * d;
+    float nsq = 0.f;
+    for (int c = lane; c < d; c += 32) {
+        float v = sr[c];
+        nsq += v * v;
+    }
+    nsq = warp_sum(nsq);
+    float inv_n = (nsq > 1e-12f) ? rsqrtf(nsq) : 0.f;
+
+    int best_m = -1;
+    float best_cos = -2.f;
+    for (int m = 0; m < n_claimed; m++) {
+        const float* pr = protos + (long long)m * d;
+        float dot = 0.f;
+        for (int c = lane; c < d; c += 32) dot += sr[c] * pr[c];
+        dot = warp_sum(dot) * inv_n;
+        if (dot > best_cos) {
+            best_cos = dot;
+            best_m = m;
+        }
+    }
+    if (lane == 0) {
+        float g = (best_cos - gate_lo) * inv_gate_span;
+        if (g < 0.f) g = 0.f;
+        if (g > 1.f) g = 1.f;
+        slot_out[warp] = (g > 0.f) ? best_m : -1;
+        gate_out[warp] = g;
+    }
+}
+
+// Fused per-token AddonMoE forward: 1 block (128 threads) per token t < N.
+// Computes a = h2[t] @ A[m], u = GELU(a), x_out[t] += gate[t] * (u @ B[m]).
+// Shared memory: (d + r) floats.
+extern "C" __global__ void addon_ffn_fwd(const float* h2, const float* A, const float* B,
+                                         const int* slot_idx, const float* gate,
+                                         float* a_buf, float* u_buf, float* x_out,
+                                         int N, int d, int r) {
+    int t = blockIdx.x;
+    if (t >= N) return;
+    int m = slot_idx[t];
+    float g = gate[t];
+    if (m < 0 || g <= 0.f) return;
+
+    extern __shared__ float sh[];
+    float* sh_h = sh;          // [d]
+    float* sh_u = sh + d;      // [r]
+    int tid = threadIdx.x;
+
+    const float* hr = h2 + (long long)t * d;
+    for (int c = tid; c < d; c += blockDim.x) sh_h[c] = hr[c];
+    __syncthreads();
+
+    // A layout: [M, r, d] (row-major per expert: row j has length d for coalesced dot!)
+    const float* Am = A + (long long)m * r * d;
+    const float k0 = 0.7978845608f;
+    const float k1 = 0.044715f;
+    for (int j = tid; j < r; j += blockDim.x) {
+        const float* Aj = Am + (long long)j * d;
+        float s = 0.f;
+        for (int c = 0; c < d; c++) s += sh_h[c] * Aj[c];
+        float u = 0.5f * s * (1.f + tanhf(k0 * (s + k1 * s * s * s)));
+        sh_u[j] = u;
+        if (a_buf != nullptr) a_buf[(long long)t * r + j] = s;
+        if (u_buf != nullptr) u_buf[(long long)t * r + j] = u;
+    }
+    __syncthreads();
+
+    // B layout: [M, d, r] (row-major per expert: row c has length r for fast output accumulation!)
+    const float* Bm = B + (long long)m * d * r;
+    float* xo = x_out + (long long)t * d;
+    for (int c = tid; c < d; c += blockDim.x) {
+        const float* Bc = Bm + (long long)c * r;
+        float s = 0.f;
+        for (int j = 0; j < r; j++) s += sh_u[j] * Bc[j];
+        xo[c] += g * s;
+    }
+}
+
+// Fused per-token AddonMoE backward: 1 block (128 threads) per token t < N.
+// Accumulates dh2[t] += ..., gA[m] += ..., gB[m] += ... (zero gradient for inactive slots).
+// Shared memory: (2 * d + 2 * r) floats.
+extern "C" __global__ void addon_ffn_bwd(const float* h2, const float* A, const float* B,
+                                         const int* slot_idx, const float* gate,
+                                         const float* a_buf, const float* u_buf, const float* dx_out,
+                                         float* dh2, float* gA, float* gB,
+                                         int N, int d, int r) {
+    int t = blockIdx.x;
+    if (t >= N) return;
+    int m = slot_idx[t];
+    float g = gate[t];
+    if (m < 0 || g <= 0.f) return;
+
+    extern __shared__ float sh[];
+    float* sh_dx = sh;              // [d]
+    float* sh_h = sh + d;           // [d]
+    float* sh_u = sh + 2 * d;       // [r]
+    float* sh_da = sh + 2 * d + r;  // [r]
+    int tid = threadIdx.x;
+
+    const float* dxr = dx_out + (long long)t * d;
+    const float* hr = h2 + (long long)t * d;
+    for (int c = tid; c < d; c += blockDim.x) {
+        sh_dx[c] = g * dxr[c];
+        sh_h[c] = hr[c];
+    }
+    for (int j = tid; j < r; j += blockDim.x) sh_u[j] = u_buf[(long long)t * r + j];
+    __syncthreads();
+
+    const float* Bm = B + (long long)m * d * r;
+    const float k0 = 0.7978845608f;
+    const float k1 = 0.044715f;
+    for (int j = tid; j < r; j += blockDim.x) {
+        float du = 0.f;
+        for (int c = 0; c < d; c++) du += sh_dx[c] * Bm[(long long)c * r + j];
+        float s = a_buf[(long long)t * r + j];
+        float s2 = s * s;
+        float th = tanhf(k0 * (s + k1 * s * s2));
+        float gd = 0.5f * (1.f + th) + 0.5f * s * (1.f - th * th) * k0 * (1.f + 3.f * k1 * s2);
+        sh_da[j] = du * gd;
+    }
+    __syncthreads();
+
+    // dh2[t, c] += sum_j sh_da[j] * A[m, j, c]
+    const float* Am = A + (long long)m * r * d;
+    float* dh = dh2 + (long long)t * d;
+    for (int c = tid; c < d; c += blockDim.x) {
+        float s = 0.f;
+        for (int j = 0; j < r; j++) s += sh_da[j] * Am[(long long)j * d + c];
+        dh[c] += s;
+    }
+
+    // gB[m, c, j] += sh_dx[c] * sh_u[j]; gA[m, j, c] += sh_da[j] * sh_h[c]
+    float* gBm = gB + (long long)m * d * r;
+    float* gAm = gA + (long long)m * r * d;
+    long long dr = (long long)d * r;
+    for (long long idx = tid; idx < dr; idx += blockDim.x) {
+        int c = (int)(idx / r);
+        int j = (int)(idx % r);
+        atomicAdd(&gBm[idx], sh_dx[c] * sh_u[j]);
+        int a_j = (int)(idx / d);
+        int a_c = (int)(idx % d);
+        atomicAdd(&gAm[idx], sh_da[a_j] * sh_h[a_c]);
+    }
+}
+
+// Sparse AdamW + L_inf clip around p0 for AddonMoE tensor [M * d * r] (skips zero-grad inactive slots!).
+extern "C" __global__ void addon_adamw_sparse(float* p, const float* p0, const float* g, float* m, float* v,
+                                              const float* sq_ptr, long long n, float lr, float b1, float b2,
+                                              float eps, float wd, float bc1, float bc2, float gclip, float pclip) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gv = g[i];
+    if (gv == 0.f && wd == 0.f) return;
+    float norm = sqrtf(sq_ptr[0]);
+    float gscale = (gclip > 0.f && norm > gclip) ? (gclip / norm) : 1.f;
+    float ibc1 = 1.f / bc1, ibc2 = 1.f / bc2;
+    float pv = p[i];
+    float mv = m[i];
+    float vv = v[i];
+    adamw_elem_sparse(pv, gv, mv, vv, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    if (pclip > 0.f && p0 != nullptr) {
+        float base = p0[i];
+        pv = fminf(base + pclip, fmaxf(base - pclip, pv));
+    }
+    p[i] = pv;
+    m[i] = mv;
+    v[i] = vv;
+}

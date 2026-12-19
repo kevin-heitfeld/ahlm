@@ -15,6 +15,7 @@ const std = @import("std");
 const gpu = @import("../gpu/device.zig");
 const cfgmod = @import("config.zig");
 const ops = @import("ops.zig");
+const addonmod = @import("addon.zig");
 const Rng = @import("../core/rng.zig").Rng;
 const Device = gpu.Device;
 const Buf = ops.Buf;
@@ -195,6 +196,10 @@ pub const SlowMoE = struct {
     free_stiff: ?Buf = null,
     /// Number of leading sequences in the current batch that receive free-expert repulsion (excludes anchor slots).
     free_live_seqs: usize = 0,
+    /// N22 optional zero-initialized prototype-routed additive LoRA-MoE domain bank.
+    addon: ?*addonmod.AddonMoE = null,
+    /// Optional per-layer topic-EMA host capture buffer (used once per live doc by `extractTopicMean`).
+    capture_topics: ?[][]f32 = null,
 
     pub fn init(gpa: std.mem.Allocator, arena: *ops.DevArena, dev: *Device, c: MoeConfig, d: usize, max_n: usize, params: []const MoeLayerParams) !SlowMoE {
         const E: usize = c.experts;
@@ -363,6 +368,27 @@ pub const SlowMoE = struct {
         try dev.launch(k.moe_combine_fwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{
             st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, x_out.ptr, ci(N), ci(K), ci(d), self.moe_scale,
         });
+        if (self.c.topic_ema > 0) {
+            if (self.capture_topics) |ct| {
+                const tmp_s = try self.gpa.alloc(f32, N * d);
+                defer self.gpa.free(tmp_s);
+                try dev.download(f32, tmp_s, self.s_topic.slice(0, N * d));
+                const dst = ct[l];
+                @memset(dst, 0);
+                // Mean over second half of chunks (where topic EMA has settled!)
+                const t0: usize = N / 2;
+                const cnt: f32 = @floatFromInt(@max(@as(usize, 1), N - t0));
+                for (t0..N) |ti| {
+                    const row = tmp_s[ti * d ..][0..d];
+                    for (0..d) |c_i| dst[c_i] += row[c_i];
+                }
+                const inv: f32 = 1.0 / cnt;
+                for (0..d) |c_i| dst[c_i] *= inv;
+            }
+            if (self.addon) |ad| {
+                try ad.forwardLayer(l, k, self.s_topic, h2, x_out, N, ccount_ptr, doc_tc, true);
+            }
+        }
     }
 
     /// Single-chunk KV-cached decode forward for `n_act` active sequences at variable chunk positions.
@@ -450,6 +476,11 @@ pub const SlowMoE = struct {
         try dev.launch(k.moe_combine_fwd, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
             st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, x_out.ptr, ci(n_act), ci(K), ci(d), self.moe_scale,
         });
+        if (self.c.topic_ema > 0) {
+            if (self.addon) |ad| {
+                try ad.forwardLayer(l, k, self.s_topic, h2, x_out, n_act, 0, 1, false);
+            }
+        }
     }
 
     /// Backward pass for `main_hi` layer `l`: writes parameter gradients into `G` (must be zeroed)
@@ -529,6 +560,11 @@ pub const SlowMoE = struct {
         try dev.launch(k.moe_scatter_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{
             self.dx_perm.ptr, st.pair_pos.ptr, dh2.ptr, ci(N), ci(K), ci(d),
         });
+        if (self.c.topic_ema > 0) {
+            if (self.addon) |ad| {
+                try ad.backwardLayer(l, k, h2, dx_out, dh2, N);
+            }
+        }
 
         // 7. Router backward (including Switch load-balancing gradient) -> dW_r[, dW_rt] and dh2 += ...
         const f_src = if (self.c.bal_ema >= 1.0) st.bank_f else st.bank_f_ema;

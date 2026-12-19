@@ -66,7 +66,7 @@ const usage =
     \\           --dream-cfg X (0.0)  --dream-ref slow|init|mix (slow)  --replay-no-sep
     \\           --distill-alpha A (0.0: pure KL, 1.0: pure CE)  --distill-temp T (1.0)
     \\           --kl-thresh X (0.0)  --surp-thresh X (0.0)  --cur-title-cue
-    \\           --consolidate-scope all|upper|upper-ffn|main-ffn|main-moe (all; FastMem always frozen)
+    \\           --consolidate-scope all|upper|upper-ffn|main-ffn|main-moe|addon-only (all; FastMem always frozen)
     \\           --release-mode none|uniform|selective|selective-cur (none)  --release-decay G (0.5)
     \\           --consolidate-min-docs M (1)  --anchor-wd L (0.0)  --anchor-clip D (0.0)  --sparse-adamw
     \\           --anchor-seqs A (0: θ_0 anchor seqs/step)  --anchor-weight W (1.0)  --anchor-refresh N (0: static)
@@ -76,18 +76,22 @@ const usage =
     \\           --replay-recent N (0: auto R/2)  --cur-per-step  --cur-slices N (1)  --save-final
     \\           --epi-cap N (0: off)  --epi-bytes B (256)  --epi-policy intros|fifo (intros)
     \\           --epi-key tag|content|tag_or_content|embed|sem_lex (tag)  --epi-gate-fm
-    \\           --epi-moe-scale X (1.0)  --epi-copy-anchor  --revision-unstiff X (0.0)
+    \\           --epi-moe-scale X (1.0)  --epi-delta-alpha X (1.0)  --epi-copy-anchor
+    \\           --revision-unstiff X (0.0)  --revision-unlearn X (0.0)
+    \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.72)
+    \\           --addon-gate-lo L (0.55)  --addon-gate-hi H (0.75)  --addon-clip C (0.05)  --addon-lr-scale S (4.0)
     \\           --router-adapt  --router-free-reg X (0.0)  --router-lr-scale X (0.5)  --router-clip X (0.0)
     \\           --out NAME (default META-S-METHOD)
-    \\  recall   7-regime generative recall, Task D & belief-revision evaluator (N17–N21, GPU):
+    \\  recall   7-regime generative recall, Task D & belief-revision evaluator (N17–N22, GPU):
     \\           --run ONLINE_RUN  [--params FILE]  [--out NAME (recall)]  [--cue-bytes N (48)]
     \\           [--gen-bytes N (192)]  [--temp T (0.0: greedy)]  [--samples N (1)]  [--eval-data DIR]
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
     \\           [--epi-key tag|content|tag_or_content|embed|sem_lex]  [--epi-keyer PATH]
-    \\           [--epi-embed-thresh X]  [--epi-moe-scale X (1.0)]  [--seed S]
-    \\  keyer-train  train N21 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
+    \\           [--epi-embed-thresh X]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--seed S]
+    \\  keyer-train  train N21/N22 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
-    \\           [--keyer-hid N (256)]  [--keyer-out N (128)]  [--steps N (1500)]  [--batch N (128)]
+    \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-hid N (256)]  [--keyer-out N (128)]
+    \\           [--keyer-dropout X (0.15)]  [--steps N (1500)]  [--batch N (128)]
     \\           [--lr X (1e-3)]  [--wd X (1e-2)]  [--keyer-tau X (0.07)]  [--target-fp X (0.03)]
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
     \\  bpbw     exact BPB(W) of the source for context-limited predictors (val docs)
@@ -371,6 +375,7 @@ const Args = struct {
     epi_key: ?[]const u8 = null,
     epi_gate_fm: bool = false,
     epi_moe_scale: f32 = 1.0,
+    epi_delta_alpha: f32 = 1.0,
     epi_copy_anchor: bool = false,
     epi_keyer: ?[]const u8 = null,
     epi_embed_thresh: ?f32 = null,
@@ -379,10 +384,20 @@ const Args = struct {
     router_lr_scale: f32 = 0.5,
     router_clip: f32 = 0.0,
     revision_unstiff: f32 = 0.0,
+    revision_unlearn: f32 = 0.0,
+    embed_mode: []const u8 = "lo_hi",
     keyer_hid: usize = 256,
     keyer_out: usize = 128,
     keyer_tau: f32 = 0.07,
+    keyer_dropout: f32 = 0.15,
     target_fp: f32 = 0.03,
+    addon_experts: u32 = 0,
+    addon_rank: u32 = 64,
+    addon_nov_thresh: f32 = 0.72,
+    addon_gate_lo: f32 = 0.55,
+    addon_gate_hi: f32 = 0.75,
+    addon_clip: f32 = 0.05,
+    addon_lr_scale: f32 = 4.0,
     batch_given: bool = false,
     steps_given: bool = false,
     cue_bytes_given: bool = false,
@@ -787,6 +802,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.epi_embed_thresh = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
             a.epi_moe_scale = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-delta-alpha")) {
+            a.epi_delta_alpha = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--router-free-reg")) {
             a.router_free_reg = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--router-lr-scale")) {
@@ -795,14 +812,34 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.router_clip = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--revision-unstiff")) {
             a.revision_unstiff = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--revision-unlearn")) {
+            a.revision_unlearn = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--embed-mode")) {
+            a.embed_mode = val;
         } else if (std.mem.eql(u8, opt, "--keyer-hid")) {
             a.keyer_hid = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--keyer-out")) {
             a.keyer_out = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--keyer-tau")) {
             a.keyer_tau = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--keyer-dropout")) {
+            a.keyer_dropout = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--target-fp")) {
             a.target_fp = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-experts")) {
+            a.addon_experts = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-rank")) {
+            a.addon_rank = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-nov-thresh")) {
+            a.addon_nov_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-gate-lo")) {
+            a.addon_gate_lo = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-gate-hi")) {
+            a.addon_gate_hi = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-clip")) {
+            a.addon_clip = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-lr-scale")) {
+            a.addon_lr_scale = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
             a.cue_bytes = try parseInt(usize, opt, val);
             a.cue_bytes_given = true;
@@ -1183,8 +1220,10 @@ pub fn main(init: std.process.Init) !u8 {
             .main_ffn
         else if (std.mem.eql(u8, args.consolidate_scope, "main-moe") or std.mem.eql(u8, args.consolidate_scope, "main_moe"))
             .main_moe
+        else if (std.mem.eql(u8, args.consolidate_scope, "addon-only") or std.mem.eql(u8, args.consolidate_scope, "addon_only"))
+            .addon_only
         else {
-            std.log.err("--consolidate-scope: all, upper, upper-ffn, main-ffn, or main-moe, got '{s}'", .{args.consolidate_scope});
+            std.log.err("--consolidate-scope: all, upper, upper-ffn, main-ffn, main-moe, or addon-only, got '{s}'", .{args.consolidate_scope});
             return 2;
         };
         const release_mode: online.ReleaseMode = if (std.mem.eql(u8, args.release_mode, "none"))
@@ -1288,12 +1327,23 @@ pub fn main(init: std.process.Init) !u8 {
             } else .tag,
             .epi_gate_fm = args.epi_gate_fm,
             .epi_moe_scale = args.epi_moe_scale,
+            .epi_delta_alpha = args.epi_delta_alpha,
             .epi_copy_anchor = args.epi_copy_anchor,
             .router_adapt = args.router_adapt,
             .router_free_reg = args.router_free_reg,
             .router_lr_scale = args.router_lr_scale,
             .router_clip = args.router_clip,
             .revision_unstiff = args.revision_unstiff,
+            .revision_unlearn = args.revision_unlearn,
+            .addon = .{
+                .experts = args.addon_experts,
+                .rank = args.addon_rank,
+                .nov_thresh = args.addon_nov_thresh,
+                .gate_lo = args.addon_gate_lo,
+                .gate_hi = args.addon_gate_hi,
+                .clip = args.addon_clip,
+                .lr_scale = args.addon_lr_scale,
+            },
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "recall")) {
@@ -1322,13 +1372,18 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_keyer = args.epi_keyer,
             .epi_embed_thresh = args.epi_embed_thresh,
             .epi_moe_scale = args.epi_moe_scale,
+            .epi_delta_alpha = args.epi_delta_alpha,
             .seed = args.seed,
             .tf32 = args.tf32,
             .fp16 = args.fp16,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "keyer-train")) {
-        const out_dir = args.out orelse "runs/n21-keyer";
+        const out_dir = args.out orelse "runs/n22-keyer";
+        const emode = std.meta.stringToEnum(keyer.EmbedMode, args.embed_mode) orelse {
+            std.log.err("unknown --embed-mode '{s}' (lo | hi | lo_hi)", .{args.embed_mode});
+            return 2;
+        };
         try keyer.runCli(gpa, io, .{
             .meta_run = args.run,
             .params_file = args.params_file,
@@ -1337,12 +1392,14 @@ pub fn main(init: std.process.Init) !u8 {
             .out_dir = out_dir,
             .d_hid = args.keyer_hid,
             .d_out = args.keyer_out,
+            .embed_mode = emode,
             .epi_bytes = args.epi_bytes,
             .steps = if (args.steps_given) args.steps else 1500,
             .batch_size = if (args.batch_given) args.batch else 128,
             .lr = args.lr,
             .wd = args.wd,
             .tau = args.keyer_tau,
+            .dropout = args.keyer_dropout,
             .target_fp = args.target_fp,
             .seed = args.seed,
             .tf32 = args.tf32,
@@ -1667,6 +1724,7 @@ test {
     _ = @import("model/train.zig");
     _ = @import("model/episodic.zig");
     _ = @import("model/keyer.zig");
+    _ = @import("model/addon.zig");
     _ = @import("model/online.zig");
     _ = @import("model/recall.zig");
 }

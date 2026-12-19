@@ -46,6 +46,7 @@ const ops = @import("ops.zig");
 const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
 const slowmoe = @import("slowmoe.zig");
+const addonmod = @import("addon.zig");
 const episodic = @import("episodic.zig");
 const train = @import("train.zig");
 const perf = @import("../core/perf.zig");
@@ -72,6 +73,9 @@ pub const ConsolidateScope = enum {
     /// Only routed SlowMoE expert weights (`w1`, `w2`) in `main_hi` (B-det); freezes 100% of
     /// the shared dense backbone (including shared FFNs, attention, FastMem, dec) and MoE routers.
     main_moe,
+    /// N22: only the zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`);
+    /// keeps 100% of pretrained `θ_0` (including dense backbone and SlowMoE) frozen.
+    addon_only,
 };
 
 /// How FastMem state M is released after a consolidation cycle (plan Section 5.3 step 3).
@@ -667,6 +671,14 @@ pub const Options = struct {
     /// N21 belief-revision unstiffening in `[0, 1]`: when a seen world receives a revision intro,
     /// blend stiffness `s_eff = s + revision_unstiff * (1 - s)` for that consolidation cycle.
     revision_unstiff: f32 = 0.0,
+    /// N22 delta-interpolated SlowMoE on episodic prefix hits: evaluate with `θ_epi = θ_0 + α(θ_end − θ_0)`
+    /// (`1.0` = full `θ_end`, `0.0` = pure pretrained `θ_0`, preserving pretrained MoE capacity).
+    epi_delta_alpha: f32 = 1.0,
+    /// N22 active parametric unlearning weight on belief revisions (`0` = off): when a seen world
+    /// receives a revision intro, distill stale `v1` (`old_ep` or `0 B` contrastive self-dream) back to `θ_0`.
+    revision_unlearn: f32 = 0.0,
+    /// N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`, `experts = 0` = off).
+    addon: addonmod.AddonConfig = .{},
 };
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -809,6 +821,26 @@ fn Driver(comptime M: type) type {
         bytes_trained: u64 = 0,
         bytes_scored: u64 = 0,
         gen_bytes: u64 = 0,
+        /// N22 delta-interpolated episodic parameters (`θ_epi = θ_0 + α(θ − θ_0)`), lazily refreshed on `theta_version`.
+        params_0: ?ops.Buf = null,
+        params_epi: ?ops.Buf = null,
+        params_epi_f16: gpu.Buffer(u16) = .{},
+        params_epi_ver: u64 = std.math.maxInt(u64),
+        epi_delta_alpha: f32 = 1.0,
+
+        fn syncEpiParams(self: *Self) !bool {
+            if (self.epi_delta_alpha >= 1.0) return false;
+            const p0 = self.params_0 orelse return false;
+            const pe = self.params_epi orelse return false;
+            if (self.params_epi_ver != self.theta_version) {
+                const n = self.model.paramTotal();
+                try self.model.dev.launch(self.model.k.lerp_params, ops.grid1(n, 256), .{ 256, 1, 1 }, 0, .{
+                    pe.ptr, self.params_epi_f16.ptr, p0.ptr, self.model.params.ptr, @as(i64, @intCast(n)), self.epi_delta_alpha,
+                });
+                self.params_epi_ver = self.theta_version;
+            }
+            return true;
+        }
 
         /// Fill batch slot b with a window of two documents; `train_first` / `train_second` select
         /// which halves have targets (the other positions are masked).
@@ -953,11 +985,14 @@ fn Driver(comptime M: type) type {
                             if (ref_params) |rp| {
                                 self.model.params = rp;
                                 self.model.opt.params_f16 = ref_params_f16;
+                                if (ref_params_f16.ptr != 0) self.model.dev.bindParamsShadow(rp, ref_params_f16);
+                                if (comptime M == bdet.Model) self.model.setAddonActive(false);
                             }
                             defer if (ref_params != null) {
                                 self.model.params = saved_p;
                                 self.model.opt.params_f16 = saved_p16;
                                 if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
+                                if (comptime M == bdet.Model) self.model.setAddonActive(true);
                             };
                             try self.model.forwardDecodeStep(kv_ref.?, bc, pos, step_toks[0..bc], false);
                             if (pos >= prompt_len) {
@@ -1007,11 +1042,14 @@ fn Driver(comptime M: type) type {
                             if (ref_params) |rp| {
                                 self.model.params = rp;
                                 self.model.opt.params_f16 = ref_params_f16;
+                                if (ref_params_f16.ptr != 0) self.model.dev.bindParamsShadow(rp, ref_params_f16);
+                                if (comptime M == bdet.Model) self.model.setAddonActive(false);
                             }
                             defer if (ref_params != null) {
                                 self.model.params = saved_p;
                                 self.model.opt.params_f16 = saved_p16;
                                 if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
+                                if (comptime M == bdet.Model) self.model.setAddonActive(true);
                             };
                             try self.model.resetMem();
                             self.model.setMemMode(bc, seq, false);
@@ -1138,8 +1176,25 @@ fn Driver(comptime M: type) type {
                             self.setPrefixDocSlot(b, ep_slices[b], self.probe[p * W + self.N ..][0..self.N]);
                         }
                         try self.model.setBatch(self.inputs[0 .. n * L_tot], self.targets[0 .. n * L_tot]);
+                        const use_lerp = try self.syncEpiParams();
+                        const saved_p = self.model.params;
+                        const saved_p16 = self.model.opt.params_f16;
+                        if (use_lerp) {
+                            self.model.params = self.params_epi.?;
+                            self.model.opt.params_f16 = self.params_epi_f16;
+                            if (self.params_epi_f16.ptr != 0) self.model.dev.bindParamsShadow(self.params_epi.?, self.params_epi_f16);
+                            if (comptime M == bdet.Model) if (self.epi_delta_alpha == 0.0) self.model.setAddonActive(false);
+                        }
                         if (comptime M == bdet.Model) self.model.setMoeScale(epi_moe_scale);
-                        defer if (comptime M == bdet.Model) self.model.setMoeScale(1.0);
+                        defer {
+                            if (comptime M == bdet.Model) self.model.setMoeScale(1.0);
+                            if (use_lerp) {
+                                self.model.params = saved_p;
+                                self.model.opt.params_f16 = saved_p16;
+                                if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
+                                if (comptime M == bdet.Model) if (self.epi_delta_alpha == 0.0) self.model.setAddonActive(true);
+                            }
+                        }
                         try self.model.forward(false);
                         try self.model.getLosses(self.losses[0 .. n * L_tot]);
                         for (0..n) |b| {
@@ -1257,9 +1312,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const uses_world_store = (o.replay_mode == .gen or o.replay_mode == .gen_cur or o.cur_title_cue);
     const cue_len_cfg: usize = if (uses_world_store) @max(ws.tag_len, @min(o.cue_bytes, max_cue_bytes)) else 0;
     if (o.method == .consolidate) {
+        try o.addon.validate();
         const min_rep_len = if (uses_world_store) cue_len_cfg else ws.tag_len;
         const moe_ok = if (comptime M == bdet.Model) c.moe.enabled() else false;
-        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or o.self_anchor_frac < 0 or o.self_anchor_frac > 1 or o.self_anchor_cfg < 0 or o.expert_stiff < 0 or o.expert_stiff_thresh < 0 or o.expert_stiff_power <= 0 or (o.expert_stiff > 0 and (o.consolidate_scope != .main_moe or !moe_ok)) or o.router_free_reg < 0 or o.router_lr_scale <= 0 or o.router_clip < 0 or o.epi_moe_scale < 0 or o.revision_unstiff < 0 or o.revision_unstiff > 1 or (o.router_adapt and (o.consolidate_scope != .main_moe or !moe_ok)) or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
+        const addon_ok = if (comptime M == bdet.Model) (o.addon.enabled() and c.moe.enabled() and c.moe.topic_ema > 0.0) else false;
+        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or o.self_anchor_frac < 0 or o.self_anchor_frac > 1 or o.self_anchor_cfg < 0 or o.expert_stiff < 0 or o.expert_stiff_thresh < 0 or o.expert_stiff_power <= 0 or (o.expert_stiff > 0 and (o.consolidate_scope != .main_moe or !moe_ok)) or o.router_free_reg < 0 or o.router_lr_scale <= 0 or o.router_clip < 0 or o.epi_moe_scale < 0 or o.epi_delta_alpha < 0 or o.epi_delta_alpha > 1 or o.revision_unstiff < 0 or o.revision_unstiff > 1 or o.revision_unlearn < 0 or (o.router_adapt and (o.consolidate_scope != .main_moe or !moe_ok)) or (o.addon.enabled() and !addon_ok) or (o.consolidate_scope == .addon_only and !addon_ok) or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
             std.log.err("invalid consolidation parameters", .{});
             return error.InvalidConfig;
         }
@@ -1399,15 +1456,19 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.method == .consolidate) {
         const kv_b_max: usize = @max(@as(usize, 1), @min(b_gen_cap, @max(R_rep, P_anc)));
         kv_cache = try model.initKvCache(kv_b_max, L_rep);
-        if (o.dream_cfg > 0.0 or (n_self_anc > 0 and o.self_anchor_cfg > 0.0)) {
+        if (o.dream_cfg > 0.0 or (n_self_anc > 0 and o.self_anchor_cfg > 0.0) or o.revision_unlearn > 0.0) {
             kv_ref_cache = try model.initKvCache(kv_b_max, L_rep);
         }
     }
-    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.router_clip > 0 or o.expert_stiff > 0 or o.epi_copy_anchor or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
+    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.router_clip > 0 or o.expert_stiff > 0 or o.epi_copy_anchor or (o.epi_cap > 0 and o.epi_delta_alpha < 1.0) or o.revision_unlearn > 0 or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
     var params_0: ?ops.Buf = null;
     defer if (params_0) |p0| dev.free(p0);
     var params_0_f16: gpu.Buffer(u16) = .{};
     defer if (params_0_f16.ptr != 0) dev.free(params_0_f16);
+    var params_epi: ?ops.Buf = null;
+    defer if (params_epi) |pe| dev.free(pe);
+    var params_epi_f16: gpu.Buffer(u16) = .{};
+    defer if (params_epi_f16.ptr != 0) dev.free(params_epi_f16);
     if (need_p0) {
         params_0 = try dev.alloc(f32, model.paramTotal());
         try dev.upload(f32, params_0.?, params);
@@ -1415,7 +1476,31 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             params_0_f16 = try dev.alloc(u16, model.paramTotal());
             try dev.copy(u16, params_0_f16, model.opt.params_f16);
         }
+        if (o.epi_cap > 0 and o.epi_delta_alpha < 1.0) {
+            params_epi = try dev.alloc(f32, model.paramTotal());
+            if (model.opt.params_f16.ptr != 0) {
+                params_epi_f16 = try dev.alloc(u16, model.paramTotal());
+            }
+            drv.params_0 = params_0;
+            drv.params_epi = params_epi;
+            drv.params_epi_f16 = params_epi_f16;
+            drv.epi_delta_alpha = o.epi_delta_alpha;
+        }
     }
+
+    // N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`)
+    var addon_moe: ?addonmod.AddonMoE = null;
+    defer if (addon_moe) |*am| am.deinit();
+    var addon_topics_h: [][]f32 = &.{};
+    if (comptime M == bdet.Model) {
+        if (o.method == .consolidate and o.addon.enabled()) {
+            addon_moe = try addonmod.AddonMoE.init(gpa, &dev, o.addon, model.lay.moe.len, c.d_model, model.max_n, o.seed);
+            model.attachAddon(&addon_moe.?);
+            addon_topics_h = try arena.alloc([]f32, model.lay.moe.len);
+            for (addon_topics_h) |*sl| sl.* = try arena.alloc(f32, c.d_model);
+        }
+    }
+    var con_rev_unlearn_cycles: u64 = 0;
     var moe_stiff_d: ?ops.Buf = null;
     defer if (moe_stiff_d) |sb| dev.free(sb);
     const moe_stiff_len: usize = if (comptime M == bdet.Model) (if (o.method == .consolidate and o.expert_stiff > 0 and c.moe.enabled()) model.lay.moe.len * @as(usize, c.moe.experts) else 0) else 0;
@@ -1529,9 +1614,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             o.distill_alpha, o.distill_temp, o.kl_thresh, o.surp_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd, o.anchor_clip, o.expert_stiff, o.expert_stiff_thresh, o.expert_stiff_power, if (o.sparse_adamw) " sparse-adamw" else "",
         });
     }
-    if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}{s} moe={d:.2}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", if (o.epi_copy_anchor) "+copyAnc" else "", o.epi_moe_scale, es.storedBytes() });
+    if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}{s} moe={d:.2} da={d:.2}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", if (o.epi_copy_anchor) "+copyAnc" else "", o.epi_moe_scale, o.epi_delta_alpha, es.storedBytes() });
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
-    if (o.revision_unstiff > 0) try log.print(", RevUnstiff={d:.2}", .{o.revision_unstiff});
+    if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
+    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
     try log.flush();
@@ -1642,9 +1728,24 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 model.setMemMode(1, L_tot, false);
                 drv.setPrefixDocSlot(0, hit.data, cur_doc_bytes_pre);
                 try model.setBatch(inputs[0..L_tot], targets[0..L_tot]);
+                const use_lerp_pre = try drv.syncEpiParams();
+                const saved_p_pre = model.params;
+                const saved_p16_pre = model.opt.params_f16;
+                if (use_lerp_pre) {
+                    model.params = drv.params_epi.?;
+                    model.opt.params_f16 = drv.params_epi_f16;
+                    if (drv.params_epi_f16.ptr != 0) dev.bindParamsShadow(drv.params_epi.?, drv.params_epi_f16);
+                    if (comptime M == bdet.Model) if (o.epi_delta_alpha == 0.0) model.setAddonActive(false);
+                }
                 if (comptime M == bdet.Model) model.setMoeScale(o.epi_moe_scale);
                 try model.forward(false);
                 if (comptime M == bdet.Model) model.setMoeScale(1.0);
+                if (use_lerp_pre) {
+                    model.params = saved_p_pre;
+                    model.opt.params_f16 = saved_p16_pre;
+                    if (saved_p16_pre.ptr != 0) dev.bindParamsShadow(saved_p_pre, saved_p16_pre);
+                    if (comptime M == bdet.Model) if (o.epi_delta_alpha == 0.0) model.setAddonActive(true);
+                }
                 try model.getLosses(losses[0..L_tot]);
                 preq[i] = drv.tallyAt(L_ep, stream_nll[i * N ..], stream_cls[i * N ..]);
 
@@ -1667,6 +1768,14 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 preq[i] = drv.tallyAt(0, stream_nll[i * N ..], stream_cls[i * N ..]);
                 try model.commitMem(1);
                 try dev.copy(f32, ms, model.fm.m_init.slice(0, ms.len));
+            }
+            var stale_ep_buf: [512]u8 = undefined;
+            var stale_ep_len: usize = 0;
+            if (cur_is_intro_pre and seen_world_idx.contains(cur_tag_pre)) {
+                if (preq_epi_hit) |hit| {
+                    stale_ep_len = @min(hit.data.len, stale_ep_buf.len);
+                    @memcpy(stale_ep_buf[0..stale_ep_len], hit.data[0..stale_ep_len]);
+                }
             }
             if (epi_store) |*es| {
                 try es.add(cur_doc_bytes_pre, cur_tag_pre, cur_is_intro_pre);
@@ -1698,6 +1807,22 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         selectReplayTags(seen_worlds.items, o.consolidate_min_docs, o.replay_recent, &rng, rep_tags, rep_scratch);
                     if (n_sel > 0) {
                         con_cycles += 1;
+                        // N22 observe causal topic vector and claim a new AddonMoE domain slot if novel
+                        if (comptime M == bdet.Model) {
+                            if (addon_moe) |*am| {
+                                try model.extractTopicMeans(cur_doc_bytes[ws.tag_len..], addon_topics_h);
+                                var t_ptrs: [16][]const f32 = undefined;
+                                std.debug.assert(addon_topics_h.len <= t_ptrs.len);
+                                for (addon_topics_h, 0..) |sl, l| t_ptrs[l] = sl;
+                                const obs = try am.observeAndMaybeClaim(t_ptrs[0..addon_topics_h.len]);
+                                if (obs.claimed_new) {
+                                    try log.print("  addon claim slot #{d}/{d} at doc {d} (max_cos={d:.3})\n", .{
+                                        obs.slot + 1, o.addon.experts, i + 1, obs.cos,
+                                    });
+                                    try log.flush();
+                                }
+                            }
+                        }
                         // N14/N19 periodic refresh of functional anchor pool:
                         //   [0 .. n_base_anc)     : immutable θ_0 (M = 0) protecting base Wikipedia
                         //   [n_base_anc .. P_anc) : rolling θ_self (M = 0, contrastively guided vs θ_0)
@@ -1715,10 +1840,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 model.params = params_0.?;
                                 model.opt.params_f16 = params_0_f16;
                                 if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
+                                if (comptime M == bdet.Model) model.setAddonActive(false);
                                 defer {
                                     model.params = saved_p;
                                     model.opt.params_f16 = saved_p16;
                                     if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
+                                    if (comptime M == bdet.Model) model.setAddonActive(true);
                                 }
                                 const half_base = n_base_anc / 2;
                                 if (half_base > 0) {
@@ -1866,10 +1993,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         }
 
                         // N21 consolidation-time episodic-copy preservation (`--epi-copy-anchor`):
-                        // when an episodic hit exists for the current doc, overwrite the final dream slot
-                        // with `[ep(half_l), cur_doc(L_rep - half_l)]` scored under immutable θ_0 (M = 0)
-                        // so SlowMoE preserves θ_0's verbatim copy behavior whenever an episodic prefix is present.
-                        const has_epi_copy = (o.epi_copy_anchor and preq_epi_hit != null and n_sel > gen_start and params_0 != null);
+                        // when an episodic hit exists for the current doc (and NOT a belief revision),
+                        // overwrite the final dream slot with `[ep(half_l), cur_doc(L_rep - half_l)]`
+                        // scored under immutable θ_0 (M = 0) so SlowMoE preserves θ_0's verbatim copy behavior.
+                        const has_epi_copy = (o.epi_copy_anchor and preq_epi_hit != null and !is_revision and n_sel > gen_start and params_0 != null);
                         if (has_epi_copy) {
                             const ep = preq_epi_hit.?.data;
                             const half_l: usize = @min(ep.len, L_rep / 2);
@@ -1880,6 +2007,31 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 @memcpy(dst_s[half_l..L_rep], cur_doc_bytes[0..doc_part]);
                                 rep_prompt_lens[n_sel - 1] = half_l + ws.tag_len;
                             }
+                        }
+
+                        // N22 active parametric unlearning on belief revisions (`--revision-unlearn <w>`):
+                        // when a seen world receives a revision intro (`is_revision`), populate slot `u_slot`
+                        // with stale v1 text (either the superseded `old_ep` snapshot + contrastive continuation,
+                        // or a 0 B self-dreamed contrastive `f(θ, 0)` vs `f(θ_0, 0)` rollout prompted with `#tag\n`)
+                        // and distill it back to immutable `θ_0 (M = 0)` via soft KL scaled by `o.revision_unlearn`.
+                        const has_rev_unlearn = (is_revision and o.revision_unlearn > 0.0 and n_sel > gen_start and params_0 != null);
+                        const u_slot: usize = if (n_sel > 0) n_sel - 1 else 0;
+                        if (has_rev_unlearn) {
+                            con_rev_unlearn_cycles += 1;
+                            const dst_u = rep_bytes[u_slot * L_rep ..][0..L_rep];
+                            const kv_ptr_u = if (kv_cache != null) &kv_cache.? else null;
+                            const kv_ref_u = if (kv_ref_cache != null) &kv_ref_cache.? else null;
+                            if (stale_ep_len > ws.tag_len) {
+                                const cp = @min(stale_ep_len, L_rep);
+                                @memcpy(dst_u[0..cp], stale_ep_buf[0..cp]);
+                                if (cp < L_rep) {
+                                    try drv.generateReplay(1, cp, L_rep, o.replay_temp, true, null, 1.5, params_0, params_0_f16, kv_ptr_u, kv_ref_u, &rng, dst_u, step_logits_h, ref_logits_h);
+                                }
+                            } else {
+                                @memcpy(dst_u[0..ws.tag_len], cur_doc_bytes[0..ws.tag_len]);
+                                try drv.generateReplay(1, ws.tag_len, L_rep, o.replay_temp, true, null, 1.5, params_0, params_0_f16, kv_ptr_u, kv_ref_u, &rng, dst_u, step_logits_h, ref_logits_h);
+                            }
+                            rep_prompt_lens[u_slot] = ws.tag_len;
                         }
 
                         // 2. Teacher forward pass (θ_snap, M active, do_write = false) -> teacher_logits_all
@@ -1928,23 +2080,26 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             }
                         }
 
-                        if (has_epi_copy) {
-                            // Overwrite the episodic-copy slot's teacher logits with immutable θ_0 (M = 0)
+                        if (has_epi_copy or has_rev_unlearn) {
+                            // Overwrite the episodic-copy or revision-unlearn slot's teacher logits with immutable θ_0 (M = 0)
+                            const target_slot: usize = if (has_rev_unlearn) u_slot else (n_sel - 1);
                             const saved_p = model.params;
                             const saved_p16 = model.opt.params_f16;
                             model.params = params_0.?;
                             model.opt.params_f16 = params_0_f16;
                             if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
+                            if (comptime M == bdet.Model) model.setAddonActive(false);
                             defer {
                                 model.params = saved_p;
                                 model.opt.params_f16 = saved_p16;
                                 if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
+                                if (comptime M == bdet.Model) model.setAddonActive(true);
                             }
                             try model.resetMem();
                             model.setShape(1, L_rep);
                             model.setMemMode(1, L_rep, false);
-                            const seq_b = rep_bytes[(n_sel - 1) * L_rep ..][0..L_rep];
-                            const p_len = rep_prompt_lens[n_sel - 1];
+                            const seq_b = rep_bytes[target_slot * L_rep ..][0..L_rep];
+                            const p_len = rep_prompt_lens[target_slot];
                             inputs[0] = @intCast(cfgmod.bos);
                             for (0..L_rep) |t| {
                                 targets[t] = if (t < p_len) -1 else seq_b[t];
@@ -1952,7 +2107,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             }
                             try model.setBatch(inputs[0..L_rep], targets[0..L_rep]);
                             try model.forward(false);
-                            try dev.copy(f32, tl_all.slice((n_sel - 1) * L_rep * 256, L_rep * 256), model.logits.slice(0, L_rep * 256));
+                            try dev.copy(f32, tl_all.slice(target_slot * L_rep * 256, L_rep * 256), model.logits.slice(0, L_rep * 256));
                         }
 
                         // Pre-consolidation KL diagnostic (M = 0)
@@ -2034,11 +2189,13 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             model.setMemMode(bn, L_rep, false);
                             var tl_step_buf_cur: ops.Buf = undefined;
                             var slot_is_cur: [32]bool = @splat(false);
+                            var slot_is_unlearn: [32]bool = @splat(false);
                             if (A_anc == 0) {
                                 const mb = step % n_mbs;
                                 const s0 = mb * b_step_max;
                                 for (0..bn_rep) |b| {
                                     slot_is_cur[b] = (has_cur and (s0 + b) < gen_start);
+                                    slot_is_unlearn[b] = (has_rev_unlearn and (s0 + b) == u_slot);
                                     const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[s0 + b];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
@@ -2061,7 +2218,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         const idx = cur_cursor % gen_start;
                                         cur_cursor += 1;
                                         break :blk idx;
-                                    } else if (pin_cur and n_sel > gen_start) blk: {
+                                    } else if (has_rev_unlearn and pin_cur and b == 1)
+                                        u_slot
+                                    else if (pin_cur and n_sel > gen_start) blk: {
                                         const idx = gen_start + (rep_cursor % (n_sel - gen_start));
                                         rep_cursor += 1;
                                         break :blk idx;
@@ -2071,6 +2230,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         break :blk idx;
                                     };
                                     slot_is_cur[b] = (has_cur and r_idx < gen_start);
+                                    slot_is_unlearn[b] = (has_rev_unlearn and r_idx == u_slot);
                                     const seq_b = rep_bytes[r_idx * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[r_idx];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
@@ -2138,25 +2298,29 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             try model.forward(false);
                             const gscale: f32 = 1.0 / @as(f32, @floatFromInt(n_act));
                             const mixed_cur_gen = (o.replay_mode == .gen_cur or o.replay_mode == .dream_cur);
-                            if (A_anc == 0 and !mixed_cur_gen) {
+                            if (A_anc == 0 and !mixed_cur_gen and !has_rev_unlearn) {
                                 try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
                                     model.logits.ptr, tl_step_buf_cur.ptr, model.targets.ptr, model.loss_tok.ptr,
                                     ops.ci(n_tok),    ops.ci(256),         o.distill_alpha,   inv_temp,
                                     gscale,           o.kl_thresh,         o.surp_thresh,
                                 });
                             } else {
-                                if (mixed_cur_gen) {
-                                    // Apply distill_alpha & surp_thresh only to the real current doc; pure soft KL on generated/dreamed replay.
+                                if (mixed_cur_gen or has_rev_unlearn) {
+                                    // Apply distill_alpha & surp_thresh only to real current doc; pure soft KL on generated/dreamed replay;
+                                    // revision-unlearn slots use pure soft KL to θ_0 weighted by `o.revision_unlearn` (never masked).
                                     for (0..bn_rep) |b| {
                                         const row0 = b * L_rep;
-                                        const a_b: f32 = if (slot_is_cur[b]) o.distill_alpha else 0.0;
-                                        const s_b: f32 = if (slot_is_cur[b]) o.surp_thresh else 0.0;
+                                        const is_unl = slot_is_unlearn[b];
+                                        const a_b: f32 = if (is_unl) 0.0 else if (slot_is_cur[b] or !mixed_cur_gen) o.distill_alpha else 0.0;
+                                        const s_b: f32 = if (is_unl) 0.0 else if (slot_is_cur[b] or !mixed_cur_gen) o.surp_thresh else 0.0;
+                                        const kl_b: f32 = if (is_unl) 0.0 else o.kl_thresh;
+                                        const gs_b: f32 = if (is_unl) gscale * o.revision_unlearn else gscale;
                                         try dev.launch(model.k.kl_distill, ops.grid1(L_rep * 32, 256), .{ 256, 1, 1 }, 0, .{
                                             model.logits.slice(row0 * 256, L_rep * 256).ptr,
                                             tl_step_buf_cur.slice(row0 * 256, L_rep * 256).ptr,
                                             model.targets.slice(row0, L_rep).ptr,
                                             model.loss_tok.slice(row0, L_rep).ptr,
-                                            ops.ci(L_rep), ops.ci(256), a_b, inv_temp, gscale, o.kl_thresh, s_b,
+                                            ops.ci(L_rep), ops.ci(256), a_b, inv_temp, gs_b, kl_b, s_b,
                                         });
                                     }
                                 } else {
@@ -2184,6 +2348,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 }
                             }
                             if (comptime M == bdet.Model) {
+                                if (addon_moe) |*am| try am.zeroGrads();
                                 if (o.router_adapt and o.router_free_reg > 0 and moe_stiff_d != null) {
                                     const pin_cur_b = ((o.replay_mode == .gen_cur or o.replay_mode == .dream_cur) and o.cur_per_step);
                                     model.setMoeFreeReg(o.router_free_reg, moe_stiff_d, if (pin_cur_b) 1 else bn_rep);
@@ -2199,44 +2364,55 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 .upper_ffn => try model.zeroUpperNonFfnGrads(true),
                                 .main_ffn => try model.zeroUpperNonFfnGrads(false),
                                 .main_moe => if (comptime M == bdet.Model) try model.zeroNonMoeGradsEx(o.router_adapt) else try model.zeroNonMoeGrads(),
+                                .addon_only => {},
                             }
                             updates += 1;
                             hp.lr = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;
-                            last_gn = if (comptime M == bdet.Model)
-                                (if (moe_stiff_d) |sb| try model.optimizerStepMoeStiffEx(hp, sb, o.router_adapt, o.router_lr_scale) else try model.optimizerStep(hp))
-                            else
-                                try model.optimizerStep(hp);
-                            // N13 decoupled post-AdamW anchor decay toward θ_0 (preserves idle SlowMoE experts).
-                            if (params_0) |p0| {
-                                if (o.anchor_wd > 0) {
-                                    const n_tot = model.paramTotal();
-                                    try dev.launch(model.k.anchor_decay, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
-                                        model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), hp.lr * o.anchor_wd,
-                                    });
+                            if (o.consolidate_scope == .addon_only) {
+                                last_gn = 0;
+                                if (comptime M == bdet.Model) {
+                                    if (addon_moe) |*am| try am.optimizerStep(&model.k, hp);
                                 }
-                                if (o.lower_anchor_wd > 0 and o.consolidate_scope == .all) {
-                                    const lower_end = model.lowerParamEnd();
-                                    if (lower_end > 0) {
-                                        try dev.launch(model.k.anchor_decay, ops.grid1(lower_end, 256), .{ 256, 1, 1 }, 0, .{
-                                            model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(lower_end)), hp.lr * o.lower_anchor_wd,
+                            } else {
+                                last_gn = if (comptime M == bdet.Model)
+                                    (if (moe_stiff_d) |sb| try model.optimizerStepMoeStiffEx(hp, sb, o.router_adapt, o.router_lr_scale) else try model.optimizerStep(hp))
+                                else
+                                    try model.optimizerStep(hp);
+                                if (comptime M == bdet.Model) {
+                                    if (addon_moe) |*am| try am.optimizerStep(&model.k, hp);
+                                }
+                                // N13 decoupled post-AdamW anchor decay toward θ_0 (preserves idle SlowMoE experts).
+                                if (params_0) |p0| {
+                                    if (o.anchor_wd > 0) {
+                                        const n_tot = model.paramTotal();
+                                        try dev.launch(model.k.anchor_decay, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
+                                            model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), hp.lr * o.anchor_wd,
                                         });
                                     }
-                                }
-                                // N14/N21 hard L_inf trust-region projection around θ_0 (0% idle decay, strict active bound).
-                                if (comptime M == bdet.Model) {
-                                    if (o.router_adapt and o.router_clip > 0) {
-                                        try model.clipMoeParams(p0, o.anchor_clip, o.router_clip);
+                                    if (o.lower_anchor_wd > 0 and o.consolidate_scope == .all) {
+                                        const lower_end = model.lowerParamEnd();
+                                        if (lower_end > 0) {
+                                            try dev.launch(model.k.anchor_decay, ops.grid1(lower_end, 256), .{ 256, 1, 1 }, 0, .{
+                                                model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(lower_end)), hp.lr * o.lower_anchor_wd,
+                                            });
+                                        }
+                                    }
+                                    // N14/N21 hard L_inf trust-region projection around θ_0 (0% idle decay, strict active bound).
+                                    if (comptime M == bdet.Model) {
+                                        if (o.router_adapt and o.router_clip > 0) {
+                                            try model.clipMoeParams(p0, o.anchor_clip, o.router_clip);
+                                        } else if (o.anchor_clip > 0) {
+                                            const n_tot = model.paramTotal();
+                                            try dev.launch(model.k.anchor_clip, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
+                                                model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), o.anchor_clip,
+                                            });
+                                        }
                                     } else if (o.anchor_clip > 0) {
                                         const n_tot = model.paramTotal();
                                         try dev.launch(model.k.anchor_clip, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
                                             model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), o.anchor_clip,
                                         });
                                     }
-                                } else if (o.anchor_clip > 0) {
-                                    const n_tot = model.paramTotal();
-                                    try dev.launch(model.k.anchor_clip, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
-                                        model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), o.anchor_clip,
-                                    });
                                 }
                             }
                             drv.version += 1;
@@ -2911,6 +3087,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("router_lr_scale", o.router_lr_scale);
             try j.fieldFloat("router_clip", o.router_clip);
             try j.fieldFloat("revision_unstiff", o.revision_unstiff);
+            try j.fieldFloat("revision_unlearn", o.revision_unlearn);
+            try j.fieldInt("revision_unlearn_cycles", con_rev_unlearn_cycles);
             try j.fieldBool("epi_copy_anchor", o.epi_copy_anchor);
             try j.fieldInt("cue_bytes", cue_len_cfg);
             try j.fieldFloat("dream_cfg", o.dream_cfg);
@@ -2943,10 +3121,30 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldStr("key_mode", @tagName(es.key_mode));
             try j.fieldBool("gate_fm", o.epi_gate_fm);
             try j.fieldFloat("moe_scale", o.epi_moe_scale);
+            try j.fieldFloat("delta_alpha", o.epi_delta_alpha);
             try j.fieldInt("stored_slots", es.n);
             try j.fieldInt("stored_bytes", es.storedBytes());
             try j.fieldFloat("preq_hit_rate", if (epi_preq_later > 0) @as(f64, @floatFromInt(epi_preq_hits)) / @as(f64, @floatFromInt(epi_preq_later)) else 0.0);
             try j.fieldFloat("probe_hit_rate", if (epi_probe_queries > 0) @as(f64, @floatFromInt(epi_probe_hits)) / @as(f64, @floatFromInt(epi_probe_queries)) else 0.0);
+            try j.endObject();
+        }
+
+        if (addon_moe) |*am| {
+            try j.key("addon");
+            try j.beginObject();
+            try j.fieldInt("experts", o.addon.experts);
+            try j.fieldInt("rank", o.addon.rank);
+            try j.fieldInt("n_claimed", am.n_claimed);
+            try j.fieldInt("params", am.paramCount());
+            try j.fieldFloat("nov_thresh", o.addon.nov_thresh);
+            try j.fieldFloat("gate_lo", o.addon.gate_lo);
+            try j.fieldFloat("gate_hi", o.addon.gate_hi);
+            try j.fieldFloat("clip", o.addon.clip);
+            try j.fieldFloat("lr_scale", o.addon.lr_scale);
+            try j.key("slot_uses");
+            try j.beginArray();
+            for (am.slot_uses[0..am.n_claimed]) |su| try j.int(su);
+            try j.endArray();
             try j.endObject();
         }
 
@@ -3051,6 +3249,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         if (epi_store) |*es| {
             try es.save(io, dir, "episodic_final.bin");
         }
+        if (comptime M == bdet.Model) {
+            if (addon_moe) |*am| try am.save(io, dir, "addon_final.bin");
+        }
     }
 
     try log.print("done in {d:.1} s: {d} B trained, {d} probe windows scored\n", .{ secs, drv.bytes_trained, drv.bytes_scored / N });
@@ -3073,6 +3274,16 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try log.print("dreaming ({d} dream seqs, cfg {d:.2}, ref {s}): valid_tag {d:.3}, seen_tag_hit {d:.3}, unique_seen_tags {d}\n", .{
                 con_dream_seqs, o.dream_cfg, @tagName(o.dream_ref), dream_tag_valid_frac, dream_tag_hit_frac, dream_unique_tags.count(),
             });
+        }
+        if (addon_moe) |*am| {
+            try log.print("addon_moe: claimed {d}/{d} domain slots (rank={d}, {d} params), uses=", .{
+                am.n_claimed, o.addon.experts, o.addon.rank, am.paramCount(),
+            });
+            for (am.slot_uses[0..am.n_claimed], 0..) |su, si| {
+                if (si > 0) try log.writeAll(",");
+                try log.print("{d}", .{su});
+            }
+            try log.writeAll("\n");
         }
     }
     try log.print("end of stream: Δctx change {d:.4} (use of the context), controls' Δnever change {d:.4} (drift), plasticity Π {d:.4}\n", .{ ctx_damage_end, drift_end, plasticity_pi });

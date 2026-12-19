@@ -30,6 +30,7 @@ const ops = @import("ops.zig");
 const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
 const slowmoe = @import("slowmoe.zig");
+const addonmod = @import("addon.zig");
 const episodic = @import("episodic.zig");
 const keyer = @import("keyer.zig");
 const Json = @import("../core/json.zig").Writer;
@@ -68,6 +69,8 @@ pub const Options = struct {
     epi_embed_thresh: ?f32 = null,
     /// N21 SlowMoE residual scale on episodic prefix hits (`1.0` = full, `0.0..0.5` = damped).
     epi_moe_scale: f32 = 1.0,
+    /// N22 delta-interpolated SlowMoE on episodic prefix hits (`θ_epi = θ_0 + α(θ_end − θ_0)`).
+    epi_delta_alpha: f32 = 1.0,
     seed: u64 = 1,
     tf32: bool = true,
     fp16: bool = false,
@@ -507,8 +510,8 @@ fn runWithModel(
     const T: usize = c.seq_len;
     const N: usize = T / 2;
     const L_tot: usize = o.cue_bytes + o.gen_bytes;
-    if (o.cue_bytes < ws.tag_len or o.gen_bytes == 0 or L_tot > N or o.samples == 0) {
-        std.log.err("invalid recall parameters: cue={d}, gen={d}, N={d}", .{ o.cue_bytes, o.gen_bytes, N });
+    if (o.cue_bytes < ws.tag_len or o.gen_bytes == 0 or L_tot > N or o.samples == 0 or o.epi_delta_alpha < 0.0 or o.epi_delta_alpha > 1.0) {
+        std.log.err("invalid recall parameters: cue={d}, gen={d}, N={d}, epi_delta_alpha={d:.2}", .{ o.cue_bytes, o.gen_bytes, N, o.epi_delta_alpha });
         return error.InvalidConfig;
     }
 
@@ -728,6 +731,19 @@ fn runWithModel(
     defer gpa.free(p_end);
     @memcpy(std.mem.sliceAsBytes(p_end), pf_raw);
 
+    // Load optional N22 AddonMoE (`addon_final.bin`)
+    var addon_moe: ?addonmod.AddonMoE = null;
+    defer if (addon_moe) |*am| am.deinit();
+    if (comptime M == bdet.Model) {
+        var ad_buf: [512]u8 = undefined;
+        const ad_path = try std.fmt.bufPrint(&ad_buf, "runs/{s}/addon_final.bin", .{o.online_run});
+        addon_moe = addonmod.AddonMoE.load(gpa, &dev, io, ad_path, model.max_n) catch |e| switch (e) {
+            error.FileNotFound => null,
+            else => return e,
+        };
+        if (addon_moe) |*am| model.attachAddon(am);
+    }
+
     // Load optional FastMem state (`m_final.bin`)
     var m_end_dev: ?ops.Buf = null;
     defer if (m_end_dev) |mb| dev.free(mb);
@@ -807,17 +823,20 @@ fn runWithModel(
     if (epi_store) |*es| {
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
         const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex);
-        const raw_emb_h = try gpa.alloc(f32, c.d_model);
+        const emode: u8 = if (sem_keyer) |*sk| sk.embed_mode else 0;
+        const raw_dim: usize = if (emode == 2 and (comptime M == bdet.Model) and c.mem.enabled()) 2 * @as(usize, c.d_model) else c.d_model;
+        const raw_emb_h = try gpa.alloc(f32, raw_dim);
         defer gpa.free(raw_emb_h);
         const emb_dim: usize = if (sem_keyer) |*sk| blk: {
-            if (sk.d_in != c.d_model) return error.ParamMismatch;
+            if (sk.d_in != raw_dim) return error.ParamMismatch;
             break :blk sk.d_out;
-        } else c.d_model;
+        } else raw_dim;
         const proj_emb_h = try gpa.alloc(f32, emb_dim);
         defer gpa.free(proj_emb_h);
         if (tag_free_mode) {
-            // Populate frozen drift-free neural chunk embeddings (θ_0 lower layers) for every stored episode
+            // Populate frozen drift-free neural chunk embeddings (θ_0, M = 0, AddonMoE off) for every stored episode
             try model.setParams(p0);
+            if (comptime M == bdet.Model) model.setAddonActive(false);
             try es.initEmbeddings(emb_dim);
             if (sem_keyer) |*sk| {
                 es.emb_precentered = true;
@@ -826,7 +845,7 @@ fn runWithModel(
                 es.min_embed_sim = th;
             }
             for (0..es.n) |s_i| {
-                try model.extractEmbed(es.slotBody(s_i), raw_emb_h);
+                if (comptime M == bdet.Model) try model.extractEmbedMode(es.slotBody(s_i), emode, raw_emb_h) else try model.extractEmbed(es.slotBody(s_i), raw_emb_h);
                 if (sem_keyer) |*sk| {
                     sk.project(raw_emb_h, proj_emb_h);
                     es.setSlotEmbed(s_i, proj_emb_h);
@@ -840,7 +859,7 @@ fn runWithModel(
             const q_tag: ?u32 = if (tag_free_mode) null else (ws.parseTag(wr.cue) catch null);
             var q_vec_opt: ?[]const f32 = null;
             if (tag_free_mode and wr.cue.len > ws.tag_len) {
-                try model.extractEmbed(wr.cue[ws.tag_len..], raw_emb_h);
+                if (comptime M == bdet.Model) try model.extractEmbedMode(wr.cue[ws.tag_len..], emode, raw_emb_h) else try model.extractEmbed(wr.cue[ws.tag_len..], raw_emb_h);
                 if (sem_keyer) |*sk| {
                     sk.project(raw_emb_h, proj_emb_h);
                     q_vec_opt = proj_emb_h;
@@ -900,7 +919,7 @@ fn runWithModel(
                 }
                 const doc_b = probe[pi * T + N ..][0..xpara_len];
                 const true_tag = ws.parseTag(doc_b) catch std.math.maxInt(u32);
-                try model.extractEmbed(doc_b[ws.tag_len..], raw_emb_h);
+                if (comptime M == bdet.Model) try model.extractEmbedMode(doc_b[ws.tag_len..], emode, raw_emb_h) else try model.extractEmbed(doc_b[ws.tag_len..], raw_emb_h);
                 const q_xp: []const f32 = if (sem_keyer) |*sk| blk: {
                     sk.project(raw_emb_h, proj_emb_h);
                     break :blk proj_emb_h;
@@ -925,13 +944,25 @@ fn runWithModel(
         }
     }
 
-    // Check if θ_end differs from θ_0 (for FastMem-only runs θ_end == θ_0)
+    // Check if θ_end differs from θ_0 (or AddonMoE claimed slots)
     var params_changed = false;
     for (p0, p_end) |a, b| {
         if (a != b) {
             params_changed = true;
             break;
         }
+    }
+    if (addon_moe) |*am| if (am.n_claimed > 0) {
+        params_changed = true;
+    };
+
+    // N22 delta-interpolated weights for episodic prefix hits: θ_epi = θ_0 + α(θ_end − θ_0)
+    var p_epi: ?[]f32 = null;
+    defer if (p_epi) |pe| gpa.free(pe);
+    if (o.epi_delta_alpha < 1.0 and params_changed) {
+        const pe = try gpa.alloc(f32, p0.len);
+        for (pe, p0, p_end) |*dst, a, b| dst.* = a + o.epi_delta_alpha * (b - a);
+        p_epi = pe;
     }
 
     const max_b_model: usize = if (comptime M == bdet.Model) model.max_b else model.fm.max_streams;
@@ -976,9 +1007,12 @@ fn runWithModel(
         o.online_run, meta_run, data_dir, sch, W_rec, @as(f64, @floatFromInt(total_tgt_words)) / @as(f64, @floatFromInt(W_rec)), W_ctrl, o.cue_bytes, o.gen_bytes, o.temp, o.samples,
     });
     if (epi_store) |*es| {
-        try log.print(", episodic(cap={d}x{d}B {s}/{s}, {d} B; rec_hit={d}/{d} correct={d}, ctrl_fp={d}/{d})", .{
-            es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), es.storedBytes(), epi_rec_hits, W_rec, epi_rec_correct, epi_ctrl_hits, W_ctrl,
+        try log.print(", episodic(cap={d}x{d}B {s}/{s} da={d:.2}, {d} B; rec_hit={d}/{d} correct={d}, ctrl_fp={d}/{d})", .{
+            es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), o.epi_delta_alpha, es.storedBytes(), epi_rec_hits, W_rec, epi_rec_correct, epi_ctrl_hits, W_ctrl,
         });
+    }
+    if (addon_moe) |*am| {
+        try log.print(", addon(M={d} r={d} claimed={d})", .{ am.c.experts, am.c.rank, am.n_claimed });
     }
     try log.writeAll("\n");
     try log.flush();
@@ -1049,6 +1083,7 @@ fn runWithModel(
         if (!rc.run) continue;
         stats[ri].active = true;
         try model.setParams(if (rc.use_end_params) p_end else p0);
+        if (comptime M == bdet.Model) model.setAddonActive(rc.use_end_params);
         const use_mem = rc.use_mem and m_end_dev != null;
         if (use_mem) {
             const mb = m_end_dev.?;
@@ -1133,10 +1168,20 @@ fn runWithModel(
 
             // Pass A2: worlds WITH retrieved episodic prefix [ep (epi_prefix_len_a), cue (cue_bytes), gen (gen_bytes)]
             if (rc.use_epi and epi_hit_worlds.items.len > 0) {
-                if (comptime M == bdet.Model) {
-                    if (rc.use_end_params) model.setMoeScale(o.epi_moe_scale);
+                if (rc.use_end_params) {
+                    if (comptime M == bdet.Model) {
+                        model.setMoeScale(o.epi_moe_scale);
+                        if (o.epi_delta_alpha == 0.0) model.setAddonActive(false);
+                    }
+                    if (p_epi) |pe| try model.setParams(pe);
                 }
-                defer if (comptime M == bdet.Model) model.setMoeScale(1.0);
+                defer if (rc.use_end_params) {
+                    if (comptime M == bdet.Model) {
+                        model.setMoeScale(1.0);
+                        model.setAddonActive(true);
+                    }
+                    if (p_epi != null) model.setParams(p_end) catch {};
+                };
                 const ep_len = epi_prefix_len_a;
                 const L_ep_tot = ep_len + L_tot;
                 var h0: usize = 0;
@@ -1296,10 +1341,20 @@ fn runWithModel(
 
         // Pass B2: probes WITH strictly causal episodic prefix [ep (epi_b_len), unseen_probe (N)]
         if (rc.use_epi and ap_hit_idx.items.len > 0) {
-            if (comptime M == bdet.Model) {
-                if (rc.use_end_params) model.setMoeScale(o.epi_moe_scale);
+            if (rc.use_end_params) {
+                if (comptime M == bdet.Model) {
+                    model.setMoeScale(o.epi_moe_scale);
+                    if (o.epi_delta_alpha == 0.0) model.setAddonActive(false);
+                }
+                if (p_epi) |pe| try model.setParams(pe);
             }
-            defer if (comptime M == bdet.Model) model.setMoeScale(1.0);
+            defer if (rc.use_end_params) {
+                if (comptime M == bdet.Model) {
+                    model.setMoeScale(1.0);
+                    model.setAddonActive(true);
+                }
+                if (p_epi != null) model.setParams(p_end) catch {};
+            };
             const L_ep = epi_b_len;
             const L_tot_b = L_ep + N;
             const b_probe_epi: usize = @max(@as(usize, 1), @min(b_probe, model.max_n / L_tot_b));
@@ -1403,6 +1458,7 @@ fn runWithModel(
             const inv_ln2: f64 = 1.0 / @log(@as(f64, 2.0));
             for (0..2) |pass| {
                 try model.setParams(if (pass == 0) p0 else p_end);
+                if (comptime M == bdet.Model) model.setAddonActive(pass == 1);
                 if (c.mem.enabled()) try model.resetMem();
                 var all_bits: f64 = 0;
                 var all_n: u64 = 0;
@@ -1530,8 +1586,19 @@ fn runWithModel(
             try j.fieldFloat("task_a_ctrl_fp_rate", if (W_ctrl > 0) @as(f64, @floatFromInt(epi_ctrl_hits)) / @as(f64, @floatFromInt(W_ctrl)) else 0.0);
             try j.fieldFloat("task_b_hit_rate", if (after_probe_ids.items.len > 0) @as(f64, @floatFromInt(ap_hit_idx.items.len)) / @as(f64, @floatFromInt(after_probe_ids.items.len)) else 0.0);
             try j.fieldFloat("epi_moe_scale", o.epi_moe_scale);
+            try j.fieldFloat("epi_delta_alpha", o.epi_delta_alpha);
             try j.fieldFloat("min_embed_sim", es.min_embed_sim);
             if (o.epi_keyer) |kp| try j.fieldStr("epi_keyer", kp);
+            if (sem_keyer) |*sk| try j.fieldInt("keyer_embed_mode", sk.embed_mode);
+            try j.endObject();
+        }
+        if (addon_moe) |*am| {
+            try j.key("addon");
+            try j.beginObject();
+            try j.fieldInt("experts", am.c.experts);
+            try j.fieldInt("rank", am.c.rank);
+            try j.fieldInt("n_claimed", am.n_claimed);
+            try j.fieldInt("params", am.paramCount());
             try j.endObject();
         }
         if (n_revised_worlds > 0) {

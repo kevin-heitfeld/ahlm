@@ -13,6 +13,7 @@ const bc = @import("bdet_config.zig");
 const auxmod = @import("auxpred.zig");
 const fastmem = @import("fastmem.zig");
 const slowmoe = @import("slowmoe.zig");
+const addonmod = @import("addon.zig");
 const perf = @import("../core/perf.zig");
 const Device = gpu.Device;
 const Buf = ops.Buf;
@@ -450,6 +451,44 @@ pub const Model = struct {
         if (self.moe) |*mo| mo.moe_scale = scale;
     }
 
+    /// N22 attach or detach an online zero-initialized AddonMoE domain bank to SlowMoE.
+    pub fn attachAddon(self: *Model, ad: ?*addonmod.AddonMoE) void {
+        if (self.moe) |*mo| mo.addon = ad;
+    }
+
+    /// N22 toggle AddonMoE inference bypass (e.g. disabled during θ_0 scoring / embedding extraction).
+    pub fn setAddonActive(self: *Model, active: bool) void {
+        if (self.moe) |*mo| {
+            if (mo.addon) |ad| ad.active = active;
+        }
+    }
+
+    /// N22 capture settled causal topic-EMA vectors (`s_topic`) across `main_hi` layers for `doc_bytes`.
+    pub fn extractTopicMeans(self: *Model, doc_bytes: []const u8, out_topics: [][]f32) !void {
+        if (self.moe == null or self.c.moe.topic_ema <= 0.0) return error.InvalidConfig;
+        const mo = &self.moe.?;
+        const prev_ad = if (mo.addon) |ad| ad.active else false;
+        if (mo.addon) |ad| ad.active = false;
+        defer if (mo.addon) |ad| {
+            ad.active = prev_ad;
+        };
+        mo.capture_topics = out_topics;
+        defer mo.capture_topics = null;
+
+        const L_use = @min(doc_bytes.len, @min(@as(usize, 512), self.max_t));
+        var in_h: [512]i32 = undefined;
+        var tg_h: [512]i32 = @splat(-1);
+        in_h[0] = @intCast(@import("config.zig").bos);
+        for (0..L_use) |i| {
+            if (i + 1 < L_use) in_h[i + 1] = doc_bytes[i];
+        }
+        try self.resetMem();
+        self.setShape(1, L_use);
+        self.setMemMode(1, L_use, false);
+        try self.setBatch(in_h[0..L_use], tg_h[0..L_use]);
+        try self.forward(false);
+    }
+
     /// N21 configure transient stiffness-aware free-expert repulsion on live sequences during consolidation backward.
     pub fn setMoeFreeReg(self: *Model, reg: f32, stiff_buf: ?Buf, live_seqs: usize) void {
         if (self.moe) |*mo| {
@@ -459,12 +498,15 @@ pub const Model = struct {
         }
     }
 
-    /// N20 drift-free tag-free semantic chunk embedding: runs ONLY the frozen lower encoder + boundary
-    /// router + lower `main` stack (before FastMem and SlowMoE) on `[BOS, body_bytes]` and mean-pools
-    /// chunk representations into `out_embed[0..d_model]`. Invariant to FastMem state M and SlowMoE updates.
-    pub fn extractEmbed(self: *Model, body_bytes: []const u8, out_embed: []f32) !void {
+    /// N20–N22 drift-free tag-free semantic chunk embedding under frozen θ_0 (M = 0):
+    ///   - `embed_mode == 0` (`lo`)    : lower `main` trunk mean-pool (`d_model`)
+    ///   - `embed_mode == 1` (`hi`)    : full 6-layer `main_hi` (with SlowMoE(θ_0), M=0) mean-pool (`d_model`)
+    ///   - `embed_mode == 2` (`lo_hi`) : concatenation `[main_lo_mean, main_hi_mean]` (`2 * d_model`)
+    pub fn extractEmbedMode(self: *Model, body_bytes: []const u8, embed_mode: u8, out_embed: []f32) !void {
         const d: usize = self.c.d_model;
-        std.debug.assert(out_embed.len == d);
+        const need_hi = (embed_mode == 1 or embed_mode == 2) and self.main_hi != null and self.c.mem.enabled();
+        const want_len: usize = if (embed_mode == 2 and need_hi) 2 * d else d;
+        std.debug.assert(out_embed.len == want_len);
         @memset(out_embed, 0);
         if (body_bytes.len == 0) return;
         const L_body = @min(body_bytes.len, self.max_t - 1);
@@ -496,16 +538,44 @@ pub const Model = struct {
 
         const tmp = try self.gpa.alloc(f32, Tc * d);
         defer self.gpa.free(tmp);
-        try dev.download(f32, tmp, self.main.output().slice(0, Tc * d));
-        // Skip chunk 0 (BOS-anchored boundary chunk) when Tc > 1 for cleaner content-only pooling.
         const c0: usize = if (Tc > 1) 1 else 0;
-        const cnt: f32 = @floatFromInt(Tc - c0);
-        for (c0..Tc) |ci_i| {
-            const row = tmp[ci_i * d ..][0..d];
-            for (0..d) |f_i| out_embed[f_i] += row[f_i];
+        const inv: f32 = 1.0 / @as(f32, @floatFromInt(Tc - c0));
+
+        if (embed_mode == 0 or !need_hi or embed_mode == 2) {
+            try dev.download(f32, tmp, self.main.output().slice(0, Tc * d));
+            for (c0..Tc) |ci_i| {
+                const row = tmp[ci_i * d ..][0..d];
+                for (0..d) |f_i| out_embed[f_i] += row[f_i];
+            }
+            for (0..d) |f_i| out_embed[f_i] *= inv;
         }
-        const inv = 1.0 / cnt;
-        for (0..d) |f_i| out_embed[f_i] *= inv;
+        if (need_hi) {
+            const prev_ad = if (self.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false;
+            self.setAddonActive(false);
+            defer self.setAddonActive(prev_ad);
+            try self.resetMem();
+            const mh = &self.main_hi.?;
+            try self.fm.forwardMasked(dev, k, P, self.main.output(), mh.input(), 1, Tc, self.c.eps, false, false, self.ccount.ptr, Tc, Tc);
+            mh.dims.B = 1;
+            mh.dims.T = Tc;
+            mh.dims.ccount_ptr = self.ccount.ptr;
+            mh.dims.n_valid = Tc;
+            mh.dims.want_grad = false;
+            mh.moe = if (self.moe) |*mo| mo else null;
+            try mh.forward(dev, k, P);
+            try dev.download(f32, tmp, mh.output().slice(0, Tc * d));
+            const dst = if (embed_mode == 2) out_embed[d .. 2 * d] else out_embed[0..d];
+            for (c0..Tc) |ci_i| {
+                const row = tmp[ci_i * d ..][0..d];
+                for (0..d) |f_i| dst[f_i] += row[f_i];
+            }
+            for (0..d) |f_i| dst[f_i] *= inv;
+        }
+    }
+
+    /// Backwards-compatible N20 wrapper (`embed_mode = 0`, lower trunk).
+    pub fn extractEmbed(self: *Model, body_bytes: []const u8, out_embed: []f32) !void {
+        return self.extractEmbedMode(body_bytes, 0, out_embed);
     }
 
     /// N19–N21 per-expert stiffened sparse AdamW step for `consolidate_scope == .main_moe`:
