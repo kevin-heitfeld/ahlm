@@ -155,6 +155,8 @@ pub const Kernels = struct {
     addon_ffn_fwd: Kernel,
     addon_ffn_bwd: Kernel,
     addon_adamw_sparse: Kernel,
+    addon_slot_sq_accum: Kernel,
+    addon_slot_scales_finalize: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);

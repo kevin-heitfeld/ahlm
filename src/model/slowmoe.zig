@@ -499,6 +499,32 @@ pub const SlowMoE = struct {
         ccount_ptr: u64,
         doc_tc: usize,
     ) !void {
+        return self.backwardLayerEx(l, dev, k, P, G, h2, dx_out, dh2, N, ccount_ptr, doc_tc, false, false, true, false);
+    }
+
+    /// N25 exact scoped backward for `main_hi` layer `l`:
+    ///   - `skip_expert_grads`: skip `dW1`/`dW2` (`moe_grouped_tn`) and `x_perm` gather (`addon_only`).
+    ///   - `skip_router_grads`: skip `dW_r` (and `dW_rt` unless `allow_wrt` is true).
+    ///   - `stop_dh2`: caller discards `dh2` (bottom trainable layer `l == 0`), so skip `dx_perm`,
+    ///     `moe_scatter_bwd`, and input-gradient router propagation while keeping all requested param grads exact.
+    pub fn backwardLayerEx(
+        self: *SlowMoE,
+        l: usize,
+        dev: *Device,
+        k: *const ops.Kernels,
+        P: Buf,
+        G: Buf,
+        h2: Buf,
+        dx_out: Buf,
+        dh2: Buf,
+        N: usize,
+        ccount_ptr: u64,
+        doc_tc: usize,
+        skip_expert_grads: bool,
+        skip_router_grads: bool,
+        allow_wrt: bool,
+        stop_dh2: bool,
+    ) !void {
         const E: usize = self.c.experts;
         const K: usize = self.c.topk;
         const d = self.d;
@@ -508,58 +534,80 @@ pub const SlowMoE = struct {
         const nk = N * K;
         const max_tiles: usize = @max(@as(usize, 1), @min(E + (nk + 15) / 16, nk));
         const tot_valid_ptr = st.offsets.slice(E, 1).ptr;
+        const need_router_bwd = !stop_dh2 or !skip_router_grads or (allow_wrt and self.c.topic_ema > 0 and !self.c.topic_only);
 
-        // 1. Backward through weighted combine -> dy_perm, dtopk_w (handles padded pairs with p < 0)
-        try dev.launch(k.moe_combine_bwd, grid1(nk * 32, 256), .{ 256, 1, 1 }, 0, .{
-            dx_out.ptr, st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, self.dy_perm.ptr, self.dtopk_w.ptr, ci(N), ci(K), ci(d), self.moe_scale,
-        });
-
-        // 2. Re-gather x_perm from h2 (avoids storing per-layer x_perm across all layers)
-        try dev.launch(k.moe_gather_rows, grid1(nk * d, 256), .{ 256, 1, 1 }, 0, .{
-            h2.ptr, st.pair_pos.ptr, self.x_perm.ptr, ci(N), ci(K), ci(d),
-        });
-
-        // 3-5. Zero-sync single-launch grouped W2 bwd -> GELU bwd -> W1 bwd
-        const w1_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w1), lp.w1.len(), 1.0) else null;
-        const w2_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w2), lp.w2.len(), 1.0) else null;
-        if (w1_f16 != null and w2_f16 != null) {
-            try dev.launch(k.moe_grouped_tn_f16, .{ @intCast((d + 63) / 64), @intCast((de + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
-                st.u_perm.ptr, self.dy_perm.ptr, t(G, lp.w2).ptr, st.offsets.ptr, ci(de), ci(d),
-            });
-            try dev.launch(k.moe_grouped_nt_f16, .{ @intCast((de + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
-                self.dy_perm.ptr, w2_f16.?, self.du_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
-            });
-            try dev.launch(k.moe_gelu_bwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
-                st.a_perm.ptr, self.du_perm.ptr, tot_valid_ptr, ci(de),
-            });
-            try dev.launch(k.moe_grouped_tn_f16, .{ @intCast((de + 63) / 64), @intCast((d + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
-                self.x_perm.ptr, self.du_perm.ptr, t(G, lp.w1).ptr, st.offsets.ptr, ci(d), ci(de),
-            });
-            try dev.launch(k.moe_grouped_nt_f16, .{ @intCast((d + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
-                self.du_perm.ptr, w1_f16.?, self.dx_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
-            });
-        } else {
-            try dev.launch(k.moe_grouped_tn_f32, .{ @intCast((d + 31) / 32), @intCast((de + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
-                st.u_perm.ptr, self.dy_perm.ptr, t(G, lp.w2).ptr, st.offsets.ptr, ci(de), ci(d),
-            });
-            try dev.launch(k.moe_grouped_nt_f32, .{ @intCast((de + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
-                self.dy_perm.ptr, t(P, lp.w2).ptr, self.du_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
-            });
-            try dev.launch(k.moe_gelu_bwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
-                st.a_perm.ptr, self.du_perm.ptr, tot_valid_ptr, ci(de),
-            });
-            try dev.launch(k.moe_grouped_tn_f32, .{ @intCast((de + 31) / 32), @intCast((d + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
-                self.x_perm.ptr, self.du_perm.ptr, t(G, lp.w1).ptr, st.offsets.ptr, ci(d), ci(de),
-            });
-            try dev.launch(k.moe_grouped_nt_f32, .{ @intCast((d + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
-                self.du_perm.ptr, t(P, lp.w1).ptr, self.dx_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
+        // 1. Backward through weighted combine -> dy_perm, dtopk_w (needed unless skipping both expert grads, dh2, and router)
+        if (!skip_expert_grads or !stop_dh2 or need_router_bwd) {
+            try dev.launch(k.moe_combine_bwd, grid1(nk * 32, 256), .{ 256, 1, 1 }, 0, .{
+                dx_out.ptr, st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, self.dy_perm.ptr, self.dtopk_w.ptr, ci(N), ci(K), ci(d), self.moe_scale,
             });
         }
 
-        // 6. Scatter dx_perm back into dh2 (+=)
-        try dev.launch(k.moe_scatter_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{
-            self.dx_perm.ptr, st.pair_pos.ptr, dh2.ptr, ci(N), ci(K), ci(d),
-        });
+        // 2. Re-gather x_perm from h2 only when computing expert W1 weight gradients
+        if (!skip_expert_grads) {
+            try dev.launch(k.moe_gather_rows, grid1(nk * d, 256), .{ 256, 1, 1 }, 0, .{
+                h2.ptr, st.pair_pos.ptr, self.x_perm.ptr, ci(N), ci(K), ci(d),
+            });
+        }
+
+        // 3-5. Zero-sync single-launch grouped W2 bwd -> GELU bwd -> W1 bwd
+        const need_expert_bwd = !skip_expert_grads or !stop_dh2;
+        if (need_expert_bwd) {
+            const w1_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w1), lp.w1.len(), 1.0) else null;
+            const w2_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w2), lp.w2.len(), 1.0) else null;
+            if (w1_f16 != null and w2_f16 != null) {
+                if (!skip_expert_grads) {
+                    try dev.launch(k.moe_grouped_tn_f16, .{ @intCast((d + 63) / 64), @intCast((de + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
+                        st.u_perm.ptr, self.dy_perm.ptr, t(G, lp.w2).ptr, st.offsets.ptr, ci(de), ci(d),
+                    });
+                }
+                try dev.launch(k.moe_grouped_nt_f16, .{ @intCast((de + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                    self.dy_perm.ptr, w2_f16.?, self.du_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
+                });
+                try dev.launch(k.moe_gelu_bwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
+                    st.a_perm.ptr, self.du_perm.ptr, tot_valid_ptr, ci(de),
+                });
+                if (!skip_expert_grads) {
+                    try dev.launch(k.moe_grouped_tn_f16, .{ @intCast((de + 63) / 64), @intCast((d + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
+                        self.x_perm.ptr, self.du_perm.ptr, t(G, lp.w1).ptr, st.offsets.ptr, ci(d), ci(de),
+                    });
+                }
+                if (!stop_dh2) {
+                    try dev.launch(k.moe_grouped_nt_f16, .{ @intCast((d + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                        self.du_perm.ptr, w1_f16.?, self.dx_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
+                    });
+                }
+            } else {
+                if (!skip_expert_grads) {
+                    try dev.launch(k.moe_grouped_tn_f32, .{ @intCast((d + 31) / 32), @intCast((de + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
+                        st.u_perm.ptr, self.dy_perm.ptr, t(G, lp.w2).ptr, st.offsets.ptr, ci(de), ci(d),
+                    });
+                }
+                try dev.launch(k.moe_grouped_nt_f32, .{ @intCast((de + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                    self.dy_perm.ptr, t(P, lp.w2).ptr, self.du_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
+                });
+                try dev.launch(k.moe_gelu_bwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
+                    st.a_perm.ptr, self.du_perm.ptr, tot_valid_ptr, ci(de),
+                });
+                if (!skip_expert_grads) {
+                    try dev.launch(k.moe_grouped_tn_f32, .{ @intCast((de + 31) / 32), @intCast((d + 15) / 16), @intCast(E) }, .{ 128, 1, 1 }, 0, .{
+                        self.x_perm.ptr, self.du_perm.ptr, t(G, lp.w1).ptr, st.offsets.ptr, ci(d), ci(de),
+                    });
+                }
+                if (!stop_dh2) {
+                    try dev.launch(k.moe_grouped_nt_f32, .{ @intCast((d + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
+                        self.du_perm.ptr, t(P, lp.w1).ptr, self.dx_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
+                    });
+                }
+            }
+        }
+
+        // 6. Scatter dx_perm back into dh2 (+=) when propagating below this layer
+        if (!stop_dh2) {
+            try dev.launch(k.moe_scatter_bwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{
+                self.dx_perm.ptr, st.pair_pos.ptr, dh2.ptr, ci(N), ci(K), ci(d),
+            });
+        }
         if (self.c.topic_ema > 0) {
             if (self.addon) |ad| {
                 try ad.backwardLayer(l, k, h2, dx_out, dh2, N);
@@ -567,6 +615,7 @@ pub const SlowMoE = struct {
         }
 
         // 7. Router backward (including Switch load-balancing gradient) -> dW_r[, dW_rt] and dh2 += ...
+        if (!need_router_bwd) return;
         const f_src = if (self.c.bal_ema >= 1.0) st.bank_f else st.bank_f_ema;
         try dev.launch(k.fm_route_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
             st.probs.ptr,    st.topk_idx.ptr, st.topk_w.ptr, self.dtopk_w.ptr,
@@ -584,24 +633,29 @@ pub const SlowMoE = struct {
         }
         if (self.c.topic_ema > 0) {
             const B_cur = N / doc_tc;
-            try dev.launch(k.moe_topic_ema_fwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
-                h2.ptr, self.s_topic.ptr, ccount_ptr, ci(B_cur), ci(doc_tc), ci(d), self.c.topic_ema,
-            });
-            if (self.c.topic_only) {
-                try dev.gemm(true, false, d, E, N, 1, self.s_topic, self.dr_logits, 0, t(G, lp.wr));
-                try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wr), 0, self.ds_topic);
-            } else {
-                try dev.gemm(true, false, d, E, N, 1, h2, self.dr_logits, 0, t(G, lp.wr));
-                try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wr), 1, dh2);
-                try dev.gemm(true, false, d, E, N, 1, self.s_topic, self.dr_logits, 0, t(G, lp.wrt));
-                try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wrt), 0, self.ds_topic);
+            const need_topic_vec = !skip_router_grads or (allow_wrt and !self.c.topic_only);
+            if (need_topic_vec) {
+                try dev.launch(k.moe_topic_ema_fwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
+                    h2.ptr, self.s_topic.ptr, ccount_ptr, ci(B_cur), ci(doc_tc), ci(d), self.c.topic_ema,
+                });
             }
-            try dev.launch(k.moe_topic_ema_bwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
-                self.ds_topic.ptr, dh2.ptr, ccount_ptr, ci(B_cur), ci(doc_tc), ci(d), self.c.topic_ema,
-            });
+            if (self.c.topic_only) {
+                if (!skip_router_grads) try dev.gemm(true, false, d, E, N, 1, self.s_topic, self.dr_logits, 0, t(G, lp.wr));
+                if (!stop_dh2) try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wr), 0, self.ds_topic);
+            } else {
+                if (!skip_router_grads) try dev.gemm(true, false, d, E, N, 1, h2, self.dr_logits, 0, t(G, lp.wr));
+                if (!stop_dh2) try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wr), 1, dh2);
+                if (!skip_router_grads or allow_wrt) try dev.gemm(true, false, d, E, N, 1, self.s_topic, self.dr_logits, 0, t(G, lp.wrt));
+                if (!stop_dh2) try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wrt), 0, self.ds_topic);
+            }
+            if (!stop_dh2) {
+                try dev.launch(k.moe_topic_ema_bwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
+                    self.ds_topic.ptr, dh2.ptr, ccount_ptr, ci(B_cur), ci(doc_tc), ci(d), self.c.topic_ema,
+                });
+            }
         } else {
-            try dev.gemm(true, false, d, E, N, 1, h2, self.dr_logits, 0, t(G, lp.wr));
-            try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wr), 1, dh2);
+            if (!skip_router_grads) try dev.gemm(true, false, d, E, N, 1, h2, self.dr_logits, 0, t(G, lp.wr));
+            if (!stop_dh2) try dev.gemm(false, true, N, d, E, 1, self.dr_logits, t(P, lp.wr), 1, dh2);
         }
     }
 

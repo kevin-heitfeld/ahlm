@@ -115,6 +115,7 @@ pub const AddonMoE = struct {
     layers: []LayerAddon,
     scalar: Buf, // [1] for grad norm
     slot_scales_d: Buf, // [M] per-slot stiffness LR multiplier
+    slot_sq_d: Buf, // [M] GPU scratch for zero-sync slot stiffness reduction
     // Host prototype & baseline metadata (synchronized across all layers by slot index)
     n_claimed: usize = 0,
     has_mu0: bool = false,
@@ -212,7 +213,9 @@ pub const AddonMoE = struct {
 
         const scalar = try arena.f32s(1);
         const slot_scales_d = try arena.f32s(M);
+        const slot_sq_d = try arena.f32s(M);
         try dev.upload(f32, slot_scales_d, slot_scales_h);
+        try dev.zero(f32, slot_sq_d);
         return .{
             .gpa = gpa,
             .dev = dev,
@@ -224,6 +227,7 @@ pub const AddonMoE = struct {
             .layers = layers,
             .scalar = scalar,
             .slot_scales_d = slot_scales_d,
+            .slot_sq_d = slot_sq_d,
             .mu0_h = mu0_h,
             .sigma0_h = sigma0_h,
             .protos_h = protos_h,
@@ -260,38 +264,30 @@ pub const AddonMoE = struct {
         self.has_mu0 = true;
     }
 
-    /// N23 compute per-slot quartic displacement stiffness from `B` across layers and upload to GPU:
+    /// N23/N25 zero-sync GPU per-slot quartic displacement stiffness from `B` across layers:
     ///   scale[m] = 1 / (1 + slot_stiff * max(0, rms(B_m) / ref - 0.25)^4)
-    /// so freshly claimed slots keep 1.0x plasticity while mature domain slots resist overwriting.
-    pub fn updateSlotStiffness(self: *AddonMoE) !void {
+    /// Runs completely on GPU with zero PCIe syncs during the stream.
+    pub fn updateSlotStiffness(self: *AddonMoE, k: *const ops.Kernels) !void {
         if (self.c.slot_stiff <= 0.0 or self.n_claimed == 0) return;
         const dr: usize = self.d * @as(usize, self.c.rank);
-        const mdr: usize = self.n_claimed * dr;
-        const tmp = try self.gpa.alloc(f32, mdr);
-        defer self.gpa.free(tmp);
-        var sq_slot: [32]f64 = @splat(0);
+        try self.dev.zero(f32, self.slot_sq_d);
         for (self.layers) |la| {
-            try self.dev.download(f32, tmp, la.B.slice(0, mdr));
-            for (0..self.n_claimed) |m| {
-                const sl = tmp[m * dr ..][0..dr];
-                var s: f64 = 0;
-                for (sl) |v| s += @as(f64, v) * @as(f64, v);
-                sq_slot[m] += s;
-            }
+            try self.dev.launch(k.addon_slot_sq_accum, .{ @intCast(self.n_claimed), 1, 1 }, .{ 256, 1, 1 }, 0, .{
+                la.B.ptr, self.slot_sq_d.ptr, ci(self.n_claimed), ci(dr),
+            });
         }
-        const denom: f64 = @floatFromInt(self.n_layers * dr);
-        const ref_sc: f64 = if (self.c.clip > 0.0) @as(f64, self.c.clip) * 0.25 else 0.0125;
-        for (0..self.c.experts) |m| {
-            if (m >= self.n_claimed) {
-                self.slot_scales_h[m] = 1.0;
-                continue;
-            }
-            const rms = @sqrt(sq_slot[m] / denom);
-            const ex = @max(@as(f64, 0.0), rms / ref_sc - 0.25);
-            const ex4 = (ex * ex) * (ex * ex);
-            self.slot_scales_h[m] = @floatCast(1.0 / (1.0 + @as(f64, self.c.slot_stiff) * ex4));
-        }
-        try self.dev.upload(f32, self.slot_scales_d, self.slot_scales_h);
+        const inv_denom: f32 = 1.0 / @as(f32, @floatFromInt(self.n_layers * dr));
+        const ref_sc: f32 = if (self.c.clip > 0.0) self.c.clip * 0.25 else 0.0125;
+        const inv_ref: f32 = 1.0 / ref_sc;
+        try self.dev.launch(k.addon_slot_scales_finalize, grid1(self.c.experts, 32), .{ 32, 1, 1 }, 0, .{
+            self.slot_sq_d.ptr, self.slot_scales_d.ptr, ci(self.c.experts), ci(self.n_claimed),
+            inv_denom,          inv_ref,                self.c.slot_stiff,
+        });
+    }
+
+    /// Download `slot_scales_d` once at the end of a run for `summary.json` diagnostics.
+    pub fn syncSlotScalesToHost(self: *AddonMoE) !void {
+        try self.dev.download(f32, self.slot_scales_h, self.slot_scales_d);
     }
 
     /// Observe per-layer document topic vectors `doc_topics[l][0..d]` and base surprisal `doc_bpb`:
@@ -792,8 +788,10 @@ test "AddonMoE N23: mean-centering removes anisotropy, radial EnWiki dead-zone z
     for (d .. 2 * d) |c_i| ood1_mag += @abs(xout_h[c_i]);
     try std.testing.expect(ood1_mag > 1e-3);
 
-    // Slot stiffness: slot 0 (displaced) must stiffen sharply (< 0.1), slot 1 (B=0) must stay 1.0!
-    try am.updateSlotStiffness();
-    try std.testing.expect(am.slot_scales_h[0] < 0.1);
+    // Slot stiffness (N25 GPU kernel): slot 0 (B=0.04, ref=0.0125 -> r=3.2, ex=2.95, 1/(1+12*2.95^4) ≈ 0.00110)
+    try am.updateSlotStiffness(&k);
+    try am.syncSlotScalesToHost();
+    const expected_s0: f32 = 1.0 / (1.0 + 12.0 * std.math.pow(f32, 0.04 / 0.0125 - 0.25, 4.0));
+    try std.testing.expectApproxEqAbs(expected_s0, am.slot_scales_h[0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), am.slot_scales_h[1], 1e-6);
 }

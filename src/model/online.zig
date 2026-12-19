@@ -1888,7 +1888,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     });
                                     try log.flush();
                                 }
-                                if (o.addon.slot_stiff > 0.0) try am.updateSlotStiffness();
+                                if (o.addon.slot_stiff > 0.0) try am.updateSlotStiffness(&model.k);
                             }
                         }
                         // N14/N19 periodic refresh of functional anchor pool:
@@ -2183,42 +2183,46 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             try dev.copy(f32, tl_all.slice(target_slot * L_rep * 256, L_rep * 256), model.logits.slice(0, L_rep * 256));
                         }
 
-                        // Pre-consolidation KL diagnostic (M = 0)
+                        // Pre-consolidation KL diagnostic (M = 0) — skipped on non-logged cycles when kl_thresh == 0 and !sel_active (N25 exact speedup)
                         const inv_temp: f32 = 1.0 / o.distill_temp;
-                        try model.resetMem();
-                        for (0..n_mbs) |mb| {
-                            const s0 = mb * b_step_max;
-                            const bn = @min(b_step_max, n_sel - s0);
-                            model.setShape(bn, L_rep);
-                            model.setMemMode(bn, L_rep, false);
-                            for (0..bn) |b| {
-                                const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
-                                const p_len = rep_prompt_lens[s0 + b];
-                                const in_b = inputs[b * L_rep ..][0..L_rep];
-                                const tg_b = targets[b * L_rep ..][0..L_rep];
-                                in_b[0] = @intCast(cfgmod.bos);
-                                for (0..L_rep) |t| {
-                                    tg_b[t] = if (t < p_len) -1 else seq_b[t];
-                                    if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                        const want_con_log = (con_cycles <= 5 or con_cycles % 16 == 0);
+                        const need_kl_diag = (sel_active or o.kl_thresh > 0.0 or want_con_log);
+                        if (need_kl_diag) {
+                            try model.resetMem();
+                            for (0..n_mbs) |mb| {
+                                const s0 = mb * b_step_max;
+                                const bn = @min(b_step_max, n_sel - s0);
+                                model.setShape(bn, L_rep);
+                                model.setMemMode(bn, L_rep, false);
+                                for (0..bn) |b| {
+                                    const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                    const p_len = rep_prompt_lens[s0 + b];
+                                    const in_b = inputs[b * L_rep ..][0..L_rep];
+                                    const tg_b = targets[b * L_rep ..][0..L_rep];
+                                    in_b[0] = @intCast(cfgmod.bos);
+                                    for (0..L_rep) |t| {
+                                        tg_b[t] = if (t < p_len) -1 else seq_b[t];
+                                        if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                    }
                                 }
+                                try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
+                                try model.forward(false);
+                                const n_tok = bn * L_rep;
+                                if (sel_use_ce) try model.getLosses(ce_before_h[s0 * L_rep ..][0..n_tok]);
+                                try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
+                                    model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
+                                    ops.ci(n_tok),    ops.ci(256),                                     @as(f32, 0.0),     @as(f32, 1.0),
+                                    @as(f32, 0.0),    @as(f32, 0.0),                                   @as(f32, 0.0),
+                                });
+                                try model.getLosses(kl_before_h[s0 * L_rep ..][0..n_tok]);
                             }
-                            try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
-                            try model.forward(false);
-                            const n_tok = bn * L_rep;
-                            if (sel_use_ce) try model.getLosses(ce_before_h[s0 * L_rep ..][0..n_tok]);
-                            try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
-                                model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
-                                ops.ci(n_tok),    ops.ci(256),                                     @as(f32, 0.0),     @as(f32, 1.0),
-                                @as(f32, 0.0),    @as(f32, 0.0),                                   @as(f32, 0.0),
-                            });
-                            try model.getLosses(kl_before_h[s0 * L_rep ..][0..n_tok]);
+                            for (0..n_sel) |r| for (rep_prompt_lens[r]..L_rep) |t| {
+                                const kl_v = kl_before_h[r * L_rep + t];
+                                con_kl_before_sum += kl_v;
+                                con_kl_tokens += 1;
+                                if (o.kl_thresh <= 0.0 or kl_v >= o.kl_thresh) con_kl_active_tokens += 1;
+                            };
                         }
-                        for (0..n_sel) |r| for (rep_prompt_lens[r]..L_rep) |t| {
-                            const kl_v = kl_before_h[r * L_rep + t];
-                            con_kl_before_sum += kl_v;
-                            con_kl_tokens += 1;
-                            if (o.kl_thresh <= 0.0 or kl_v >= o.kl_thresh) con_kl_active_tokens += 1;
-                        };
 
                         // 3. Slow-weight distillation steps (M = 0, FastMem params frozen).
                         // When A_anc > 0, each mini-batch mixes b_rep replay sequences with A_anc
@@ -2427,20 +2431,28 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     model.setMoeFreeReg(o.router_free_reg, moe_stiff_d, if (pin_cur_b) 1 else bn_rep);
                                 }
                             }
-                            try model.backward();
                             if (comptime M == bdet.Model) {
+                                const bwd_scope: bdet.Model.BackwardScope = switch (o.consolidate_scope) {
+                                    .main_moe => .main_moe,
+                                    .addon_only => .addon_only,
+                                    else => .full,
+                                };
+                                try model.backwardEx(bwd_scope, o.router_adapt);
                                 if (o.router_adapt and o.router_free_reg > 0) model.setMoeFreeReg(0.0, null, 0);
+                            } else {
+                                try model.backward();
                             }
                             switch (o.consolidate_scope) {
                                 .all => try model.zeroMemGrads(),
                                 .upper => try model.zeroLowerGrads(),
                                 .upper_ffn => try model.zeroUpperNonFfnGrads(true),
                                 .main_ffn => try model.zeroUpperNonFfnGrads(false),
-                                .main_moe => if (comptime M == bdet.Model) try model.zeroNonMoeGradsEx(o.router_adapt) else try model.zeroNonMoeGrads(),
+                                .main_moe => if (comptime M != bdet.Model) try model.zeroNonMoeGrads(),
                                 .addon_only => {},
                             }
                             updates += 1;
                             hp.lr = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;
+                            hp.async_norm = !(want_con_log and step + 1 == o.consolidate_steps);
                             if (o.consolidate_scope == .addon_only) {
                                 last_gn = 0;
                                 if (comptime M == bdet.Model) {
@@ -2448,7 +2460,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 }
                             } else {
                                 last_gn = if (comptime M == bdet.Model)
-                                    (if (moe_stiff_d) |sb| try model.optimizerStepMoeStiffEx(hp, sb, o.router_adapt, o.router_lr_scale) else try model.optimizerStep(hp))
+                                    (if (o.consolidate_scope == .main_moe)
+                                        try model.optimizerStepMoeStiffEx(hp, moe_stiff_d, o.router_adapt, o.router_lr_scale)
+                                    else
+                                        try model.optimizerStep(hp))
                                 else
                                     try model.optimizerStep(hp);
                                 if (comptime M == bdet.Model) {
@@ -2470,10 +2485,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                             });
                                         }
                                     }
-                                    // N14/N21 hard L_inf trust-region projection around θ_0 (0% idle decay, strict active bound).
+                                    // N14/N21/N25 hard L_inf trust-region projection around θ_0 (MoE-scoped for main_moe).
                                     if (comptime M == bdet.Model) {
-                                        if (o.router_adapt and o.router_clip > 0) {
-                                            try model.clipMoeParams(p0, o.anchor_clip, o.router_clip);
+                                        if (o.consolidate_scope == .main_moe and (o.anchor_clip > 0 or (o.router_adapt and o.router_clip > 0))) {
+                                            const rc_eff: f32 = if (o.router_adapt) (if (o.router_clip > 0) o.router_clip else o.anchor_clip) else 0.0;
+                                            try model.clipMoeParams(p0, o.anchor_clip, rc_eff);
                                         } else if (o.anchor_clip > 0) {
                                             const n_tot = model.paramTotal();
                                             try dev.launch(model.k.anchor_clip, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
@@ -2488,63 +2504,66 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     }
                                 }
                             }
+                            hp.async_norm = false;
                             drv.version += 1;
                             drv.theta_version += 1;
                             drv.bytes_trained += n_act;
                         }
 
-                        // Post-consolidation KL diagnostic (M = 0)
-                        try model.resetMem();
-                        for (0..n_mbs) |mb| {
-                            const s0 = mb * b_step_max;
-                            const bn = @min(b_step_max, n_sel - s0);
-                            const n_tok = bn * L_rep;
-                            model.setShape(bn, L_rep);
-                            model.setMemMode(bn, L_rep, false);
-                            for (0..bn) |b| {
-                                const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
-                                const p_len = rep_prompt_lens[s0 + b];
-                                const in_b = inputs[b * L_rep ..][0..L_rep];
-                                const tg_b = targets[b * L_rep ..][0..L_rep];
-                                in_b[0] = @intCast(cfgmod.bos);
-                                for (0..L_rep) |t| {
-                                    tg_b[t] = if (t < p_len) -1 else seq_b[t];
-                                    if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                        // Post-consolidation KL diagnostic (M = 0) — skipped on non-logged cycles when !need_kl_diag
+                        if (need_kl_diag) {
+                            try model.resetMem();
+                            for (0..n_mbs) |mb| {
+                                const s0 = mb * b_step_max;
+                                const bn = @min(b_step_max, n_sel - s0);
+                                const n_tok = bn * L_rep;
+                                model.setShape(bn, L_rep);
+                                model.setMemMode(bn, L_rep, false);
+                                for (0..bn) |b| {
+                                    const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                    const p_len = rep_prompt_lens[s0 + b];
+                                    const in_b = inputs[b * L_rep ..][0..L_rep];
+                                    const tg_b = targets[b * L_rep ..][0..L_rep];
+                                    in_b[0] = @intCast(cfgmod.bos);
+                                    for (0..L_rep) |t| {
+                                        tg_b[t] = if (t < p_len) -1 else seq_b[t];
+                                        if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                    }
                                 }
+                                try model.setBatch(inputs[0..n_tok], targets[0..n_tok]);
+                                try model.forward(false);
+                                if (sel_use_ce) try model.getLosses(ce_after_h[s0 * L_rep ..][0..n_tok]);
+                                try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
+                                    model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
+                                    ops.ci(n_tok),    ops.ci(256),                                     @as(f32, 0.0),     @as(f32, 1.0),
+                                    @as(f32, 0.0),    @as(f32, 0.0),                                   @as(f32, 0.0),
+                                });
+                                try model.getLosses(kl_after_h[s0 * L_rep ..][0..n_tok]);
                             }
-                            try model.setBatch(inputs[0..n_tok], targets[0..n_tok]);
-                            try model.forward(false);
-                            if (sel_use_ce) try model.getLosses(ce_after_h[s0 * L_rep ..][0..n_tok]);
-                            try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
-                                model.logits.ptr, tl_all.slice(s0 * L_rep * 256, n_tok * 256).ptr, model.targets.ptr, model.loss_tok.ptr,
-                                ops.ci(n_tok),    ops.ci(256),                                     @as(f32, 0.0),     @as(f32, 1.0),
-                                @as(f32, 0.0),    @as(f32, 0.0),                                   @as(f32, 0.0),
-                            });
-                            try model.getLosses(kl_after_h[s0 * L_rep ..][0..n_tok]);
-                        }
-                        var cyc_kb: f64 = 0;
-                        var cyc_ka: f64 = 0;
-                        var cyc_sep: usize = 0;
-                        var cyc_ntok: usize = 0;
-                        for (0..n_sel) |r| for (rep_prompt_lens[r]..L_rep) |t| {
-                            cyc_kb += kl_before_h[r * L_rep + t];
-                            cyc_ka += kl_after_h[r * L_rep + t];
-                            con_kl_after_sum += kl_after_h[r * L_rep + t];
-                            if (isHeaderSep(rep_bytes[r * L_rep + t])) cyc_sep += 1;
-                            cyc_ntok += 1;
-                        };
-                        if (con_cycles <= 5 or con_cycles % 16 == 0) {
-                            const prev_slot: usize = if (gen_start < n_sel) gen_start else 0;
-                            var prev_txt: [56]u8 = undefined;
-                            const plen = @min(prev_txt.len, L_rep);
-                            for (0..plen) |pi| {
-                                const ch = rep_bytes[prev_slot * L_rep + pi];
-                                prev_txt[pi] = if (ch >= 32 and ch < 127) ch else if (ch == '\n') '|' else '?';
+                            var cyc_kb: f64 = 0;
+                            var cyc_ka: f64 = 0;
+                            var cyc_sep: usize = 0;
+                            var cyc_ntok: usize = 0;
+                            for (0..n_sel) |r| for (rep_prompt_lens[r]..L_rep) |t| {
+                                cyc_kb += kl_before_h[r * L_rep + t];
+                                cyc_ka += kl_after_h[r * L_rep + t];
+                                con_kl_after_sum += kl_after_h[r * L_rep + t];
+                                if (isHeaderSep(rep_bytes[r * L_rep + t])) cyc_sep += 1;
+                                cyc_ntok += 1;
+                            };
+                            if (want_con_log) {
+                                const prev_slot: usize = if (gen_start < n_sel) gen_start else 0;
+                                var prev_txt: [56]u8 = undefined;
+                                const plen = @min(prev_txt.len, L_rep);
+                                for (0..plen) |pi| {
+                                    const ch = rep_bytes[prev_slot * L_rep + pi];
+                                    prev_txt[pi] = if (ch >= 32 and ch < 127) ch else if (ch == '\n') '|' else '?';
+                                }
+                                try log.print("  consolidate #{d} (doc {d}): kl {d:.4} -> {d:.4}, |g| {d:.3}, sep {d:.3}, {s}=\"{s}\"\n", .{
+                                    con_cycles, i + 1, cyc_kb / @as(f64, @floatFromInt(cyc_ntok)), cyc_ka / @as(f64, @floatFromInt(cyc_ntok)), last_gn, @as(f64, @floatFromInt(cyc_sep)) / @as(f64, @floatFromInt(cyc_ntok)), if (is_dream) "dream" else "sample", prev_txt[0..plen],
+                                });
+                                try log.flush();
                             }
-                            try log.print("  consolidate #{d} (doc {d}): kl {d:.4} -> {d:.4}, |g| {d:.3}, sep {d:.3}, {s}=\"{s}\"\n", .{
-                                con_cycles, i + 1, cyc_kb / @as(f64, @floatFromInt(cyc_ntok)), cyc_ka / @as(f64, @floatFromInt(cyc_ntok)), last_gn, @as(f64, @floatFromInt(cyc_sep)) / @as(f64, @floatFromInt(cyc_ntok)), if (is_dream) "dream" else "sample", prev_txt[0..plen],
-                            });
-                            try log.flush();
                         }
 
                         // 4. Release FastMem state M (none / uniform / per-bank selective)
@@ -3203,6 +3222,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         }
 
         if (addon_moe) |*am| {
+            try am.syncSlotScalesToHost();
             try j.key("addon");
             try j.beginObject();
             try j.fieldInt("experts", o.addon.experts);

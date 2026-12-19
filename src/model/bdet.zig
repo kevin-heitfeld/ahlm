@@ -358,7 +358,16 @@ pub const Model = struct {
         }
     }
 
+    pub const BackwardScope = enum { full, main_moe, addon_only };
+
     pub fn backward(self: *Model) !void {
+        return self.backwardEx(.full, true);
+    }
+
+    /// N25 exact scoped backward: when `scope` is `.main_moe` or `.addon_only`, skips all frozen
+    /// dense weight-gradient GEMMs, skips zeroing frozen `G` regions (`580 MB` saved in `addon_only`),
+    /// and stops immediately after `main_hi` (skipping `FastMem`, `main_lo`, router, `enc`, `embed`).
+    pub fn backwardEx(self: *Model, scope: BackwardScope, allow_wrt: bool) !void {
         const z = perf.zone("bdet.backward");
         defer z.end();
         const dev = self.dev;
@@ -375,27 +384,38 @@ pub const Model = struct {
         const rms_blocks: u32 = @intCast(@min((N + 7) / 8, @as(usize, dev.sm_count) * 8));
         const rms_shared: u32 = @intCast(8 * d * @sizeOf(f32));
         const h = self.enc.output();
+        const scoped_hi = (scope == .main_moe or scope == .addon_only) and c.mem.enabled() and self.main_hi != null;
 
-        try dev.zero(f32, G);
+        if (!scoped_hi) {
+            try dev.zero(f32, G);
+        } else if (scope == .main_moe) {
+            const moe_len = lay.aux_off - lay.moe_off;
+            if (moe_len > 0) try dev.zero(f32, G.slice(lay.moe_off, moe_len));
+        }
         try dev.zero(f32, self.dprob.slice(0, N));
         // head, final norm, decoder
-        try dev.gemm(true, false, d, 256, N, 1, self.hf, self.logits, 0, t(G, lay.wout));
+        if (!scoped_hi) try dev.gemm(true, false, d, 256, N, 1, self.hf, self.logits, 0, t(G, lay.wout));
         try dev.gemm(false, true, N, d, 256, 1, self.logits, t(P, lay.wout), 0, self.dh);
         try dev.zero(f32, self.dx.slice(0, N * d));
-        try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.dec.output().ptr, t(P, lay.gf).ptr, self.rf.ptr, self.dh.ptr, self.dx.ptr, t(G, lay.gf).ptr, ci(N), ci(d) });
-        try self.dec.backward(dev, k, P, G, self.ws, self.dx); // dx = d y
+        const dgf_ptr: u64 = if (scoped_hi) 0 else t(G, lay.gf).ptr;
+        try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.dec.output().ptr, t(P, lay.gf).ptr, self.rf.ptr, self.dh.ptr, self.dx.ptr, dgf_ptr, ci(N), ci(d) });
+        try self.dec.backwardEx(dev, k, P, G, self.ws, self.dx, scoped_hi, false, false, true, false); // dx = d y
         // dechunk: dh = dy (residual), dzs, dp (straight-through confidence)
         try dev.zero(f32, self.dzs.slice(0, B * Tc * d));
         try dev.launch(k.dechunk_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.dx.ptr, self.zs.ptr, self.cid.ptr, self.bnd.ptr, self.dzs.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
-        try dev.copy(f32, self.dh.slice(0, N * d), self.dx.slice(0, N * d));
+        if (!scoped_hi) try dev.copy(f32, self.dh.slice(0, N * d), self.dx.slice(0, N * d));
         // smoothing -> d(main output) into dx (reused as chunk gradient buffer [B, Tc, d])
         const main_out = if (self.main_hi) |*mh| mh.output() else if (c.mem.enabled()) self.fm_out else self.main.output();
         const dmain = self.dx.slice(0, B * Tc * d);
         try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ main_out.ptr, self.zs.ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.dzs.ptr, dmain.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
-        if (self.aux.nh > 0) try self.aux.backward(dev, P, G, main_out, dmain, B * Tc);
+        if (!scoped_hi and self.aux.nh > 0) try self.aux.backward(dev, P, G, main_out, dmain, B * Tc);
         if (c.mem.enabled()) {
             if (self.main_hi) |*mh| {
                 mh.moe = if (self.moe) |*mo| mo else null;
+                if (scoped_hi) {
+                    try mh.backwardEx(dev, k, P, G, self.ws, dmain, true, scope == .addon_only, true, scope == .main_moe and allow_wrt, true);
+                    return;
+                }
                 try mh.backward(dev, k, P, G, self.ws, dmain);
             }
             try self.fm.backward(dev, k, P, G, self.main.output(), dmain);
@@ -590,10 +610,11 @@ pub const Model = struct {
         return self.extractEmbedMode(body_bytes, 0, out_embed);
     }
 
-    /// N19–N21 per-expert stiffened sparse AdamW step for `consolidate_scope == .main_moe`:
-    /// updates SlowMoE `(w1, w2)` tensors with effective LR `hp.lr * stiff_buf[l * E + e]`,
+    /// N19–N25 MoE-scoped sparse AdamW step for `consolidate_scope == .main_moe`:
+    /// updates SlowMoE `(w1, w2)` tensors with effective LR `hp.lr * stiff_buf[l * E + e]` (or `hp.lr` if `stiff_buf == null`),
     /// and optionally updates topic router `wrt` with `hp.lr * router_lr_scale` when `allow_wrt` is true.
-    pub fn optimizerStepMoeStiffEx(self: *Model, hp: ops.AdamW, stiff_buf: Buf, allow_wrt: bool, router_lr_scale: f32) !f32 {
+    /// Computes `sumsq` strictly over `lay.moe` (skipping frozen dense zero-grads).
+    pub fn optimizerStepMoeStiffEx(self: *Model, hp: ops.AdamW, stiff_buf: ?Buf, allow_wrt: bool, router_lr_scale: f32) !f32 {
         const z = perf.zone("bdet.optimizer");
         defer z.end();
         const E: usize = self.c.moe.experts;
@@ -602,14 +623,14 @@ pub const Model = struct {
         if (self.opt.params_f16.ptr != 0) dev.bindParamsShadow(self.params, self.opt.params_f16);
         self.step += 1;
         try dev.zero(f32, self.scalar);
-        const nl = if (self.c.aux.probe) self.lay.aux_off else self.grads.len;
-        try dev.launch(self.k.sumsq, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.grads.ptr, @as(i64, @intCast(nl)), self.scalar.ptr });
+        const moe_len = self.lay.aux_off - self.lay.moe_off;
+        try dev.launch(self.k.sumsq, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.grads.slice(self.lay.moe_off, moe_len).ptr, @as(i64, @intCast(moe_len)), self.scalar.ptr });
         const s: f32 = @floatFromInt(self.step);
         const bc1 = 1 - std.math.pow(f32, hp.beta1, s);
         const bc2 = 1 - std.math.pow(f32, hp.beta2, s);
         const elem_per_exp: i64 = @intCast(@as(usize, self.c.d_model) * @as(usize, self.c.moe.d_exp));
         for (self.lay.moe, 0..) |lp, l| {
-            const st_l = stiff_buf.slice(l * E, E);
+            const st_ptr: u64 = if (stiff_buf) |sb| sb.slice(l * E, E).ptr else 0;
             inline for (.{ lp.w1, lp.w2 }) |ten| {
                 const n = ten.len();
                 const p16_ptr: u64 = if (self.opt.params_f16.ptr != 0) self.opt.params_f16.slice(ten.off, n).ptr else 0;
@@ -618,7 +639,7 @@ pub const Model = struct {
                     t(self.params, ten).ptr, p16_ptr,
                     t(self.grads, ten).ptr,  t(self.adam_m, ten).ptr,
                     t(self.adam_v, ten).ptr, self.scalar.ptr,
-                    st_l.ptr,                @as(i64, @intCast(n)),
+                    st_ptr,                  @as(i64, @intCast(n)),
                     elem_per_exp,            hp.lr,
                     hp.beta1,                hp.beta2,
                     hp.eps,                  wd,
@@ -643,6 +664,7 @@ pub const Model = struct {
                 });
             }
         }
+        if (hp.async_norm) return 0.0;
         var sq: [1]f32 = undefined;
         try dev.download(f32, &sq, self.scalar);
         return @sqrt(sq[0]);
@@ -1602,4 +1624,157 @@ test "B-det N21 SlowMoE residual scaling and stiffness-aware topic-router free-e
     var free_mass_after: f64 = 0;
     for (0..model.Tc) |t_i| free_mass_after += probs_after[t_i * E + 2] + probs_after[t_i * E + 3];
     try testing.expect(free_mass_after > free_mass_before + 0.05);
+}
+
+test "B-det N25 exact scoped backwardEx matches full backward across 2 main_hi layers (SlowMoE + AddonMoE)" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    // 4 main layers with FastMem after layer 2 -> 2 main_hi layers (tests l=1 -> l=0 propagation + l=0 early stop!)
+    const c: bc.BdetConfig = .{
+        .d_model = 32,
+        .n_heads = 1,
+        .d_ff = 64,
+        .enc_layers = 1,
+        .main_layers = 4,
+        .dec_layers = 1,
+        .enc_window = 7,
+        .dec_window = 7,
+        .n_max = 4,
+        .seq_len = 24,
+        .mem = .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .layer = 2 },
+        .moe = .{ .experts = 4, .topk = 2, .d_exp = 16, .topic_ema = 0.25, .bal_ema = 1.0 },
+    };
+    const B: usize = 2;
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+    const p0_h = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p0_h);
+    model.initParams(p0_h, 0x2525);
+    try model.setParams(p0_h);
+
+    var inputs: [B * 24]i32 = undefined;
+    var targets: [B * 24]i32 = undefined;
+    var doc0: [24]u8 = undefined;
+    for (0..B) |b| {
+        inputs[b * 24] = 256;
+        for (0..24) |t_i| {
+            const sym: u8 = @intCast((b * 37 + t_i * 13 + 65) % 256);
+            if (b == 0) doc0[t_i] = sym;
+            targets[b * 24 + t_i] = sym;
+            if (t_i + 1 < 24) inputs[b * 24 + t_i + 1] = sym;
+        }
+    }
+
+    // Attach a 2-layer AddonMoE with 1 claimed slot matching doc0's actual topic vectors + non-zero B
+    var am = try addonmod.AddonMoE.init(gpa, &dev, .{
+        .experts = 4,
+        .rank = 4,
+        .gate_lo = 0.0,
+        .gate_hi = 0.1,
+        .center = false,
+    }, model.lay.moe.len, c.d_model, model.max_n, 77);
+    defer am.deinit();
+    var tv0: [32]f32 = undefined;
+    var tv1: [32]f32 = undefined;
+    var tv_slices = [_][]f32{ &tv0, &tv1 };
+    _ = try model.extractTopicMeans(&doc0, &tv_slices);
+    _ = try am.observeAndMaybeClaim(&.{ &tv0, &tv1 }, 2.5);
+    const b_init = try gpa.alloc(f32, 4 * 32 * 4);
+    defer gpa.free(b_init);
+    @memset(b_init, 0.02);
+    for (am.layers) |la| try dev.upload(f32, la.B, b_init);
+    model.attachAddon(&am);
+
+    try model.resetMem();
+    model.setShape(B, 24);
+    model.setMemMode(B, 24, false);
+    try model.setBatch(&inputs, &targets);
+
+    // Reference: full backward()
+    try model.forward(true);
+    try am.zeroGrads();
+    try model.backward();
+    const g_full = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g_full);
+    try model.getGrads(g_full);
+    const ad_len = 4 * 32 * 4;
+    const ga_full = try gpa.alloc(f32, model.lay.moe.len * ad_len);
+    defer gpa.free(ga_full);
+    const gb_full = try gpa.alloc(f32, model.lay.moe.len * ad_len);
+    defer gpa.free(gb_full);
+    for (am.layers, 0..) |la, l| {
+        try dev.download(f32, ga_full[l * ad_len ..][0..ad_len], la.gA);
+        try dev.download(f32, gb_full[l * ad_len ..][0..ad_len], la.gB);
+    }
+
+    // Check 1: backwardEx(.main_moe, false) matches w1, w2, gA, gB exactly and leaves wr, wrt == 0
+    try model.resetMem();
+    try model.forward(true);
+    try am.zeroGrads();
+    try model.backwardEx(.main_moe, false);
+    const g_moe = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g_moe);
+    try model.getGrads(g_moe);
+    for (model.lay.moe) |lp| {
+        for (0..lp.wr.len()) |i| try testing.expectEqual(@as(f32, 0.0), g_moe[lp.wr.off + i]);
+        for (0..lp.wrt.len()) |i| try testing.expectEqual(@as(f32, 0.0), g_moe[lp.wrt.off + i]);
+        var max_w1: f32 = 0;
+        for (0..lp.w1.len()) |i| {
+            try testing.expectApproxEqAbs(g_full[lp.w1.off + i], g_moe[lp.w1.off + i], 1e-5);
+            max_w1 = @max(max_w1, @abs(g_moe[lp.w1.off + i]));
+        }
+        var max_w2: f32 = 0;
+        for (0..lp.w2.len()) |i| {
+            try testing.expectApproxEqAbs(g_full[lp.w2.off + i], g_moe[lp.w2.off + i], 1e-5);
+            max_w2 = @max(max_w2, @abs(g_moe[lp.w2.off + i]));
+        }
+        try testing.expect(max_w1 > 1e-5 and max_w2 > 1e-5);
+    }
+    const ga_chk = try gpa.alloc(f32, ad_len);
+    defer gpa.free(ga_chk);
+    const gb_chk = try gpa.alloc(f32, ad_len);
+    defer gpa.free(gb_chk);
+    for (am.layers, 0..) |la, l| {
+        try dev.download(f32, ga_chk, la.gA);
+        try dev.download(f32, gb_chk, la.gB);
+        var max_ga: f32 = 0;
+        for (0..ad_len) |i| {
+            try testing.expectApproxEqAbs(ga_full[l * ad_len + i], ga_chk[i], 1e-5);
+            try testing.expectApproxEqAbs(gb_full[l * ad_len + i], gb_chk[i], 1e-5);
+            max_ga = @max(max_ga, @abs(ga_chk[i]));
+        }
+        try testing.expect(max_ga > 1e-6);
+    }
+
+    // Check 2: backwardEx(.main_moe, true) also matches wrt exactly across both layers
+    try model.resetMem();
+    try model.forward(true);
+    try am.zeroGrads();
+    try model.backwardEx(.main_moe, true);
+    try model.getGrads(g_moe);
+    for (model.lay.moe) |lp| {
+        var max_wrt: f32 = 0;
+        for (0..lp.wrt.len()) |i| {
+            try testing.expectApproxEqAbs(g_full[lp.wrt.off + i], g_moe[lp.wrt.off + i], 1e-5);
+            max_wrt = @max(max_wrt, @abs(g_moe[lp.wrt.off + i]));
+        }
+        try testing.expect(max_wrt > 1e-6);
+    }
+
+    // Check 3: backwardEx(.addon_only, false) matches AddonMoE gA, gB across both layers without touching G
+    try model.resetMem();
+    try model.forward(true);
+    try am.zeroGrads();
+    try model.backwardEx(.addon_only, false);
+    for (am.layers, 0..) |la, l| {
+        try dev.download(f32, ga_chk, la.gA);
+        try dev.download(f32, gb_chk, la.gB);
+        for (0..ad_len) |i| {
+            try testing.expectApproxEqAbs(ga_full[l * ad_len + i], ga_chk[i], 1e-5);
+            try testing.expectApproxEqAbs(gb_full[l * ad_len + i], gb_chk[i], 1e-5);
+        }
+    }
 }

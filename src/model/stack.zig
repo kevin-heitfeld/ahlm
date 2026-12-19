@@ -396,6 +396,28 @@ pub const Stack = struct {
     /// `dx` holds d(output) on entry and d(input) on exit. Parameter gradients are written
     /// (not accumulated) into `G`, except norm gains which are accumulated (G must be zeroed).
     pub fn backward(self: *Stack, dev: *Device, k: *const ops.Kernels, P: Buf, G: Buf, ws: Workspace, dx: Buf) !void {
+        return self.backwardEx(dev, k, P, G, ws, dx, false, false, false, true, false);
+    }
+
+    /// N25 exact scoped backward:
+    ///   - `skip_dense_grads`: skip all dense Transformer parameter-gradient GEMMs & norm `dg` writes (compute `dx` only).
+    ///   - `skip_moe_expert_grads`: skip SlowMoE `dW1`/`dW2` (used by `addon_only`).
+    ///   - `skip_moe_router_grads`: skip SlowMoE `dW_r` (and `dW_rt` unless `allow_moe_wrt` is true).
+    ///   - `stop_at_layer0_moe`: at `l == 0`, skip dense MLP, attention, and norm backward after computing MoE/AddonMoE grads.
+    pub fn backwardEx(
+        self: *Stack,
+        dev: *Device,
+        k: *const ops.Kernels,
+        P: Buf,
+        G: Buf,
+        ws: Workspace,
+        dx: Buf,
+        skip_dense_grads: bool,
+        skip_moe_expert_grads: bool,
+        skip_moe_router_grads: bool,
+        allow_moe_wrt: bool,
+        stop_at_layer0_moe: bool,
+    ) !void {
         const dm = self.dims;
         const N = dm.N();
         const d = dm.d;
@@ -413,26 +435,31 @@ pub const Stack = struct {
             const lp = self.layers[l];
             const a = self.acts[l];
             const f16_acts = dev.fp16_tc and a.h1_f16.ptr != 0 and ws.du_f16.ptr != 0;
-            // MLP
-            try dev.gemm(false, true, N, ff, d, 1, dx, t(P, lp.w2), 0, ws.du);
-            if (f16_acts) {
-                try dev.gemmF16In(true, false, ff, d, N, 1, a.u_f16, 1.0, dx, 512.0, 0, t(G, lp.w2));
-                try dev.launch(k.gelu_bwd_f16, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, ws.du.ptr, ws.du_f16.ptr, @as(i64, @intCast(nff)), @as(f32, 512.0) });
-                try dev.gemmF16In(true, false, d, ff, N, 1, a.h2_f16, 1.0, ws.du_f16, 512.0, 0, t(G, lp.w1));
-                try dev.gemmF16In(false, true, N, d, ff, 1, ws.du_f16, 512.0, t(P, lp.w1), 1.0, 0, ws.dh);
-            } else {
-                try dev.gemm(true, false, ff, d, N, 1, a.u, dx, 0, t(G, lp.w2));
-                try dev.launch(k.gelu_bwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, ws.du.ptr, @as(i64, @intCast(nff)) });
-                try dev.gemm(true, false, d, ff, N, 1, a.h2, ws.du, 0, t(G, lp.w1));
-                try dev.gemm(false, true, N, d, ff, 1, ws.du, t(P, lp.w1), 0, ws.dh);
+            const stop_here = stop_at_layer0_moe and l == 0;
+            // MLP (skipped entirely at l == 0 when stop_at_layer0_moe is true since dense MLP is frozen and parallel to MoE)
+            if (!stop_here) {
+                try dev.gemm(false, true, N, ff, d, 1, dx, t(P, lp.w2), 0, ws.du);
+                if (f16_acts) {
+                    if (!skip_dense_grads) try dev.gemmF16In(true, false, ff, d, N, 1, a.u_f16, 1.0, dx, 512.0, 0, t(G, lp.w2));
+                    try dev.launch(k.gelu_bwd_f16, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, ws.du.ptr, ws.du_f16.ptr, @as(i64, @intCast(nff)), @as(f32, 512.0) });
+                    if (!skip_dense_grads) try dev.gemmF16In(true, false, d, ff, N, 1, a.h2_f16, 1.0, ws.du_f16, 512.0, 0, t(G, lp.w1));
+                    try dev.gemmF16In(false, true, N, d, ff, 1, ws.du_f16, 512.0, t(P, lp.w1), 1.0, 0, ws.dh);
+                } else {
+                    if (!skip_dense_grads) try dev.gemm(true, false, ff, d, N, 1, a.u, dx, 0, t(G, lp.w2));
+                    try dev.launch(k.gelu_bwd, gelu_grid, .{ 256, 1, 1 }, 0, .{ a.a.ptr, ws.du.ptr, @as(i64, @intCast(nff)) });
+                    if (!skip_dense_grads) try dev.gemm(true, false, d, ff, N, 1, a.h2, ws.du, 0, t(G, lp.w1));
+                    try dev.gemm(false, true, N, d, ff, 1, ws.du, t(P, lp.w1), 0, ws.dh);
+                }
             }
             if (self.moe) |moe| {
-                try moe.backwardLayer(l, dev, k, P, G, a.h2, dx, ws.dh, N, dm.ccount_ptr, dm.T);
+                try moe.backwardLayerEx(l, dev, k, P, G, a.h2, dx, ws.dh, N, dm.ccount_ptr, dm.T, skip_moe_expert_grads, skip_moe_router_grads, allow_moe_wrt, stop_here);
             }
-            try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ a.x_mid.ptr, t(P, lp.g2).ptr, a.r2.ptr, ws.dh.ptr, dx.ptr, t(G, lp.g2).ptr, ci(N), ci(d) });
+            if (stop_here) break;
+            const dg2_ptr: u64 = if (skip_dense_grads) 0 else t(G, lp.g2).ptr;
+            try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ a.x_mid.ptr, t(P, lp.g2).ptr, a.r2.ptr, ws.dh.ptr, dx.ptr, dg2_ptr, ci(N), ci(d) });
             // attention
             try dev.gemm(false, true, N, d, d, 1, dx, t(P, lp.wo), 0, ws.dO);
-            try dev.gemm(true, false, d, d, N, 1, a.o, dx, 0, t(G, lp.wo));
+            if (!skip_dense_grads) try dev.gemm(true, false, d, d, N, 1, a.o, dx, 0, t(G, lp.wo));
             try dev.launch(k.attn_bwd_pre, grid1(N * H * 32, 256), .{ 256, 1, 1 }, 0, .{ a.o.ptr, ws.dO.ptr, ws.dvec.ptr, ci(N), ci(dm.T), ci(H), ci(D) });
             const bwd_args = .{ a.qkv.ptr, ws.dO.ptr, a.lse.ptr, ws.dvec.ptr, ws.dqkv.ptr, ci(dm.T), ci(H), self.windows[l], loPtr(dm) };
             if (dev.tf32) {
@@ -447,14 +474,15 @@ pub const Stack = struct {
             }
             if (f16_acts) {
                 try dev.launch(k.rope_bwd_f16, grid1(N * d / 2, 256), .{ 256, 1, 1 }, 0, .{ ws.dqkv.ptr, ws.dqkv_f16.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, 512.0) });
-                try dev.gemmF16In(true, false, d, 3 * d, N, 1, a.h1_f16, 1.0, ws.dqkv_f16, 512.0, 0, t(G, lp.wqkv));
+                if (!skip_dense_grads) try dev.gemmF16In(true, false, d, 3 * d, N, 1, a.h1_f16, 1.0, ws.dqkv_f16, 512.0, 0, t(G, lp.wqkv));
                 try dev.gemmF16In(false, true, N, d, 3 * d, 1, ws.dqkv_f16, 512.0, t(P, lp.wqkv), 1.0, 0, ws.dh);
             } else {
                 try dev.launch(k.rope, grid1(N * d / 2, 256), .{ 256, 1, 1 }, 0, .{ ws.dqkv.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, -1) });
-                try dev.gemm(true, false, d, 3 * d, N, 1, a.h1, ws.dqkv, 0, t(G, lp.wqkv));
+                if (!skip_dense_grads) try dev.gemm(true, false, d, 3 * d, N, 1, a.h1, ws.dqkv, 0, t(G, lp.wqkv));
                 try dev.gemm(false, true, N, d, 3 * d, 1, ws.dqkv, t(P, lp.wqkv), 0, ws.dh);
             }
-            try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.xs[l].ptr, t(P, lp.g1).ptr, a.r1.ptr, ws.dh.ptr, dx.ptr, t(G, lp.g1).ptr, ci(N), ci(d) });
+            const dg1_ptr: u64 = if (skip_dense_grads) 0 else t(G, lp.g1).ptr;
+            try dev.launch(k.rmsnorm_bwd, .{ rms_blocks, 1, 1 }, .{ 256, 1, 1 }, rms_shared, .{ self.xs[l].ptr, t(P, lp.g1).ptr, a.r1.ptr, ws.dh.ptr, dx.ptr, dg1_ptr, ci(N), ci(d) });
         }
     }
 };

@@ -401,17 +401,19 @@ extern "C" __global__ void rmsnorm_bwd(const float* x, const float* g, const flo
                 }
             }
         }
-        float4* sh4 = reinterpret_cast<float4*>(sh + w * d);
+        if (dg != nullptr) {
+            float4* sh4 = reinterpret_cast<float4*>(sh + w * d);
 #pragma unroll
-        for (int c = 0; c < 4; c++) {
-            int idx = lane + c * 32;
-            if (idx < d4) sh4[idx] = pg4[c];
-        }
-        __syncthreads();
-        for (int i = threadIdx.x; i < d; i += blockDim.x) {
-            float s = 0.f;
-            for (int k = 0; k < nw; k++) s += sh[k * d + i];
-            atomicAdd(&dg[i], s);
+            for (int c = 0; c < 4; c++) {
+                int idx = lane + c * 32;
+                if (idx < d4) sh4[idx] = pg4[c];
+            }
+            __syncthreads();
+            for (int i = threadIdx.x; i < d; i += blockDim.x) {
+                float s = 0.f;
+                for (int k = 0; k < nw; k++) s += sh[k * d + i];
+                atomicAdd(&dg[i], s);
+            }
         }
         return;
     }
@@ -425,19 +427,21 @@ extern "C" __global__ void rmsnorm_bwd(const float* x, const float* g, const flo
         for (int i = lane, c = 0; i < d; i += 32, c++) {
             float u = dyr[i] * g[i];
             dot += u * xr[i];
-            pg[c] += dyr[i] * xr[i] * r;
+            if (dg != nullptr) pg[c] += dyr[i] * xr[i] * r;
         }
         dot = warp_sum(dot);
         float coef = r * r * r * dot / d;
         float* dxr = dx + (long)row * d;
         for (int i = lane; i < d; i += 32) dxr[i] += r * dyr[i] * g[i] - xr[i] * coef;
     }
-    for (int i = lane, c = 0; i < d; i += 32, c++) sh[w * d + i] = pg[c];
-    __syncthreads();
-    for (int i = threadIdx.x; i < d; i += blockDim.x) {
-        float s = 0.f;
-        for (int k = 0; k < nw; k++) s += sh[k * d + i];
-        atomicAdd(&dg[i], s);
+    if (dg != nullptr) {
+        for (int i = lane, c = 0; i < d; i += 32, c++) sh[w * d + i] = pg[c];
+        __syncthreads();
+        for (int i = threadIdx.x; i < d; i += blockDim.x) {
+            float s = 0.f;
+            for (int k = 0; k < nw; k++) s += sh[k * d + i];
+            atomicAdd(&dg[i], s);
+        }
     }
 }
 
@@ -4371,7 +4375,7 @@ extern "C" __global__ void moe_adamw_stiff(float* p, unsigned short* p16, const 
     float4 gv = reinterpret_cast<const float4*>(g)[idx];
     if (gv.x == 0.f && gv.y == 0.f && gv.z == 0.f && gv.w == 0.f && wd == 0.f) return;
     int e = (int)((idx << 2) / elem_per_exp);
-    float lr_e = lr * stiff_scale[e];
+    float lr_e = stiff_scale != nullptr ? (lr * stiff_scale[e]) : lr;
     float norm = sqrtf(sq_ptr[0]);
     float gscale = (clip > 0.f && norm > clip) ? (clip / norm) : 1.f;
     float ibc1 = 1.f / bc1, ibc2 = 1.f / bc2;
@@ -4608,4 +4612,42 @@ extern "C" __global__ void addon_adamw_sparse(float* p, const float* p0, const f
     p[i] = pv;
     m[i] = mv;
     v[i] = vv;
+}
+
+// N25 zero-sync GPU per-slot displacement stiffness accumulation for AddonMoE `B[M, d*r]`.
+extern "C" __global__ void addon_slot_sq_accum(const float* B, float* sq_slot, int M_claimed, int dr) {
+    int m = blockIdx.x;
+    if (m >= M_claimed) return;
+    int tid = threadIdx.x;
+    __shared__ float sh[8];
+    const float* Bm = B + (long long)m * dr;
+    float ss = 0.f;
+    for (int i = tid; i < dr; i += blockDim.x) {
+        float v = Bm[i];
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    if ((tid & 31) == 0) sh[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 8) {
+        float tot = sh[tid];
+        for (int off = 4; off >= 1; off >>= 1) tot += __shfl_xor_sync(0xffu, tot, off);
+        if (tid == 0) sq_slot[m] += tot;
+    }
+}
+
+extern "C" __global__ void addon_slot_scales_finalize(const float* sq_slot, float* slot_scales,
+                                                      int M_total, int M_claimed,
+                                                      float inv_denom, float inv_ref, float slot_stiff) {
+    int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M_total) return;
+    if (m >= M_claimed) {
+        slot_scales[m] = 1.f;
+        return;
+    }
+    float rms = sqrtf(sq_slot[m] * inv_denom);
+    float ex = fmaxf(0.f, rms * inv_ref - 0.25f);
+    float ex2 = ex * ex;
+    float ex4 = ex2 * ex2;
+    slot_scales[m] = 1.f / (1.f + slot_stiff * ex4);
 }

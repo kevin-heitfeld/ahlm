@@ -89,7 +89,7 @@ const usage =
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
     \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem]  [--epi-keyer PATH]
     \\           [--epi-embed-thresh X]  [--epi-ent-thresh X (1.75)]  [--epi-ent-cos X (0.35)]
-    \\           [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--seed S]
+    \\           [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
     \\  keyer-train  train N21/N22 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
     \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-hid N (256)]  [--keyer-out N (128)]
@@ -383,6 +383,7 @@ const Args = struct {
     epi_embed_thresh: ?f32 = null,
     epi_ent_thresh: ?f32 = null,
     epi_ent_cos: ?f32 = null,
+    task_d_only: bool = false,
     router_adapt: bool = false,
     router_free_reg: f32 = 0.0,
     router_lr_scale: f32 = 0.5,
@@ -533,6 +534,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--addon-no-center")) {
             a.addon_center = false;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--task-d-only")) {
+            a.task_d_only = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -1401,6 +1406,7 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_ent_cos = args.epi_ent_cos,
             .epi_moe_scale = args.epi_moe_scale,
             .epi_delta_alpha = args.epi_delta_alpha,
+            .task_d_only = args.task_d_only,
             .seed = args.seed,
             .tf32 = args.tf32,
             .fp16 = args.fp16,

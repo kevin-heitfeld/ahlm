@@ -75,6 +75,8 @@ pub const Options = struct {
     epi_moe_scale: f32 = 1.0,
     /// N22 delta-interpolated SlowMoE on episodic prefix hits (`θ_epi = θ_0 + α(θ_end − θ_0)`).
     epi_delta_alpha: f32 = 1.0,
+    /// N25 fast Task-D-only mode: run only the 5-way tag-free retrieval benchmark and skip 7-regime generation.
+    task_d_only: bool = false,
     seed: u64 = 1,
     tf32: bool = true,
     fp16: bool = false,
@@ -1029,14 +1031,15 @@ fn runWithModel(
 
     const RegimeCfg = struct { name: []const u8, use_end_params: bool, use_mem: bool, use_epi: bool, run: bool };
     const has_epi = epi_store != null;
+    const run_reg = !o.task_d_only;
     const regime_cfgs = [7]RegimeCfg{
-        .{ .name = "base", .use_end_params = false, .use_mem = false, .use_epi = false, .run = true },
-        .{ .name = "slow", .use_end_params = true, .use_mem = false, .use_epi = false, .run = params_changed },
-        .{ .name = "fm", .use_end_params = false, .use_mem = true, .use_epi = false, .run = m_end_dev != null },
-        .{ .name = "full", .use_end_params = true, .use_mem = true, .use_epi = false, .run = params_changed and m_end_dev != null },
-        .{ .name = "epi", .use_end_params = false, .use_mem = false, .use_epi = true, .run = has_epi },
-        .{ .name = "slow_epi", .use_end_params = true, .use_mem = false, .use_epi = true, .run = has_epi and params_changed },
-        .{ .name = "hybrid", .use_end_params = true, .use_mem = m_end_dev != null, .use_epi = true, .run = has_epi and (params_changed or m_end_dev != null) },
+        .{ .name = "base", .use_end_params = false, .use_mem = false, .use_epi = false, .run = run_reg },
+        .{ .name = "slow", .use_end_params = true, .use_mem = false, .use_epi = false, .run = run_reg and params_changed },
+        .{ .name = "fm", .use_end_params = false, .use_mem = true, .use_epi = false, .run = run_reg and m_end_dev != null },
+        .{ .name = "full", .use_end_params = true, .use_mem = true, .use_epi = false, .run = run_reg and params_changed and m_end_dev != null },
+        .{ .name = "epi", .use_end_params = false, .use_mem = false, .use_epi = true, .run = run_reg and has_epi },
+        .{ .name = "slow_epi", .use_end_params = true, .use_mem = false, .use_epi = true, .run = run_reg and has_epi and params_changed },
+        .{ .name = "hybrid", .use_end_params = true, .use_mem = m_end_dev != null, .use_epi = true, .run = run_reg and has_epi and (params_changed or m_end_dev != null) },
     };
     var stats: [7]RegimeStats = .{
         .{ .name = "base" },
