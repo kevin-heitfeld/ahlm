@@ -5,20 +5,21 @@ Transformers on **raw UTF-8 bytes** (`V = 256`, no tokenizer):
 
 1. **Learned multi-level byte hierarchies (M2–M4):** deterministic dynamic chunking (`B-det`) vs.
    causal semi-Markov latent hierarchies (`HPGM`).
-2. **Lifelong continual & one-shot learning without catastrophic forgetting (N1–N20):** a
+2. **Lifelong continual & one-shot learning without catastrophic forgetting (N1–N22):** a
    **3-timescale Complementary Learning Systems (CLS)** architecture combining `B-det` dynamic
    chunking, `0`-FLOP routed gated delta-rule **`FastMem`**, sparse hybrid-topic **`SlowMoE`**
-   (`256` experts, `0.78%` active) with trust-region/stiffness/contrastive-REM consolidation, and
-   an optional compact LRU **`EpisodicStore`** (`16–66 KB`).
+   (`256` experts, `0.78%` active) + optional zero-init **`AddonMoE`** domain bank with
+   trust-region/stiffness/contrastive-REM consolidation & revision unlearning, and an optional
+   compact LRU **`EpisodicStore`** (`16–66 KB`) with `--epi-delta-alpha` gating.
 
 > **Start here — Consolidated Research Reports:**
-> - **Persistent Learning & Continual Adaptation Synthesis (N1–N20):**
+> - **Persistent Learning & Continual Adaptation Synthesis (N1–N22):**
 >   [docs/reports/persistent_learning_summary.md](docs/reports/persistent_learning_summary.md)
->   *(architecture, master results table, solved vs. cleanly falsified hypotheses, CLI recipes, and complete N4–N20 report index)*
+>   *(architecture, master results table, solved vs. cleanly falsified hypotheses, CLI recipes, and complete N4–N22 report index)*
 > - **Learned Hierarchies at Small Scale (M2–M4 & `doclex16`):**
 >   [docs/reports/hierarchy_at_small_scale.md](docs/reports/hierarchy_at_small_scale.md)
 
-## Headline Results (N16–N20, Zero Retraining)
+## Headline Results (N16–N22, Zero Retraining)
 
 All continual-learning results below run **zero retraining** on a single Wikipedia-only `145.1M`-param
 byte-level checkpoint (`n16-bdet384-hmoe256-enwiki-144k`: `B-det 2/6/2`, `d = 384`, `127 KB` routed
@@ -28,9 +29,9 @@ byte-level checkpoint (`n16-bdet384-hmoe256-enwiki-144k`: `B-det 2/6/2`, `d = 38
 |---|---|---|---|
 | **Long-horizon Wikipedia** (`1,024` unseen articles, `16.8 MB`) | `SlowMoE` + `rel95` (`0 B` extra) | `4.1–5.5×` `FastMem` (`finA = 1.2357`), zero drift (`sDrf ≤ +0.0008`), beats `FM` on all 3 schedules | [N15](docs/reports/persistent_learning_n15.md) · [N16](docs/reports/persistent_learning_n16.md) |
 | **Zero-storage OOD transfer** (`arXiv`, `Python code`, `PG-19 books`) | `SlowMoE` (`0 B` extra) | **`−0.437` arXiv**, **`−0.274` code**, **`−0.061` books** with **`< +0.0085` BPB (`< 0.73%`)** held-out EnWiki forgetting (`32×–57×` gain/forgetting) | [N17](docs/reports/persistent_learning_n17.md) |
-| **Strict sequential 4-domain** (`EnWiki → arXiv → Code → Books`, `16.8 MB`) | Dual-anchor contrastive REM (`cfg=1.5`) + thresholded/quartic `--expert-stiff` (`0 B` extra) | **arXiv ret. `20% → 85%` (`−0.325`)**, **Code `51% → 93%` (`−0.162`)**, `Mean4 = −0.1318`, held-out EnWiki drift **`+0.0045` (`+0.39%`)** | [N18](docs/reports/persistent_learning_n18.md) · [N19](docs/reports/persistent_learning_n19.md) · [N20](docs/reports/persistent_learning_n20.md) |
+| **Strict sequential 4-domain** (`EnWiki → arXiv → Code → Books`, `16.8 MB`) | `SlowMoE` REM + quartic `--expert-stiff` (`0 B`) / + `AddonMoE` + `--epi-copy-anchor` + `--epi-delta-alpha 0.25` | `0 B`: **arXiv `85%` (`−0.325`)**, **Code `93%` (`−0.162`)**, `Mean4 = −0.1318`, `dEnW +0.39%`; **Joint `AddonMoE`: record `Mean4 = −0.1426`, `slow_eta = 0.672`, `Code 111%`, `1.97` recall hits (`arXiv 3.27`)** | [N19](docs/reports/persistent_learning_n19.md) · [N20](docs/reports/persistent_learning_n20.md) · [N22](docs/reports/persistent_learning_n22.md) |
 | **6-phase multi-pass revisit** (`EnWiki₁ → arXiv₁ → Code₁ → Books₁ → arXiv₂ → Code₂`) | `dual50-stiff6` (`0 B`) / quartic + `epi256` (`66 KB`) | **Zero-shot forward transfer `−0.1258`** on unseen `arXiv₂`; **positive backward refresh (`arXiv₁ 115%`, `Code₁ 118%`, `Books₁ 109%`)**, `Mean6 = −0.1938`, `dEnW = +0.36%` | [N20](docs/reports/persistent_learning_n20.md) |
-| **Verbatim free recall** (100% tag-free `cue=48 B`, unseen EnWiki & 4-domain) | 3-timescale CLS (`SlowMoE + FastMem + EpisodicStore`, `66 KB`, `--epi-gate-fm`) | **`98.7%` retrieval precision (`6.2%` FP)**; `slow_epi` record **`1.71` hits (`+68%` vs `base`, `+0.22` vs `epi`)**, `77.3%` any-hit, `32.80%` exact unseen entity spelling | [N19](docs/reports/persistent_learning_n19.md) · [N20](docs/reports/persistent_learning_n20.md) |
+| **Verbatim free recall & belief revision** (`EnWiki`, `4-domain`, `WorldStream-Mutable`) | 3-timescale CLS (`66 KB`, `--epi-delta-alpha 0.25`, `lo_hi` keyer, `--revision-unlearn 2.0`) | **`96–99%` precision (`3.1–6.2%` xpara FP)**; **`1.97` 4-dom hits**, **`1.01` `cue=8 B` hits**; **belief override `82.8% / 0.0%` stale** (`slow (M=0)` halves stale hits `0.09 → 0.05`, `dEnW +0.0001`) | [N20](docs/reports/persistent_learning_n20.md) · [N21](docs/reports/persistent_learning_n21.md) · [N22](docs/reports/persistent_learning_n22.md) |
 
 The original design and research plans live in [docs/planning/](docs/planning/):
 
@@ -61,8 +62,8 @@ The original design and research plans live in [docs/planning/](docs/planning/):
 | **M4** | HPGM with one latent level (`B-res` / `B-strict`, gates G0–G1, fallback Architecture A) | **closed, negative result** at small scale ([hierarchy report](docs/reports/hierarchy_at_small_scale.md)) |
 | **N2–N4** | `WorldStream` benchmark + sparse routed gated delta-rule `FastMem` (`0` online train FLOPs) | **complete** (`3–8×` over OGD, `91.9%` 64-doc retention; [N4](docs/reports/persistent_learning_n4.md)) |
 | **N5–N16** | Natural-text transfer (`WikiText-103` → 1-epoch English Wikipedia), `256E` hybrid `SlowMoE` (`1.1397` BPB), zero-storage dream consolidation, `L_∞` `--anchor-clip` + `--sparse-adamw`, `1,024`-article (`16.8 MB`) handoff | **complete** ([N5](docs/reports/persistent_learning_n5.md)–[N16](docs/reports/persistent_learning_n16.md)) |
-| **N17–N21** | `4.57×` GPU speedups, OOD continual transfer (`arXiv`/`Code`/`Books`), sequential 4-domain & 6-phase revisit, compact `EpisodicStore`, InfoNCE keyer, `--epi-copy-anchor`, `WorldStream-Mutable` belief revision & `--revision-unstiff` | **complete** ([synthesis](docs/reports/persistent_learning_summary.md), [N17](docs/reports/persistent_learning_n17.md)–[N21](docs/reports/persistent_learning_n21.md)) |
-| **N22+** | Delta-interpolated episodic `SlowMoE` (`θ_0 + α Δθ`), deeper `main_hi` contrastive keyer, zero-init additive LoRA-MoE expert banks, scaling beyond `145M` | **open frontier** |
+| **N17–N22** | `4.57×` GPU speedups, OOD transfer, sequential 4-domain & 6-phase revisit, `EpisodicStore`, `lo_hi` InfoNCE keyer, `--epi-delta-alpha`, `AddonMoE` domain bank, `WorldStream-Mutable` + `--revision-unlearn` | **complete** ([synthesis](docs/reports/persistent_learning_summary.md), [N17](docs/reports/persistent_learning_n17.md)–[N22](docs/reports/persistent_learning_n22.md)) |
+| **N23+** | Mean-centered & stiffened `AddonMoE` (`s_topic − μ_0`), title-prompted `0 B` revision unlearning, multi-vector/entity Task D retrieval, scale-up beyond `145M` | **open frontier** |
 
 ## Build and test
 
@@ -125,8 +126,10 @@ src/
     ops.zig             shared GPU tensor ops & block primitives
     stack.zig           transformer layer stack with optional FastMem & SlowMoE
     fastmem.zig         N4 sparse routed gated delta-rule associative memory (fp16/f32/int8)
-    slowmoe.zig         N7–N20 hybrid local+topic sparse SlowMoE FFN experts (up to 256E)
-    episodic.zig        N19–N20 compact LRU EpisodicStore (tag, tag-free IDF 4-gram + Bloom, int8 embed)
+    slowmoe.zig         N7–N22 hybrid local+topic sparse SlowMoE FFN experts (up to 256E)
+    addon.zig           N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`)
+    episodic.zig        N19–N22 compact LRU EpisodicStore (tag, tag-free IDF 4-gram + Bloom, int8 embed)
+    keyer.zig           N21–N22 lightweight contrastive InfoNCE semantic keyer (`lo` / `hi` / `lo_hi` + dropout)
     gpt.zig             flat GPU model + O(L) KV-cache + chunk embedding extraction
     bdet.zig            B-det GPU model + O(L) KV-cached decoding + chunk embedding extraction
     hpgm.zig            HPGM GPU model
