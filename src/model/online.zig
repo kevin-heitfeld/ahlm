@@ -613,6 +613,10 @@ pub const Options = struct {
     dream_cfg: f32 = 0.0,
     /// N9 contrastive reference mode (`slow`, `init`, or biphasic `mix`).
     dream_ref: DreamRef = .slow,
+    /// N26 dream-pool amortization cadence: refresh the rolling dream pool every N consolidation
+    /// cycles (1 = regenerate every cycle; e.g. 8 or 16 = reuse pool across intermediate cycles
+    /// while still scoring under the fresh live FastMem teacher).
+    dream_refresh: u64 = 1,
     /// N12 number of evenly spaced live-document slices (each prefixed with `#tag\n`) placed
     /// in slots `0..cur_slices-1` during `cur` / `gen_cur` / `dream_cur` consolidation (default 1).
     cur_slices: usize = 1,
@@ -1316,7 +1320,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         const min_rep_len = if (uses_world_store) cue_len_cfg else ws.tag_len;
         const moe_ok = if (comptime M == bdet.Model) c.moe.enabled() else false;
         const addon_ok = if (comptime M == bdet.Model) (o.addon.enabled() and c.moe.enabled() and c.moe.topic_ema > 0.0) else false;
-        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or o.self_anchor_frac < 0 or o.self_anchor_frac > 1 or o.self_anchor_cfg < 0 or o.expert_stiff < 0 or o.expert_stiff_thresh < 0 or o.expert_stiff_power <= 0 or (o.expert_stiff > 0 and (o.consolidate_scope != .main_moe or !moe_ok)) or o.router_free_reg < 0 or o.router_lr_scale <= 0 or o.router_clip < 0 or o.epi_moe_scale < 0 or o.epi_delta_alpha < 0 or o.epi_delta_alpha > 1 or o.revision_unstiff < 0 or o.revision_unstiff > 1 or o.revision_unlearn < 0 or (o.router_adapt and (o.consolidate_scope != .main_moe or !moe_ok)) or (o.addon.enabled() and !addon_ok) or (o.consolidate_scope == .addon_only and !addon_ok) or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
+        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.dream_refresh == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or o.self_anchor_frac < 0 or o.self_anchor_frac > 1 or o.self_anchor_cfg < 0 or o.expert_stiff < 0 or o.expert_stiff_thresh < 0 or o.expert_stiff_power <= 0 or (o.expert_stiff > 0 and (o.consolidate_scope != .main_moe or !moe_ok)) or o.router_free_reg < 0 or o.router_lr_scale <= 0 or o.router_clip < 0 or o.epi_moe_scale < 0 or o.epi_delta_alpha < 0 or o.epi_delta_alpha > 1 or o.revision_unstiff < 0 or o.revision_unstiff > 1 or o.revision_unlearn < 0 or (o.router_adapt and (o.consolidate_scope != .main_moe or !moe_ok)) or (o.addon.enabled() and !addon_ok) or (o.consolidate_scope == .addon_only and !addon_ok) or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
             std.log.err("invalid consolidation parameters", .{});
             return error.InvalidConfig;
         }
@@ -1557,6 +1561,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const rep_scratch = try arena.alloc(usize, S + 1);
     const rep_bytes = try arena.alloc(u8, R_rep * L_rep);
     const rep_prompt_lens = try arena.alloc(usize, R_rep);
+    const P_dream: usize = if (o.method == .consolidate and is_dream and o.dream_refresh > 1) @max(R_rep, @min(@as(usize, 8), b_gen_cap)) else 0;
+    const dream_pool_bytes = try arena.alloc(u8, P_dream * L_rep);
+    var dream_pool_valid: bool = false;
+    var dream_pool_cursor: usize = 0;
+    var con_dream_refreshes: u64 = 0;
     const step_logits_h = try arena.alloc(f32, @max(@as(usize, 1), b_gen_cap) * 256);
     const ref_logits_h = try arena.alloc(f32, @max(@as(usize, 1), b_gen_cap) * 256);
     const kl_before_h = try arena.alloc(f32, R_rep * L_rep);
@@ -1609,8 +1618,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.method == .retrieve) try log.print(", document buffer ({s}) {d} docs ({d} B), prefix = oldest stored document with the test document's tag", .{ @tagName(o.retrieve_policy), o.replay_docs, o.replay_docs * N });
     if (uses_mem) try log.print(", FastMem ({s} L={d} H={d} dk={d} dv={d} topk={d} {d}b{s}, {d} B state)", .{ if (c.mem.isRouted()) "routed" else "dense", c.mem.insertAfter(mem_stack_layers), c.mem.heads, c.mem.d_k, c.mem.d_v, c.mem.topk, c.mem.effectiveStateBits(), if (c.mem.soft_norm) " sn" else "", c.mem.storedBytes() });
     if (o.method == .consolidate) {
-        try log.print(", consolidate every={d}{s} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2}/ref={d}/self={d:.2}@cfg{d:.1},cue={d}B{s}) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s}", .{
-            o.consolidate_every, if (o.consolidate_on_intro) "+intro" else "", o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, o.anchor_refresh, o.self_anchor_frac, o.self_anchor_cfg, cue_len_cfg, if (o.cur_title_cue) "+tcue" else "", @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope),
+        try log.print(", consolidate every={d}{s} steps={d} seqs={d}x{d}(cs={d},rec={d},anc={d}@{d:.2}/ref={d}/self={d:.2}@cfg{d:.1},dref={d},cue={d}B{s}) mode={s}{s}{s} dream_cfg={d:.2}({s}) scope={s}", .{
+            o.consolidate_every, if (o.consolidate_on_intro) "+intro" else "", o.consolidate_steps, R_rep, o.replay_len, o.cur_slices, o.replay_recent, A_anc, o.anchor_weight, o.anchor_refresh, o.self_anchor_frac, o.self_anchor_cfg, o.dream_refresh, cue_len_cfg, if (o.cur_title_cue) "+tcue" else "", @tagName(o.replay_mode), if (o.cur_per_step) "+cps" else "", if (o.replay_no_sep) "+nosep" else "", o.dream_cfg, @tagName(o.dream_ref), @tagName(o.consolidate_scope),
         });
         try log.print(" alpha={d:.2} temp={d:.2} kl_thr={d:.3} surp_thr={d:.2} release={s}({d:.2}) min_docs={d} anchor_wd={e:.1}/{e:.1} clip={e:.1} stiff={d:.1}(t={d:.2},p={d:.1}){s}", .{
             o.distill_alpha, o.distill_temp, o.kl_thresh, o.surp_thresh, @tagName(o.release_mode), o.release_decay, o.consolidate_min_docs, o.anchor_wd, o.lower_anchor_wd, o.anchor_clip, o.expert_stiff, o.expert_stiff_thresh, o.expert_stiff_power, if (o.sparse_adamw) " sparse-adamw" else "",
@@ -1626,6 +1635,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
 
     // ---- the stream ----
     const t_start = Io.Clock.awake.now(io);
+    var t_preq_s: f64 = 0;
+    var t_probe_s: f64 = 0;
+    var t_dream_s: f64 = 0;
+    var t_anc_s: f64 = 0;
+    var t_train_s: f64 = 0;
     const preq = try arena.alloc(Tally, S);
     var cache = try arena.alloc(Tally, P);
     const cache_version = try arena.alloc(u64, P);
@@ -1658,8 +1672,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     // the recurring worlds' retention); version 0, so a frozen learner reuses these scores
     const base = try arena.alloc(Tally, P);
     {
+        const tp0 = Io.Clock.awake.now(io);
         for (0..P) |j| try ids.append(arena, j);
         try drv.scoreProbes(ids.items, base, null, m_stream, probes, null, false, 1.0);
+        t_probe_s += secondsSince(io, tp0);
         eval_flops_bytes += P * T;
         @memcpy(cache, base);
         @memset(cache_version, drv.version);
@@ -1675,6 +1691,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     // generated in two batched calls for 4x faster startup.
     const anc_mask_len: usize = if (is_dream) 0 else ws.tag_len;
     if (P_anc > 0) {
+        const ta0 = Io.Clock.awake.now(io);
         for (anc_tags) |*tg| tg.* = @intCast(anc_rng.below(ws.tag_space));
         for (anc_tags, 0..) |tg, r| ws.writeTag(tg, anc_bytes[r * L_rep ..][0..ws.tag_len], null);
         const half_anc = P_anc / 2;
@@ -1703,6 +1720,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             con_teacher_bytes += bn * L_rep;
             try dev.copy(f32, al_pool.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
         }
+        t_anc_s += secondsSince(io, ta0);
         try log.print("anchor    pre-generated {d} θ_0 anchor seqs x {d} B (body + header/ctx)\n", .{ P_anc, L_rep });
         try log.flush();
     }
@@ -1710,6 +1728,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     // on 16 t=0 θ_0 anchor rollouts at matched 512 B body length (0 B stream data).
     if (comptime M == bdet.Model) {
         if (addon_moe) |*am| if (o.addon.center) {
+            const ta_cal = Io.Clock.awake.now(io);
             const n_cal: usize = 16;
             const L_cal: usize = @min(@as(usize, 512) + ws.tag_len, N);
             const cal_bytes = try gpa.alloc(u8, n_cal * L_cal);
@@ -1756,6 +1775,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             var mu_ptrs: [16][]const f32 = undefined;
             for (0..L_hi) |l| mu_ptrs[l] = mu_acc[l];
             try am.setBaselineMean(mu_ptrs[0..L_hi], sig_h);
+            t_anc_s += secondsSince(io, ta_cal);
             try log.print("addon     calibrated t=0 EnWiki {d}B baseline μ_0 on {d} θ_0 anchors (layer0 σ_0={d:.3}, mean bpb_0={d:.3})\n", .{ L_cal - ws.tag_len, n_cal, sig_h[0], bpb_sum / @as(f64, @floatFromInt(n_cal)) });
             try log.flush();
         };
@@ -1764,6 +1784,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     for (0..S) |i| {
         if (uses_mem) {
             // Strictly causal prequential scoring + persistent fast-memory write on document i (length N).
+            const t_pq0 = Io.Clock.awake.now(io);
             const ms = m_stream.?;
             const cur_doc_bytes_pre = drv.streamDoc(i);
             const cur_tag_pre = try ws.parseTag(cur_doc_bytes_pre);
@@ -1837,6 +1858,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 try es.add(cur_doc_bytes_pre, cur_tag_pre, cur_is_intro_pre);
             }
             drv.version += 1;
+            t_preq_s += secondsSince(io, t_pq0);
 
             if (o.method == .consolidate) {
                 const cur_doc_bytes = drv.streamDoc(i);
@@ -1875,6 +1897,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         // N22–N24 observe centered causal topic vector + base surprisal, claim a new AddonMoE domain slot if OOD & novel, and update slot stiffness
                         if (comptime M == bdet.Model) {
                             if (addon_moe) |*am| {
+                                const t_ad0 = Io.Clock.awake.now(io);
                                 const doc_bpb = try model.extractTopicMeans(cur_doc_bytes[ws.tag_len..], addon_topics_h);
                                 var t_ptrs: [16][]const f32 = undefined;
                                 std.debug.assert(addon_topics_h.len <= t_ptrs.len);
@@ -1889,6 +1912,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     try log.flush();
                                 }
                                 if (o.addon.slot_stiff > 0.0) try am.updateSlotStiffness(&model.k);
+                                t_train_s += secondsSince(io, t_ad0);
                             }
                         }
                         // N14/N19 periodic refresh of functional anchor pool:
@@ -1896,6 +1920,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         //   [n_base_anc .. P_anc) : rolling θ_self (M = 0, contrastively guided vs θ_0)
                         //                           pinning previously learned OOD domains (arXiv, Code, ...)
                         if (P_anc > 0 and o.anchor_refresh > 0 and con_cycles > 1 and (con_cycles - 1) % o.anchor_refresh == 0) {
+                            const t_ar0 = Io.Clock.awake.now(io);
                             const kv_ptr_anc = if (kv_cache != null) &kv_cache.? else null;
                             const kv_ref_anc = if (kv_ref_cache != null) &kv_ref_cache.? else null;
                             const al_pool = anc_logits_pool.?;
@@ -2001,8 +2026,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 });
                                 try log.flush();
                             }
+                            t_anc_s += secondsSince(io, t_ar0);
                         }
                         // 1. Build replay batch: current doc slices (slots 0..gen_start-1) + cue-prompted replay or zero-storage BOS dreaming.
+                        const t_dr0 = Io.Clock.awake.now(io);
                         const gen_start: usize = if (has_cur) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
                         if (has_cur) {
                             const cur_is_intro = hasHeader(stream_cls[i * N ..][0..N]);
@@ -2016,46 +2043,88 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         if (gen_start < n_sel) {
                             const n_gen = n_sel - gen_start;
                             const gen_prompt_len: usize = if (is_dream) 0 else cue_len_cfg;
-                            if (is_dream) {
-                                for (gen_start..n_sel) |r| rep_prompt_lens[r] = 0;
-                            } else {
-                                for (gen_start..n_sel) |r| {
-                                    const w_idx = seen_world_idx.get(rep_tags[r]).?;
-                                    const sw = &seen_worlds.items[w_idx];
-                                    @memcpy(rep_bytes[r * L_rep ..][0..sw.cue_len], sw.cue[0..sw.cue_len]);
-                                    rep_prompt_lens[r] = sw.cue_len;
-                                }
-                            }
                             const kv_ptr = if (kv_cache != null) &kv_cache.? else null;
                             const kv_ref_ptr = if (kv_ref_cache != null) &kv_ref_cache.? else null;
-                            if (o.dream_ref == .mix and n_gen > 1) {
-                                const n_nrem = (n_gen + 1) / 2;
-                                const n_rem = n_gen - n_nrem;
-                                // NREM hippocampal dreams: f(θ, M) contrastively guided against f(θ, 0).
-                                try drv.generateReplay(n_nrem, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, null, .{}, kv_ptr, kv_ref_ptr, &rng, rep_bytes[gen_start * L_rep .. (gen_start + n_nrem) * L_rep], step_logits_h, ref_logits_h);
-                                // REM neocortical dreams: f(θ, 0) contrastively guided against f(θ_0, 0).
-                                try drv.generateReplay(n_rem, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, null, o.dream_cfg, params_0, params_0_f16, kv_ptr, kv_ref_ptr, &rng, rep_bytes[(gen_start + n_nrem) * L_rep .. n_sel * L_rep], step_logits_h, ref_logits_h);
-                            } else {
-                                const ref_p = if (o.dream_ref == .init) params_0 else null;
-                                const ref_p16 = if (o.dream_ref == .init) params_0_f16 else gpu.Buffer(u16){};
-                                try drv.generateReplay(n_gen, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, ref_p, ref_p16, kv_ptr, kv_ref_ptr, &rng, rep_bytes[gen_start * L_rep .. n_sel * L_rep], step_logits_h, ref_logits_h);
-                            }
-                            con_gen_seqs += n_gen;
-                            for (gen_start..n_sel) |r| {
-                                const seq_r = rep_bytes[r * L_rep ..][0..L_rep];
-                                for (seq_r[rep_prompt_lens[r]..L_rep]) |ch| {
-                                    con_body_bytes += 1;
-                                    if (isHeaderSep(ch)) con_sep_bytes += 1;
-                                }
-                                if (is_dream) {
-                                    con_dream_seqs += 1;
-                                    if (ws.parseTag(seq_r)) |dtag| {
-                                        con_dream_tag_valid += 1;
-                                        if (seen_world_idx.contains(dtag)) {
-                                            con_dream_tag_hits += 1;
-                                            try dream_unique_tags.put(dtag, {});
+                            if (is_dream and o.dream_refresh > 1 and P_dream > 0) {
+                                // N26 dream-pool amortization: refresh P_dream dreams every `dream_refresh` cycles
+                                // and rotate `n_gen` dreams on intermediate cycles (still distilled under live FastMem M).
+                                if (!dream_pool_valid or (con_cycles - 1) % o.dream_refresh == 0) {
+                                    if (o.dream_ref == .mix and P_dream > 1) {
+                                        const n_nrem = (P_dream + 1) / 2;
+                                        const n_rem = P_dream - n_nrem;
+                                        try drv.generateReplay(n_nrem, 0, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, null, .{}, kv_ptr, kv_ref_ptr, &rng, dream_pool_bytes[0 .. n_nrem * L_rep], step_logits_h, ref_logits_h);
+                                        try drv.generateReplay(n_rem, 0, L_rep, o.replay_temp, o.replay_no_sep, null, o.dream_cfg, params_0, params_0_f16, kv_ptr, kv_ref_ptr, &rng, dream_pool_bytes[n_nrem * L_rep .. P_dream * L_rep], step_logits_h, ref_logits_h);
+                                    } else {
+                                        const ref_p = if (o.dream_ref == .init) params_0 else null;
+                                        const ref_p16 = if (o.dream_ref == .init) params_0_f16 else gpu.Buffer(u16){};
+                                        try drv.generateReplay(P_dream, 0, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, ref_p, ref_p16, kv_ptr, kv_ref_ptr, &rng, dream_pool_bytes[0 .. P_dream * L_rep], step_logits_h, ref_logits_h);
+                                    }
+                                    dream_pool_valid = true;
+                                    dream_pool_cursor = 0;
+                                    con_dream_refreshes += 1;
+                                    con_gen_seqs += P_dream;
+                                    for (0..P_dream) |r| {
+                                        const seq_r = dream_pool_bytes[r * L_rep ..][0..L_rep];
+                                        for (seq_r) |ch| {
+                                            con_body_bytes += 1;
+                                            if (isHeaderSep(ch)) con_sep_bytes += 1;
                                         }
-                                    } else |_| {}
+                                        con_dream_seqs += 1;
+                                        if (ws.parseTag(seq_r)) |dtag| {
+                                            con_dream_tag_valid += 1;
+                                            if (seen_world_idx.contains(dtag)) {
+                                                con_dream_tag_hits += 1;
+                                                try dream_unique_tags.put(dtag, {});
+                                            }
+                                        } else |_| {}
+                                    }
+                                }
+                                for (gen_start..n_sel) |r| {
+                                    const p_idx = dream_pool_cursor % P_dream;
+                                    dream_pool_cursor += 1;
+                                    @memcpy(rep_bytes[r * L_rep ..][0..L_rep], dream_pool_bytes[p_idx * L_rep ..][0..L_rep]);
+                                    rep_prompt_lens[r] = 0;
+                                }
+                            } else {
+                                if (is_dream) {
+                                    for (gen_start..n_sel) |r| rep_prompt_lens[r] = 0;
+                                } else {
+                                    for (gen_start..n_sel) |r| {
+                                        const w_idx = seen_world_idx.get(rep_tags[r]).?;
+                                        const sw = &seen_worlds.items[w_idx];
+                                        @memcpy(rep_bytes[r * L_rep ..][0..sw.cue_len], sw.cue[0..sw.cue_len]);
+                                        rep_prompt_lens[r] = sw.cue_len;
+                                    }
+                                }
+                                if (o.dream_ref == .mix and n_gen > 1) {
+                                    const n_nrem = (n_gen + 1) / 2;
+                                    const n_rem = n_gen - n_nrem;
+                                    // NREM hippocampal dreams: f(θ, M) contrastively guided against f(θ, 0).
+                                    try drv.generateReplay(n_nrem, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, null, .{}, kv_ptr, kv_ref_ptr, &rng, rep_bytes[gen_start * L_rep .. (gen_start + n_nrem) * L_rep], step_logits_h, ref_logits_h);
+                                    // REM neocortical dreams: f(θ, 0) contrastively guided against f(θ_0, 0).
+                                    try drv.generateReplay(n_rem, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, null, o.dream_cfg, params_0, params_0_f16, kv_ptr, kv_ref_ptr, &rng, rep_bytes[(gen_start + n_nrem) * L_rep .. n_sel * L_rep], step_logits_h, ref_logits_h);
+                                } else {
+                                    const ref_p = if (o.dream_ref == .init) params_0 else null;
+                                    const ref_p16 = if (o.dream_ref == .init) params_0_f16 else gpu.Buffer(u16){};
+                                    try drv.generateReplay(n_gen, gen_prompt_len, L_rep, o.replay_temp, o.replay_no_sep, ms, o.dream_cfg, ref_p, ref_p16, kv_ptr, kv_ref_ptr, &rng, rep_bytes[gen_start * L_rep .. n_sel * L_rep], step_logits_h, ref_logits_h);
+                                }
+                                con_gen_seqs += n_gen;
+                                for (gen_start..n_sel) |r| {
+                                    const seq_r = rep_bytes[r * L_rep ..][0..L_rep];
+                                    for (seq_r[rep_prompt_lens[r]..L_rep]) |ch| {
+                                        con_body_bytes += 1;
+                                        if (isHeaderSep(ch)) con_sep_bytes += 1;
+                                    }
+                                    if (is_dream) {
+                                        con_dream_seqs += 1;
+                                        if (ws.parseTag(seq_r)) |dtag| {
+                                            con_dream_tag_valid += 1;
+                                            if (seen_world_idx.contains(dtag)) {
+                                                con_dream_tag_hits += 1;
+                                                try dream_unique_tags.put(dtag, {});
+                                            }
+                                        } else |_| {}
+                                    }
                                 }
                             }
                         }
@@ -2107,7 +2176,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             rep_prompt_lens[u_slot] = ws.tag_len;
                         }
 
+                        t_dream_s += secondsSince(io, t_dr0);
+
                         // 2. Teacher forward pass (θ_snap, M active, do_write = false) -> teacher_logits_all
+                        const t_tr0 = Io.Clock.awake.now(io);
                         const tl_all = teacher_logits_all.?;
                         const n_mbs = (n_sel + b_step_max - 1) / b_step_max;
                         for (0..n_mbs) |mb| {
@@ -2638,6 +2710,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 }
                             },
                         }
+                        t_train_s += secondsSince(io, t_tr0);
                     }
                 }
             }
@@ -2722,6 +2795,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         }
 
         // events after document i
+        const t_pr0 = Io.Clock.awake.now(io);
         while (ev_i < events.len and events[ev_i].after_doc == i) : (ev_i += 1) {
             const e = events[ev_i];
             ids.clearRetainingCapacity();
@@ -2784,6 +2858,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 try log.flush();
             }
         }
+        t_probe_s += secondsSince(io, t_pr0);
     }
     const secs = secondsSince(io, t_start);
 
@@ -3133,6 +3208,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             (if (own_preq) last_of.count() * N else 0);
         try j.fieldInt("stored_bytes", stored);
         try j.fieldFloat("seconds", secs);
+        try j.fieldFloat("preq_seconds", t_preq_s);
+        try j.fieldFloat("probe_seconds", t_probe_s);
+        try j.fieldFloat("dream_seconds", t_dream_s);
+        try j.fieldFloat("anchor_seconds", t_anc_s);
+        try j.fieldFloat("train_seconds", t_train_s);
         try j.endObject();
 
         if (o.method == .consolidate) {
@@ -3185,6 +3265,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldInt("cue_bytes", cue_len_cfg);
             try j.fieldFloat("dream_cfg", o.dream_cfg);
             try j.fieldStr("dream_ref", @tagName(o.dream_ref));
+            try j.fieldInt("dream_refresh", o.dream_refresh);
+            try j.fieldInt("dream_refreshes", con_dream_refreshes);
             try j.fieldFloat("dream_tag_valid_frac", dream_tag_valid_frac);
             try j.fieldFloat("dream_tag_hit_frac", dream_tag_hit_frac);
             try j.fieldInt("dream_unique_tags", dream_unique_tags.count());
@@ -3357,6 +3439,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     }
 
     try log.print("done in {d:.1} s: {d} B trained, {d} probe windows scored\n", .{ secs, drv.bytes_trained, drv.bytes_scored / N });
+    try log.print("timing    preq {d:.1}s, probes {d:.1}s, dream {d:.1}s, anchor {d:.1}s, train {d:.1}s\n", .{ t_preq_s, t_probe_s, t_dream_s, t_anc_s, t_train_s });
     try log.writeAll("η(d), paired:");
     for (eta) |row| try log.print("  d={d} {d:.3}", .{ row.delay, row.eta() });
     try log.writeAll("\nη(d), unpaired (v0.1):");

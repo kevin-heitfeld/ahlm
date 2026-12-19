@@ -428,54 +428,27 @@ pub const SlowMoE = struct {
         } else {
             try dev.gemm(false, false, n_act, E, d, 1, h2, t(P, lp.wr), 0, self.r_logits);
         }
-        try dev.zero(f32, st.bank_f);
-        try dev.zero(f32, st.bank_p);
         try dev.launch(k.fm_route_fwd, grid1(n_act * 32, 256), .{ 256, 1, 1 }, 0, .{
             self.r_logits.ptr, st.probs.ptr, st.topk_idx.ptr, st.topk_w.ptr,
-            st.bank_f.ptr,     st.bank_p.ptr, ci(n_act),       ci(E),
+            @as(u64, 0),       @as(u64, 0),  ci(n_act),       ci(E),
             ci(K),             @as(u64, 0),  ci(1),           ci(n_act),
         });
 
-        const nk = n_act * K;
-        const max_tiles: usize = @max(@as(usize, 1), @min(E + (nk + 15) / 16, nk));
-        try dev.zero(i32, self.counts);
-        try dev.launch(k.moe_count, grid1(nk, 256), .{ 256, 1, 1 }, 0, .{ st.topk_idx.ptr, self.counts.ptr, ci(nk) });
-        try dev.launch(k.moe_schedule, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, .{
-            self.counts.ptr, st.offsets.ptr, self.cursor.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(E),
-        });
-        try dev.launch(k.moe_assign_pos, grid1(nk, 256), .{ 256, 1, 1 }, 0, .{ st.topk_idx.ptr, self.cursor.ptr, st.pair_pos.ptr, ci(nk) });
-        try dev.launch(k.moe_gather_rows, grid1(nk * d, 256), .{ 256, 1, 1 }, 0, .{
-            h2.ptr, st.pair_pos.ptr, self.x_perm.ptr, ci(n_act), ci(K), ci(d),
-        });
-
+        // N26 single-launch fused SlowMoE decode FFN (replaces 9 grouped-GEMM/schedule/gather/combine launches)
+        const sh_bytes: u32 = @intCast((d + de) * @sizeOf(f32));
         const w1_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w1), lp.w1.len(), 1.0) else null;
         const w2_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w2), lp.w2.len(), 1.0) else null;
-        const tot_valid_ptr = st.offsets.slice(E, 1).ptr;
         if (w1_f16 != null and w2_f16 != null) {
-            try dev.launch(k.moe_grouped_nn_f16, .{ @intCast((de + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
-                self.x_perm.ptr, w1_f16.?, st.a_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
-            });
-            try dev.launch(k.moe_gelu_fwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
-                st.a_perm.ptr, st.u_perm.ptr, tot_valid_ptr, ci(de),
-            });
-            try dev.launch(k.moe_grouped_nn_f16, .{ @intCast((d + 63) / 64), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
-                st.u_perm.ptr, w2_f16.?, st.y_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
+            try dev.launch(k.moe_decode_ffn_f16, .{ @intCast(n_act), 1, 1 }, .{ 128, 1, 1 }, sh_bytes, .{
+                h2.ptr, w1_f16.?, w2_f16.?, st.topk_idx.ptr, st.topk_w.ptr, x_out.ptr,
+                ci(n_act), ci(K), ci(d), ci(de), self.moe_scale,
             });
         } else {
-            try dev.launch(k.moe_grouped_nn_f32, .{ @intCast((de + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
-                self.x_perm.ptr, t(P, lp.w1).ptr, st.a_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(d), ci(de),
-            });
-            try dev.launch(k.moe_gelu_fwd, grid1(nk * de, 256), .{ 256, 1, 1 }, 0, .{
-                st.a_perm.ptr, st.u_perm.ptr, tot_valid_ptr, ci(de),
-            });
-            try dev.launch(k.moe_grouped_nn_f32, .{ @intCast((d + 31) / 32), @intCast(max_tiles), 1 }, .{ 128, 1, 1 }, 0, .{
-                st.u_perm.ptr, t(P, lp.w2).ptr, st.y_perm.ptr, st.tile_exp.ptr, st.tile_row0.ptr, st.tile_rows.ptr, st.n_tiles.ptr, ci(de), ci(d),
+            try dev.launch(k.moe_decode_ffn_f32, .{ @intCast(n_act), 1, 1 }, .{ 128, 1, 1 }, sh_bytes, .{
+                h2.ptr, t(P, lp.w1).ptr, t(P, lp.w2).ptr, st.topk_idx.ptr, st.topk_w.ptr, x_out.ptr,
+                ci(n_act), ci(K), ci(d), ci(de), self.moe_scale,
             });
         }
-
-        try dev.launch(k.moe_combine_fwd, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
-            st.y_perm.ptr, st.pair_pos.ptr, st.topk_w.ptr, x_out.ptr, ci(n_act), ci(K), ci(d), self.moe_scale,
-        });
         if (self.c.topic_ema > 0) {
             if (self.addon) |ad| {
                 try ad.forwardLayer(l, k, self.s_topic, h2, x_out, n_act, 0, 1, false);

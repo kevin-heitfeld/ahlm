@@ -63,7 +63,7 @@ const usage =
     \\           --consolidate-every C (8)  --consolidate-on-intro  --consolidate-steps K (4)
     \\           --replay-seqs R (8)  --replay-len L (512)  --replay-temp T (1.0)
     \\           --replay-mode gen|gen-cur|cur|dream|dream-cur (gen)  --cue-bytes N (8)
-    \\           --dream-cfg X (0.0)  --dream-ref slow|init|mix (slow)  --replay-no-sep
+    \\           --dream-cfg X (0.0)  --dream-ref slow|init|mix (slow)  --dream-refresh N (1)  --replay-no-sep
     \\           --distill-alpha A (0.0: pure KL, 1.0: pure CE)  --distill-temp T (1.0)
     \\           --kl-thresh X (0.0)  --surp-thresh X (0.0)  --cur-title-cue
     \\           --consolidate-scope all|upper|upper-ffn|main-ffn|main-moe|addon-only (all; FastMem always frozen)
@@ -353,6 +353,7 @@ const Args = struct {
     cue_bytes: usize = 8,
     dream_cfg: f32 = 0.0,
     dream_ref: []const u8 = "slow",
+    dream_refresh: u64 = 1,
     // N7 SlowMoE (sparse routed slow FFN experts in B-det main_hi)
     moe_experts: u32 = 0,
     moe_topk: u32 = 2,
@@ -880,6 +881,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.dream_cfg = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--dream-ref")) {
             a.dream_ref = val;
+        } else if (std.mem.eql(u8, opt, "--dream-refresh")) {
+            a.dream_refresh = try parseInt(u64, opt, val);
         } else if (std.mem.eql(u8, opt, "--moe-experts")) {
             a.moe_experts = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--moe-topk")) {
@@ -1333,6 +1336,7 @@ pub fn main(init: std.process.Init) !u8 {
             .cue_bytes = args.cue_bytes,
             .dream_cfg = args.dream_cfg,
             .dream_ref = dream_ref,
+            .dream_refresh = args.dream_refresh,
             .save_final = args.save_final,
             .surp_thresh = args.surp_thresh,
             .consolidate_on_intro = args.consolidate_on_intro,

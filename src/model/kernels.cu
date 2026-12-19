@@ -2641,7 +2641,7 @@ extern "C" __global__ void fm_route_fwd(const float* logits, float* probs, int* 
     for (int g = lane; g < G; g += 32) {
         float p = pr[g] * inv_s;
         pr[g] = p;
-        atomicAdd(&bank_p[g], p * inv_n);
+        if (bank_p != nullptr) atomicAdd(&bank_p[g], p * inv_n);
     }
     __syncwarp();
     if (lane == 0) {
@@ -2661,7 +2661,7 @@ extern "C" __global__ void fm_route_fwd(const float* logits, float* probs, int* 
             sel[a] = best_g;
             vals[a] = best_p;
             z += best_p;
-            atomicAdd(&bank_f[best_g], 1.f / ((float)n_valid * (float)topk));
+            if (bank_f != nullptr) atomicAdd(&bank_f[best_g], 1.f / ((float)n_valid * (float)topk));
         }
         float inv_z = 1.f / fmaxf(z, 1e-12f);
         for (int a = 0; a < topk; a++) {
@@ -4650,4 +4650,116 @@ extern "C" __global__ void addon_slot_scales_finalize(const float* sq_slot, floa
     float ex2 = ex * ex;
     float ex4 = ex2 * ex2;
     slot_scales[m] = 1.f / (1.f + slot_stiff * ex4);
+}
+
+// N26 single-launch fused SlowMoE decode FFN (replaces 9 grouped-GEMM/schedule/gather/combine launches).
+// Grid: (n_act, 1, 1), Block: (128, 1, 1), Dynamic shared memory: (d + de) * sizeof(float).
+__device__ __forceinline__ float decode_f16_to_f32(unsigned short h) {
+    float out;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(h));
+    return out;
+}
+
+extern "C" __global__ void moe_decode_ffn_f16(const float* h2, const unsigned short* w1_f16, const unsigned short* w2_f16,
+                                              const int* topk_idx, const float* topk_w, float* x_out,
+                                              int n_act, int K, int d, int de, float moe_scale) {
+    int n = blockIdx.x;
+    if (n >= n_act) return;
+    int tid = threadIdx.x;
+    extern __shared__ float sh[];
+    float* sh_h = sh;       // [d]
+    float* sh_u = sh + d;   // [de]
+    const float* hn = h2 + (long long)n * d;
+    for (int i = tid; i < d; i += blockDim.x) sh_h[i] = hn[i];
+    __syncthreads();
+
+    float* xo = x_out + (long long)n * d;
+    const long long stride_e = (long long)d * de;
+    for (int ki = 0; ki < K; ki++) {
+        int e = topk_idx[(long long)n * K + ki];
+        if (e < 0) continue;
+        float w = topk_w[(long long)n * K + ki] * moe_scale;
+        if (w == 0.f) continue;
+        const unsigned short* W1e = w1_f16 + (long long)e * stride_e;
+        const unsigned short* W2e = w2_f16 + (long long)e * stride_e;
+        for (int j = tid; j < de; j += blockDim.x) {
+            float acc = 0.f;
+            int i = 0;
+            for (; i + 3 < d; i += 4) {
+                acc += sh_h[i]     * decode_f16_to_f32(W1e[(long long)i * de + j]);
+                acc += sh_h[i + 1] * decode_f16_to_f32(W1e[(long long)(i + 1) * de + j]);
+                acc += sh_h[i + 2] * decode_f16_to_f32(W1e[(long long)(i + 2) * de + j]);
+                acc += sh_h[i + 3] * decode_f16_to_f32(W1e[(long long)(i + 3) * de + j]);
+            }
+            for (; i < d; i++) acc += sh_h[i] * decode_f16_to_f32(W1e[(long long)i * de + j]);
+            float u = 0.7978845608f * (acc + 0.044715f * acc * acc * acc);
+            sh_u[j] = 0.5f * acc * (1.f + tanhf(u));
+        }
+        __syncthreads();
+        for (int c = tid; c < d; c += blockDim.x) {
+            float acc = 0.f;
+            int j = 0;
+            for (; j + 3 < de; j += 4) {
+                acc += sh_u[j]     * decode_f16_to_f32(W2e[(long long)j * d + c]);
+                acc += sh_u[j + 1] * decode_f16_to_f32(W2e[(long long)(j + 1) * d + c]);
+                acc += sh_u[j + 2] * decode_f16_to_f32(W2e[(long long)(j + 2) * d + c]);
+                acc += sh_u[j + 3] * decode_f16_to_f32(W2e[(long long)(j + 3) * d + c]);
+            }
+            for (; j < de; j++) acc += sh_u[j] * decode_f16_to_f32(W2e[(long long)j * d + c]);
+            xo[c] += w * acc;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void moe_decode_ffn_f32(const float* h2, const float* w1, const float* w2,
+                                              const int* topk_idx, const float* topk_w, float* x_out,
+                                              int n_act, int K, int d, int de, float moe_scale) {
+    int n = blockIdx.x;
+    if (n >= n_act) return;
+    int tid = threadIdx.x;
+    extern __shared__ float sh[];
+    float* sh_h = sh;       // [d]
+    float* sh_u = sh + d;   // [de]
+    const float* hn = h2 + (long long)n * d;
+    for (int i = tid; i < d; i += blockDim.x) sh_h[i] = hn[i];
+    __syncthreads();
+
+    float* xo = x_out + (long long)n * d;
+    const long long stride_e = (long long)d * de;
+    for (int ki = 0; ki < K; ki++) {
+        int e = topk_idx[(long long)n * K + ki];
+        if (e < 0) continue;
+        float w = topk_w[(long long)n * K + ki] * moe_scale;
+        if (w == 0.f) continue;
+        const float* W1e = w1 + (long long)e * stride_e;
+        const float* W2e = w2 + (long long)e * stride_e;
+        for (int j = tid; j < de; j += blockDim.x) {
+            float acc = 0.f;
+            int i = 0;
+            for (; i + 3 < d; i += 4) {
+                acc += sh_h[i]     * W1e[(long long)i * de + j];
+                acc += sh_h[i + 1] * W1e[(long long)(i + 1) * de + j];
+                acc += sh_h[i + 2] * W1e[(long long)(i + 2) * de + j];
+                acc += sh_h[i + 3] * W1e[(long long)(i + 3) * de + j];
+            }
+            for (; i < d; i++) acc += sh_h[i] * W1e[(long long)i * de + j];
+            float u = 0.7978845608f * (acc + 0.044715f * acc * acc * acc);
+            sh_u[j] = 0.5f * acc * (1.f + tanhf(u));
+        }
+        __syncthreads();
+        for (int c = tid; c < d; c += blockDim.x) {
+            float acc = 0.f;
+            int j = 0;
+            for (; j + 3 < de; j += 4) {
+                acc += sh_u[j]     * W2e[(long long)j * d + c];
+                acc += sh_u[j + 1] * W2e[(long long)(j + 1) * d + c];
+                acc += sh_u[j + 2] * W2e[(long long)(j + 2) * d + c];
+                acc += sh_u[j + 3] * W2e[(long long)(j + 3) * d + c];
+            }
+            for (; j < de; j++) acc += sh_u[j] * W2e[(long long)j * d + c];
+            xo[c] += w * acc;
+        }
+        __syncthreads();
+    }
 }
