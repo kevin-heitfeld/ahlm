@@ -814,15 +814,15 @@ fn runWithModel(
         }
     };
     var sem_bench_active = false;
-    var sem_lit: [3]SemRetStat = @splat(.{}); // [0]=content, [1]=embed, [2]=sem_lex
-    var sem_xpara: [3]SemRetStat = @splat(.{});
+    var sem_lit: [5]SemRetStat = @splat(.{}); // [0]=content, [1]=embed, [2]=sem_lex, [3]=entity, [4]=ent_sem
+    var sem_xpara: [5]SemRetStat = @splat(.{});
 
     var sem_keyer: ?keyer.Keyer = if (o.epi_keyer) |kp| try keyer.Keyer.load(gpa, io, kp) else null;
     defer if (sem_keyer) |*sk| sk.deinit();
 
     if (epi_store) |*es| {
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
-        const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex);
+        const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem);
         const emode: u8 = if (sem_keyer) |*sk| sk.embed_mode else 0;
         const raw_dim: usize = if (emode == 2 and (comptime M == bdet.Model) and c.mem.enabled()) 2 * @as(usize, c.d_model) else c.d_model;
         const raw_emb_h = try gpa.alloc(f32, raw_dim);
@@ -872,7 +872,9 @@ fn runWithModel(
                 const m_lex = es.queryContent(wr.cue);
                 const m_emb = if (q_vec_opt) |qv| es.queryEmbed(qv, null) else null;
                 const m_fus = es.querySemLex(wr.cue, q_vec_opt);
-                const ms = [3]?episodic.SlotMatch{ m_lex, m_emb, m_fus };
+                const m_ent = es.queryEntity(wr.cue);
+                const m_es = es.queryEntSem(wr.cue, q_vec_opt);
+                const ms = [5]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es };
                 for (ms, 0..) |hm, k_i| {
                     if (wr.is_control) {
                         sem_lit[k_i].ctrl_n += 1;
@@ -927,7 +929,9 @@ fn runWithModel(
                 const m_lex = es.queryContent(doc_b);
                 const m_emb = es.queryEmbed(q_xp, null);
                 const m_fus = es.querySemLex(doc_b, q_xp);
-                const ms = [3]?episodic.SlotMatch{ m_lex, m_emb, m_fus };
+                const m_ent = es.queryEntity(doc_b);
+                const m_es = es.queryEntSem(doc_b, q_xp);
+                const ms = [5]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es };
                 for (ms, 0..) |hm, k_i| {
                     if (is_ctrl_never) {
                         sem_xpara[k_i].ctrl_n += 1;
@@ -1060,7 +1064,7 @@ fn runWithModel(
     var epi_b_len: usize = 0;
     if (epi_store) |*es| {
         epi_b_len = es.epi_bytes;
-        const tag_free_b = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex);
+        const tag_free_b = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem);
         for (0..after_probe_ids.items.len) |idx| {
             const pi = after_probe_ids.items[idx];
             const doc_b = probe[pi * T + N ..][0..N];
@@ -1623,7 +1627,7 @@ fn runWithModel(
             try j.endObject();
         }
         if (sem_bench_active) {
-            const mnames = [3][]const u8{ "content", "embed", "sem_lex" };
+            const mnames = [5][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem" };
             try j.key("sem_bench");
             try j.beginObject();
             inline for (.{ .{ "literal_cue", sem_lit }, .{ "cross_para", sem_xpara } }) |pair| {
@@ -1738,7 +1742,7 @@ fn runWithModel(
         }
     }
     if (sem_bench_active) {
-        const mnames = [3][]const u8{ "content", "embed", "sem_lex" };
+        const mnames = [5][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem" };
         try log.writeAll("Task D tag-free retrieval benchmark (literal 48B cue | cross-paragraph unseen 96B probe):\n");
         for (mnames, 0..) |mn, k_i| {
             const sl = sem_lit[k_i];

@@ -1309,7 +1309,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const N = T / 2;
     const is_dream = (o.replay_mode == .dream or o.replay_mode == .dream_cur);
     const has_cur = (o.replay_mode == .cur or o.replay_mode == .gen_cur or o.replay_mode == .dream_cur);
-    const uses_world_store = (o.replay_mode == .gen or o.replay_mode == .gen_cur or o.cur_title_cue);
+    const uses_world_store = (o.replay_mode == .gen or o.replay_mode == .gen_cur or o.cur_title_cue or (o.revision_unlearn > 0 and o.cue_bytes > ws.tag_len));
     const cue_len_cfg: usize = if (uses_world_store) @max(ws.tag_len, @min(o.cue_bytes, max_cue_bytes)) else 0;
     if (o.method == .consolidate) {
         try o.addon.validate();
@@ -1501,6 +1501,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         }
     }
     var con_rev_unlearn_cycles: u64 = 0;
+    var addon_id_skips: u64 = 0;
     var moe_stiff_d: ?ops.Buf = null;
     defer if (moe_stiff_d) |sb| dev.free(sb);
     const moe_stiff_len: usize = if (comptime M == bdet.Model) (if (o.method == .consolidate and o.expert_stiff > 0 and c.moe.enabled()) model.lay.moe.len * @as(usize, c.moe.experts) else 0) else 0;
@@ -1617,7 +1618,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}{s} moe={d:.2} da={d:.2}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", if (o.epi_copy_anchor) "+copyAnc" else "", o.epi_moe_scale, o.epi_delta_alpha, es.storedBytes() });
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
-    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, o.addon.lr_scale, o.addon.clip, am.paramCount() });
+    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} idn={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", o.addon.id_norm, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
     try log.flush();
@@ -1703,6 +1704,49 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         }
         try log.print("anchor    pre-generated {d} θ_0 anchor seqs x {d} B (body + header/ctx)\n", .{ P_anc, L_rep });
         try log.flush();
+        // N23 calibrate AddonMoE pretrained EnWiki topic mean `mu_0` & centered RMS norm `sigma_0` on t=0 θ_0 anchors (0 B stream data).
+        if (comptime M == bdet.Model) {
+            if (addon_moe) |*am| if (o.addon.center) {
+                const n_cal = @min(P_anc, @as(usize, 16));
+                const L_hi = model.lay.moe.len;
+                const d_m: usize = c.d_model;
+                const cal_vecs = try arena.alloc([][]f32, n_cal);
+                const mu_acc = try arena.alloc([]f32, L_hi);
+                const sig_h = try arena.alloc(f32, L_hi);
+                for (0..L_hi) |l| {
+                    mu_acc[l] = try arena.alloc(f32, d_m);
+                    @memset(mu_acc[l], 0);
+                }
+                for (0..n_cal) |ri| {
+                    cal_vecs[ri] = try arena.alloc([]f32, L_hi);
+                    for (0..L_hi) |l| cal_vecs[ri][l] = try arena.alloc(f32, d_m);
+                    const seq_r = anc_bytes[ri * L_rep ..][0..L_rep];
+                    try model.extractTopicMeans(seq_r[ws.tag_len..], cal_vecs[ri]);
+                    for (0..L_hi) |l| {
+                        for (0..d_m) |ci_i| mu_acc[l][ci_i] += cal_vecs[ri][l][ci_i];
+                    }
+                }
+                const inv_cal: f32 = 1.0 / @as(f32, @floatFromInt(n_cal));
+                for (0..L_hi) |l| {
+                    for (0..d_m) |ci_i| mu_acc[l][ci_i] *= inv_cal;
+                    var sum_sq: f64 = 0;
+                    for (0..n_cal) |ri| {
+                        var nsq: f64 = 0;
+                        for (0..d_m) |ci_i| {
+                            const dv = cal_vecs[ri][l][ci_i] - mu_acc[l][ci_i];
+                            nsq += @as(f64, dv) * @as(f64, dv);
+                        }
+                        sum_sq += nsq;
+                    }
+                    sig_h[l] = @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(n_cal))));
+                }
+                var mu_ptrs: [16][]const f32 = undefined;
+                for (0..L_hi) |l| mu_ptrs[l] = mu_acc[l];
+                try am.setBaselineMean(mu_ptrs[0..L_hi], sig_h);
+                try log.print("addon     calibrated t=0 EnWiki baseline μ_0 on {d} θ_0 anchors (layer0 σ_0={d:.3})\n", .{ n_cal, sig_h[0] });
+                try log.flush();
+            };
+        }
     }
 
     for (0..S) |i| {
@@ -1786,9 +1830,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 const cur_doc_bytes = drv.streamDoc(i);
                 const tag = try ws.parseTag(cur_doc_bytes);
                 var is_new_world = false;
+                var old_cue_buf: [max_cue_bytes]u8 = @splat(0);
+                var old_cue_len: usize = 0;
                 if (seen_world_idx.get(tag)) |idx| {
                     seen_worlds.items[idx].count += 1;
                     seen_worlds.items[idx].last_doc = @intCast(i);
+                    if (cur_is_intro_pre and seen_worlds.items[idx].cue_len > ws.tag_len) {
+                        old_cue_len = seen_worlds.items[idx].cue_len;
+                        @memcpy(old_cue_buf[0..old_cue_len], seen_worlds.items[idx].cue[0..old_cue_len]);
+                        const new_cl: usize = @min(cue_len_cfg, cur_doc_bytes.len);
+                        seen_worlds.items[idx].cue_len = @intCast(new_cl);
+                        @memcpy(seen_worlds.items[idx].cue[0..new_cl], cur_doc_bytes[0..new_cl]);
+                    }
                 } else {
                     is_new_world = true;
                     var sw: SeenWorld = .{ .tag = tag, .count = 1, .last_doc = @intCast(i), .cue_len = @intCast(@min(cue_len_cfg, cur_doc_bytes.len)) };
@@ -1807,7 +1860,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         selectReplayTags(seen_worlds.items, o.consolidate_min_docs, o.replay_recent, &rng, rep_tags, rep_scratch);
                     if (n_sel > 0) {
                         con_cycles += 1;
-                        // N22 observe causal topic vector and claim a new AddonMoE domain slot if novel
+                        // N22/N23 observe centered causal topic vector, claim a new AddonMoE domain slot if novel, and update slot stiffness
                         if (comptime M == bdet.Model) {
                             if (addon_moe) |*am| {
                                 try model.extractTopicMeans(cur_doc_bytes[ws.tag_len..], addon_topics_h);
@@ -1815,12 +1868,15 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 std.debug.assert(addon_topics_h.len <= t_ptrs.len);
                                 for (addon_topics_h, 0..) |sl, l| t_ptrs[l] = sl;
                                 const obs = try am.observeAndMaybeClaim(t_ptrs[0..addon_topics_h.len]);
-                                if (obs.claimed_new) {
-                                    try log.print("  addon claim slot #{d}/{d} at doc {d} (max_cos={d:.3})\n", .{
-                                        obs.slot + 1, o.addon.experts, i + 1, obs.cos,
+                                if (obs.in_dist_skip) {
+                                    addon_id_skips += 1;
+                                } else if (obs.claimed_new) {
+                                    try log.print("  addon claim slot #{d}/{d} at doc {d} (max_cos={d:.3}, rel_norm={d:.2})\n", .{
+                                        obs.slot + 1, o.addon.experts, i + 1, obs.cos, obs.rel_norm,
                                     });
                                     try log.flush();
                                 }
+                                if (o.addon.slot_stiff > 0.0) try am.updateSlotStiffness();
                             }
                         }
                         // N14/N19 periodic refresh of functional anchor pool:
@@ -2027,6 +2083,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 if (cp < L_rep) {
                                     try drv.generateReplay(1, cp, L_rep, o.replay_temp, true, null, 1.5, params_0, params_0_f16, kv_ptr_u, kv_ref_u, &rng, dst_u, step_logits_h, ref_logits_h);
                                 }
+                            } else if (old_cue_len > ws.tag_len) {
+                                // N23 title-cue prompted counterfactual unlearning (10 KB cue storage vs 66 KB EpisodicStore)
+                                const cp = @min(old_cue_len, L_rep - 1);
+                                @memcpy(dst_u[0..cp], old_cue_buf[0..cp]);
+                                try drv.generateReplay(1, cp, L_rep, o.replay_temp, true, null, 2.0, params_0, params_0_f16, kv_ptr_u, kv_ref_u, &rng, dst_u, step_logits_h, ref_logits_h);
                             } else {
                                 @memcpy(dst_u[0..ws.tag_len], cur_doc_bytes[0..ws.tag_len]);
                                 try drv.generateReplay(1, ws.tag_len, L_rep, o.replay_temp, true, null, 1.5, params_0, params_0_f16, kv_ptr_u, kv_ref_u, &rng, dst_u, step_logits_h, ref_logits_h);
@@ -3141,9 +3202,17 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("gate_hi", o.addon.gate_hi);
             try j.fieldFloat("clip", o.addon.clip);
             try j.fieldFloat("lr_scale", o.addon.lr_scale);
+            try j.fieldBool("center", o.addon.center);
+            try j.fieldFloat("id_norm", o.addon.id_norm);
+            try j.fieldFloat("slot_stiff", o.addon.slot_stiff);
+            try j.fieldInt("in_dist_skips", addon_id_skips);
             try j.key("slot_uses");
             try j.beginArray();
             for (am.slot_uses[0..am.n_claimed]) |su| try j.int(su);
+            try j.endArray();
+            try j.key("slot_scales");
+            try j.beginArray();
+            for (am.slot_scales_h[0..am.n_claimed]) |sc| try j.float(sc);
             try j.endArray();
             try j.endObject();
         }

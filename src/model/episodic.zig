@@ -36,6 +36,8 @@ pub const KeyMode = enum(u8) {
     embed = 3,
     /// N20 strictly tag-free fused lexical 4-gram + neural embedding lookup.
     sem_lex = 4,
+    /// N23 strictly tag-free salient-entity inverted index + lexical 4-gram + neural `lo_hi` fusion.
+    ent_sem = 5,
 };
 
 pub const SlotMatch = struct {
@@ -130,7 +132,28 @@ fn containsSorted(haystack: []const u32, needle: u32) bool {
     return false;
 }
 
-const file_magic = "AHLEPI01";
+fn isAsciiAlpha(b: u8) bool {
+    return (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z');
+}
+
+fn isAsciiUpper(b: u8) bool {
+    return b >= 'A' and b <= 'Z';
+}
+
+/// 32-bit FNV-1a hash of lowercased ASCII alphabetic word `w`.
+fn hashWordLower(w: []const u8) u32 {
+    var h: u32 = 2166136261;
+    for (w) |b| {
+        h ^= toLowerAscii(b);
+        h *%= 16777619;
+    }
+    return if (h == 0) 1 else h;
+}
+
+pub const max_slot_words: usize = 32;
+
+const file_magic_v1 = "AHLEPI01";
+const file_magic_v2 = "AHLEPI02";
 
 pub const Store = struct {
     gpa: std.mem.Allocator,
@@ -153,6 +176,10 @@ pub const Store = struct {
     grams: [][]u32,
     gram_df: std.AutoHashMap(u32, u32),
     tag_map: std.AutoHashMap(u32, usize),
+    // N23 compact salient-entity inverted index (up to `max_slot_words` rare u32 word hashes/slot)
+    words: [][max_slot_words]u32,
+    word_lens: []u8,
+    word_df: std.AutoHashMap(u32, u32),
     // N20/N21 optional int8-quantized neural embeddings + online corpus mean for anisotropy removal
     emb_dim: usize = 0,
     /// When true (N21 trained contrastive SemanticKeyer), vectors are already standardized & unit-norm;
@@ -179,9 +206,15 @@ pub const Store = struct {
         errdefer gpa.free(blooms);
         const grams = try gpa.alloc([]u32, cap);
         errdefer gpa.free(grams);
+        const words = try gpa.alloc([max_slot_words]u32, cap);
+        errdefer gpa.free(words);
+        const word_lens = try gpa.alloc(u8, cap);
+        errdefer gpa.free(word_lens);
         @memset(lens, 0);
         @memset(gens, 0);
+        @memset(word_lens, 0);
         for (grams) |*g| g.* = &.{};
+        for (words) |*w| w.* = @splat(0);
         return .{
             .gpa = gpa,
             .cap = cap,
@@ -197,6 +230,9 @@ pub const Store = struct {
             .grams = grams,
             .gram_df = std.AutoHashMap(u32, u32).init(gpa),
             .tag_map = std.AutoHashMap(u32, usize).init(gpa),
+            .words = words,
+            .word_lens = word_lens,
+            .word_df = std.AutoHashMap(u32, u32).init(gpa),
         };
     }
 
@@ -210,8 +246,11 @@ pub const Store = struct {
         for (self.grams[0..self.n]) |g| {
             if (g.len > 0) self.gpa.free(g);
         }
+        self.word_df.deinit();
         self.gram_df.deinit();
         self.tag_map.deinit();
+        self.gpa.free(self.word_lens);
+        self.gpa.free(self.words);
         self.gpa.free(self.grams);
         self.gpa.free(self.blooms);
         self.gpa.free(self.gens);
@@ -291,8 +330,80 @@ pub const Store = struct {
             .tag_or_content => 36,
             .embed => self.emb_dim + 4,
             .sem_lex => 32 + self.emb_dim + 4,
+            .ent_sem => 32 + self.emb_dim + 4 + max_slot_words * @sizeOf(u32),
         };
         return self.cap * (self.epi_bytes + meta);
+    }
+
+    fn slotHasWord(self: *const Store, slot: usize, h: u32) bool {
+        const wl: usize = self.word_lens[slot];
+        for (self.words[slot][0..wl]) |w| {
+            if (w == h) return true;
+        }
+        return false;
+    }
+
+    fn appendSlotWord(self: *Store, slot: usize, h: u32) !void {
+        const wl: usize = self.word_lens[slot];
+        if (wl >= max_slot_words or self.slotHasWord(slot, h)) return;
+        self.words[slot][wl] = h;
+        self.word_lens[slot] = @intCast(wl + 1);
+        const gop = try self.word_df.getOrPut(h);
+        if (!gop.found_existing) gop.value_ptr.* = 1 else gop.value_ptr.* += 1;
+    }
+
+    /// Extract salient words from a document body into `slot` (intro: first 16 words len >= 5;
+    /// later seen docs of the same world: up to remaining capacity of rare, capitalized or repeated words len >= 6).
+    fn indexSlotWords(self: *Store, slot: usize, body: []const u8, is_intro: bool) !void {
+        const cap_target: usize = if (is_intro) @min(@as(usize, 18), max_slot_words) else max_slot_words;
+        if (self.word_lens[slot] >= cap_target or body.len < 5) return;
+        if (is_intro) {
+            var i: usize = 0;
+            while (i < body.len and self.word_lens[slot] < cap_target) {
+                while (i < body.len and !isAsciiAlpha(body[i])) : (i += 1) {}
+                const st = i;
+                while (i < body.len and isAsciiAlpha(body[i])) : (i += 1) {}
+                const len = i - st;
+                if (len >= 5 and len <= 48) {
+                    try self.appendSlotWord(slot, hashWordLower(body[st..i]));
+                }
+            }
+            return;
+        }
+        // Later doc of an already-stored world: harvest rare proper nouns / recurring entities (len >= 6, df <= 1).
+        const Cand = struct { h: u32, count: u16, bonus: u8 };
+        var cands: [64]Cand = undefined;
+        var n_c: usize = 0;
+        var i: usize = 0;
+        while (i < body.len) {
+            while (i < body.len and !isAsciiAlpha(body[i])) : (i += 1) {}
+            const st = i;
+            while (i < body.len and isAsciiAlpha(body[i])) : (i += 1) {}
+            const len = i - st;
+            if (len < 6 or len > 48) continue;
+            const h = hashWordLower(body[st..i]);
+            if (self.slotHasWord(slot, h)) continue;
+            if ((self.word_df.get(h) orelse 0) > 1) continue;
+            const cap_b: u8 = if (isAsciiUpper(body[st])) 1 else 0;
+            var found = false;
+            for (cands[0..n_c]) |*c| {
+                if (c.h == h) {
+                    c.count +|= 1;
+                    c.bonus |= cap_b;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found and n_c < cands.len) {
+                cands[n_c] = .{ .h = h, .count = 1, .bonus = cap_b };
+                n_c += 1;
+            }
+        }
+        // First add repeated or capitalized entities (highest world-specificity)
+        for (cands[0..n_c]) |c| {
+            if (self.word_lens[slot] >= cap_target) break;
+            if (c.count >= 2 or c.bonus != 0) try self.appendSlotWord(slot, c.h);
+        }
     }
 
     fn slotSlice(self: *const Store, s: usize) []const u8 {
@@ -309,7 +420,7 @@ pub const Store = struct {
                 self.emb_count -= 1;
                 self.emb_valid[slot] = false;
             }
-            // Decrement DF of evicted slot's 4-grams and remove stale tag_map entry if it still points here.
+            // Decrement DF of evicted slot's 4-grams and salient words, and remove stale tag_map entry.
             for (self.grams[slot]) |g| {
                 if (self.gram_df.getPtr(g)) |cnt| {
                     if (cnt.* <= 1) _ = self.gram_df.remove(g) else cnt.* -= 1;
@@ -317,6 +428,13 @@ pub const Store = struct {
             }
             if (self.grams[slot].len > 0) self.gpa.free(self.grams[slot]);
             self.grams[slot] = &.{};
+            const old_wl: usize = self.word_lens[slot];
+            for (self.words[slot][0..old_wl]) |wh| {
+                if (self.word_df.getPtr(wh)) |cnt| {
+                    if (cnt.* <= 1) _ = self.word_df.remove(wh) else cnt.* -= 1;
+                }
+            }
+            self.word_lens[slot] = 0;
             if (self.tag_map.get(self.tags[slot])) |cur_s| {
                 if (cur_s == slot) _ = self.tag_map.remove(self.tags[slot]);
             }
@@ -338,6 +456,7 @@ pub const Store = struct {
             const gop = try self.gram_df.getOrPut(g);
             if (!gop.found_existing) gop.value_ptr.* = 1 else gop.value_ptr.* += 1;
         }
+        try self.indexSlotWords(slot, body, true);
     }
 
     /// Insert a stream document strictly AFTER prequential scoring.
@@ -355,7 +474,10 @@ pub const Store = struct {
             .intros => {
                 if (self.tag_map.get(tag)) |existing| {
                     self.used[existing] = self.clock;
-                    if (!is_intro) return;
+                    if (!is_intro) {
+                        if (doc.len > ws.tag_len) try self.indexSlotWords(existing, doc[ws.tag_len..], false);
+                        return;
+                    }
                     try self.writeSlot(existing, true, doc, tag);
                     return;
                 }
@@ -588,7 +710,181 @@ pub const Store = struct {
         return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_score };
     }
 
-    /// Dispatch query according to `self.key_mode` (when `.content`/`.embed`/`.sem_lex`, `tag` is ignored).
+    /// N23 strictly tag-free salient-entity inverted-index lookup over rare words (`len >= 5`, `df <= max(3, N/20)`).
+    pub fn queryEntity(self: *const Store, cue: []const u8) ?SlotMatch {
+        if (self.n == 0 or cue.len < ws.tag_len + 5) return null;
+        const body = cue[ws.tag_len..];
+        var qw_h: [48]u32 = undefined;
+        var qw_w: [48]f32 = undefined;
+        var q_n: usize = 0;
+        const max_df: u32 = if (self.n >= 20) @max(@as(u32, 3), @as(u32, @intCast(self.n / 20))) else @as(u32, @intCast(self.n));
+        const n_docs_f: f64 = @floatFromInt(self.n + 2);
+        var i: usize = 0;
+        while (i < body.len and q_n < qw_h.len) {
+            while (i < body.len and !isAsciiAlpha(body[i])) : (i += 1) {}
+            const st = i;
+            while (i < body.len and isAsciiAlpha(body[i])) : (i += 1) {}
+            const len = i - st;
+            if (len < 5 or len > 48) continue;
+            const h = hashWordLower(body[st..i]);
+            const df = self.word_df.get(h) orelse continue;
+            if (df == 0 or df > max_df) continue;
+            var dup = false;
+            for (qw_h[0..q_n]) |prev| {
+                if (prev == h) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const idf: f32 = @floatCast(@log(n_docs_f / @as(f64, @floatFromInt(df + 1))));
+            const lbonus: f32 = 1.0 + 0.06 * @as(f32, @floatFromInt(@min(len - 5, 10)));
+            qw_h[q_n] = h;
+            qw_w[q_n] = idf * lbonus;
+            q_n += 1;
+        }
+        if (q_n == 0) return null;
+
+        const single_rare: f32 = @floatCast(@log(n_docs_f / 2.0));
+        const thresh: f32 = 1.25 * single_rare;
+        var best_slot: ?usize = null;
+        var best_sc: f32 = thresh;
+        for (0..self.n) |s| {
+            const wl: usize = self.word_lens[s];
+            if (wl == 0) continue;
+            const sw = self.words[s][0..wl];
+            var sc: f32 = 0;
+            for (0..q_n) |k| {
+                for (sw) |wh| {
+                    if (wh == qw_h[k]) {
+                        sc += qw_w[k];
+                        break;
+                    }
+                }
+            }
+            if (sc >= best_sc and (best_slot == null or sc > best_sc)) {
+                best_sc = sc;
+                best_slot = s;
+            }
+        }
+        const s = best_slot orelse return null;
+        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_sc / @max(@as(f32, 1e-4), single_rare) };
+    }
+
+    /// N23 strictly tag-free 4-tier fusion:
+    ///   1. Literal 4-gram overlap (`lex_sim >= min_sim`)
+    ///   2. Strong multi-entity / ultra-rare entity match (`ent_idf >= 1.30 * single_rare`)
+    ///   3. Entity × Neural cross-corroboration (`ent_idf >= 0.80 * single_rare` AND `cos_lo_hi >= 0.12`)
+    ///   4. Pure `lo_hi` contrastive neural fallback (`cos_lo_hi >= min_embed_sim`)
+    pub fn queryEntSem(self: *const Store, cue: []const u8, q_vec: ?[]const f32) ?SlotMatch {
+        if (self.n == 0) return null;
+        // Tier 1: literal 4-gram match
+        if (self.queryContent(cue)) |m_lit| return m_lit;
+
+        // Extract rare query words
+        var qw_h: [48]u32 = undefined;
+        var qw_w: [48]f32 = undefined;
+        var q_n: usize = 0;
+        const max_df: u32 = if (self.n >= 20) @max(@as(u32, 3), @as(u32, @intCast(self.n / 20))) else @as(u32, @intCast(self.n));
+        const n_docs_f: f64 = @floatFromInt(self.n + 2);
+        const single_rare: f32 = @floatCast(@log(n_docs_f / 2.0));
+        if (cue.len >= ws.tag_len + 5) {
+            const body = cue[ws.tag_len..];
+            var i: usize = 0;
+            while (i < body.len and q_n < qw_h.len) {
+                while (i < body.len and !isAsciiAlpha(body[i])) : (i += 1) {}
+                const st = i;
+                while (i < body.len and isAsciiAlpha(body[i])) : (i += 1) {}
+                const len = i - st;
+                if (len < 5 or len > 48) continue;
+                const h = hashWordLower(body[st..i]);
+                const df = self.word_df.get(h) orelse continue;
+                if (df == 0 or df > max_df) continue;
+                var dup = false;
+                for (qw_h[0..q_n]) |prev| {
+                    if (prev == h) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                const idf: f32 = @floatCast(@log(n_docs_f / @as(f64, @floatFromInt(df + 1))));
+                const lbonus: f32 = 1.0 + 0.06 * @as(f32, @floatFromInt(@min(len - 5, 10)));
+                qw_h[q_n] = h;
+                qw_w[q_n] = idf * lbonus;
+                q_n += 1;
+            }
+        }
+
+        // Prepare query embedding if available
+        const d = self.emb_dim;
+        const has_emb = (d > 0 and self.emb_count > 0 and q_vec != null and q_vec.?.len == d);
+        var mu_buf: [1024]f32 = undefined;
+        var qc_buf: [1024]f32 = undefined;
+        var inv_qn: f64 = 0;
+        if (has_emb) {
+            const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
+            const qv = q_vec.?;
+            var q_nsq: f64 = 0;
+            for (0..d) |j| {
+                const mj: f32 = if (self.emb_precentered) 0.0 else @floatCast(self.emb_sum[j] * inv_n);
+                mu_buf[j] = mj;
+                const c = qv[j] - mj;
+                qc_buf[j] = c;
+                q_nsq += @as(f64, c) * @as(f64, c);
+            }
+            if (q_nsq > 1e-12) inv_qn = 1.0 / @sqrt(q_nsq);
+        }
+
+        var best_slot: ?usize = null;
+        var best_score: f32 = 0.0;
+        const inv_sr: f32 = 1.0 / @max(@as(f32, 1e-4), single_rare);
+        for (0..self.n) |s| {
+            var ent_idf: f32 = 0;
+            if (q_n > 0) {
+                const wl: usize = self.word_lens[s];
+                const sw = self.words[s][0..wl];
+                for (0..q_n) |k| {
+                    for (sw) |wh| {
+                        if (wh == qw_h[k]) {
+                            ent_idf += qw_w[k];
+                            break;
+                        }
+                    }
+                }
+            }
+            var cos_v: f32 = 0;
+            if (has_emb and self.emb_valid[s] and inv_qn > 0.0) {
+                const sc: f32 = self.emb_scale[s];
+                const sq = self.emb_q[s * d ..][0..d];
+                var dot: f64 = 0;
+                var s_nsq: f64 = 0;
+                for (0..d) |j| {
+                    const vc = @as(f32, @floatFromInt(sq[j])) * sc - mu_buf[j];
+                    dot += @as(f64, qc_buf[j]) * @as(f64, vc);
+                    s_nsq += @as(f64, vc) * @as(f64, vc);
+                }
+                if (s_nsq > 1e-12) cos_v = @floatCast(dot * inv_qn / @sqrt(s_nsq));
+            }
+            const ent_norm = ent_idf * inv_sr;
+            const pass_strong_ent = (ent_norm >= 1.30);
+            const pass_corrob = (ent_norm >= 0.80 and (!has_emb or cos_v >= 0.12));
+            const pass_sem = (has_emb and cos_v >= self.min_embed_sim);
+            if (!pass_strong_ent and !pass_corrob and !pass_sem) continue;
+            const score: f32 = if (pass_strong_ent or pass_corrob)
+                (1.0 + ent_norm + 0.50 * @max(@as(f32, 0.0), cos_v))
+            else
+                cos_v;
+            if (best_slot == null or score > best_score) {
+                best_score = score;
+                best_slot = s;
+            }
+        }
+        const s = best_slot orelse return null;
+        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_score };
+    }
+
+    /// Dispatch query according to `self.key_mode` (when `.content`/`.embed`/`.sem_lex`/`.ent_sem`, `tag` is ignored).
     pub fn queryWithEmbed(self: *const Store, cue: []const u8, tag: ?u32, q_vec: ?[]const f32) ?SlotMatch {
         return switch (self.key_mode) {
             .tag => if (tag) |tg| self.queryTag(tg) else null,
@@ -596,6 +892,7 @@ pub const Store = struct {
             .tag_or_content => (if (tag) |tg| self.queryTag(tg) else null) orelse self.queryContent(cue),
             .embed => if (q_vec) |qv| self.queryEmbed(qv, null) else null,
             .sem_lex => self.querySemLex(cue, q_vec),
+            .ent_sem => self.queryEntSem(cue, q_vec),
         };
     }
 
@@ -610,7 +907,7 @@ pub const Store = struct {
         var buf: [1 << 15]u8 = undefined;
         var fw = f.writer(io, &buf);
         const w = &fw.interface;
-        try w.writeAll(file_magic);
+        try w.writeAll(file_magic_v2);
         var hdr: [16]u8 = @splat(0);
         std.mem.writeInt(u32, hdr[0..4], @intCast(self.cap), .little);
         std.mem.writeInt(u32, hdr[4..8], @intCast(self.epi_bytes), .little);
@@ -622,8 +919,12 @@ pub const Store = struct {
         for (0..self.n) |s| {
             std.mem.writeInt(u32, rec[0..4], self.tags[s], .little);
             std.mem.writeInt(u16, rec[4..6], self.lens[s], .little);
+            rec[6] = self.word_lens[s];
+            rec[7] = 0;
             try w.writeAll(&rec);
             try w.writeAll(self.slotSlice(s));
+            const wl: usize = self.word_lens[s];
+            if (wl > 0) try w.writeAll(std.mem.sliceAsBytes(self.words[s][0..wl]));
         }
         try w.flush();
     }
@@ -631,7 +932,9 @@ pub const Store = struct {
     pub fn load(gpa: std.mem.Allocator, io: Io, path: []const u8, override_key_mode: ?KeyMode) !Store {
         const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
         defer gpa.free(raw);
-        if (raw.len < 24 or !std.mem.eql(u8, raw[0..8], file_magic)) return error.BadDataFile;
+        const is_v2 = raw.len >= 24 and std.mem.eql(u8, raw[0..8], file_magic_v2);
+        const is_v1 = !is_v2 and raw.len >= 24 and std.mem.eql(u8, raw[0..8], file_magic_v1);
+        if (!is_v2 and !is_v1) return error.BadDataFile;
         const cap = std.mem.readInt(u32, raw[8..12], .little);
         const epi_bytes = std.mem.readInt(u32, raw[12..16], .little);
         const n = std.mem.readInt(u32, raw[16..20], .little);
@@ -646,6 +949,7 @@ pub const Store = struct {
             2 => .tag_or_content,
             3 => .embed,
             4 => .sem_lex,
+            5 => .ent_sem,
             else => return error.BadDataFile,
         };
         if (n > cap or epi_bytes < ws.tag_len) return error.BadDataFile;
@@ -656,13 +960,21 @@ pub const Store = struct {
             if (off + 8 > raw.len) return error.BadDataFile;
             const tag = std.mem.readInt(u32, raw[off..][0..4], .little);
             const len = std.mem.readInt(u16, raw[off + 4 ..][0..2], .little);
+            const saved_wl: usize = if (is_v2) raw[off + 6] else 0;
             off += 8;
-            if (len > epi_bytes or off + len > raw.len) return error.BadDataFile;
+            if (len > epi_bytes or saved_wl > max_slot_words or off + len + saved_wl * 4 > raw.len) return error.BadDataFile;
             const slot = st.n;
             st.n += 1;
             st.clock += 1;
             try st.writeSlot(slot, false, raw[off..][0..len], tag);
             off += len;
+            if (is_v2 and saved_wl > 0) {
+                for (0..saved_wl) |wi| {
+                    const wh = std.mem.readInt(u32, raw[off + wi * 4 ..][0..4], .little);
+                    try st.appendSlotWord(slot, wh);
+                }
+                off += saved_wl * 4;
+            }
         }
         return st;
     }
@@ -715,4 +1027,50 @@ test "episodic Store: LRU intros eviction, tag lookup, and tag-free content retr
     try std.testing.expect(em1.?.sim > 0.9);
     // Orthogonal query (same +10 anisotropic mean!) must be rejected after mean-centering!
     try std.testing.expectEqual(@as(?SlotMatch, null), st.queryEmbed(&q_orth, 0.25));
+}
+
+test "episodic Store N23: salient-entity accumulation and entity x neural cross-paragraph corroboration" {
+    const gpa = std.testing.allocator;
+    var st = try Store.init(gpa, 8, 128, .intros, .ent_sem);
+    defer st.deinit();
+
+    // Populate 6 distinct worlds so IDF is meaningful
+    try st.add("#100001\nZephaniah Quasar is an astrophysics phenomenon observed in Andromeda.", 100001, true);
+    try st.add("#100001\nLater observations confirmed Majorana oscillations near Zephaniah.", 100001, false);
+    try st.add("#100002\nPyTorch tensor contraction kernel for sparse matrix multiplication.", 100002, true);
+    try st.add("#100003\nMedieval architecture of Carcassonne fortifications in southern France.", 100003, true);
+    try st.add("#100004\nPerovskite solar cells achieve record photovoltaic conversion efficiency.", 100004, true);
+    try st.add("#100005\nRiemannian geometry studies smooth manifolds equipped with metric tensors.", 100005, true);
+    try st.add("#100006\nBioluminescent jellyfish inhabit abyssal Pacific hydrothermal vents.", 100006, true);
+
+    try st.initEmbeddings(8);
+    st.emb_precentered = true;
+    st.min_embed_sim = 0.65;
+    st.setSlotEmbed(st.tag_map.get(100001).?, &.{ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+    st.setSlotEmbed(st.tag_map.get(100002).?, &.{ 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+    st.setSlotEmbed(st.tag_map.get(100003).?, &.{ 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+    st.setSlotEmbed(st.tag_map.get(100004).?, &.{ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0 });
+    st.setSlotEmbed(st.tag_map.get(100005).?, &.{ 0.7, 0.7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+    st.setSlotEmbed(st.tag_map.get(100006).?, &.{ 0.0, 0.0, 0.7, 0.7, 0.0, 0.0, 0.0, 0.0 });
+
+    // Disjoint cross-paragraph probe mentioning entity from later doc ("Majorana") + "Zephaniah"
+    const xpara_multi = "#999999\nRecent spectra show Majorana signatures around Zephaniah clusters.";
+    // Literal 4-gram queryContent must miss (different phrasing < 45% overlap)
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryContent(xpara_multi));
+    // Salient-entity queryEntity must retrieve world 100001!
+    const m_ent = st.queryEntity(xpara_multi);
+    try std.testing.expect(m_ent != null);
+    try std.testing.expectEqual(@as(u32, 100001), m_ent.?.tag);
+
+    // Single rare entity + positive neural cosine (+0.30 < cal_thresh 0.65): corroborated by ent_sem!
+    const xpara_one = "#999999\nThe telescope detected faint Perovskite dust bands in orbit.";
+    const q_good = [_]f32{ 0.0, 0.0, 0.0, 0.30, 0.95, 0.0, 0.0, 0.0 }; // cos with slot 100004 = 0.30 >= 0.12
+    const m_ok = st.queryEntSem(xpara_one, &q_good);
+    try std.testing.expect(m_ok != null);
+    try std.testing.expectEqual(@as(u32, 100004), m_ok.?.tag);
+
+    // Accidental single-word homonym on an unrelated control with zero neural cosine to all slots: rejected!
+    const xpara_fp = "#999999\nA completely unrelated essay mentioning the word france once in passing.";
+    const q_bad = [_]f32{ 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0 }; // cos = 0.0 against all 6 slots!
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryEntSem(xpara_fp, &q_bad));
 }

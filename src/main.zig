@@ -75,18 +75,19 @@ const usage =
     \\           --expert-stiff-power P (2.0)  --lower-anchor-wd L (0.0)
     \\           --replay-recent N (0: auto R/2)  --cur-per-step  --cur-slices N (1)  --save-final
     \\           --epi-cap N (0: off)  --epi-bytes B (256)  --epi-policy intros|fifo (intros)
-    \\           --epi-key tag|content|tag_or_content|embed|sem_lex (tag)  --epi-gate-fm
+    \\           --epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem (tag)  --epi-gate-fm
     \\           --epi-moe-scale X (1.0)  --epi-delta-alpha X (1.0)  --epi-copy-anchor
     \\           --revision-unstiff X (0.0)  --revision-unlearn X (0.0)
-    \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.72)
-    \\           --addon-gate-lo L (0.55)  --addon-gate-hi H (0.75)  --addon-clip C (0.05)  --addon-lr-scale S (4.0)
+    \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.45)
+    \\           --addon-gate-lo L (0.35)  --addon-gate-hi H (0.60)  --addon-clip C (0.05)  --addon-lr-scale S (4.0)
+    \\           --addon-no-center  --addon-id-norm X (0.0)  --addon-slot-stiff X (0.0)
     \\           --router-adapt  --router-free-reg X (0.0)  --router-lr-scale X (0.5)  --router-clip X (0.0)
     \\           --out NAME (default META-S-METHOD)
     \\  recall   7-regime generative recall, Task D & belief-revision evaluator (N17–N22, GPU):
     \\           --run ONLINE_RUN  [--params FILE]  [--out NAME (recall)]  [--cue-bytes N (48)]
     \\           [--gen-bytes N (192)]  [--temp T (0.0: greedy)]  [--samples N (1)]  [--eval-data DIR]
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
-    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex]  [--epi-keyer PATH]
+    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem]  [--epi-keyer PATH]
     \\           [--epi-embed-thresh X]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--seed S]
     \\  keyer-train  train N21/N22 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
@@ -393,11 +394,14 @@ const Args = struct {
     target_fp: f32 = 0.03,
     addon_experts: u32 = 0,
     addon_rank: u32 = 64,
-    addon_nov_thresh: f32 = 0.72,
-    addon_gate_lo: f32 = 0.55,
-    addon_gate_hi: f32 = 0.75,
+    addon_nov_thresh: f32 = 0.45,
+    addon_gate_lo: f32 = 0.35,
+    addon_gate_hi: f32 = 0.60,
     addon_clip: f32 = 0.05,
     addon_lr_scale: f32 = 4.0,
+    addon_center: bool = true,
+    addon_id_norm: f32 = 0.0,
+    addon_slot_stiff: f32 = 0.0,
     batch_given: bool = false,
     steps_given: bool = false,
     cue_bytes_given: bool = false,
@@ -521,6 +525,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--router-adapt")) {
             a.router_adapt = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--addon-no-center")) {
+            a.addon_center = false;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -840,6 +848,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.addon_clip = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-lr-scale")) {
             a.addon_lr_scale = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-id-norm")) {
+            a.addon_id_norm = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-slot-stiff")) {
+            a.addon_slot_stiff = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
             a.cue_bytes = try parseInt(usize, opt, val);
             a.cue_bytes_given = true;
@@ -1343,6 +1355,9 @@ pub fn main(init: std.process.Init) !u8 {
                 .gate_hi = args.addon_gate_hi,
                 .clip = args.addon_clip,
                 .lr_scale = args.addon_lr_scale,
+                .center = args.addon_center,
+                .id_norm = args.addon_id_norm,
+                .slot_stiff = args.addon_slot_stiff,
             },
         }, out);
         return 0;

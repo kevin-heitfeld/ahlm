@@ -4406,10 +4406,13 @@ extern "C" __global__ void lerp_params(float* dst, unsigned short* dst16, const 
     }
 }
 
-// N22 Zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`):
-// Route each token t using unit-normalized causal topic vector `s_topic[t, 0..d]` against `protos[0..n_claimed, d]`.
-extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* protos, int* slot_out, float* gate_out,
+// N22/N23 Zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`):
+// Route each token t using mean-centered unit-normalized causal topic vector `(s_topic[t] - mu0)`
+// against `protos[0..n_claimed, d]`, with optional radial EnWiki dead-zone `[id_lo, id_hi]`.
+extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* mu0, const float* protos,
+                                           int* slot_out, float* gate_out,
                                            int N, int d, int n_claimed, float gate_lo, float inv_gate_span,
+                                           float inv_sigma0, float id_lo, float inv_id_span,
                                            const int* ccount, int doc_tc) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
@@ -4424,7 +4427,7 @@ extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* pr
     const float* sr = s_topic + (long long)warp * d;
     float nsq = 0.f;
     for (int c = lane; c < d; c += 32) {
-        float v = sr[c];
+        float v = sr[c] - (mu0 != nullptr ? mu0[c] : 0.f);
         nsq += v * v;
     }
     nsq = warp_sum(nsq);
@@ -4435,7 +4438,10 @@ extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* pr
     for (int m = 0; m < n_claimed; m++) {
         const float* pr = protos + (long long)m * d;
         float dot = 0.f;
-        for (int c = lane; c < d; c += 32) dot += sr[c] * pr[c];
+        for (int c = lane; c < d; c += 32) {
+            float v = sr[c] - (mu0 != nullptr ? mu0[c] : 0.f);
+            dot += v * pr[c];
+        }
         dot = warp_sum(dot) * inv_n;
         if (dot > best_cos) {
             best_cos = dot;
@@ -4446,6 +4452,13 @@ extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* pr
         float g = (best_cos - gate_lo) * inv_gate_span;
         if (g < 0.f) g = 0.f;
         if (g > 1.f) g = 1.f;
+        if (id_lo > 0.f && inv_sigma0 > 0.f && g > 0.f) {
+            float rel = sqrtf(nsq) * inv_sigma0;
+            float rg = (rel - id_lo) * inv_id_span;
+            if (rg < 0.f) rg = 0.f;
+            if (rg > 1.f) rg = 1.f;
+            g *= rg;
+        }
         slot_out[warp] = (g > 0.f) ? best_m : -1;
         gate_out[warp] = g;
     }
@@ -4566,21 +4579,28 @@ extern "C" __global__ void addon_ffn_bwd(const float* h2, const float* A, const 
     }
 }
 
-// Sparse AdamW + L_inf clip around p0 for AddonMoE tensor [M * d * r] (skips zero-grad inactive slots!).
+// Sparse AdamW + per-slot stiffness scaling + L_inf clip around p0 for AddonMoE tensor [M * d * r].
 extern "C" __global__ void addon_adamw_sparse(float* p, const float* p0, const float* g, float* m, float* v,
-                                              const float* sq_ptr, long long n, float lr, float b1, float b2,
+                                              const float* sq_ptr, const float* slot_scales,
+                                              long long n, long long elem_per_slot, float lr, float b1, float b2,
                                               float eps, float wd, float bc1, float bc2, float gclip, float pclip) {
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float gv = g[i];
     if (gv == 0.f && wd == 0.f) return;
+    float eff_lr = lr;
+    if (slot_scales != nullptr && elem_per_slot > 0) {
+        int slot = (int)(i / elem_per_slot);
+        eff_lr *= slot_scales[slot];
+        if (eff_lr <= 0.f) return;
+    }
     float norm = sqrtf(sq_ptr[0]);
     float gscale = (gclip > 0.f && norm > gclip) ? (gclip / norm) : 1.f;
     float ibc1 = 1.f / bc1, ibc2 = 1.f / bc2;
     float pv = p[i];
     float mv = m[i];
     float vv = v[i];
-    adamw_elem_sparse(pv, gv, mv, vv, lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv, gv, mv, vv, eff_lr, b1, b2, eps, wd, ibc1, ibc2, gscale);
     if (pclip > 0.f && p0 != nullptr) {
         float base = p0[i];
         pv = fminf(base + pclip, fmaxf(base - pclip, pv));

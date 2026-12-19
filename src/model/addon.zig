@@ -25,7 +25,8 @@ const IBuf = ops.IBuf;
 const grid1 = ops.grid1;
 const ci = ops.ci;
 
-const file_magic = "AHLA01\x00\x00";
+const file_magic_v1 = "AHLA01\x00\x00";
+const file_magic_v2 = "AHLA02\x00\x00";
 
 pub const AddonConfig = struct {
     /// Maximum additive domain experts per `main_hi` layer (0 = disabled, 1..32).
@@ -33,17 +34,23 @@ pub const AddonConfig = struct {
     /// Bottleneck FFN hidden width per additive expert (multiple of 4, e.g. 64).
     rank: u32 = 64,
     /// Cosine similarity threshold below which a live doc claims a new untouched slot.
-    nov_thresh: f32 = 0.72,
+    nov_thresh: f32 = 0.45,
     /// Smooth confidence gate lower bound (cos <= gate_lo -> gate = 0, zero activation!).
-    gate_lo: f32 = 0.55,
+    gate_lo: f32 = 0.35,
     /// Smooth confidence gate upper bound (cos >= gate_hi -> gate = 1).
-    gate_hi: f32 = 0.75,
+    gate_hi: f32 = 0.60,
     /// Prototype EMA rate while slot is young (`slot_uses <= 32`).
     proto_ema: f32 = 0.05,
     /// L_inf clip around initialization `(A0, B0=0)` (0 = off).
     clip: f32 = 0.05,
     /// LR multiplier relative to `online --lr` (default 4.0 because additive experts start from B=0).
     lr_scale: f32 = 4.0,
+    /// N23 subtract pretrained EnWiki t=0 anchor mean `mu_0` from `s_topic` before cosine routing.
+    center: bool = true,
+    /// N23 optional EnWiki radial dead-zone threshold (`‖s - μ_0‖ / σ_0 < id_norm` skips claiming & gates off; 0 = off).
+    id_norm: f32 = 0.0,
+    /// N23 optional per-slot quartic displacement stiffness (`1 / (1 + stiff * max(0, rms(B_m)/ref - 0.25)^4)`, 0 = off).
+    slot_stiff: f32 = 0.0,
 
     pub fn enabled(c: AddonConfig) bool {
         return c.experts > 0;
@@ -54,12 +61,14 @@ pub const AddonConfig = struct {
         const ok = c.experts <= 32 and c.rank >= 4 and c.rank <= 256 and c.rank % 4 == 0 and
             c.nov_thresh > 0.0 and c.nov_thresh <= 1.0 and
             c.gate_lo >= 0.0 and c.gate_hi > c.gate_lo and c.gate_hi <= 1.0 and
-            c.proto_ema >= 0.0 and c.proto_ema <= 1.0 and c.clip >= 0.0 and c.lr_scale > 0.0;
+            c.proto_ema >= 0.0 and c.proto_ema <= 1.0 and c.clip >= 0.0 and c.lr_scale > 0.0 and
+            c.id_norm >= 0.0 and c.slot_stiff >= 0.0;
         if (!ok) return error.InvalidConfig;
     }
 };
 
 const LayerAddon = struct {
+    mu0: Buf, // [d] pretrained EnWiki t=0 topic mean (zeros when uncentered)
     protos: Buf, // [M, d] (unit-normalized on GPU)
     A: Buf, // [M * r * d]
     A0: Buf, // [M * r * d] (initial A for L_inf clip)
@@ -102,10 +111,15 @@ pub const AddonMoE = struct {
     arena: ops.DevArena,
     layers: []LayerAddon,
     scalar: Buf, // [1] for grad norm
-    // Host prototype metadata (synchronized across all layers by slot index)
+    slot_scales_d: Buf, // [M] per-slot stiffness LR multiplier
+    // Host prototype & baseline metadata (synchronized across all layers by slot index)
     n_claimed: usize = 0,
+    has_mu0: bool = false,
+    mu0_h: [][]f32, // [L][d]
+    sigma0_h: []f32, // [L]
     protos_h: [][]f32, // [L][M * d]
     slot_uses: []u32, // [M]
+    slot_scales_h: []f32, // [M]
     step: usize = 0,
     /// Toggle to temporarily bypass AddonMoE during θ_0 scoring / embedding extraction.
     active: bool = true,
@@ -122,6 +136,13 @@ pub const AddonMoE = struct {
 
         const layers = try gpa.alloc(LayerAddon, n_layers);
         errdefer gpa.free(layers);
+        const mu0_h = try gpa.alloc([]f32, n_layers);
+        errdefer gpa.free(mu0_h);
+        var alloc_m: usize = 0;
+        errdefer for (0..alloc_m) |l| gpa.free(mu0_h[l]);
+        const sigma0_h = try gpa.alloc(f32, n_layers);
+        errdefer gpa.free(sigma0_h);
+        @memset(sigma0_h, 1.0);
         const protos_h = try gpa.alloc([]f32, n_layers);
         errdefer gpa.free(protos_h);
         var alloc_p: usize = 0;
@@ -131,6 +152,9 @@ pub const AddonMoE = struct {
         const slot_uses = try gpa.alloc(u32, M);
         errdefer gpa.free(slot_uses);
         @memset(slot_uses, 0);
+        const slot_scales_h = try gpa.alloc(f32, M);
+        errdefer gpa.free(slot_scales_h);
+        @memset(slot_scales_h, 1.0);
 
         const init_a = try gpa.alloc(f32, mdr);
         defer gpa.free(init_a);
@@ -142,12 +166,16 @@ pub const AddonMoE = struct {
         const a_std: f32 = @floatCast(@sqrt(2.0 / @as(f64, @floatFromInt(d))) * 0.25);
 
         for (0..n_layers) |l| {
+            mu0_h[l] = try gpa.alloc(f32, d);
+            alloc_m = l + 1;
+            @memset(mu0_h[l], 0);
             protos_h[l] = try gpa.alloc(f32, M * d);
             alloc_p = l + 1;
             @memset(protos_h[l], 0);
             for (init_a) |*x| x.* = @as(f32, @floatCast(randNormal(&rng))) * a_std;
 
             const la: LayerAddon = .{
+                .mu0 = try arena.f32s(d),
                 .protos = try arena.f32s(M * d),
                 .A = try arena.f32s(mdr),
                 .A0 = try arena.f32s(mdr),
@@ -164,6 +192,7 @@ pub const AddonMoE = struct {
                 .a_buf = try arena.f32s(max_n * r),
                 .u_buf = try arena.f32s(max_n * r),
             };
+            try dev.zero(f32, la.mu0);
             try dev.zero(f32, la.protos);
             try dev.upload(f32, la.A, init_a);
             try dev.upload(f32, la.A0, init_a);
@@ -179,6 +208,8 @@ pub const AddonMoE = struct {
         }
 
         const scalar = try arena.f32s(1);
+        const slot_scales_d = try arena.f32s(M);
+        try dev.upload(f32, slot_scales_d, slot_scales_h);
         return .{
             .gpa = gpa,
             .dev = dev,
@@ -189,15 +220,23 @@ pub const AddonMoE = struct {
             .arena = arena,
             .layers = layers,
             .scalar = scalar,
+            .slot_scales_d = slot_scales_d,
+            .mu0_h = mu0_h,
+            .sigma0_h = sigma0_h,
             .protos_h = protos_h,
             .slot_uses = slot_uses,
+            .slot_scales_h = slot_scales_h,
         };
     }
 
     pub fn deinit(self: *AddonMoE) void {
+        for (self.mu0_h) |m| self.gpa.free(m);
+        self.gpa.free(self.mu0_h);
+        self.gpa.free(self.sigma0_h);
         for (self.protos_h) |p| self.gpa.free(p);
         self.gpa.free(self.protos_h);
         self.gpa.free(self.slot_uses);
+        self.gpa.free(self.slot_scales_h);
         self.gpa.free(self.layers);
         self.arena.deinit();
     }
@@ -206,19 +245,78 @@ pub const AddonMoE = struct {
         return self.n_layers * @as(usize, self.c.experts) * 2 * self.d * @as(usize, self.c.rank);
     }
 
-    /// Observe per-layer document topic vectors `doc_topics[l][0..d]` (unit-normalized or raw):
-    /// if `max_cos < nov_thresh` (measured on layer 0) and free slots remain, claim a brand-new
-    /// untouched slot `m* = n_claimed`; otherwise gently EMA-update the winning prototype while young.
-    /// Returns the assigned slot index and cosine similarity (0 if newly claimed).
-    pub fn observeAndMaybeClaim(self: *AddonMoE, doc_topics: []const []const f32) !struct { slot: usize, cos: f32, claimed_new: bool } {
+    /// N23 install per-layer pretrained EnWiki topic mean `mu0[l]` and RMS centered norm `sigma0[l]`
+    /// (computed once at t = 0 on θ_0 anchor rollouts, 0 B stream data).
+    pub fn setBaselineMean(self: *AddonMoE, mu0_per_layer: []const []const f32, sigma0_per_layer: []const f32) !void {
+        std.debug.assert(mu0_per_layer.len == self.n_layers and sigma0_per_layer.len == self.n_layers);
+        for (0..self.n_layers) |l| {
+            @memcpy(self.mu0_h[l], mu0_per_layer[l][0..self.d]);
+            self.sigma0_h[l] = @max(@as(f32, 1e-4), sigma0_per_layer[l]);
+            try self.dev.upload(f32, self.layers[l].mu0, self.mu0_h[l]);
+        }
+        self.has_mu0 = true;
+    }
+
+    /// N23 compute per-slot quartic displacement stiffness from `B` across layers and upload to GPU:
+    ///   scale[m] = 1 / (1 + slot_stiff * max(0, rms(B_m) / ref - 0.25)^4)
+    /// so freshly claimed slots keep 1.0x plasticity while mature domain slots resist overwriting.
+    pub fn updateSlotStiffness(self: *AddonMoE) !void {
+        if (self.c.slot_stiff <= 0.0 or self.n_claimed == 0) return;
+        const dr: usize = self.d * @as(usize, self.c.rank);
+        const mdr: usize = self.n_claimed * dr;
+        const tmp = try self.gpa.alloc(f32, mdr);
+        defer self.gpa.free(tmp);
+        var sq_slot: [32]f64 = @splat(0);
+        for (self.layers) |la| {
+            try self.dev.download(f32, tmp, la.B.slice(0, mdr));
+            for (0..self.n_claimed) |m| {
+                const sl = tmp[m * dr ..][0..dr];
+                var s: f64 = 0;
+                for (sl) |v| s += @as(f64, v) * @as(f64, v);
+                sq_slot[m] += s;
+            }
+        }
+        const denom: f64 = @floatFromInt(self.n_layers * dr);
+        const ref_sc: f64 = if (self.c.clip > 0.0) @as(f64, self.c.clip) * 0.25 else 0.0125;
+        for (0..self.c.experts) |m| {
+            if (m >= self.n_claimed) {
+                self.slot_scales_h[m] = 1.0;
+                continue;
+            }
+            const rms = @sqrt(sq_slot[m] / denom);
+            const ex = @max(@as(f64, 0.0), rms / ref_sc - 0.25);
+            const ex4 = (ex * ex) * (ex * ex);
+            self.slot_scales_h[m] = @floatCast(1.0 / (1.0 + @as(f64, self.c.slot_stiff) * ex4));
+        }
+        try self.dev.upload(f32, self.slot_scales_d, self.slot_scales_h);
+    }
+
+    /// Observe per-layer document topic vectors `doc_topics[l][0..d]`:
+    /// subtracts `mu0[l]` when centered, skips claiming inside the EnWiki dead-zone (`id_norm`),
+    /// and if `max_cos < nov_thresh` (measured on layer 0) and free slots remain, claims a brand-new
+    /// untouched slot `m* = n_claimed`; otherwise gently EMA-updates the winning prototype while young.
+    pub fn observeAndMaybeClaim(self: *AddonMoE, doc_topics: []const []const f32) !struct { slot: usize, cos: f32, rel_norm: f32, claimed_new: bool, in_dist_skip: bool } {
         std.debug.assert(doc_topics.len == self.n_layers);
         const d = self.d;
         const M: usize = self.c.experts;
+        const use_mu0 = self.c.center and self.has_mu0;
         var norm_buf: [1024]f32 = undefined;
         std.debug.assert(d <= norm_buf.len);
         const t0 = norm_buf[0..d];
-        @memcpy(t0, doc_topics[0]);
-        if (!normalizeVec(t0)) return .{ .slot = 0, .cos = 0, .claimed_new = false };
+        var nsq0: f64 = 0;
+        for (0..d) |c_i| {
+            const v = doc_topics[0][c_i] - (if (use_mu0) self.mu0_h[0][c_i] else 0.0);
+            t0[c_i] = v;
+            nsq0 += @as(f64, v) * @as(f64, v);
+        }
+        const norm0: f32 = @floatCast(@sqrt(nsq0));
+        const rel_norm: f32 = if (use_mu0 and self.sigma0_h[0] > 1e-6) norm0 / self.sigma0_h[0] else 1.0;
+        if (norm0 <= 1e-6) return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .in_dist_skip = true };
+        if (use_mu0 and self.c.id_norm > 0.0 and rel_norm < self.c.id_norm) {
+            return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .in_dist_skip = true };
+        }
+        const inv0: f32 = 1.0 / norm0;
+        for (t0) |*x| x.* *= inv0;
 
         var best_m: usize = 0;
         var best_cos: f32 = -2.0;
@@ -238,11 +336,11 @@ pub const AddonMoE = struct {
             self.slot_uses[m_new] = 1;
             for (0..self.n_layers) |l| {
                 const dst = self.protos_h[l][m_new * d ..][0..d];
-                @memcpy(dst, doc_topics[l]);
+                for (0..d) |c_i| dst[c_i] = doc_topics[l][c_i] - (if (use_mu0) self.mu0_h[l][c_i] else 0.0);
                 _ = normalizeVec(dst);
                 try self.dev.upload(f32, self.layers[l].protos.slice(m_new * d, d), dst);
             }
-            return .{ .slot = m_new, .cos = best_cos, .claimed_new = true };
+            return .{ .slot = m_new, .cos = best_cos, .rel_norm = rel_norm, .claimed_new = true, .in_dist_skip = false };
         }
 
         self.slot_uses[best_m] += 1;
@@ -252,7 +350,7 @@ pub const AddonMoE = struct {
             for (0..self.n_layers) |l| {
                 var tl: [1024]f32 = undefined;
                 const tv = tl[0..d];
-                @memcpy(tv, doc_topics[l]);
+                for (0..d) |c_i| tv[c_i] = doc_topics[l][c_i] - (if (use_mu0) self.mu0_h[l][c_i] else 0.0);
                 if (normalizeVec(tv)) {
                     const dst = self.protos_h[l][best_m * d ..][0..d];
                     for (0..d) |c| dst[c] = om * dst[c] + a * tv[c];
@@ -261,7 +359,7 @@ pub const AddonMoE = struct {
                 }
             }
         }
-        return .{ .slot = best_m, .cos = best_cos, .claimed_new = false };
+        return .{ .slot = best_m, .cos = best_cos, .rel_norm = rel_norm, .claimed_new = false, .in_dist_skip = false };
     }
 
     pub fn forwardLayer(
@@ -281,10 +379,15 @@ pub const AddonMoE = struct {
         const d = self.d;
         const r: usize = self.c.rank;
         const inv_span: f32 = 1.0 / @max(@as(f32, 1e-4), self.c.gate_hi - self.c.gate_lo);
+        const use_mu0 = self.c.center and self.has_mu0;
+        const mu0_ptr: u64 = if (use_mu0) la.mu0.ptr else 0;
+        const inv_sig: f32 = if (use_mu0 and self.sigma0_h[l] > 1e-6) 1.0 / self.sigma0_h[l] else 0.0;
+        const id_lo: f32 = if (use_mu0 and self.c.id_norm > 0.0) self.c.id_norm * 0.85 else 0.0;
+        const inv_id_span: f32 = if (id_lo > 0.0) 1.0 / @max(@as(f32, 1e-4), self.c.id_norm * 0.30) else 0.0;
         try self.dev.launch(k.addon_route_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
-            s_topic.ptr, la.protos.ptr, la.slot_idx.ptr, la.gate.ptr,
-            ci(N),       ci(d),         ci(self.n_claimed), self.c.gate_lo,
-            inv_span,    ccount_ptr,    ci(doc_tc),
+            s_topic.ptr, mu0_ptr,  la.protos.ptr, la.slot_idx.ptr, la.gate.ptr,
+            ci(N),       ci(d),    ci(self.n_claimed), self.c.gate_lo, inv_span,
+            inv_sig,     id_lo,    inv_id_span,   ccount_ptr,      ci(doc_tc),
         });
         const sh_bytes: u32 = @intCast((d + r) * @sizeOf(f32));
         const a_ptr: u64 = if (save_acts) la.a_buf.ptr else 0;
@@ -331,7 +434,9 @@ pub const AddonMoE = struct {
         const bc1 = 1.0 - std.math.pow(f32, hp.beta1, s);
         const bc2 = 1.0 - std.math.pow(f32, hp.beta2, s);
         const eff_lr: f32 = hp.lr * self.c.lr_scale;
-        const n_elem: usize = @as(usize, self.c.experts) * self.d * @as(usize, self.c.rank);
+        const dr: usize = self.d * @as(usize, self.c.rank);
+        const n_elem: usize = @as(usize, self.c.experts) * dr;
+        const sc_ptr: u64 = if (self.c.slot_stiff > 0.0) self.slot_scales_d.ptr else 0;
 
         try self.dev.zero(f32, self.scalar);
         for (self.layers) |la| {
@@ -340,13 +445,13 @@ pub const AddonMoE = struct {
         }
         for (self.layers) |la| {
             try self.dev.launch(k.addon_adamw_sparse, grid1(n_elem, 256), .{ 256, 1, 1 }, 0, .{
-                la.A.ptr, la.A0.ptr, la.gA.ptr, la.mA.ptr, la.vA.ptr, self.scalar.ptr,
-                @as(i64, @intCast(n_elem)), eff_lr, hp.beta1, hp.beta2, hp.eps, hp.weight_decay,
+                la.A.ptr, la.A0.ptr, la.gA.ptr, la.mA.ptr, la.vA.ptr, self.scalar.ptr, sc_ptr,
+                @as(i64, @intCast(n_elem)), @as(i64, @intCast(dr)), eff_lr, hp.beta1, hp.beta2, hp.eps, hp.weight_decay,
                 bc1, bc2, hp.clip, self.c.clip,
             });
             try self.dev.launch(k.addon_adamw_sparse, grid1(n_elem, 256), .{ 256, 1, 1 }, 0, .{
-                la.B.ptr, la.B0.ptr, la.gB.ptr, la.mB.ptr, la.vB.ptr, self.scalar.ptr,
-                @as(i64, @intCast(n_elem)), eff_lr, hp.beta1, hp.beta2, hp.eps, hp.weight_decay,
+                la.B.ptr, la.B0.ptr, la.gB.ptr, la.mB.ptr, la.vB.ptr, self.scalar.ptr, sc_ptr,
+                @as(i64, @intCast(n_elem)), @as(i64, @intCast(dr)), eff_lr, hp.beta1, hp.beta2, hp.eps, hp.weight_decay,
                 bc1, bc2, hp.clip, self.c.clip,
             });
         }
@@ -358,8 +463,8 @@ pub const AddonMoE = struct {
         var buf: [1 << 15]u8 = undefined;
         var fw = f.writer(io, &buf);
         const w = &fw.interface;
-        try w.writeAll(file_magic);
-        var hdr: [32]u8 = @splat(0);
+        try w.writeAll(file_magic_v2);
+        var hdr: [40]u8 = @splat(0);
         std.mem.writeInt(u32, hdr[0..4], @intCast(self.n_layers), .little);
         std.mem.writeInt(u32, hdr[4..8], self.c.experts, .little);
         std.mem.writeInt(u32, hdr[8..12], @intCast(self.d), .little);
@@ -368,12 +473,16 @@ pub const AddonMoE = struct {
         std.mem.writeInt(u32, hdr[20..24], @bitCast(self.c.gate_lo), .little);
         std.mem.writeInt(u32, hdr[24..28], @bitCast(self.c.gate_hi), .little);
         std.mem.writeInt(u32, hdr[28..32], @bitCast(self.c.nov_thresh), .little);
+        std.mem.writeInt(u32, hdr[32..36], @bitCast(self.c.id_norm), .little);
+        std.mem.writeInt(u32, hdr[36..40], if (self.c.center and self.has_mu0) @as(u32, 1) else 0, .little);
         try w.writeAll(&hdr);
         try w.writeAll(std.mem.sliceAsBytes(self.slot_uses));
+        try w.writeAll(std.mem.sliceAsBytes(self.sigma0_h));
         const mdr: usize = @as(usize, self.c.experts) * self.d * @as(usize, self.c.rank);
         const tmp = try self.gpa.alloc(f32, mdr);
         defer self.gpa.free(tmp);
         for (self.layers, 0..) |la, l| {
+            try w.writeAll(std.mem.sliceAsBytes(self.mu0_h[l]));
             try w.writeAll(std.mem.sliceAsBytes(self.protos_h[l]));
             try self.dev.download(f32, tmp, la.A);
             try w.writeAll(std.mem.sliceAsBytes(tmp));
@@ -386,7 +495,9 @@ pub const AddonMoE = struct {
     pub fn load(gpa: std.mem.Allocator, dev: *Device, io: Io, path: []const u8, max_n: usize) !AddonMoE {
         const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
         defer gpa.free(raw);
-        if (raw.len < 40 or !std.mem.eql(u8, raw[0..8], file_magic)) return error.BadDataFile;
+        const is_v2 = raw.len >= 48 and std.mem.eql(u8, raw[0..8], file_magic_v2);
+        const is_v1 = !is_v2 and raw.len >= 40 and std.mem.eql(u8, raw[0..8], file_magic_v1);
+        if (!is_v2 and !is_v1) return error.BadDataFile;
         const n_layers: usize = std.mem.readInt(u32, raw[8..12], .little);
         const experts: u32 = std.mem.readInt(u32, raw[12..16], .little);
         const d: usize = std.mem.readInt(u32, raw[16..20], .little);
@@ -395,23 +506,47 @@ pub const AddonMoE = struct {
         const gate_lo: f32 = @bitCast(std.mem.readInt(u32, raw[28..32], .little));
         const gate_hi: f32 = @bitCast(std.mem.readInt(u32, raw[32..36], .little));
         const nov_thresh: f32 = @bitCast(std.mem.readInt(u32, raw[36..40], .little));
-        const c: AddonConfig = .{ .experts = experts, .rank = rank, .nov_thresh = nov_thresh, .gate_lo = gate_lo, .gate_hi = gate_hi };
+        const id_norm: f32 = if (is_v2) @bitCast(std.mem.readInt(u32, raw[40..44], .little)) else 0.0;
+        const has_mu0: bool = if (is_v2) (std.mem.readInt(u32, raw[44..48], .little) != 0) else false;
+        const c: AddonConfig = .{
+            .experts = experts,
+            .rank = rank,
+            .nov_thresh = nov_thresh,
+            .gate_lo = gate_lo,
+            .gate_hi = gate_hi,
+            .center = has_mu0,
+            .id_norm = id_norm,
+        };
         var am = try AddonMoE.init(gpa, dev, c, n_layers, d, max_n, 1);
         errdefer am.deinit();
         am.n_claimed = @min(n_claimed, experts);
+        am.has_mu0 = has_mu0;
 
-        var off: usize = 40;
+        var off: usize = if (is_v2) 48 else 40;
         const uses_b = @as(usize, experts) * @sizeOf(u32);
         if (off + uses_b > raw.len) return error.BadDataFile;
         @memcpy(std.mem.sliceAsBytes(am.slot_uses), raw[off..][0..uses_b]);
         off += uses_b;
+        if (is_v2) {
+            const sig_b = n_layers * @sizeOf(f32);
+            if (off + sig_b > raw.len) return error.BadDataFile;
+            @memcpy(std.mem.sliceAsBytes(am.sigma0_h), raw[off..][0..sig_b]);
+            off += sig_b;
+        }
 
         const mdr: usize = @as(usize, experts) * d * @as(usize, rank);
+        const mu_b = d * @sizeOf(f32);
         const proto_b = @as(usize, experts) * d * @sizeOf(f32);
         const w_b = mdr * @sizeOf(f32);
         const tmp = try gpa.alloc(f32, mdr);
         defer gpa.free(tmp);
         for (am.layers, 0..) |la, l| {
+            if (is_v2) {
+                if (off + mu_b > raw.len) return error.BadDataFile;
+                @memcpy(std.mem.sliceAsBytes(am.mu0_h[l]), raw[off..][0..mu_b]);
+                try dev.upload(f32, la.mu0, am.mu0_h[l]);
+                off += mu_b;
+            }
             if (off + proto_b + 2 * w_b > raw.len) return error.BadDataFile;
             @memcpy(std.mem.sliceAsBytes(am.protos_h[l]), raw[off..][0..proto_b]);
             try dev.upload(f32, la.protos, am.protos_h[l]);
@@ -560,4 +695,93 @@ test "AddonMoE: zero-init identity, novelty slot claiming, exact backward gradie
         try dev.upload(f32, h2_d, &h2_h);
         try std.testing.expectApproxEqAbs((lp - lm) / (2.0 * eps), @as(f64, dh2_h[c_i]), 2e-3);
     }
+}
+
+test "AddonMoE N23: mean-centering removes anisotropy, radial EnWiki dead-zone zeroes ID output, and slot stiffness" {
+    const gpa = std.testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+    const k = try ops.Kernels.load(&dev, 32);
+
+    const d: usize = 16;
+    const r: u32 = 8;
+    const N: usize = 3;
+    var am = try AddonMoE.init(gpa, &dev, .{
+        .experts = 4,
+        .rank = r,
+        .nov_thresh = 0.45,
+        .gate_lo = 0.35,
+        .gate_hi = 0.65,
+        .center = true,
+        .id_norm = 1.2,
+        .slot_stiff = 12.0,
+        .clip = 0.05,
+    }, 1, d, N, 99);
+    defer am.deinit();
+
+    // Baseline EnWiki mean mu0 = (10, 0, 0, ...) with sigma0 = 1.0 (huge anisotropy!)
+    var mu0: [d]f32 = @splat(0);
+    mu0[0] = 10.0;
+    try am.setBaselineMean(&.{&mu0}, &.{1.0});
+
+    // In-distribution EnWiki sample: norm(v - mu0) = 0.5 < 1.2 -> must be skipped (0 slots claimed!)
+    var s_id: [d]f32 = mu0;
+    s_id[1] = 0.5;
+    const obs_id = try am.observeAndMaybeClaim(&.{&s_id});
+    try std.testing.expect(obs_id.in_dist_skip);
+    try std.testing.expectEqual(@as(usize, 0), am.n_claimed);
+
+    // Two OOD domains sharing the huge +10.0 mean on axis 0, differing orthogonally on axes 1 and 2
+    // (raw uncentered cos = 100/104 = 0.96, but centered cos = 0.0!)
+    var s_ood1: [d]f32 = mu0;
+    s_ood1[1] = 2.0; // rel_norm = 2.0 >= 1.2
+    var s_ood2: [d]f32 = mu0;
+    s_ood2[2] = 2.0; // rel_norm = 2.0 >= 1.2
+    const o1 = try am.observeAndMaybeClaim(&.{&s_ood1});
+    const o2 = try am.observeAndMaybeClaim(&.{&s_ood2});
+    try std.testing.expect(o1.claimed_new and o1.slot == 0);
+    try std.testing.expect(o2.claimed_new and o2.slot == 1);
+    try std.testing.expectEqual(@as(usize, 2), am.n_claimed);
+
+    // Give B non-zero weights on slot 0 only and verify:
+    //   - token 0 (in-distribution s_id): gate == 0 -> x_out == 0.0 identically!
+    //   - token 1 (OOD domain 1): gate == 1 -> non-zero output!
+    //   - token 2 (OOD domain 2, slot 1 has B=0): x_out == 0.0!
+    const mdr = 4 * d * r;
+    const b_h = try gpa.alloc(f32, mdr);
+    defer gpa.free(b_h);
+    @memset(b_h, 0);
+    for (0..d * r) |idx| b_h[idx] = 0.04; // slot 0 displaced (~3.2x ref=0.0125 -> stiff!)
+    try dev.upload(f32, am.layers[0].B, b_h);
+
+    var s_batch: [N * d]f32 = undefined;
+    @memcpy(s_batch[0..d], &s_id);
+    @memcpy(s_batch[d .. 2 * d], &s_ood1);
+    @memcpy(s_batch[2 * d .. 3 * d], &s_ood2);
+    var h2_h: [N * d]f32 = @splat(1.0);
+    const s_d = try dev.alloc(f32, N * d);
+    defer dev.free(s_d);
+    const h2_d = try dev.alloc(f32, N * d);
+    defer dev.free(h2_d);
+    const xout_d = try dev.alloc(f32, N * d);
+    defer dev.free(xout_d);
+    try dev.upload(f32, s_d, &s_batch);
+    try dev.upload(f32, h2_d, &h2_h);
+    try dev.zero(f32, xout_d);
+
+    try am.forwardLayer(0, &k, s_d, h2_d, xout_d, N, 0, N, false);
+    var xout_h: [N * d]f32 = undefined;
+    try dev.download(f32, &xout_h, xout_d);
+    // Token 0 (EnWiki in-distribution) must have ZERO perturbation!
+    for (0..d) |c_i| try std.testing.expectEqual(@as(f32, 0.0), xout_h[c_i]);
+    // Token 1 (OOD domain 1) must have non-zero output!
+    var ood1_mag: f32 = 0;
+    for (d .. 2 * d) |c_i| ood1_mag += @abs(xout_h[c_i]);
+    try std.testing.expect(ood1_mag > 1e-3);
+
+    // Slot stiffness: slot 0 (displaced) must stiffen sharply (< 0.1), slot 1 (B=0) must stay 1.0!
+    try am.updateSlotStiffness();
+    try std.testing.expect(am.slot_scales_h[0] < 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), am.slot_scales_h[1], 1e-6);
 }
