@@ -706,22 +706,29 @@ fn runWithModel(
     const B_alloc: usize = blk: {
         if (comptime M == bdet.Model) {
             if (dev.memInfo()) |mi| {
-                // N27 VRAM-safe batch capacity scaled by `T` (n16 has T=4096 -> ~1.25 GB/B, max_b=64):
-                // L4 22.5 GB -> B=10 (max_n=40960 -> b_gen=64, b_gen_epi=64, b_probe=20, ~16.7 GB total).
-                const t_scale: usize = @max(@as(usize, 1), T / 1024);
-                const max_b_vram: usize = if (mi.free >= 20 * 1024 * 1024 * 1024)
-                    (40 / t_scale)
-                else if (mi.free >= 15 * 1024 * 1024 * 1024)
-                    (32 / t_scale)
-                else if (mi.free >= 11 * 1024 * 1024 * 1024)
-                    (24 / t_scale)
-                else if (mi.free >= 8 * 1024 * 1024 * 1024)
-                    (16 / t_scale)
-                else if (mi.free >= 4 * 1024 * 1024 * 1024)
-                    (8 / t_scale)
-                else
-                    2;
-                break :blk @max(@as(usize, 2), @min(@as(usize, 32), max_b_vram));
+                // N28 exact architecture-aware VRAM budget so 145M (d=384) and 340M+ (d=512)
+                // auto-size safely on L4/A100/T4 while unlocking b_gen=64 via max_b=64.
+                const d_u: u64 = c.d_model;
+                const ff_u: u64 = c.d_ff;
+                const h_u: u64 = c.n_heads;
+                const l_tot: u64 = @as(u64, c.enc_layers) + @as(u64, c.main_layers) + @as(u64, c.dec_layers);
+                const l_hi: u64 = if (c.mem.enabled()) @as(u64, c.main_layers) - @as(u64, c.mem.insertAfter(c.main_layers)) else 0;
+                const e_u: u64 = c.moe.experts;
+                const de_u: u64 = c.moe.d_exp;
+                const k_u: u64 = c.moe.topk;
+                const p_dense: u64 = 512 * d_u + 2 * d_u * d_u + l_tot * (2 * d_u + 4 * d_u * d_u + 2 * d_u * ff_u);
+                const p_moe: u64 = if (c.moe.enabled()) l_hi * (2 * d_u * e_u + 2 * e_u * d_u * de_u) else 0;
+                const fixed_b: u64 = (p_dense + p_moe + 500_000) * 18 + 3_500_000_000;
+                const n1: u64 = T;
+                const st_b: u64 = (l_tot + 4) * n1 * d_u * 4 + l_tot * n1 * (28 * d_u + 6 * ff_u + 4 * h_u + 8);
+                const ws_b: u64 = n1 * (54 * d_u + 6 * ff_u + 4 * h_u + 1060);
+                const moe_b: u64 = if (c.moe.enabled()) l_hi * n1 * (4 * e_u + 12 * k_u + 8 * k_u * de_u + 4 * k_u * d_u) + n1 * (8 * e_u + 8 * d_u + 12 * k_u * d_u + 4 * k_u * de_u + 4 * k_u) else 0;
+                const fm_b: u64 = if (c.mem.enabled()) n1 * (8 * d_u + 12 * @as(u64, c.mem.heads) + 4096) else 0;
+                const act_per_b: u64 = @max(@as(u64, 1), st_b + ws_b + moe_b + fm_b);
+                if (mi.free > fixed_b) {
+                    const fit: usize = @intCast((mi.free - fixed_b) / act_per_b);
+                    break :blk @max(@as(usize, 2), @min(@as(usize, 16), fit));
+                }
             } else |_| {}
         }
         break :blk 2;

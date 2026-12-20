@@ -1429,23 +1429,29 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const B_alloc: usize = blk: {
         if (uses_mem and comptime M == bdet.Model) {
             if (dev.memInfo()) |mi| {
-                // N27 VRAM-safe batch capacity scaled by `T` (n16 has T=4096 -> ~1.25 GB/B):
-                // L4 22.5 GB -> B=10 (~17.8 GB total), T4 15 GB -> B=8, 8 GB -> B=4.
-                // Consolidation training mini-batch `b_step_max <= 2*B` stays bit-identical.
-                const t_scale: usize = @max(@as(usize, 1), T / 1024);
-                const max_b_vram: usize = if (mi.free >= 20 * 1024 * 1024 * 1024)
-                    (40 / t_scale)
-                else if (mi.free >= 15 * 1024 * 1024 * 1024)
-                    (32 / t_scale)
-                else if (mi.free >= 11 * 1024 * 1024 * 1024)
-                    (24 / t_scale)
-                else if (mi.free >= 8 * 1024 * 1024 * 1024)
-                    (16 / t_scale)
-                else if (mi.free >= 4 * 1024 * 1024 * 1024)
-                    (8 / t_scale)
-                else
-                    B;
-                break :blk @max(B, @min(@as(usize, 24), max_b_vram));
+                // N28 exact architecture-aware VRAM budget so both 145M (d=384) and 340M+ (d=512)
+                // auto-size safely on L4/A100/T4 while keeping training `b_step_max <= 2*B` bit-identical.
+                const d_u: u64 = c.d_model;
+                const ff_u: u64 = c.d_ff;
+                const h_u: u64 = c.n_heads;
+                const l_tot: u64 = @as(u64, c.enc_layers) + @as(u64, c.main_layers) + @as(u64, c.dec_layers);
+                const l_hi: u64 = if (c.mem.enabled()) @as(u64, c.main_layers) - @as(u64, c.mem.insertAfter(c.main_layers)) else 0;
+                const e_u: u64 = c.moe.experts;
+                const de_u: u64 = c.moe.d_exp;
+                const k_u: u64 = c.moe.topk;
+                const p_dense: u64 = 512 * d_u + 2 * d_u * d_u + l_tot * (2 * d_u + 4 * d_u * d_u + 2 * d_u * ff_u);
+                const p_moe: u64 = if (c.moe.enabled()) l_hi * (2 * d_u * e_u + 2 * e_u * d_u * de_u) else 0;
+                const fixed_b: u64 = (p_dense + p_moe + 500_000) * 30 + 3_500_000_000;
+                const n1: u64 = T;
+                const st_b: u64 = (l_tot + 4) * n1 * d_u * 4 + l_tot * n1 * (28 * d_u + 6 * ff_u + 4 * h_u + 8);
+                const ws_b: u64 = n1 * (54 * d_u + 6 * ff_u + 4 * h_u + 1060);
+                const moe_b: u64 = if (c.moe.enabled()) l_hi * n1 * (4 * e_u + 12 * k_u + 8 * k_u * de_u + 4 * k_u * d_u) + n1 * (8 * e_u + 8 * d_u + 12 * k_u * d_u + 4 * k_u * de_u + 4 * k_u) else 0;
+                const fm_b: u64 = if (c.mem.enabled()) n1 * (8 * d_u + 12 * @as(u64, c.mem.heads) + 4096) else 0;
+                const act_per_b: u64 = @max(@as(u64, 1), st_b + ws_b + moe_b + fm_b);
+                if (mi.free > fixed_b) {
+                    const fit: usize = @intCast((mi.free - fixed_b) / act_per_b);
+                    break :blk @max(B, @min(@as(usize, 12), fit));
+                }
             } else |_| {}
         }
         break :blk B;
@@ -1502,24 +1508,20 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const b_gen_cap: usize = if (o.method == .consolidate) @max(@as(usize, 1), @min(max_b_model, @min(model.fm.max_streams, model.max_n / L_rep))) else 1;
     const b_step_max: usize = if (o.method == .consolidate) @min(2 * B, b_gen_cap) else 1;
     const A_anc: usize = if (o.method == .consolidate and o.anchor_seqs > 0) @min(o.anchor_seqs, if (b_step_max > 1) b_step_max - 1 else 0) else 0;
-    const P_anc_raw: usize = if (A_anc > 0) @max(@as(usize, 16), A_anc * 8) else 0;
+    const P_anc: usize = if (A_anc > 0) @max(@as(usize, 16), A_anc * 8) else 0;
     const KvCacheT = if (comptime M == bdet.Model) bdet.KvCache else stackmod.KvCache;
     var kv_cache: ?KvCacheT = null;
     defer if (kv_cache) |*kv| kv.deinit();
     var kv_ref_cache: ?KvCacheT = null;
     defer if (kv_ref_cache) |*kv| kv.deinit();
-    const n_self_anc: usize = if (P_anc_raw > 0 and o.self_anchor_frac > 0.0)
-        @min(P_anc_raw, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(P_anc_raw)) * @as(f64, o.self_anchor_frac)))))
+    const n_self_anc: usize = if (P_anc > 0 and o.self_anchor_frac > 0.0)
+        @min(P_anc, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(P_anc)) * @as(f64, o.self_anchor_frac)))))
     else
         0;
-    const n_base_raw: usize = P_anc_raw - n_self_anc;
-    // N27: immutable θ_0 anchors never change across the stream; when `anchor_refresh > 0`,
-    // pre-generate a 64-sequence static θ_0 pool once at t=0 and only refresh rolling `n_self_anc`.
-    const n_base_anc: usize = if (n_base_raw > 0 and o.anchor_refresh > 0) @max(@as(usize, 64), n_base_raw) else n_base_raw;
-    const P_anc: usize = n_base_anc + n_self_anc;
-    const n_init_anc: usize = if (n_base_anc > 0) n_base_anc else P_anc;
+    const n_base_anc: usize = P_anc - n_self_anc;
+    const n_init_anc: usize = P_anc;
     if (o.method == .consolidate) {
-        const kv_b_max: usize = @max(@as(usize, 1), @min(@as(usize, 16), @min(b_gen_cap, @max(R_rep, @max(n_init_anc, n_self_anc)))));
+        const kv_b_max: usize = @max(@as(usize, 1), @min(@as(usize, 16), @min(b_gen_cap, @max(R_rep, P_anc))));
         const kv_t_max: usize = if (comptime M == bdet.Model) (if (o.addon.enabled() and o.addon.center) @max(L_rep, @min(@as(usize, 512) + ws.tag_len, N)) else L_rep) else L_rep;
         kv_cache = try model.initKvCache(kv_b_max, kv_t_max);
         if (o.dream_cfg > 0.0 or (n_self_anc > 0 and o.self_anchor_cfg > 0.0) or o.revision_unlearn > 0.0) {
@@ -1781,7 +1783,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try dev.copy(f32, al_pool.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
         }
         t_anc_s += secondsSince(io, ta0);
-        try log.print("anchor    pre-generated {d} static θ_0 anchor seqs x {d} B (body + header/ctx)\n", .{ n_init_anc, L_rep });
+        try log.print("anchor    pre-generated {d} θ_0 anchor seqs x {d} B (body + header/ctx)\n", .{ n_init_anc, L_rep });
         try log.flush();
     }
     // N23/N24 calibrate AddonMoE pretrained EnWiki topic mean `mu_0` & centered RMS norm `sigma_0`
@@ -1975,52 +1977,96 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 t_train_s += secondsSince(io, t_ad0);
                             }
                         }
-                        // N14/N19/N27 periodic refresh of rolling θ_self functional anchors:
-                        //   [0 .. n_base_anc)     : immutable 64-seq θ_0 pool pre-generated once at t=0 (zero stream cost)
-                        //   [n_base_anc .. P_anc) : rolling θ_self (M = 0, contrastively guided vs θ_0) refreshed in one batched pass
-                        if (n_self_anc > 0 and o.anchor_refresh > 0 and con_cycles > 1 and (con_cycles - 1) % o.anchor_refresh == 0) {
+                        // N14/N19/N28 periodic single-batch refresh of functional anchor pool:
+                        //   [0 .. n_base_anc)     : fresh θ_0 (M = 0) Wikipedia anchors (1 batched pass -> prevents anchor overfitting)
+                        //   [n_base_anc .. P_anc) : rolling θ_self (M = 0, contrastively guided vs θ_0, 1 batched CFG pass)
+                        if (P_anc > 0 and o.anchor_refresh > 0 and con_cycles > 1 and (con_cycles - 1) % o.anchor_refresh == 0) {
                             const t_ar0 = Io.Clock.awake.now(io);
                             const kv_ptr_anc = if (kv_cache != null) &kv_cache.? else null;
                             const kv_ref_anc = if (kv_ref_cache != null) &kv_ref_cache.? else null;
                             const al_pool = anc_logits_pool.?;
-                            for (anc_tags[n_base_anc..P_anc], n_base_anc..) |*tg, r| {
+                            for (anc_tags, 0..) |*tg, r| {
                                 tg.* = @intCast(anc_rng.below(ws.tag_space));
                                 ws.writeTag(tg.*, anc_bytes[r * L_rep ..][0..ws.tag_len], null);
                             }
 
-                            const half_self = n_self_anc / 2;
-                            const ref_p = if (o.self_anchor_cfg > 0.0) params_0 else null;
-                            const ref_p16 = if (o.self_anchor_cfg > 0.0) params_0_f16 else gpu.Buffer(u16){};
-                            try drv.generateReplayEx(n_self_anc, ws.tag_len, L_rep, o.replay_temp, half_self, null, o.self_anchor_cfg, ref_p, ref_p16, kv_ptr_anc, kv_ref_anc, &anc_rng, anc_bytes[n_base_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
-
-                            const b_self_eval: usize = @max(@as(usize, 1), @min(b_gen_cap, n_self_anc));
-                            const self_mbs = (n_self_anc + b_self_eval - 1) / b_self_eval;
-                            try model.resetMem();
-                            for (0..self_mbs) |mb| {
-                                const rel0 = mb * b_self_eval;
-                                const s0 = n_base_anc + rel0;
-                                const bn = @min(b_self_eval, n_self_anc - rel0);
-                                model.setShape(bn, L_rep);
-                                model.setMemMode(bn, L_rep, false);
-                                for (0..bn) |b| {
-                                    const seq_b = anc_bytes[(s0 + b) * L_rep ..][0..L_rep];
-                                    const in_b = inputs[b * L_rep ..][0..L_rep];
-                                    const tg_b = targets[b * L_rep ..][0..L_rep];
-                                    in_b[0] = @intCast(cfgmod.bos);
-                                    for (0..L_rep) |t| {
-                                        tg_b[t] = if (t < anc_mask_len) -1 else seq_b[t];
-                                        if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
-                                    }
+                            if (n_base_anc > 0) {
+                                const saved_p = model.params;
+                                const saved_p16 = model.opt.params_f16;
+                                model.params = params_0.?;
+                                model.opt.params_f16 = params_0_f16;
+                                if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
+                                if (comptime M == bdet.Model) model.setAddonActive(false);
+                                defer {
+                                    model.params = saved_p;
+                                    model.opt.params_f16 = saved_p16;
+                                    if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
+                                    if (comptime M == bdet.Model) model.setAddonActive(true);
                                 }
-                                try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
-                                try model.forward(false);
-                                con_teacher_bytes += bn * L_rep;
-                                try dev.copy(f32, al_pool.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
+                                const half_base = n_base_anc / 2;
+                                try drv.generateReplayEx(n_base_anc, ws.tag_len, L_rep, o.replay_temp, half_base, null, 0.0, null, .{}, kv_ptr_anc, null, &anc_rng, anc_bytes[0 .. n_base_anc * L_rep], step_logits_h, ref_logits_h);
+                                const b_base_eval: usize = @max(@as(usize, 1), @min(b_gen_cap, n_base_anc));
+                                const base_mbs = (n_base_anc + b_base_eval - 1) / b_base_eval;
+                                try model.resetMem();
+                                for (0..base_mbs) |mb| {
+                                    const s0 = mb * b_base_eval;
+                                    const bn = @min(b_base_eval, n_base_anc - s0);
+                                    model.setShape(bn, L_rep);
+                                    model.setMemMode(bn, L_rep, false);
+                                    for (0..bn) |b| {
+                                        const seq_b = anc_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                        const in_b = inputs[b * L_rep ..][0..L_rep];
+                                        const tg_b = targets[b * L_rep ..][0..L_rep];
+                                        in_b[0] = @intCast(cfgmod.bos);
+                                        for (0..L_rep) |t| {
+                                            tg_b[t] = if (t < anc_mask_len) -1 else seq_b[t];
+                                            if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                        }
+                                    }
+                                    try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
+                                    try model.forward(false);
+                                    con_teacher_bytes += bn * L_rep;
+                                    try dev.copy(f32, al_pool.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
+                                }
                             }
-                            anc_has_self_pool = true;
+
+                            if (n_self_anc > 0) {
+                                const half_self = n_self_anc / 2;
+                                const ref_p = if (o.self_anchor_cfg > 0.0) params_0 else null;
+                                const ref_p16 = if (o.self_anchor_cfg > 0.0) params_0_f16 else gpu.Buffer(u16){};
+                                try drv.generateReplayEx(n_self_anc, ws.tag_len, L_rep, o.replay_temp, half_self, null, o.self_anchor_cfg, ref_p, ref_p16, kv_ptr_anc, kv_ref_anc, &anc_rng, anc_bytes[n_base_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
+
+                                const b_self_eval: usize = @max(@as(usize, 1), @min(b_gen_cap, n_self_anc));
+                                const self_mbs = (n_self_anc + b_self_eval - 1) / b_self_eval;
+                                try model.resetMem();
+                                for (0..self_mbs) |mb| {
+                                    const rel0 = mb * b_self_eval;
+                                    const s0 = n_base_anc + rel0;
+                                    const bn = @min(b_self_eval, n_self_anc - rel0);
+                                    model.setShape(bn, L_rep);
+                                    model.setMemMode(bn, L_rep, false);
+                                    for (0..bn) |b| {
+                                        const seq_b = anc_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                        const in_b = inputs[b * L_rep ..][0..L_rep];
+                                        const tg_b = targets[b * L_rep ..][0..L_rep];
+                                        in_b[0] = @intCast(cfgmod.bos);
+                                        for (0..L_rep) |t| {
+                                            tg_b[t] = if (t < anc_mask_len) -1 else seq_b[t];
+                                            if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
+                                        }
+                                    }
+                                    try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
+                                    try model.forward(false);
+                                    con_teacher_bytes += bn * L_rep;
+                                    try dev.copy(f32, al_pool.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
+                                }
+                                anc_has_self_pool = true;
+                            }
+                            anc_cursor_body = 0;
+                            anc_cursor_ctx = 0;
                             anc_cursor_self = 0;
                             con_anc_refreshes += 1;
-                            if (con_anc_refreshes <= 4 or con_anc_refreshes % 8 == 0) {
+                            if (n_self_anc > 0 and (con_anc_refreshes <= 4 or con_anc_refreshes % 8 == 0)) {
                                 var rem_txt: [56]u8 = undefined;
                                 const rlen = @min(rem_txt.len, L_rep);
                                 for (0..rlen) |ri| {
@@ -2398,7 +2444,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     n_act += L_rep - p_len;
                                     try dev.copy(f32, st_buf.slice(b * seq_elems, seq_elems), tl_all.slice(r_idx * seq_elems, seq_elems));
                                 }
-                                const half_init = n_init_anc / 2;
+                                const base_pool_len = if (anc_has_self_pool and n_self_anc > 0) n_base_anc else n_init_anc;
+                                const half_base_pool = base_pool_len / 2;
                                 for (0..A_anc) |a| {
                                     const b = bn_rep + a;
                                     var a_idx: usize = 0;
@@ -2421,11 +2468,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                             anc_cursor_self += 1;
                                         }
                                     } else {
-                                        // Alternate body-only [0..half_init) and header+body [half_init..n_init_anc)
-                                        // across the static θ_0 pool, skipping any tag already seen in the stream.
+                                        // Alternate body-only [0..half_base_pool) and header+body [half_base_pool..base_pool_len)
+                                        // across the θ_0 pool, skipping any tag already seen in the stream.
                                         const use_body = ((a + step) % 2 == 0);
-                                        const pool_off: usize = if (use_body) 0 else half_init;
-                                        const pool_len: usize = if (use_body) half_init else n_init_anc - half_init;
+                                        const pool_off: usize = if (use_body) 0 else half_base_pool;
+                                        const pool_len: usize = if (use_body) half_base_pool else base_pool_len - half_base_pool;
                                         const cur_ptr = if (use_body) &anc_cursor_body else &anc_cursor_ctx;
                                         a_idx = pool_off + (cur_ptr.* % pool_len);
                                         cur_ptr.* += 1;
