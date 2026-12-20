@@ -1429,12 +1429,23 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const B_alloc: usize = blk: {
         if (uses_mem and comptime M == bdet.Model) {
             if (dev.memInfo()) |mi| {
-                // N27 scale probe-eval & dream batch capacity with free VRAM (L4/A100 -> 24, T4 -> 16, 8 GB -> 8, 4 GB -> 4)
-                // while keeping consolidation training mini-batch `b_step_max <= 2*B` bit-identical.
-                if (mi.free >= 16 * 1024 * 1024 * 1024) break :blk @max(B, 24);
-                if (mi.free >= 12 * 1024 * 1024 * 1024) break :blk @max(B, 16);
-                if (mi.free >= 8 * 1024 * 1024 * 1024) break :blk @max(B, 8);
-                if (mi.free >= 4 * 1024 * 1024 * 1024) break :blk @max(B, 4);
+                // N27 VRAM-safe batch capacity scaled by `T` (n16 has T=4096 -> ~1.25 GB/B):
+                // L4 22.5 GB -> B=10 (~17.8 GB total), T4 15 GB -> B=8, 8 GB -> B=4.
+                // Consolidation training mini-batch `b_step_max <= 2*B` stays bit-identical.
+                const t_scale: usize = @max(@as(usize, 1), T / 1024);
+                const max_b_vram: usize = if (mi.free >= 20 * 1024 * 1024 * 1024)
+                    (40 / t_scale)
+                else if (mi.free >= 15 * 1024 * 1024 * 1024)
+                    (32 / t_scale)
+                else if (mi.free >= 11 * 1024 * 1024 * 1024)
+                    (24 / t_scale)
+                else if (mi.free >= 8 * 1024 * 1024 * 1024)
+                    (16 / t_scale)
+                else if (mi.free >= 4 * 1024 * 1024 * 1024)
+                    (8 / t_scale)
+                else
+                    B;
+                break :blk @max(B, @min(@as(usize, 24), max_b_vram));
             } else |_| {}
         }
         break :blk B;
@@ -1508,7 +1519,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const P_anc: usize = n_base_anc + n_self_anc;
     const n_init_anc: usize = if (n_base_anc > 0) n_base_anc else P_anc;
     if (o.method == .consolidate) {
-        const kv_b_max: usize = @max(@as(usize, 1), @min(@as(usize, 32), @min(b_gen_cap, @max(R_rep, @max(n_init_anc, n_self_anc)))));
+        const kv_b_max: usize = @max(@as(usize, 1), @min(@as(usize, 16), @min(b_gen_cap, @max(R_rep, @max(n_init_anc, n_self_anc)))));
         const kv_t_max: usize = if (comptime M == bdet.Model) (if (o.addon.enabled() and o.addon.center) @max(L_rep, @min(@as(usize, 512) + ws.tag_len, N)) else L_rep) else L_rep;
         kv_cache = try model.initKvCache(kv_b_max, kv_t_max);
         if (o.dream_cfg > 0.0 or (n_self_anc > 0 and o.self_anchor_cfg > 0.0) or o.revision_unlearn > 0.0) {

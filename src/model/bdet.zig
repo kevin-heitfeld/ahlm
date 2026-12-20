@@ -87,7 +87,7 @@ pub const Model = struct {
         self.c = c;
         self.lay = try bc.Layout.init(gpa, c);
         errdefer self.lay.deinit(gpa);
-        const max_b_alloc = @max(@as(usize, 8), 2 * B);
+        const max_b_alloc = @max(@as(usize, 64), 2 * B);
         self.B = B;
         self.T = c.seq_len;
         self.N = B * c.seq_len;

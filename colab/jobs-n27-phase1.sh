@@ -2,8 +2,8 @@
 # N27 — Full Systems Speed Pass (Zero Retraining on `n16-bdet384-hmoe256-enwiki-144k` + Cached N22 `lo_hi` Keyer):
 #   1. SM-saturated 2-launch KV-decode MoE FFN (`moe_decode_w1_gelu_{f16,f32}` + `moe_decode_w2_combine_{f16,f32}`)
 #   2. Static 64-seq θ_0 anchor pool (t=0 once) + single-batch θ_self REM refresh (`generateReplayEx`)
-#   3. High-batch forward-only `scoreProbes` (`B_alloc=24` on L4, up to 48/32/24 probes/batch; training `b_step_max=4` bit-identical)
-#   4. High-batch `recall` generation & Task B/C scoring (`B_alloc=32`, `b_gen=64`, `b_gen_epi=64`, `b_probe=64`)
+#   3. VRAM-safe high-batch `scoreProbes` (`B_alloc=10` on L4, up to 20/17/10 probes/batch; training `b_step_max=4` bit-identical)
+#   4. High-batch `recall` generation & Task B/C scoring (`max_b=64`, `b_gen=64`, `b_gen_epi=64`, `b_probe=20`)
 #
 #   Part A: EnWiki 256w (`dref=8`) + `recall_entsem_not3` (vs N25 951 s / 104 s; N26 772 s / 148 s)
 #   Part B: `nt-seq4-w1024` Flagship (`bpb155 + da25`, `dref=16`, `aref=16` & `aref=32`) + full 3-mode recall timing

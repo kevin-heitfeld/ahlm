@@ -706,11 +706,22 @@ fn runWithModel(
     const B_alloc: usize = blk: {
         if (comptime M == bdet.Model) {
             if (dev.memInfo()) |mi| {
-                // N27 scale recall KV-decode & Task B/C batch capacity with free VRAM (L4/A100 -> 32, T4 -> 16)
-                if (mi.free >= 16 * 1024 * 1024 * 1024) break :blk 32;
-                if (mi.free >= 12 * 1024 * 1024 * 1024) break :blk 16;
-                if (mi.free >= 8 * 1024 * 1024 * 1024) break :blk 8;
-                if (mi.free >= 4 * 1024 * 1024 * 1024) break :blk 4;
+                // N27 VRAM-safe batch capacity scaled by `T` (n16 has T=4096 -> ~1.25 GB/B, max_b=64):
+                // L4 22.5 GB -> B=10 (max_n=40960 -> b_gen=64, b_gen_epi=64, b_probe=20, ~16.7 GB total).
+                const t_scale: usize = @max(@as(usize, 1), T / 1024);
+                const max_b_vram: usize = if (mi.free >= 20 * 1024 * 1024 * 1024)
+                    (40 / t_scale)
+                else if (mi.free >= 15 * 1024 * 1024 * 1024)
+                    (32 / t_scale)
+                else if (mi.free >= 11 * 1024 * 1024 * 1024)
+                    (24 / t_scale)
+                else if (mi.free >= 8 * 1024 * 1024 * 1024)
+                    (16 / t_scale)
+                else if (mi.free >= 4 * 1024 * 1024 * 1024)
+                    (8 / t_scale)
+                else
+                    2;
+                break :blk @max(@as(usize, 2), @min(@as(usize, 32), max_b_vram));
             } else |_| {}
         }
         break :blk 2;
