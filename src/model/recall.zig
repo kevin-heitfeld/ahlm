@@ -706,6 +706,9 @@ fn runWithModel(
     const B_alloc: usize = blk: {
         if (comptime M == bdet.Model) {
             if (dev.memInfo()) |mi| {
+                // N27 scale recall KV-decode & Task B/C batch capacity with free VRAM (L4/A100 -> 32, T4 -> 16)
+                if (mi.free >= 16 * 1024 * 1024 * 1024) break :blk 32;
+                if (mi.free >= 12 * 1024 * 1024 * 1024) break :blk 16;
                 if (mi.free >= 8 * 1024 * 1024 * 1024) break :blk 8;
                 if (mi.free >= 4 * 1024 * 1024 * 1024) break :blk 4;
             } else |_| {}
@@ -979,14 +982,14 @@ fn runWithModel(
 
     const max_b_model: usize = if (comptime M == bdet.Model) model.max_b else model.fm.max_streams;
     const L_kv_max: usize = if (epi_store != null) @min(T, epi_prefix_len_a + L_tot) else L_tot;
-    const b_gen: usize = @max(@as(usize, 1), @min(@as(usize, 16), @min(max_b_model, model.max_n / L_tot)));
+    const b_gen: usize = @max(@as(usize, 1), @min(@as(usize, 64), @min(max_b_model, model.max_n / L_tot)));
     const b_gen_epi: usize = @max(@as(usize, 1), @min(b_gen, model.max_n / L_kv_max));
     var kv = try model.initKvCache(b_gen, L_kv_max);
     defer kv.deinit();
 
     const step_logits_h = try gpa.alloc(f32, b_gen * 256);
     defer gpa.free(step_logits_h);
-    const b_probe: usize = @max(@as(usize, 1), @min(@as(usize, 8), @min(max_b_model, model.max_n / N)));
+    const b_probe: usize = @max(@as(usize, 1), @min(@as(usize, 64), @min(max_b_model, model.max_n / N)));
     const inputs_h = try gpa.alloc(i32, @max(B_alloc * T, b_probe * T));
     defer gpa.free(inputs_h);
     const targets_h = try gpa.alloc(i32, @max(B_alloc * T, b_probe * T));
@@ -1053,7 +1056,7 @@ fn runWithModel(
 
     const gen_buf = try gpa.alloc(u8, b_gen * o.gen_bytes);
     defer gpa.free(gen_buf);
-    var step_toks: [32]i32 = undefined;
+    var step_toks: [64]i32 = undefined;
 
     // Pre-split world indices into episodic hits (fixed prefix len `epi_prefix_len_a`) and misses (prefix len 0)
     var epi_hit_worlds: std.ArrayList(usize) = .empty;

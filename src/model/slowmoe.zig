@@ -434,18 +434,25 @@ pub const SlowMoE = struct {
             ci(K),             @as(u64, 0),  ci(1),           ci(n_act),
         });
 
-        // N26 single-launch fused SlowMoE decode FFN (replaces 9 grouped-GEMM/schedule/gather/combine launches)
-        const sh_bytes: u32 = @intCast((d + de) * @sizeOf(f32));
+        // N27 SM-saturated 2-launch SlowMoE decode FFN (coalesced 64B warp reads, full SM occupancy)
         const w1_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w1), lp.w1.len(), 1.0) else null;
         const w2_f16 = if (dev.fp16_tc) dev.shadowPtr(t(P, lp.w2), lp.w2.len(), 1.0) else null;
+        const g_w1: [3]u32 = .{ @intCast((de + 31) / 32), @intCast(n_act), @intCast(K) };
+        const g_w2: [3]u32 = .{ @intCast((d + 31) / 32), @intCast(n_act), 1 };
         if (w1_f16 != null and w2_f16 != null) {
-            try dev.launch(k.moe_decode_ffn_f16, .{ @intCast(n_act), 1, 1 }, .{ 128, 1, 1 }, sh_bytes, .{
-                h2.ptr, w1_f16.?, w2_f16.?, st.topk_idx.ptr, st.topk_w.ptr, x_out.ptr,
+            try dev.launch(k.moe_decode_w1_gelu_f16, g_w1, .{ 32, 8, 1 }, 0, .{
+                h2.ptr, w1_f16.?, st.topk_idx.ptr, st.u_perm.ptr, ci(n_act), ci(K), ci(d), ci(de),
+            });
+            try dev.launch(k.moe_decode_w2_combine_f16, g_w2, .{ 32, 8, 1 }, 0, .{
+                st.u_perm.ptr, w2_f16.?, st.topk_idx.ptr, st.topk_w.ptr, x_out.ptr,
                 ci(n_act), ci(K), ci(d), ci(de), self.moe_scale,
             });
         } else {
-            try dev.launch(k.moe_decode_ffn_f32, .{ @intCast(n_act), 1, 1 }, .{ 128, 1, 1 }, sh_bytes, .{
-                h2.ptr, t(P, lp.w1).ptr, t(P, lp.w2).ptr, st.topk_idx.ptr, st.topk_w.ptr, x_out.ptr,
+            try dev.launch(k.moe_decode_w1_gelu_f32, g_w1, .{ 32, 8, 1 }, 0, .{
+                h2.ptr, t(P, lp.w1).ptr, st.topk_idx.ptr, st.u_perm.ptr, ci(n_act), ci(K), ci(d), ci(de),
+            });
+            try dev.launch(k.moe_decode_w2_combine_f32, g_w2, .{ 32, 8, 1 }, 0, .{
+                st.u_perm.ptr, t(P, lp.w2).ptr, st.topk_idx.ptr, st.topk_w.ptr, x_out.ptr,
                 ci(n_act), ci(K), ci(d), ci(de), self.moe_scale,
             });
         }
