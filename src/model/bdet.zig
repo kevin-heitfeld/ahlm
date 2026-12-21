@@ -718,7 +718,7 @@ pub const Model = struct {
 
         const tmp_lo = try self.gpa.alloc(f32, Tc * d);
         defer self.gpa.free(tmp_lo);
-        const tmp_hi = if (need_hi) try self.gpa.alloc(f32, Tc * d) else &[_]f32{};
+        const tmp_hi: []f32 = if (need_hi) try self.gpa.alloc(f32, Tc * d) else &.{};
         defer if (need_hi) self.gpa.free(tmp_hi);
         if (embed_mode == 0 or !need_hi or embed_mode == 2) {
             try self.dev.download(f32, tmp_lo, self.main.output().slice(0, Tc * d));

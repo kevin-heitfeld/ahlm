@@ -871,9 +871,9 @@ fn runWithModel(
         const proj_emb_h = try gpa.alloc(f32, emb_dim);
         defer gpa.free(proj_emb_h);
         const mv_k: usize = if ((comptime M == bdet.Model) and (o.epi_mv_k > 0 or es.key_mode == .mv_sem)) (if (o.epi_mv_k > 0) o.epi_mv_k else 8) else 0;
-        const mv_raw_h = if (mv_k > 0) try gpa.alloc(f32, mv_k * raw_dim) else &[_]f32{};
+        const mv_raw_h: []f32 = if (mv_k > 0) try gpa.alloc(f32, mv_k * raw_dim) else &.{};
         defer if (mv_k > 0) gpa.free(mv_raw_h);
-        const mv_proj_h = if (mv_k > 0) try gpa.alloc(f32, mv_k * emb_dim) else &[_]f32{};
+        const mv_proj_h: []f32 = if (mv_k > 0) try gpa.alloc(f32, mv_k * emb_dim) else &.{};
         defer if (mv_k > 0) gpa.free(mv_proj_h);
         if (tag_free_mode) {
             // Populate frozen drift-free neural chunk embeddings (θ_0, M = 0, AddonMoE off) for every stored episode
