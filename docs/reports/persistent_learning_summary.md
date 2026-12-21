@@ -1,9 +1,9 @@
-# AHLM Persistent Learning & Continual Adaptation Synthesis (N1–N29)
+# AHLM Persistent Learning & Continual Adaptation Synthesis (N1–N30)
 
-> **Scope:** Consolidated capstone summary of the AHLM continual-learning research arc (N1–N29), following the M2–M4 hierarchical byte-modeling study ([hierarchy_at_small_scale.md](hierarchy_at_small_scale.md)).
+> **Scope:** Consolidated capstone summary of the AHLM continual-learning research arc (N1–N30), following the M2–M4 hierarchical byte-modeling study ([hierarchy_at_small_scale.md](hierarchy_at_small_scale.md)).
 > **Primary backbones:**
 > - **N16–N28 (`145.1M`):** `n16-bdet384-hmoe256-enwiki-144k` — `B-det 2/6/2` (`d = 384`, `127 KB` routed `FastMem`, `5×256×2×128` hybrid-topic `SlowMoE`, `0.78%` active), trained `< 1` epoch (`144k` steps, `360k` EnWiki articles) to `val = 1.1397` BPB.
-> - **N28–N29 (`339.1M`):** `n28-bdet512-hmoe256-enwiki-144k` — `B-det 2/7/2` (`d = 512`, `H = 8`, `ff = 2048`, `127 KB` `FastMem`, `6×256×2×192` `SlowMoE`), trained `0.80` epochs (`144k` steps, `8.39 h` on a single L4) to **`val = 1.1214` BPB** (`ctx.bf1 = 1.0397`), paired with a native `1024d` `lo_hi` contrastive `SemanticKeyer`. Every N17–N29 continual-learning run executes **zero retraining**.
+> - **N28–N30 (`339.1M`):** `n28-bdet512-hmoe256-enwiki-144k` — `B-det 2/7/2` (`d = 512`, `H = 8`, `ff = 2048`, `127 KB` `FastMem`, `6×256×2×192` `SlowMoE`), trained `0.80` epochs (`144k` steps, `8.39 h` on a single L4) to **`val = 1.1214` BPB** (`ctx.bf1 = 1.0397`), paired with a native `1024d` `lo_hi` contrastive `SemanticKeyer`. Every N17–N30 continual-learning run executes **zero retraining**.
 
 ---
 
@@ -31,7 +31,7 @@ flowchart LR
 
 ---
 
-## 2. Research Arc: N4 → N29 Progression
+## 2. Research Arc: N4 → N30 Progression
 
 | Phase | Focus & Core Mechanism | Key Quantitative Breakthrough | Report |
 |---|---|---|---|
@@ -61,6 +61,7 @@ flowchart LR
 | **N27** | SM-saturated 2-launch KV-decode, `b_gen = 64` batched `recall`, static vs refreshing `θ_0` anchor discovery | **Cuts `dream + anchor` `12.8×`** (`1,788 s → 140 s`; `nt-seq4` learn-only **`14.8 min`**), speeds up all `recall` suites **`1.6–2.6×`**, hits `145M` **`Mean6 = −0.2266`** (`lost = 0.02`); proves static 64-seq `θ_0` anchor pool overfits (`dEnW` `2.0–2.6×` higher) → periodic `θ_0` refresh is essential | [N27](persistent_learning_n27.md) |
 | **N28** | Single-batch periodic base anchor parity + **`339.1M` `B-det + H-MoE-256` scale-up** + `1024d` `lo_hi` keyer | `145M` hits **lowest 4-domain `dEnW = +0.0049`** (`1,581 s`, `97.3%` ceiling); **`339.1M` `n28`** reaches **`val = 1.1214` BPB** in `8.39 h` on 1×L4; **`1024d` keyer jumps EnWiki `embed` lit `50.8% → 70.7% @ 0% FP`**, xpara `2.7% → 6.2%`, `ent_sem` **`15.6%` (`50.6%` prec)**; EnWiki **`bf1 = 1.4438` (`top1 69.99%`)**; diagnoses `d=512` `AddonMoE` isotropy shift (`σ_0 = 1.792`) | [N28](persistent_learning_n28.md) |
 | **N29** | Zero-retraining `339.1M` `AddonMoE` geometry calibration (`id_norm=1.65`, `nov=0.35`, `clip=0.03`) | **All-time best multi-domain AbsBPB (`1.6030` 4-dom, `1.6568` 6-phase)**, **zero EnWiki stream drift (`+0.0001` / `+0.0002`)**, **lowest `lost` (`0.245` 4-dom, `−0.05` 6-phase)**, super-100% OOD retention (`arXiv 101–133%`, `Code 173–219%`, `Books₁ 268%`), **`bf1 = 1.9710` / `tag8 1.8230`**, `4/16` clean slots; exposes `id_norm` coupling trade-off on prose `Books` (`−0.0074`) | [N29](persistent_learning_n29.md) |
+| **N30** | Decoupled z-score `AddonMoE` (`--addon-zscore`, `--addon-route-id-norm 1.10`) + **10-domain 6-script multilingual lifelong stream (`nt-seq10-multi-w1280`)** | **Shatters `339M` 4-domain (`AbsBPB 1.5794`, `Mean4 −0.1597`, `Books 5.6×` to `−0.0412`, `arXiv 98.9%`, `Code 100%`, `dEnW +0.0067`, `bf1 1.9657`) & 6-phase (`AbsBPB 1.6236`, `Mean6 −0.2210`, `lost 0.02`)**; **`θ_0`-frozen `addon-only` triples `Mean4` (`−0.0985`) & cuts `dEnW` `9.8×` to `+0.0018`**; **`0 B` `SlowMoE` conquers all 10 domains & 6 UTF-8 scripts (`Mean10 −0.1476`, `EnWiki +0.0008`, `dEnW +0.0065`, Cyrillic `83%`, Greek `95%`, Arabic `93%`, Japanese `100%`)**; exposes cross-script prototype cone collapse in `AddonMoE` | [N30](persistent_learning_n30.md) |
 
 ---
 
@@ -94,7 +95,9 @@ Each stream contains `256` unseen worlds (`2,080` docs, `~4.2 MB`) from a comple
 | **N24 `addon-only-bpb155` (`θ_0` 100% frozen, `cbpb=1.55`)** | `0 B` (`+3.93M` addon) | `+0.0074` | `−0.2674` (`56.2%`) | `−0.0956` (`62.4%`) | `−0.0317` | `−0.0968` | `0.456` | `0.449` | `+0.0066` (`+0.56%`) |
 | **N24 `moe-addon-bpb155-da25` (`145M`, `cbpb=1.55`)** | `66 KB` (`+3.93M`) | `+0.0040` | `−0.4265` (`92.7%`) | `−0.1856` (`118%`) | `−0.0483` | `−0.1641` (`95.2%`) | `0.728` | `0.627` | `+0.0060` (`+0.51%`) |
 | **N26/N28 `dref16-refbase` (`145M`, `dref=16`)** | **`66 KB` (`+3.93M`)** | **`+0.0033`** | **`−0.4473` (`93.6%`)** | **`−0.1891` (`120%`)** | **`−0.0477`** | **`−0.1697` (`98.5%`)** | `0.761` | `0.665` | **`+0.0049` (`+0.42%`)** |
-| **N29 `n28-id165-c03` (`339M`, `4/16` slots)** | **`66 KB` (`+5.90M`)** | **`+0.0001`** | **`1.8927` (`101.1%`)** | **`1.5766` (`172.6%`)** | `1.7279` (`−0.007`) | **Abs `1.6030`** (`Δ −0.1362`) | **`lost 0.245`** | `bf1 1.9710` | `+0.0104` (`+0.90%`) |
+| **N29 `n28-id165-c03` (`339M`, `4/16` slots)** | `66 KB` (`+6.29M`) | **`+0.0001`** | `1.8927` (`101.1%`) | `1.5766` (`172.6%`) | `1.7279` (`−0.007`) | Abs `1.6030` (`Δ −0.1362`) | **`lost 0.245`** | `bf1 1.9710` | `+0.0104` (`+0.90%`) |
+| **N30 `n28-addon-only-zsc` (`339M`, `θ_0` frozen)** | `0 B` (`+6.29M`) | `+0.0029` | `1.9941` (`69.7%`) | `1.6391` (`72.9%`) | `1.7118` (`−0.024`) | Abs `1.6406` (`Δ −0.0985`) | `0.576` | `0.686` | **`+0.0018` (`+0.16%`)** |
+| **N30 `n28-zsc-decoupled` (`339M`, `5/16` slots)** | **`66 KB` (`+6.29M`)** | `+0.0032` | **`1.8424` (`98.9%`)** | **`1.5635` (`100%`)** | **`1.6941` (`−0.041`)** | **Abs `1.5794`** (`Δ −0.1597`) | `0.794` | **`bf1 1.9657`** | `+0.0067` (`+0.58%`) |
 
 ### 3.3 6-Phase Multi-Pass Lifelong Revisit (`nt-revisit6-w768`, `EnWiki₁ → arXiv₁ → Code₁ → Books₁ → arXiv₂ → Code₂`, `768` worlds / `6,168` docs / `12.6 MB`)
 
@@ -108,7 +111,8 @@ Each stream contains `256` unseen worlds (`2,080` docs, `~4.2 MB`) from a comple
 | **N25 `moe-addon-bpb195` (`4/16` slots, `0` new on revisit)** | `66 KB` (`+3.93M`) | `−0.1477` (`Code₂ −0.0674`) | `−0.5019` (`120.5%`) | `−0.2081` (`204%`) | `−0.0150` | **`+0.0004`** | `−0.2045` | `0.15` | `+0.0058` (`+0.50%`) |
 | **N25 `moe-addon-bpb155` (`145M`, `11/16` slots)** | `66 KB` (`+3.93M`) | `−0.1589` (`Code₂ −0.0978`, `3.47×`) | `−0.5203` (`126.9%`) | `−0.2283` (`161%`) | `−0.0237` | `+0.0037` | `−0.2254` | `0.08` | `+0.0071` |
 | **N27 `dref16` (`145M`, SM-sat decode, `1,082 s`)** | `66 KB` (`+3.93M`) | `−0.1523` (`Code₂ −0.1045`) | `−0.5331` (`134.8%`) | `−0.2289` (`167.5%`) | `−0.0158` | `+0.0113` | **`−0.2266`** | `0.02` | `+0.0139` *(static `θ_0`)* |
-| **N29 `n28-id165-c03` (`339M`, `4/16` slots)** | **`66 KB` (`+5.90M`)** | **Abs `1.6568`** (`bf1 2.0568`) | **`1.7964` (`133%`)** | **`1.5919` (`219%`)** | **`1.7379` (`268%`)** | **`+0.0002`** | `Δ −0.1879` | **`−0.05`** | `+0.0074` |
+| **N29 `n28-id165-c03` (`339M`, `4/16` slots)** | `66 KB` (`+6.29M`) | Abs `1.6568` (`bf1 2.0568`) | `1.7964` (`133%`) | `1.5919` (`219%`) | `1.7379` (`268%`) | **`+0.0002`** | `Δ −0.1879` | **`−0.05`** | `+0.0074` |
+| **N30 `n28-zsc-decoupled` (`339M`, `6/16` slots)** | **`66 KB` (`+6.29M`)** | **Abs `1.6236`** (`top1 58.97%`) | **`1.7695` (`125%`)** | **`1.5544` (`187%`)** | **`1.7182` (`−0.030`)** | `+0.0066` | **`Δ −0.2210`** | `0.02` | `+0.0073` |
 
 ### 3.4 3-Timescale Hybrid CLS & Verbatim Free Recall (`ahlm-bench recall`, N19–N20)
 
@@ -153,10 +157,12 @@ Each stream contains `256` unseen worlds (`2,080` docs, `~4.2 MB`) from a comple
 - **Static `t = 0` `θ_0` anchor pool without periodic refresh (N27):** Replacing periodic `θ_0` anchor refresh with a static 64-sequence `t = 0` pool caused `SlowMoE` to overfit those 64 trajectories across `17k` steps, raising `dEnW` `2.0–2.6×` (`+0.0062 → +0.0160`); N28 single-batch periodic base anchor refresh cures this completely (`dEnW = +0.0049`) for only `+40 s`.
 - **Single-block KV-decode FFN (`Grid = (n_act, 1, 1)`, N26):** Left 72–97% of L4 SMs idle at small batch sizes (`1.45×` decode regression); replaced in N27 by a 2-launch SM-saturated decode GEMV (`1.84–2.58×` speedup).
 
-### Open Research Frontiers (N30+)
-1. **Decoupled z-score `AddonMoE` gating (`--addon-zscore`, `--addon-route-id-norm`, N30):** Resolve N29's coupled `id_norm = 1.65` vs. borderline prose (`Books`) trade-off and make radial novelty thresholds dimension-invariant across `d = 384 / 512 / 768+`.
-2. **Tokenizer-free 10+ domain multilingual & cross-script lifelong streams (`nt-seq10-multi-w1280`, N30):** Stress-test raw-byte continual learning and `AddonMoE` slot scaling (`M = 16` vs `M = 32`) across 10 domains & 6 UTF-8 scripts (`Latin, LaTeX, Python, Cyrillic, Greek, Arabic, CJK/Kana`) without a tokenizer bottleneck.
-3. **Downstream open-ended QA / instruction continual benchmarks & multi-vector Task D retrieval:** Evaluate persistent knowledge acquisition, paraphrased belief revision, and multi-hop composition beyond next-byte BPB, and break the single-vector causal embedding ceiling via high-surprisal multi-vector chunk late interaction.
+- **Cosine-only `AddonMoE` novelty routing across unseen non-Latin UTF-8 scripts (N30):** In a frozen English-only `s_topic` space, Cyrillic, Greek, Arabic, and Japanese all project into a shared "non-ASCII" cone (`cos > 0.35`), causing `AddonMoE` to funnel `1,398` cycles from 4 distinct scripts into a single slot (regardless of `M = 16` or `32`) while `0 B` `SlowMoE` (`256` local+topic experts) handles all 10 domains & 6 scripts cleanly (`Mean10 = −0.1476`, `dEnW = +0.0065`).
+
+### Open Research Frontiers (N31+)
+1. **Surprisal-triggered `AddonMoE` slot forking (N31):** Fork a new slot whenever `bpb_with_addon > fork_bpb` on a mature matched slot (plus optional UTF-8 byte-lead signature in prototype keys), combining `AddonMoE`'s 4-domain record gains (`1.5794`) with `SlowMoE`'s 10-domain cross-script stability (`−0.1476`).
+2. **Downstream open-ended QA / instruction continual benchmarks & paraphrased belief revision:** SFT the `339M` byte CLS backbone on QA/instruction data to test paraphrased factual recall, belief updates, and multi-hop composition beyond next-byte BPB.
+3. **High-surprisal multi-vector chunk retrieval for Task D:** Replace single-vector causal mean-pools with compact top-`K` high-surprisal `B-det` chunk embeddings (ColBERT-style MaxSim) to break past the `~15%` cross-paragraph recall ceiling.
 
 ---
 
@@ -215,4 +221,4 @@ ahlm-bench recall \
 - **CLS Consolidation & Natural Text (N5–N9):** [N5](persistent_learning_n5.md) (generative replay) · [N6](persistent_learning_n6.md) (WikiText-103 transfer) · [N7](persistent_learning_n7.md) (`SlowMoE` zero-drift) · [N8](persistent_learning_n8.md) (hybrid topic `64E`) · [N9](persistent_learning_n9.md) (zero-storage dreaming)
 - **Long-Horizon Scaling & Trust-Region Discovery (N10–N16):** [N10](persistent_learning_n10.md) (`256`-article stress test) · [N11](persistent_learning_n11.md) (1-epoch EnWiki + handoff) · [N12](persistent_learning_n12.md) (`128E` + coupled-`anchor_wd` discovery) · [N13](persistent_learning_n13.md) (decoupled decay diagnostic) · [N14](persistent_learning_n14.md) (`--anchor-clip` + `--sparse-adamw`) · [N15](persistent_learning_n15.md) (`1,024`-article `16.8 MB` proof) · [N16](persistent_learning_n16.md) (`256E` `1.1397` BPB record)
 - **OOD Lifelong Transfer, Multi-Pass Revisit, Belief Revision & 3-Timescale Hybrid CLS (N17–N25):** [N17](persistent_learning_n17.md) (`4.57×` speedup + OOD + `recall`) · [N18](persistent_learning_n18.md) (`--consolidate-on-intro` + `nt-seq4-w1024`) · [N19](persistent_learning_n19.md) (dual-anchor REM + stiffness + `EpisodicStore`) · [N20](persistent_learning_n20.md) (6-phase revisit + quartic stiffness + `slow_epi` + Task D embed) · [N21](persistent_learning_n21.md) (InfoNCE keyer + router adapt + `--epi-copy-anchor` + `WorldStream-Mutable` belief revision) · [N22](persistent_learning_n22.md) (`--epi-delta-alpha` + `lo_hi` keyer + `AddonMoE` + `--revision-unlearn`) · [N23](persistent_learning_n23.md) (centered stiffened `AddonMoE` `Mean4 −0.1525` + `10 KB` cue unlearning + `ent_sem` `9–11×` Task D) · [N24](persistent_learning_n24.md) (surprisal-gated `512 B` `AddonMoE` `Mean4 −0.1641` / `95.2%` of ceiling / `dEnW +0.0060` + calibrated `entity` `5×` recall at `9.4%` FP) · [N25](persistent_learning_n25.md) (exact scoped `backwardEx` + `15–20×` `--task-d-only` + `ent_sem` `6.2%` FP / `5.1×` recall + 6-phase revisit record `Mean6 −0.2254` / `3.47×` zero-shot `Code₂`)
-- **Dream Amortization, SM-Saturated Decode & `339.1M` Scale-Up (N26–N29):** [N26](persistent_learning_n26.md) (`--dream-refresh 16`, `14.4×` faster dreaming, `145M` `98.5%` ceiling) · [N27](persistent_learning_n27.md) (SM-saturated KV-decode, `1.6–2.6×` batched `recall`, static `θ_0` anchor overfitting finding) · [N28](persistent_learning_n28.md) (single-batch base anchor `dEnW +0.0049` + `339.1M` `n28` scale-up `val 1.1214` + `1024d` keyer `70.7%` lit @ `0%` FP) · [N29](persistent_learning_n29.md) (calibrated `339.1M` `AddonMoE` `AbsBPB 1.6030`, zero EnWiki drift `+0.0001`, `lost 0.245 / −0.05`, `bf1 1.9710`)
+- **Dream Amortization, SM-Saturated Decode, `339.1M` Scale-Up & 10-Domain Multilingual (N26–N30):** [N26](persistent_learning_n26.md) (`--dream-refresh 16`, `14.4×` faster dreaming, `145M` `98.5%` ceiling) · [N27](persistent_learning_n27.md) (SM-saturated KV-decode, `1.6–2.6×` batched `recall`, static `θ_0` anchor overfitting finding) · [N28](persistent_learning_n28.md) (single-batch base anchor `dEnW +0.0049` + `339.1M` `n28` scale-up `val 1.1214` + `1024d` keyer `70.7%` lit @ `0%` FP) · [N29](persistent_learning_n29.md) (calibrated `339.1M` `AddonMoE` `AbsBPB 1.6030`, zero EnWiki drift `+0.0001`, `lost 0.245 / −0.05`, `bf1 1.9710`) · [N30](persistent_learning_n30.md) (decoupled z-score `AddonMoE` records `AbsBPB 1.5794` 4-dom / `1.6236` 6-phase, `addon-only dEnW +0.0018`, `0 B` `SlowMoE` 10-domain 6-script `Mean10 −0.1476` / `dEnW +0.0065`, cross-script slot-cone finding)
