@@ -81,15 +81,16 @@ const usage =
     \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.45)
     \\           --addon-gate-lo L (0.35)  --addon-gate-hi H (0.60)  --addon-clip C (0.05)  --addon-lr-scale S (4.0)
     \\           --addon-no-center  --addon-zscore  --addon-id-norm X (0.0)  --addon-route-id-norm X (-1: inherit)
-    \\           --addon-claim-bpb B (0.0)  --addon-slot-stiff X (0.0)
+    \\           --addon-sig-power P (0.0)  --addon-claim-bpb B (0.0)  --addon-fork-bpb B (0.0)  --addon-slot-stiff X (0.0)
     \\           --router-adapt  --router-free-reg X (0.0)  --router-lr-scale X (0.5)  --router-clip X (0.0)
     \\           --out NAME (default META-S-METHOD)
     \\  recall   7-regime generative recall, Task D & belief-revision evaluator (N17–N24, GPU):
     \\           --run ONLINE_RUN  [--params FILE]  [--out NAME (recall)]  [--cue-bytes N (48)]
     \\           [--gen-bytes N (192)]  [--temp T (0.0: greedy)]  [--samples N (1)]  [--eval-data DIR]
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
-    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem]  [--epi-keyer PATH]
+    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem|mv_sem]  [--epi-keyer PATH]
     \\           [--epi-embed-thresh X]  [--epi-ent-thresh X (1.75)]  [--epi-ent-cos X (0.35)]
+    \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]
     \\           [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
     \\  keyer-train  train N21/N22 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
@@ -157,6 +158,7 @@ const usage =
     \\  --ckpt-every N      write the resumable checkpoint runs/NAME/ckpt.bin every N steps
     \\                      (weights, AdamW state, step; default 1000, 0 = off; deleted at the end)
     \\  --resume            continue from runs/NAME/ckpt.bin if it exists (same options required)
+    \\  --init-from FILE    warm-start model weights from an existing params.bin / best_params.bin (SFT)
     \\  --arch flat|bdet|hpgm  E1 flat Transformer (default), E2 B-det (learned chunking) or
     \\                      M4 HPGM with one latent level (B-res)
     \\  B-det: --enc-layers N --main-layers N --dec-layers N     (default: 1 2 1)
@@ -248,6 +250,7 @@ const Args = struct {
     profile: usize = 0,
     save_every: usize = 0,
     resume_run: bool = false,
+    init_from: ?[]const u8 = null,
     ckpt_every: usize = 1000,
     params_file: ?[]const u8 = null,
     tau: f32 = 0.7,
@@ -385,6 +388,9 @@ const Args = struct {
     epi_embed_thresh: ?f32 = null,
     epi_ent_thresh: ?f32 = null,
     epi_ent_cos: ?f32 = null,
+    epi_mv_k: usize = 0,
+    epi_mv_thresh: ?f32 = null,
+    epi_mv_margin: ?f32 = null,
     task_d_only: bool = false,
     router_adapt: bool = false,
     router_free_reg: f32 = 0.0,
@@ -409,7 +415,9 @@ const Args = struct {
     addon_id_norm: f32 = 0.0,
     addon_route_id_norm: f32 = -1.0,
     addon_zscore: bool = false,
+    addon_sig_power: f32 = 0.0,
     addon_claim_bpb: f32 = 0.0,
+    addon_fork_bpb: f32 = 0.0,
     addon_slot_stiff: f32 = 0.0,
     batch_given: bool = false,
     steps_given: bool = false,
@@ -829,6 +837,12 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.epi_ent_thresh = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-ent-cos")) {
             a.epi_ent_cos = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-mv-k")) {
+            a.epi_mv_k = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-mv-thresh")) {
+            a.epi_mv_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-mv-margin")) {
+            a.epi_mv_margin = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
             a.epi_moe_scale = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-delta-alpha")) {
@@ -873,8 +887,12 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.addon_id_norm = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-route-id-norm")) {
             a.addon_route_id_norm = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-sig-power")) {
+            a.addon_sig_power = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-claim-bpb")) {
             a.addon_claim_bpb = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-fork-bpb")) {
+            a.addon_fork_bpb = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-slot-stiff")) {
             a.addon_slot_stiff = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
@@ -908,6 +926,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.ends_from = val;
         } else if (std.mem.eql(u8, opt, "--params")) {
             a.params_file = val;
+        } else if (std.mem.eql(u8, opt, "--init-from")) {
+            a.init_from = val;
         } else if (std.mem.eql(u8, opt, "--tau")) {
             a.tau = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--save-every")) {
@@ -1150,6 +1170,7 @@ pub fn main(init: std.process.Init) !u8 {
             .profile_steps = args.profile,
             .save_every = args.save_every,
             .resume_run = args.resume_run,
+            .init_from = args.init_from,
             .ckpt_every = args.ckpt_every,
             .mem_reset_docs = args.mem_reset,
             .mem_reset_sched = mem_sched,
@@ -1387,7 +1408,9 @@ pub fn main(init: std.process.Init) !u8 {
                 .id_norm = args.addon_id_norm,
                 .route_id_norm = args.addon_route_id_norm,
                 .zscore = args.addon_zscore,
+                .sig_power = args.addon_sig_power,
                 .claim_bpb = args.addon_claim_bpb,
+                .fork_bpb = args.addon_fork_bpb,
                 .slot_stiff = args.addon_slot_stiff,
             },
         }, out);
@@ -1399,7 +1422,7 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         };
         const epi_km: ?episodic.KeyMode = if (args.epi_key) |ek| std.meta.stringToEnum(episodic.KeyMode, ek) orelse {
-            std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content | embed | sem_lex | ent_sem)", .{ek});
+            std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content | embed | sem_lex | ent_sem | mv_sem)", .{ek});
             return 2;
         } else null;
         try recall.run(gpa, io, .{
@@ -1419,6 +1442,9 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_embed_thresh = args.epi_embed_thresh,
             .epi_ent_thresh = args.epi_ent_thresh,
             .epi_ent_cos = args.epi_ent_cos,
+            .epi_mv_k = args.epi_mv_k,
+            .epi_mv_thresh = args.epi_mv_thresh,
+            .epi_mv_margin = args.epi_mv_margin,
             .epi_moe_scale = args.epi_moe_scale,
             .epi_delta_alpha = args.epi_delta_alpha,
             .task_d_only = args.task_d_only,

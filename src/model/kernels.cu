@@ -4410,14 +4410,74 @@ extern "C" __global__ void lerp_params(float* dst, unsigned short* dst16, const 
     }
 }
 
-// N22/N23/N30 Zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`):
+// N31 universal 16-bin UTF-8 byte-lead script/class classifier (-1 for BOS or UTF-8 continuation bytes 0x80..0xBF).
+__device__ __forceinline__ int utf8_sig_bin(int b) {
+    if (b < 0 || b >= 256) return -1;
+    if (b >= 0x80 && b <= 0xBF) return -1; // UTF-8 continuation byte
+    if (b == ' ' || b == '\n' || b == '\t' || b == '\r') return 0;
+    if (b >= '0' && b <= '9') return 1;
+    if (b >= 'A' && b <= 'Z') return 2;
+    if (b >= 'a' && b <= 'z') return 3;
+    if (b < 0x80) {
+        if (b == '\\' || b == '{' || b == '}' || b == '$' || b == '_' || b == '=' ||
+            b == '(' || b == ')' || b == '[' || b == ']' || b == '<' || b == '>' ||
+            b == '/' || b == '*' || b == '+' || b == '#' || b == '|' || b == '~' ||
+            b == '^' || b == '@' || b == '%' || b == '&') return 4;
+        return 5;
+    }
+    if (b >= 0xC2 && b <= 0xC7) return 6;  // Latin Extended (DE/FR/ES/...)
+    if (b >= 0xCE && b <= 0xCF) return 7;  // Greek / Coptic
+    if (b >= 0xD0 && b <= 0xD3) return 8;  // Cyrillic
+    if (b >= 0xD6 && b <= 0xDB) return 9;  // Hebrew / Arabic / Syriac
+    if (b <= 0xDF) return 10;              // Other 2-byte UTF-8
+    if (b <= 0xE1) return 11;              // Indic / Thai / SE-Asian 3-byte
+    if (b <= 0xE3) return 12;              // Symbols / CJK punct / Hiragana / Katakana
+    if (b <= 0xE9) return 13;              // CJK Unified Ideographs
+    if (b <= 0xEF) return 14;              // Hangul / Other 3-byte
+    return 15;                             // 4-byte UTF-8
+}
+
+// N31 causal 16-bin UTF-8 byte-lead EMA signature sampled at every chunk start:
+// Grid = (B, 1, 1), Block = (16, 1, 1). Outputs L2-normalized [B * Tc, 16] vectors.
+extern "C" __global__ void addon_byte_sig_chunks(const int* inputs, const int* cstart, const int* ccount,
+                                                 float* sig_out, int B, int T, int Tc, float ema) {
+    int b = blockIdx.x;
+    int bin = threadIdx.x;
+    if (b >= B || bin >= 16) return;
+    const int* inp = inputs + (long long)b * T;
+    const int* cs = cstart + (long long)b * T;
+    int nc = ccount[b];
+    if (nc > Tc) nc = Tc;
+    float* dst = sig_out + (long long)b * Tc * 16;
+    float v = 0.f;
+    float om = 1.f - ema;
+    int c = 0;
+    int next_t = (c < nc) ? cs[c] : T;
+    for (int t = 0; t < T && c < nc; t++) {
+        int cls = utf8_sig_bin(inp[t]);
+        if (cls >= 0) v = om * v + (cls == bin ? ema : 0.f);
+        while (c < nc && t == next_t) {
+            float sq = v * v;
+            for (int off = 8; off >= 1; off >>= 1) sq += __shfl_xor_sync(0xffffu, sq, off);
+            float inv = (sq > 1e-12f) ? rsqrtf(sq) : 0.f;
+            dst[(long long)c * 16 + bin] = v * inv;
+            c++;
+            next_t = (c < nc) ? cs[c] : T;
+        }
+    }
+    for (; c < Tc; c++) dst[(long long)c * 16 + bin] = 0.f;
+}
+
+// N22/N23/N30/N31 Zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`):
 // Route each token t using mean-centered (and optionally per-dim z-score whitened) unit-normalized
 // causal topic vector `(s_topic[t] - mu0) * inv_std` against `protos[0..n_claimed, d]`,
-// with optional decoupled inference radial dead-zone `[id_lo, id_hi]`.
+// optionally gated by causal 16-bin UTF-8 byte-lead script compatibility (`sig_power > 0`)
+// and decoupled inference radial dead-zone `[id_lo, id_hi]`.
 extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* mu0, const float* inv_std,
-                                           const float* protos, int* slot_out, float* gate_out,
+                                           const float* protos, const float* sig_in, const float* sig_protos,
+                                           int* slot_out, float* gate_out,
                                            int N, int d, int n_claimed, float gate_lo, float inv_gate_span,
-                                           float inv_sigma0, float id_lo, float inv_id_span,
+                                           float inv_sigma0, float id_lo, float inv_id_span, float sig_power,
                                            const int* ccount, int doc_tc) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
@@ -4450,8 +4510,16 @@ extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* mu
             dot += v * pr[c];
         }
         dot = warp_sum(dot) * inv_n;
-        if (dot > best_cos) {
-            best_cos = dot;
+        float sim = dot;
+        if (sig_in != nullptr && sig_protos != nullptr && sig_power > 0.f && sim > 0.f) {
+            float sdot = 0.f;
+            if (lane < 16) sdot = sig_in[(long long)warp * 16 + lane] * sig_protos[(long long)m * 16 + lane];
+            sdot = warp_sum(sdot);
+            if (sdot < 0.f) sdot = 0.f;
+            sim *= (sig_power == 1.f) ? sdot : powf(sdot, sig_power);
+        }
+        if (sim > best_cos) {
+            best_cos = sim;
             best_m = m;
         }
     }

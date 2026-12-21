@@ -136,6 +136,9 @@ pub const Options = struct {
     save_every: usize = 0,
     /// Continue from runs/<name>/ckpt.bin if it exists (the options must match).
     resume_run: bool = false,
+    /// Optional binary parameter file (`params.bin` / `best_params.bin`) to warm-start weights (N31 SFT).
+    /// Ignored if `--resume` finds an existing `ckpt.bin`.
+    init_from: ?[]const u8 = null,
     /// Write the resumable checkpoint runs/<name>/ckpt.bin every this many steps (0 = off). It
     /// is written to ckpt.tmp and renamed, and deleted once summary.json is written.
     ckpt_every: usize = 1000,
@@ -1168,6 +1171,18 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     const params = try gpa.alloc(f32, model.paramTotal());
     defer gpa.free(params);
     model.initParams(params, o.seed);
+    if (o.init_from) |init_path| {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, init_path, gpa, .unlimited);
+        defer gpa.free(raw);
+        if (raw.len != params.len * @sizeOf(f32)) {
+            std.log.err("--init-from '{s}': size mismatch (got {d} B, expected {d} B for {d} params)", .{
+                init_path, raw.len, params.len * @sizeOf(f32), params.len,
+            });
+            return error.ParamMismatch;
+        }
+        @memcpy(std.mem.sliceAsBytes(params), raw);
+        try log.print("initialized weights from {s} ({d} params, warm-start SFT)\n", .{ init_path, params.len });
+    }
     try model.setParams(params);
 
     const n_params = model.paramCount();

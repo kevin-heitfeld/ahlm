@@ -1690,7 +1690,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}{s} moe={d:.2} da={d:.2}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", if (o.epi_copy_anchor) "+copyAnc" else "", o.epi_moe_scale, o.epi_delta_alpha, es.storedBytes() });
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
-    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} cbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.claim_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
+    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} sigp={d:.1} cbpb={d:.2} fbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.sig_power, o.addon.claim_bpb, o.addon.fork_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
     try log.flush();
@@ -2007,21 +2007,39 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         selectReplayTags(seen_worlds.items, o.consolidate_min_docs, o.replay_recent, &rng, rep_tags, rep_scratch);
                     if (n_sel > 0) {
                         con_cycles += 1;
-                        // N22–N24 observe centered causal topic vector + base surprisal, claim a new AddonMoE domain slot if OOD & novel, and update slot stiffness
+                        // N22–N31 observe centered/z-scored causal topic vector + UTF-8 byte-lead signature + base/addon surprisal,
+                        // claim or fork a new AddonMoE domain slot if OOD & novel, and update slot stiffness
                         if (comptime M == bdet.Model) {
                             if (addon_moe) |*am| {
                                 const t_ad0 = Io.Clock.awake.now(io);
-                                const doc_bpb = try model.extractTopicMeans(cur_doc_bytes[ws.tag_len..], addon_topics_h);
+                                const doc_body = cur_doc_bytes[ws.tag_len..];
+                                const doc_bpb = try model.extractTopicMeans(doc_body, addon_topics_h);
+                                var doc_sig: [addonmod.sig_dim]f32 = undefined;
+                                var doc_sig_ptr: ?*const [addonmod.sig_dim]f32 = null;
+                                if (o.addon.sig_power > 0.0) {
+                                    addonmod.computeDocByteSig(doc_body, &doc_sig);
+                                    doc_sig_ptr = &doc_sig;
+                                }
+                                const doc_bpb_addon: f32 = if (o.addon.fork_bpb > 0.0 and am.n_claimed > 0 and (o.addon.claim_bpb <= 0.0 or doc_bpb >= o.addon.claim_bpb))
+                                    try model.evalDocBpbWithAddon(doc_body)
+                                else
+                                    0.0;
                                 var t_ptrs: [16][]const f32 = undefined;
                                 std.debug.assert(addon_topics_h.len <= t_ptrs.len);
                                 for (addon_topics_h, 0..) |sl, l| t_ptrs[l] = sl;
-                                const obs = try am.observeAndMaybeClaim(t_ptrs[0..addon_topics_h.len], doc_bpb);
+                                const obs = try am.observeAndMaybeClaimEx(t_ptrs[0..addon_topics_h.len], doc_sig_ptr, doc_bpb, doc_bpb_addon);
                                 if (obs.in_dist_skip) {
                                     addon_id_skips += 1;
                                 } else if (obs.claimed_new) {
-                                    try log.print("  addon claim slot #{d}/{d} at doc {d} (max_cos={d:.3}, rel_norm={d:.2}, bpb={d:.2})\n", .{
-                                        obs.slot + 1, o.addon.experts, i + 1, obs.cos, obs.rel_norm, doc_bpb,
-                                    });
+                                    if (obs.forked) {
+                                        try log.print("  addon FORK  slot #{d}/{d} at doc {d} (max_sim={d:.3}, rel_norm={d:.2}, bpb={d:.2}, bpb_ad={d:.2})\n", .{
+                                            obs.slot + 1, o.addon.experts, i + 1, obs.cos, obs.rel_norm, doc_bpb, doc_bpb_addon,
+                                        });
+                                    } else {
+                                        try log.print("  addon claim slot #{d}/{d} at doc {d} (max_cos={d:.3}, rel_norm={d:.2}, bpb={d:.2})\n", .{
+                                            obs.slot + 1, o.addon.experts, i + 1, obs.cos, obs.rel_norm, doc_bpb,
+                                        });
+                                    }
                                     try log.flush();
                                 }
                                 if (o.addon.slot_stiff > 0.0) try am.updateSlotStiffness(&model.k);
@@ -3423,7 +3441,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldBool("zscore", o.addon.zscore);
             try j.fieldFloat("id_norm", o.addon.id_norm);
             try j.fieldFloat("route_id_norm", o.addon.effectiveRouteIdNorm());
+            try j.fieldFloat("sig_power", o.addon.sig_power);
             try j.fieldFloat("claim_bpb", o.addon.claim_bpb);
+            try j.fieldFloat("fork_bpb", o.addon.fork_bpb);
             try j.fieldFloat("slot_stiff", o.addon.slot_stiff);
             try j.fieldInt("in_dist_skips", addon_id_skips);
             try j.key("slot_uses");

@@ -329,6 +329,20 @@ pub const Model = struct {
                 mh.dims.n_valid = chunks;
                 mh.dims.want_grad = want_grad;
                 mh.moe = if (self.moe) |*mo| mo else null;
+                if (self.moe) |*mo| if (mo.addon) |ad| {
+                    if (ad.active and ad.n_claimed > 0 and ad.c.sig_power > 0.0) {
+                        try dev.launch(k.addon_byte_sig_chunks, .{ @intCast(B), 1, 1 }, .{ 16, 1, 1 }, 0, .{
+                            self.inputs.ptr, self.cstart.ptr, self.ccount.ptr, ad.sig_cur_d.ptr,
+                            ci(B),           ci(T),           ci(Tc),          addonmod.sig_ema,
+                        });
+                        ad.sig_ready = true;
+                    } else {
+                        ad.sig_ready = false;
+                    }
+                };
+                defer if (self.moe) |*mo| if (mo.addon) |ad| {
+                    ad.sig_ready = false;
+                };
                 try mh.forward(dev, k, P);
                 break :blk mh.output();
             }
@@ -521,6 +535,33 @@ pub const Model = struct {
         return if (cnt > 0) @floatCast(sum_nats / (@as(f64, @floatFromInt(cnt)) * std.math.ln2)) else 0.0;
     }
 
+    /// N31 evaluate `doc_bytes[0..512]` BPB with `AddonMoE = on` and `M = 0` for surprisal-triggered slot forking.
+    pub fn evalDocBpbWithAddon(self: *Model, doc_bytes: []const u8) !f32 {
+        const L_use = @min(doc_bytes.len, @min(@as(usize, 512), self.max_t));
+        var in_h: [512]i32 = undefined;
+        var tg_h: [512]i32 = @splat(-1);
+        in_h[0] = @intCast(@import("config.zig").bos);
+        const start_b: usize = @min(@as(usize, 16), L_use / 4);
+        for (0..L_use) |i| {
+            tg_h[i] = if (i >= start_b) doc_bytes[i] else -1;
+            if (i + 1 < L_use) in_h[i + 1] = doc_bytes[i];
+        }
+        try self.resetMem();
+        self.setShape(1, L_use);
+        self.setMemMode(1, L_use, false);
+        try self.setBatch(in_h[0..L_use], tg_h[0..L_use]);
+        try self.forward(false);
+        var loss_h: [512]f32 = undefined;
+        try self.getLosses(loss_h[0..L_use]);
+        var sum_nats: f64 = 0;
+        var cnt: usize = 0;
+        for (start_b..L_use) |i| {
+            sum_nats += loss_h[i];
+            cnt += 1;
+        }
+        return if (cnt > 0) @floatCast(sum_nats / (@as(f64, @floatFromInt(cnt)) * std.math.ln2)) else 0.0;
+    }
+
     /// N21 configure transient stiffness-aware free-expert repulsion on live sequences during consolidation backward.
     pub fn setMoeFreeReg(self: *Model, reg: f32, stiff_buf: ?Buf, live_seqs: usize) void {
         if (self.moe) |*mo| {
@@ -610,6 +651,97 @@ pub const Model = struct {
         return self.extractEmbedMode(body_bytes, 0, out_embed);
     }
 
+    /// N31 extract top-`k_max` highest-surprisal chunk embeddings under frozen `θ_0` (`M = 0`, `AddonMoE = off`):
+    /// runs one forward pass to obtain exact per-byte base surprisal and chunk boundaries, picks the `k_use`
+    /// chunks (`ci in 1..Tc`) with highest mean byte surprisal, and writes `[main_lo, main_hi]` (`2*d` for
+    /// `embed_mode == 2`, else `d`) into `out_vecs[0 .. k_use * want_len]`. Returns `k_use`.
+    pub fn extractTopChunkEmbeds(self: *Model, body_bytes: []const u8, embed_mode: u8, k_max: usize, out_vecs: []f32) !usize {
+        const d: usize = self.c.d_model;
+        const need_hi = (embed_mode == 1 or embed_mode == 2) and self.main_hi != null and self.c.mem.enabled();
+        const want_len: usize = if (embed_mode == 2 and need_hi) 2 * d else d;
+        std.debug.assert(out_vecs.len >= k_max * want_len);
+        if (body_bytes.len == 0 or k_max == 0) return 0;
+
+        const L_body = @min(body_bytes.len, @min(@as(usize, 512), self.max_t - 1));
+        const L = L_body + 1;
+        var in_h: [513]i32 = undefined;
+        var tg_h: [513]i32 = @splat(-1);
+        in_h[0] = @intCast(@import("config.zig").bos);
+        for (0..L_body) |i| {
+            in_h[i + 1] = body_bytes[i];
+            tg_h[i] = body_bytes[i];
+        }
+        const prev_ad = if (self.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false;
+        self.setAddonActive(false);
+        defer self.setAddonActive(prev_ad);
+
+        try self.resetMem();
+        self.setShape(1, L);
+        self.setMemMode(1, L, false);
+        try self.setBatch(in_h[0..L], tg_h[0..L]);
+        try self.forward(false);
+
+        const Tc = self.Tc;
+        if (Tc == 0) return 0;
+        const c0: usize = if (Tc > 1) 1 else 0;
+        const avail = Tc - c0;
+        if (avail == 0) return 0;
+
+        var cstart_h: [513]i32 = undefined;
+        var loss_h: [513]f32 = undefined;
+        try self.dev.download(i32, cstart_h[0..Tc], self.cstart.slice(0, Tc));
+        try self.dev.download(f32, loss_h[0..L], self.loss_tok.slice(0, L));
+
+        const ChunkScore = struct { ci: usize, surp: f32 };
+        var scored: [513]ChunkScore = undefined;
+        var ns: usize = 0;
+        for (c0..Tc) |ci_i| {
+            const b0: usize = @intCast(@max(@as(i32, 0), cstart_h[ci_i]));
+            const b1: usize = if (ci_i + 1 < Tc) @intCast(@max(cstart_h[ci_i], cstart_h[ci_i + 1])) else L;
+            var s_sum: f32 = 0;
+            var cnt: usize = 0;
+            var bi = b0;
+            while (bi < b1 and bi < L_body) : (bi += 1) {
+                s_sum += loss_h[bi];
+                cnt += 1;
+            }
+            scored[ns] = .{ .ci = ci_i, .surp = if (cnt > 0) s_sum / @as(f32, @floatFromInt(cnt)) else 0.0 };
+            ns += 1;
+        }
+        // Sort descending by chunk surprisal
+        std.sort.pdq(ChunkScore, scored[0..ns], {}, struct {
+            fn gt(_: void, a: ChunkScore, b: ChunkScore) bool {
+                return a.surp > b.surp;
+            }
+        }.gt);
+        const k_use = @min(k_max, ns);
+
+        const tmp_lo = try self.gpa.alloc(f32, Tc * d);
+        defer self.gpa.free(tmp_lo);
+        const tmp_hi = if (need_hi) try self.gpa.alloc(f32, Tc * d) else &[_]f32{};
+        defer if (need_hi) self.gpa.free(tmp_hi);
+        if (embed_mode == 0 or !need_hi or embed_mode == 2) {
+            try self.dev.download(f32, tmp_lo, self.main.output().slice(0, Tc * d));
+        }
+        if (need_hi) {
+            try self.dev.download(f32, tmp_hi, self.main_hi.?.output().slice(0, Tc * d));
+        }
+
+        for (0..k_use) |j| {
+            const ci_i = scored[j].ci;
+            const dst = out_vecs[j * want_len ..][0..want_len];
+            if (embed_mode == 2 and need_hi) {
+                @memcpy(dst[0..d], tmp_lo[ci_i * d ..][0..d]);
+                @memcpy(dst[d .. 2 * d], tmp_hi[ci_i * d ..][0..d]);
+            } else if (need_hi) {
+                @memcpy(dst[0..d], tmp_hi[ci_i * d ..][0..d]);
+            } else {
+                @memcpy(dst[0..d], tmp_lo[ci_i * d ..][0..d]);
+            }
+        }
+        return k_use;
+    }
+
     /// N19–N25 MoE-scoped sparse AdamW step for `consolidate_scope == .main_moe`:
     /// updates SlowMoE `(w1, w2)` tensors with effective LR `hp.lr * stiff_buf[l * E + e]` (or `hp.lr` if `stiff_buf == null`),
     /// and optionally updates topic router `wrt` with `hp.lr * router_lr_scale` when `allow_wrt` is true.
@@ -696,6 +828,17 @@ pub const Model = struct {
         std.debug.assert(tokens.len == B_cur and B_cur > 0 and B_cur <= kv.B_max and pos < kv.T_max and B_cur <= self.max_n);
         if (self.opt.params_f16.ptr != 0) dev.bindParamsShadow(P, self.opt.params_f16);
 
+        // N31 maintain causal 16-bin UTF-8 byte-lead EMA per sequence on CPU (~10ns/byte)
+        if (pos == 0) @memset(kv.sig_ema_h[0 .. B_cur * addonmod.sig_dim], 0);
+        for (0..B_cur) |b| {
+            if (addonmod.utf8SigBin(tokens[b])) |bin| {
+                const row = kv.sig_ema_h[b * addonmod.sig_dim ..][0..addonmod.sig_dim];
+                const om: f32 = 1.0 - addonmod.sig_ema;
+                for (row) |*x| x.* *= om;
+                row[bin] += addonmod.sig_ema;
+            }
+        }
+
         try dev.upload(i32, self.inputs.slice(0, B_cur), tokens);
         try dev.launch(k.embed_fwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, t(P, lay.emb).ptr, self.enc.input().ptr, ci(B_cur), ci(d) });
         try self.enc.forwardStep(dev, k, P, &kv.enc, 0, B_cur, pos);
@@ -730,6 +873,27 @@ pub const Model = struct {
                 }
                 if (self.main_hi) |*mh| {
                     mh.moe = if (self.moe) |*mo| mo else null;
+                    if (self.moe) |*mo| if (mo.addon) |ad| {
+                        if (ad.active and ad.n_claimed > 0 and ad.c.sig_power > 0.0) {
+                            try dev.download(i32, kv.act_seq_h[0..n_act], kv.act_seq.slice(0, n_act));
+                            for (0..n_act) |ai| {
+                                const b_id: usize = @intCast(kv.act_seq_h[ai]);
+                                const src = kv.sig_ema_h[b_id * addonmod.sig_dim ..][0..addonmod.sig_dim];
+                                const dst = kv.sig_act_h[ai * addonmod.sig_dim ..][0..addonmod.sig_dim];
+                                var nsq: f32 = 0;
+                                for (src) |v| nsq += v * v;
+                                const inv: f32 = if (nsq > 1e-12) 1.0 / @sqrt(nsq) else 0.0;
+                                for (0..addonmod.sig_dim) |bi| dst[bi] = src[bi] * inv;
+                            }
+                            try dev.upload(f32, ad.sig_cur_d.slice(0, n_act * addonmod.sig_dim), kv.sig_act_h[0 .. n_act * addonmod.sig_dim]);
+                            ad.sig_ready = true;
+                        } else {
+                            ad.sig_ready = false;
+                        }
+                    };
+                    defer if (self.moe) |*mo| if (mo.addon) |ad| {
+                        ad.sig_ready = false;
+                    };
                     const st_kv: ?[]const Buf = if (kv.s_topic.len > 0) kv.s_topic else null;
                     try mh.forwardStepVar(dev, k, P, &kv.main_hi.?, 0, n_act, kv.act_seq, kv.act_cpos, st_kv);
                     break :blk mh.output();
@@ -870,6 +1034,10 @@ pub const KvCache = struct {
     act_p: Buf,
     n_act: IBuf,
     s_topic: []Buf,
+    // N31 CPU-side causal 16-bin UTF-8 byte-lead EMA state for KV-decode AddonMoE routing
+    sig_ema_h: []f32,
+    sig_act_h: []f32,
+    act_seq_h: []i32,
 
     pub fn init(gpa: std.mem.Allocator, dev: *Device, m: *const Model, B_max: usize, T_max: usize) !KvCache {
         const d: usize = m.c.d_model;
@@ -900,6 +1068,14 @@ pub const KvCache = struct {
         const act_cpos = try arena.i32s(B_max);
         const act_p = try arena.f32s(B_max);
         const n_act = try arena.i32s(1);
+        const sig_ema_h = try gpa.alloc(f32, B_max * addonmod.sig_dim);
+        errdefer gpa.free(sig_ema_h);
+        @memset(sig_ema_h, 0);
+        const sig_act_h = try gpa.alloc(f32, B_max * addonmod.sig_dim);
+        errdefer gpa.free(sig_act_h);
+        @memset(sig_act_h, 0);
+        const act_seq_h = try gpa.alloc(i32, B_max);
+        errdefer gpa.free(act_seq_h);
 
         return .{
             .gpa = gpa,
@@ -923,10 +1099,16 @@ pub const KvCache = struct {
             .act_p = act_p,
             .n_act = n_act,
             .s_topic = s_topic,
+            .sig_ema_h = sig_ema_h,
+            .sig_act_h = sig_act_h,
+            .act_seq_h = act_seq_h,
         };
     }
 
     pub fn deinit(self: *KvCache) void {
+        self.gpa.free(self.act_seq_h);
+        self.gpa.free(self.sig_act_h);
+        self.gpa.free(self.sig_ema_h);
         self.gpa.free(self.s_topic);
         self.arena.deinit();
         self.dec.deinit();

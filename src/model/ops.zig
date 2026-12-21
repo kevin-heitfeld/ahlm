@@ -151,6 +151,7 @@ pub const Kernels = struct {
     moe_router_free_bwd: Kernel,
     moe_wrt_adamw: Kernel,
     lerp_params: Kernel,
+    addon_byte_sig_chunks: Kernel,
     addon_route_fwd: Kernel,
     addon_ffn_fwd: Kernel,
     addon_ffn_bwd: Kernel,

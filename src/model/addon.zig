@@ -28,6 +28,51 @@ const ci = ops.ci;
 const file_magic_v1 = "AHLA01\x00\x00";
 const file_magic_v2 = "AHLA02\x00\x00";
 const file_magic_v3 = "AHLA03\x00\x00";
+const file_magic_v4 = "AHLA04\x00\x00";
+
+pub const sig_dim: usize = 16;
+pub const sig_ema: f32 = 0.015;
+
+/// N31 universal 16-bin UTF-8 byte-lead script/class classifier (matches `utf8_sig_bin` in `kernels.cu`).
+/// Returns `null` for BOS (`>= 256`) or UTF-8 continuation bytes (`0x80..0xBF`) so each codepoint counts once.
+pub fn utf8SigBin(b: i32) ?usize {
+    if (b < 0 or b >= 256) return null;
+    if (b >= 0x80 and b <= 0xBF) return null;
+    if (b == ' ' or b == '\n' or b == '\t' or b == '\r') return 0;
+    if (b >= '0' and b <= '9') return 1;
+    if (b >= 'A' and b <= 'Z') return 2;
+    if (b >= 'a' and b <= 'z') return 3;
+    if (b < 0x80) {
+        return switch (b) {
+            '\\', '{', '}', '$', '_', '=', '(', ')', '[', ']', '<', '>', '/', '*', '+', '#', '|', '~', '^', '@', '%', '&' => 4,
+            else => 5,
+        };
+    }
+    if (b >= 0xC2 and b <= 0xC7) return 6;
+    if (b >= 0xCE and b <= 0xCF) return 7;
+    if (b >= 0xD0 and b <= 0xD3) return 8;
+    if (b >= 0xD6 and b <= 0xDB) return 9;
+    if (b <= 0xDF) return 10;
+    if (b <= 0xE1) return 11;
+    if (b <= 0xE3) return 12;
+    if (b <= 0xE9) return 13;
+    if (b <= 0xEF) return 14;
+    return 15;
+}
+
+/// Compute L2-normalized 16-bin causal UTF-8 byte-lead EMA signature over `doc_bytes[0..@min(len, 512)]`.
+pub fn computeDocByteSig(doc_bytes: []const u8, out_sig: *[sig_dim]f32) void {
+    @memset(out_sig, 0);
+    const lim = @min(doc_bytes.len, 512);
+    const om: f32 = 1.0 - sig_ema;
+    for (doc_bytes[0..lim]) |byte| {
+        if (utf8SigBin(@intCast(byte))) |bin| {
+            for (out_sig) |*x| x.* *= om;
+            out_sig[bin] += sig_ema;
+        }
+    }
+    _ = normalizeVec(out_sig);
+}
 
 pub const AddonConfig = struct {
     /// Maximum additive domain experts per `main_hi` layer (0 = disabled, 1..64).
@@ -56,6 +101,11 @@ pub const AddonConfig = struct {
     /// N30 diagonal Mahalanobis / per-dimension shrinkage z-score whitening (`(s - mu_0) * inv_std`)
     /// so `rel_norm` has unit calibration RMS (`1.00`) across all widths `d` and subtle OOD shifts stand out.
     zscore: bool = false,
+    /// N31 causal 16-bin UTF-8 byte-lead script compatibility power (`sim = cos_topic * max(0, cos_sig)^sig_power`; 0 = off, e.g. 1.0).
+    sig_power: f32 = 0.0,
+    /// N31 surprisal-triggered slot forking: if a mature slot (`uses >= 32`) is matched with `sim < 0.75`
+    /// yet `doc_bpb_addon >= fork_bpb`, fork a fresh untouched slot instead of overwriting (`0.0` = off, e.g. `2.15`).
+    fork_bpb: f32 = 0.0,
     /// N23 optional per-slot quartic displacement stiffness (`1 / (1 + stiff * max(0, rms(B_m)/ref - 0.25)^4)`, 0 = off).
     slot_stiff: f32 = 0.0,
     /// N24 optional OOD surprisal gate for slot claiming: docs with base BPB (`M=0, Addon=off`) `< claim_bpb`
@@ -77,6 +127,7 @@ pub const AddonConfig = struct {
             c.gate_lo >= 0.0 and c.gate_hi > c.gate_lo and c.gate_hi <= 1.0 and
             c.proto_ema >= 0.0 and c.proto_ema <= 1.0 and c.clip >= 0.0 and c.lr_scale > 0.0 and
             c.id_norm >= 0.0 and (c.route_id_norm == -1.0 or c.route_id_norm >= 0.0) and
+            c.sig_power >= 0.0 and c.fork_bpb >= 0.0 and
             c.slot_stiff >= 0.0 and c.claim_bpb >= 0.0;
         if (!ok) return error.InvalidConfig;
     }
@@ -129,6 +180,10 @@ pub const AddonMoE = struct {
     scalar: Buf, // [1] for grad norm
     slot_scales_d: Buf, // [M] per-slot stiffness LR multiplier
     slot_sq_d: Buf, // [M] GPU scratch for zero-sync slot stiffness reduction
+    // N31 16-bin causal UTF-8 byte-lead signature buffers
+    sig_protos_d: Buf, // [M * 16] unit-normalized per-slot byte-lead prototypes
+    sig_cur_d: Buf, // [max_n * 16] current forward/decode chunk signatures
+    sig_ready: bool = false,
     // Host prototype & baseline metadata (synchronized across all layers by slot index)
     n_claimed: usize = 0,
     has_mu0: bool = false,
@@ -137,6 +192,7 @@ pub const AddonMoE = struct {
     inv_std_h: [][]f32, // [L][d]
     sigma0_h: []f32, // [L]
     protos_h: [][]f32, // [L][M * d]
+    sig_protos_h: []f32, // [M * 16]
     slot_uses: []u32, // [M]
     slot_scales_h: []f32, // [M]
     step: usize = 0,
@@ -175,6 +231,9 @@ pub const AddonMoE = struct {
         const slot_uses = try gpa.alloc(u32, M);
         errdefer gpa.free(slot_uses);
         @memset(slot_uses, 0);
+        const sig_protos_h = try gpa.alloc(f32, M * sig_dim);
+        errdefer gpa.free(sig_protos_h);
+        @memset(sig_protos_h, 0);
         const slot_scales_h = try gpa.alloc(f32, M);
         errdefer gpa.free(slot_scales_h);
         @memset(slot_scales_h, 1.0);
@@ -238,8 +297,12 @@ pub const AddonMoE = struct {
         const scalar = try arena.f32s(1);
         const slot_scales_d = try arena.f32s(M);
         const slot_sq_d = try arena.f32s(M);
+        const sig_protos_d = try arena.f32s(M * sig_dim);
+        const sig_cur_d = try arena.f32s(max_n * sig_dim);
         try dev.upload(f32, slot_scales_d, slot_scales_h);
         try dev.zero(f32, slot_sq_d);
+        try dev.zero(f32, sig_protos_d);
+        try dev.zero(f32, sig_cur_d);
         return .{
             .gpa = gpa,
             .dev = dev,
@@ -252,10 +315,13 @@ pub const AddonMoE = struct {
             .scalar = scalar,
             .slot_scales_d = slot_scales_d,
             .slot_sq_d = slot_sq_d,
+            .sig_protos_d = sig_protos_d,
+            .sig_cur_d = sig_cur_d,
             .mu0_h = mu0_h,
             .inv_std_h = inv_std_h,
             .sigma0_h = sigma0_h,
             .protos_h = protos_h,
+            .sig_protos_h = sig_protos_h,
             .slot_uses = slot_uses,
             .slot_scales_h = slot_scales_h,
         };
@@ -269,6 +335,7 @@ pub const AddonMoE = struct {
         self.gpa.free(self.sigma0_h);
         for (self.protos_h) |p| self.gpa.free(p);
         self.gpa.free(self.protos_h);
+        self.gpa.free(self.sig_protos_h);
         self.gpa.free(self.slot_uses);
         self.gpa.free(self.slot_scales_h);
         self.gpa.free(self.layers);
@@ -332,7 +399,29 @@ pub const AddonMoE = struct {
     /// subtracts `mu0[l]` when centered, skips claiming when `doc_bpb < claim_bpb` or inside the EnWiki
     /// dead-zone (`id_norm`), and if `max_cos < nov_thresh` (measured on layer 0) and free slots remain,
     /// claims a brand-new untouched slot `m* = n_claimed`; otherwise gently EMA-updates the winning prototype while young.
-    pub fn observeAndMaybeClaim(self: *AddonMoE, doc_topics: []const []const f32, doc_bpb: f32) !struct { slot: usize, cos: f32, rel_norm: f32, claimed_new: bool, in_dist_skip: bool } {
+    pub const ObserveResult = struct {
+        slot: usize,
+        cos: f32,
+        rel_norm: f32,
+        claimed_new: bool,
+        forked: bool,
+        in_dist_skip: bool,
+    };
+
+    /// Backwards-compatible N22–N30 wrapper without byte-lead signature or surprisal slot forking.
+    pub fn observeAndMaybeClaim(self: *AddonMoE, doc_topics: []const []const f32, doc_bpb: f32) !ObserveResult {
+        return self.observeAndMaybeClaimEx(doc_topics, null, doc_bpb, 0.0);
+    }
+
+    /// N31 generalized slot observer supporting causal 16-bin UTF-8 byte-lead script gating (`sig_power`)
+    /// and surprisal-triggered slot forking (`fork_bpb` on mature slots with `doc_bpb_addon >= fork_bpb`).
+    pub fn observeAndMaybeClaimEx(
+        self: *AddonMoE,
+        doc_topics: []const []const f32,
+        doc_sig: ?*const [sig_dim]f32,
+        doc_bpb: f32,
+        doc_bpb_addon: f32,
+    ) !ObserveResult {
         std.debug.assert(doc_topics.len == self.n_layers);
         const d = self.d;
         const M: usize = self.c.experts;
@@ -355,12 +444,12 @@ pub const AddonMoE = struct {
             norm0 / self.sigma0_h[0]
         else
             1.0;
-        if (norm0 <= 1e-6) return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .in_dist_skip = true };
+        if (norm0 <= 1e-6) return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .forked = false, .in_dist_skip = true };
         if (self.c.claim_bpb > 0.0 and doc_bpb < self.c.claim_bpb) {
-            return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .in_dist_skip = true };
+            return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .forked = false, .in_dist_skip = true };
         }
         if (use_mu0 and self.c.id_norm > 0.0 and rel_norm < self.c.id_norm) {
-            return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .in_dist_skip = true };
+            return .{ .slot = 0, .cos = 0, .rel_norm = rel_norm, .claimed_new = false, .forked = false, .in_dist_skip = true };
         }
         const inv0: f32 = 1.0 / norm0;
         for (t0) |*x| x.* *= inv0;
@@ -371,13 +460,25 @@ pub const AddonMoE = struct {
             const p = self.protos_h[0][m * d ..][0..d];
             var dot: f32 = 0;
             for (0..d) |c| dot += t0[c] * p[c];
-            if (dot > best_cos) {
-                best_cos = dot;
+            var sim = dot;
+            if (doc_sig) |ds| if (self.c.sig_power > 0.0 and sim > 0.0) {
+                const sp = self.sig_protos_h[m * sig_dim ..][0..sig_dim];
+                var sdot: f32 = 0;
+                for (0..sig_dim) |bi| sdot += ds[bi] * sp[bi];
+                if (sdot < 0.0) sdot = 0.0;
+                sim *= if (self.c.sig_power == 1.0) sdot else std.math.pow(f32, sdot, self.c.sig_power);
+            };
+            if (sim > best_cos) {
+                best_cos = sim;
                 best_m = m;
             }
         }
 
-        if (self.n_claimed == 0 or (best_cos < self.c.nov_thresh and self.n_claimed < M)) {
+        const fork_new = self.n_claimed > 0 and self.n_claimed < M and
+            self.c.fork_bpb > 0.0 and doc_bpb_addon >= self.c.fork_bpb and
+            self.slot_uses[best_m] >= 32 and best_cos < 0.75;
+
+        if (self.n_claimed == 0 or ((best_cos < self.c.nov_thresh or fork_new) and self.n_claimed < M)) {
             const m_new = self.n_claimed;
             self.n_claimed += 1;
             self.slot_uses[m_new] = 1;
@@ -391,7 +492,13 @@ pub const AddonMoE = struct {
                 _ = normalizeVec(dst);
                 try self.dev.upload(f32, self.layers[l].protos.slice(m_new * d, d), dst);
             }
-            return .{ .slot = m_new, .cos = best_cos, .rel_norm = rel_norm, .claimed_new = true, .in_dist_skip = false };
+            if (doc_sig) |ds| {
+                const sd = self.sig_protos_h[m_new * sig_dim ..][0..sig_dim];
+                @memcpy(sd, ds);
+                _ = normalizeVec(sd);
+                try self.dev.upload(f32, self.sig_protos_d.slice(m_new * sig_dim, sig_dim), sd);
+            }
+            return .{ .slot = m_new, .cos = best_cos, .rel_norm = rel_norm, .claimed_new = true, .forked = fork_new and best_cos >= self.c.nov_thresh, .in_dist_skip = false };
         }
 
         self.slot_uses[best_m] += 1;
@@ -413,8 +520,14 @@ pub const AddonMoE = struct {
                     try self.dev.upload(f32, self.layers[l].protos.slice(best_m * d, d), dst);
                 }
             }
+            if (doc_sig) |ds| {
+                const sd = self.sig_protos_h[best_m * sig_dim ..][0..sig_dim];
+                for (0..sig_dim) |bi| sd[bi] = om * sd[bi] + a * ds[bi];
+                _ = normalizeVec(sd);
+                try self.dev.upload(f32, self.sig_protos_d.slice(best_m * sig_dim, sig_dim), sd);
+            }
         }
-        return .{ .slot = best_m, .cos = best_cos, .rel_norm = rel_norm, .claimed_new = false, .in_dist_skip = false };
+        return .{ .slot = best_m, .cos = best_cos, .rel_norm = rel_norm, .claimed_new = false, .forked = false, .in_dist_skip = false };
     }
 
     pub fn forwardLayer(
@@ -447,10 +560,14 @@ pub const AddonMoE = struct {
         const eff_rid = self.c.effectiveRouteIdNorm();
         const id_lo: f32 = if (use_mu0 and eff_rid > 0.0) eff_rid * 0.85 else 0.0;
         const inv_id_span: f32 = if (id_lo > 0.0) 1.0 / @max(@as(f32, 1e-4), eff_rid * 0.30) else 0.0;
+        const use_sig = self.c.sig_power > 0.0 and self.sig_ready;
+        const sig_in_ptr: u64 = if (use_sig) self.sig_cur_d.ptr else 0;
+        const sig_pr_ptr: u64 = if (use_sig) self.sig_protos_d.ptr else 0;
         try self.dev.launch(k.addon_route_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
-            s_topic.ptr, mu0_ptr, inv_std_ptr, la.protos.ptr, la.slot_idx.ptr, la.gate.ptr,
-            ci(N),       ci(d),   ci(self.n_claimed), self.c.gate_lo, inv_span,
-            inv_sig,     id_lo,   inv_id_span, ccount_ptr, ci(doc_tc),
+            s_topic.ptr, mu0_ptr, inv_std_ptr, la.protos.ptr, sig_in_ptr, sig_pr_ptr,
+            la.slot_idx.ptr, la.gate.ptr, ci(N), ci(d), ci(self.n_claimed),
+            self.c.gate_lo, inv_span, inv_sig, id_lo, inv_id_span, self.c.sig_power,
+            ccount_ptr, ci(doc_tc),
         });
         const sh_bytes: u32 = @intCast((d + r) * @sizeOf(f32));
         const a_ptr: u64 = if (save_acts) la.a_buf.ptr else 0;
@@ -526,11 +643,12 @@ pub const AddonMoE = struct {
         var buf: [1 << 15]u8 = undefined;
         var fw = f.writer(io, &buf);
         const w = &fw.interface;
-        try w.writeAll(file_magic_v3);
+        try w.writeAll(file_magic_v4);
         const use_mu0 = self.c.center and self.has_mu0;
         const use_z = self.c.zscore and use_mu0 and self.has_inv_std;
-        const flags: u32 = (if (use_mu0) @as(u32, 1) else 0) | (if (use_z) @as(u32, 2) else 0);
-        var hdr: [44]u8 = @splat(0);
+        const use_sig = self.c.sig_power > 0.0;
+        const flags: u32 = (if (use_mu0) @as(u32, 1) else 0) | (if (use_z) @as(u32, 2) else 0) | (if (use_sig) @as(u32, 4) else 0);
+        var hdr: [48]u8 = @splat(0);
         std.mem.writeInt(u32, hdr[0..4], @intCast(self.n_layers), .little);
         std.mem.writeInt(u32, hdr[4..8], self.c.experts, .little);
         std.mem.writeInt(u32, hdr[8..12], @intCast(self.d), .little);
@@ -542,9 +660,11 @@ pub const AddonMoE = struct {
         std.mem.writeInt(u32, hdr[32..36], @bitCast(self.c.id_norm), .little);
         std.mem.writeInt(u32, hdr[36..40], flags, .little);
         std.mem.writeInt(u32, hdr[40..44], @bitCast(self.c.route_id_norm), .little);
+        std.mem.writeInt(u32, hdr[44..48], @bitCast(self.c.sig_power), .little);
         try w.writeAll(&hdr);
         try w.writeAll(std.mem.sliceAsBytes(self.slot_uses));
         try w.writeAll(std.mem.sliceAsBytes(self.sigma0_h));
+        if (use_sig) try w.writeAll(std.mem.sliceAsBytes(self.sig_protos_h));
         const mdr: usize = @as(usize, self.c.experts) * self.d * @as(usize, self.c.rank);
         const tmp = try self.gpa.alloc(f32, mdr);
         defer self.gpa.free(tmp);
@@ -563,10 +683,11 @@ pub const AddonMoE = struct {
     pub fn load(gpa: std.mem.Allocator, dev: *Device, io: Io, path: []const u8, max_n: usize) !AddonMoE {
         const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
         defer gpa.free(raw);
-        const is_v3 = raw.len >= 52 and std.mem.eql(u8, raw[0..8], file_magic_v3);
-        const is_v2 = !is_v3 and raw.len >= 48 and std.mem.eql(u8, raw[0..8], file_magic_v2);
-        const is_v1 = !is_v3 and !is_v2 and raw.len >= 40 and std.mem.eql(u8, raw[0..8], file_magic_v1);
-        if (!is_v3 and !is_v2 and !is_v1) return error.BadDataFile;
+        const is_v4 = raw.len >= 56 and std.mem.eql(u8, raw[0..8], file_magic_v4);
+        const is_v3 = !is_v4 and raw.len >= 52 and std.mem.eql(u8, raw[0..8], file_magic_v3);
+        const is_v2 = !is_v4 and !is_v3 and raw.len >= 48 and std.mem.eql(u8, raw[0..8], file_magic_v2);
+        const is_v1 = !is_v4 and !is_v3 and !is_v2 and raw.len >= 40 and std.mem.eql(u8, raw[0..8], file_magic_v1);
+        if (!is_v4 and !is_v3 and !is_v2 and !is_v1) return error.BadDataFile;
         const n_layers: usize = std.mem.readInt(u32, raw[8..12], .little);
         const experts: u32 = std.mem.readInt(u32, raw[12..16], .little);
         const d: usize = std.mem.readInt(u32, raw[16..20], .little);
@@ -575,11 +696,13 @@ pub const AddonMoE = struct {
         const gate_lo: f32 = @bitCast(std.mem.readInt(u32, raw[28..32], .little));
         const gate_hi: f32 = @bitCast(std.mem.readInt(u32, raw[32..36], .little));
         const nov_thresh: f32 = @bitCast(std.mem.readInt(u32, raw[36..40], .little));
-        const id_norm: f32 = if (is_v2 or is_v3) @bitCast(std.mem.readInt(u32, raw[40..44], .little)) else 0.0;
-        const flags: u32 = if (is_v2 or is_v3) std.mem.readInt(u32, raw[44..48], .little) else 0;
+        const id_norm: f32 = if (!is_v1) @bitCast(std.mem.readInt(u32, raw[40..44], .little)) else 0.0;
+        const flags: u32 = if (!is_v1) std.mem.readInt(u32, raw[44..48], .little) else 0;
         const has_mu0: bool = (flags & 1) != 0;
-        const has_inv_std: bool = is_v3 and (flags & 2) != 0;
-        const route_id_norm: f32 = if (is_v3) @bitCast(std.mem.readInt(u32, raw[48..52], .little)) else -1.0;
+        const has_inv_std: bool = (is_v3 or is_v4) and (flags & 2) != 0;
+        const has_sig: bool = is_v4 and (flags & 4) != 0;
+        const route_id_norm: f32 = if (is_v3 or is_v4) @bitCast(std.mem.readInt(u32, raw[48..52], .little)) else -1.0;
+        const sig_power: f32 = if (is_v4) @bitCast(std.mem.readInt(u32, raw[52..56], .little)) else 0.0;
         const c: AddonConfig = .{
             .experts = experts,
             .rank = rank,
@@ -590,6 +713,7 @@ pub const AddonMoE = struct {
             .id_norm = id_norm,
             .route_id_norm = route_id_norm,
             .zscore = has_inv_std,
+            .sig_power = if (has_sig) sig_power else 0.0,
         };
         var am = try AddonMoE.init(gpa, dev, c, n_layers, d, max_n, 1);
         errdefer am.deinit();
@@ -597,16 +721,23 @@ pub const AddonMoE = struct {
         am.has_mu0 = has_mu0;
         am.has_inv_std = has_inv_std;
 
-        var off: usize = if (is_v3) 52 else if (is_v2) 48 else 40;
+        var off: usize = if (is_v4) 56 else if (is_v3) 52 else if (is_v2) 48 else 40;
         const uses_b = @as(usize, experts) * @sizeOf(u32);
         if (off + uses_b > raw.len) return error.BadDataFile;
         @memcpy(std.mem.sliceAsBytes(am.slot_uses), raw[off..][0..uses_b]);
         off += uses_b;
-        if (is_v2 or is_v3) {
+        if (!is_v1) {
             const sig_b = n_layers * @sizeOf(f32);
             if (off + sig_b > raw.len) return error.BadDataFile;
             @memcpy(std.mem.sliceAsBytes(am.sigma0_h), raw[off..][0..sig_b]);
             off += sig_b;
+        }
+        if (has_sig) {
+            const sp_b = @as(usize, experts) * sig_dim * @sizeOf(f32);
+            if (off + sp_b > raw.len) return error.BadDataFile;
+            @memcpy(std.mem.sliceAsBytes(am.sig_protos_h), raw[off..][0..sp_b]);
+            try dev.upload(f32, am.sig_protos_d, am.sig_protos_h);
+            off += sp_b;
         }
 
         const mdr: usize = @as(usize, experts) * d * @as(usize, rank);
@@ -616,7 +747,7 @@ pub const AddonMoE = struct {
         const tmp = try gpa.alloc(f32, mdr);
         defer gpa.free(tmp);
         for (am.layers, 0..) |la, l| {
-            if (is_v2 or is_v3) {
+            if (!is_v1) {
                 if (off + mu_b > raw.len) return error.BadDataFile;
                 @memcpy(std.mem.sliceAsBytes(am.mu0_h[l]), raw[off..][0..mu_b]);
                 try dev.upload(f32, la.mu0, am.mu0_h[l]);
@@ -984,6 +1115,128 @@ test "AddonMoE N30: decoupled claim vs route id_norm, per-dim zscore whitening, 
     try std.testing.expect(am2.c.zscore and am2.has_inv_std);
     try std.testing.expectApproxEqAbs(@as(f32, 1.00), am2.c.route_id_norm, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 1.60), am2.c.id_norm, 1e-6);
+    try dev.zero(f32, xout_d);
+    try am2.forwardLayer(0, &k, s_d, h2_d, xout_d, N, 0, N, false);
+    var xout2_h: [N * d]f32 = undefined;
+    try dev.download(f32, &xout2_h, xout_d);
+    for (xout_h, xout2_h) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-6);
+}
+
+test "AddonMoE N31: causal UTF-8 script signature prevents cross-script collision, surprisal slot forking, and v4 save/load" {
+    const gpa = std.testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+    const k = try ops.Kernels.load(&dev, 32);
+
+    const d: usize = 16;
+    const r: u32 = 8;
+    const N: usize = 2;
+    var am = try AddonMoE.init(gpa, &dev, .{
+        .experts = 8,
+        .rank = r,
+        .nov_thresh = 0.35,
+        .gate_lo = 0.25,
+        .gate_hi = 0.55,
+        .center = false,
+        .sig_power = 1.0,
+        .fork_bpb = 2.15,
+    }, 1, d, N, 3131);
+    defer am.deinit();
+
+    // Russian, Greek, Arabic, and Japanese UTF-8 samples sharing the EXACT SAME frozen-English `s_topic`!
+    const ru_txt = "Развитие фундаментальной науки и технологий определило облик современного общества и культуры.";
+    const el_txt = "Η ανάπτυξη της φιλοσοφίας και των μαθηματικών στην αρχαία Ελλάδα επηρέασε τον κόσμο.";
+    const ar_txt = "ساهم تطور الفلك والرياضيات والطب في ازدهار الحضارة العلمية ونقل المعرفة عبر القرون.";
+    const ja_txt = "量子力学と情報理論の発展は現代の計算機科学および人工知能研究の基礎を築いた。";
+
+    var sig_ru: [sig_dim]f32 = undefined;
+    var sig_el: [sig_dim]f32 = undefined;
+    var sig_ar: [sig_dim]f32 = undefined;
+    var sig_ja: [sig_dim]f32 = undefined;
+    computeDocByteSig(ru_txt, &sig_ru);
+    computeDocByteSig(el_txt, &sig_el);
+    computeDocByteSig(ar_txt, &sig_ar);
+    computeDocByteSig(ja_txt, &sig_ja);
+
+    var same_topic: [d]f32 = @splat(0);
+    same_topic[0] = 1.0;
+
+    // Without sig_power, all 4 would collide on slot 0 (cos_topic = 1.0 > 0.35)!
+    // With sig_power = 1.0, UTF-8 byte-lead signatures cleanly separate all 4 scripts into 4 distinct slots!
+    const o_ru = try am.observeAndMaybeClaimEx(&.{&same_topic}, &sig_ru, 2.5, 0.0);
+    const o_el = try am.observeAndMaybeClaimEx(&.{&same_topic}, &sig_el, 2.5, 0.0);
+    const o_ar = try am.observeAndMaybeClaimEx(&.{&same_topic}, &sig_ar, 2.5, 0.0);
+    const o_ja = try am.observeAndMaybeClaimEx(&.{&same_topic}, &sig_ja, 2.5, 0.0);
+    try std.testing.expect(o_ru.claimed_new and o_ru.slot == 0);
+    try std.testing.expect(o_el.claimed_new and o_el.slot == 1);
+    try std.testing.expect(o_ar.claimed_new and o_ar.slot == 2);
+    try std.testing.expect(o_ja.claimed_new and o_ja.slot == 3);
+    try std.testing.expectEqual(@as(usize, 4), am.n_claimed);
+
+    // Surprisal-triggered slot forking: mature slot 0 (uses >= 32) matched with sim = 0.60 (>= 0.35, < 0.75)
+    // forks a brand-new slot #4 when doc_bpb_addon = 2.50 >= fork_bpb (2.15)!
+    am.slot_uses[0] = 40;
+    var shifted_topic: [d]f32 = @splat(0);
+    shifted_topic[0] = 0.60;
+    shifted_topic[1] = 0.80;
+    const o_nofork = try am.observeAndMaybeClaimEx(&.{&shifted_topic}, &sig_ru, 2.5, 1.80);
+    try std.testing.expect(!o_nofork.claimed_new and o_nofork.slot == 0);
+    const o_fork = try am.observeAndMaybeClaimEx(&.{&shifted_topic}, &sig_ru, 2.5, 2.50);
+    try std.testing.expect(o_fork.claimed_new and o_fork.forked and o_fork.slot == 4);
+    try std.testing.expectEqual(@as(usize, 5), am.n_claimed);
+
+    // Verify GPU addon_route_fwd blocks cross-script activation:
+    // Give slot 0 (ru) non-zero B, keep slots 1..4 B=0.
+    // Token 0 has (same_topic, sig_ru) -> routes to slot 0 (non-zero output!).
+    // Token 1 has (same_topic, sig_el) -> routes to slot 1 (B=0 -> zero output; zero leakage from slot 0!).
+    const mdr = 8 * d * r;
+    const b_h = try gpa.alloc(f32, mdr);
+    defer gpa.free(b_h);
+    @memset(b_h, 0);
+    for (0..d * r) |idx| b_h[idx] = 0.05;
+    try dev.upload(f32, am.layers[0].B, b_h);
+
+    var s_batch: [N * d]f32 = undefined;
+    @memcpy(s_batch[0..d], &same_topic);
+    @memcpy(s_batch[d .. 2 * d], &same_topic);
+    var sig_batch: [N * sig_dim]f32 = undefined;
+    @memcpy(sig_batch[0..sig_dim], &sig_ru);
+    @memcpy(sig_batch[sig_dim .. 2 * sig_dim], &sig_el);
+    var h2_h: [N * d]f32 = @splat(1.0);
+
+    const s_d = try dev.alloc(f32, N * d);
+    defer dev.free(s_d);
+    const h2_d = try dev.alloc(f32, N * d);
+    defer dev.free(h2_d);
+    const xout_d = try dev.alloc(f32, N * d);
+    defer dev.free(xout_d);
+    try dev.upload(f32, s_d, &s_batch);
+    try dev.upload(f32, h2_d, &h2_h);
+    try dev.upload(f32, am.sig_cur_d.slice(0, N * sig_dim), &sig_batch);
+    am.sig_ready = true;
+    try dev.zero(f32, xout_d);
+
+    try am.forwardLayer(0, &k, s_d, h2_d, xout_d, N, 0, N, false);
+    var xout_h: [N * d]f32 = undefined;
+    try dev.download(f32, &xout_h, xout_d);
+    var ru_mag: f32 = 0;
+    for (0..d) |c_i| ru_mag += @abs(xout_h[c_i]);
+    try std.testing.expect(ru_mag > 1e-3);
+    for (d .. 2 * d) |c_i| try std.testing.expectEqual(@as(f32, 0.0), xout_h[c_i]);
+
+    // Verify v4 save/load round-trip preserves sig_power and sig_protos identically!
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try am.save(io, tmp.dir, "addon_v4.bin");
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/addon_v4.bin", .{tmp.sub_path});
+    defer gpa.free(path);
+    var am2 = try AddonMoE.load(gpa, &dev, io, path, N);
+    defer am2.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), am2.c.sig_power, 1e-6);
+    try dev.upload(f32, am2.sig_cur_d.slice(0, N * sig_dim), &sig_batch);
+    am2.sig_ready = true;
     try dev.zero(f32, xout_d);
     try am2.forwardLayer(0, &k, s_d, h2_d, xout_d, N, 0, N, false);
     var xout2_h: [N * d]f32 = undefined;

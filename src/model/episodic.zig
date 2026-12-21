@@ -38,6 +38,8 @@ pub const KeyMode = enum(u8) {
     sem_lex = 4,
     /// N23 strictly tag-free salient-entity inverted index + lexical 4-gram + neural `lo_hi` fusion.
     ent_sem = 5,
+    /// N31 strictly tag-free multi-vector high-surprisal chunk late interaction (MaxSim) + entity + lexical fusion.
+    mv_sem = 6,
 };
 
 pub const SlotMatch = struct {
@@ -194,6 +196,14 @@ pub const Store = struct {
     emb_valid: []bool = &.{},
     emb_sum: []f64 = &.{},
     emb_count: usize = 0,
+    // N31 optional multi-vector high-surprisal chunk late interaction (ColBERT-style MaxSim, int8 quantized)
+    mv_k: usize = 0,
+    mv_dim: usize = 0,
+    mv_q: []i8 = &.{},
+    mv_scale: []f32 = &.{},
+    mv_count: []u8 = &.{},
+    min_mv_sim: f32 = 0.55,
+    min_mv_margin: f32 = 0.03,
 
     pub fn init(gpa: std.mem.Allocator, cap: usize, epi_bytes: usize, policy: Policy, key_mode: KeyMode) !Store {
         const data_buf = try gpa.alloc(u8, cap * epi_bytes);
@@ -247,6 +257,11 @@ pub const Store = struct {
             self.gpa.free(self.emb_valid);
             self.gpa.free(self.emb_sum);
         }
+        if (self.mv_k > 0 and self.mv_dim > 0) {
+            self.gpa.free(self.mv_q);
+            self.gpa.free(self.mv_scale);
+            self.gpa.free(self.mv_count);
+        }
         for (self.grams[0..self.n]) |g| {
             if (g.len > 0) self.gpa.free(g);
         }
@@ -272,6 +287,11 @@ pub const Store = struct {
             self.gpa.free(self.emb_scale);
             self.gpa.free(self.emb_valid);
             self.gpa.free(self.emb_sum);
+        }
+        if (self.mv_k > 0 and self.mv_dim > 0) {
+            self.gpa.free(self.mv_q);
+            self.gpa.free(self.mv_scale);
+            self.gpa.free(self.mv_count);
         }
         const eq = try self.gpa.alloc(i8, self.cap * dim);
         errdefer self.gpa.free(eq);
@@ -320,6 +340,123 @@ pub const Store = struct {
         self.emb_count += 1;
     }
 
+    /// N31 allocate compact int8 multi-vector chunk storage (`cap * k_max * dim` bytes).
+    pub fn initMultiVec(self: *Store, k_max: usize, dim: usize) !void {
+        if (k_max == 0 or dim == 0 or (self.mv_k == k_max and self.mv_dim == dim)) return;
+        if (self.mv_k > 0 and self.mv_dim > 0) {
+            self.gpa.free(self.mv_q);
+            self.gpa.free(self.mv_scale);
+            self.gpa.free(self.mv_count);
+        }
+        const mq = try self.gpa.alloc(i8, self.cap * k_max * dim);
+        errdefer self.gpa.free(mq);
+        const ms = try self.gpa.alloc(f32, self.cap * k_max);
+        errdefer self.gpa.free(ms);
+        const mc = try self.gpa.alloc(u8, self.cap);
+        errdefer self.gpa.free(mc);
+        @memset(mq, 0);
+        @memset(ms, 0);
+        @memset(mc, 0);
+        self.mv_k = k_max;
+        self.mv_dim = dim;
+        self.mv_q = mq;
+        self.mv_scale = ms;
+        self.mv_count = mc;
+    }
+
+    /// N31 store up to `mv_k` unit-normalized int8-quantized high-surprisal chunk vectors for `slot`.
+    pub fn setSlotMultiVec(self: *Store, slot: usize, vecs: []const f32, n_vecs: usize) void {
+        const d = self.mv_dim;
+        const K = self.mv_k;
+        std.debug.assert(d > 0 and K > 0 and slot < self.cap);
+        const n_use = @min(n_vecs, K);
+        self.mv_count[slot] = @intCast(n_use);
+        for (0..n_use) |ki| {
+            const src = vecs[ki * d ..][0..d];
+            var nsq: f64 = 0;
+            for (src) |v| nsq += @as(f64, v) * @as(f64, v);
+            const inv_n: f32 = if (nsq > 1e-12) @floatCast(1.0 / @sqrt(nsq)) else 0.0;
+            var mx: f32 = 0;
+            for (src) |v| mx = @max(mx, @abs(v * inv_n));
+            const sc: f32 = if (mx > 1e-12) mx / 127.0 else 0.0;
+            const inv_sc: f32 = if (sc > 0.0) 1.0 / sc else 0.0;
+            const dst_q = self.mv_q[(slot * K + ki) * d ..][0..d];
+            for (0..d) |j| {
+                const q = @round((src[j] * inv_n) * inv_sc);
+                dst_q[j] = @intFromFloat(std.math.clamp(q, -127.0, 127.0));
+            }
+            self.mv_scale[slot * K + ki] = sc;
+        }
+    }
+
+    /// N31 ColBERT-style MaxSim late interaction over high-surprisal chunk vectors with top-2 margin gating.
+    pub fn queryMultiVec(self: *const Store, q_vecs: []const f32, n_q: usize) ?SlotMatch {
+        const d = self.mv_dim;
+        const K = self.mv_k;
+        if (self.n == 0 or d == 0 or K == 0 or n_q == 0) return null;
+        const nq = @min(n_q, 16);
+        var q_norm: [16 * 1024]f32 = undefined;
+        std.debug.assert(d <= 1024);
+        var q_valid: usize = 0;
+        for (0..nq) |i| {
+            const src = q_vecs[i * d ..][0..d];
+            var nsq: f64 = 0;
+            for (src) |v| nsq += @as(f64, v) * @as(f64, v);
+            if (nsq <= 1e-12) continue;
+            const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
+            const dst = q_norm[q_valid * d ..][0..d];
+            for (0..d) |j| dst[j] = src[j] * inv_n;
+            q_valid += 1;
+        }
+        if (q_valid == 0) return null;
+
+        var best_slot: ?usize = null;
+        var best_sim: f32 = -2.0;
+        var second_sim: f32 = -2.0;
+        const inv_q: f32 = 1.0 / @as(f32, @floatFromInt(q_valid));
+        for (0..self.n) |s| {
+            const ks: usize = self.mv_count[s];
+            if (ks == 0) continue;
+            var sum_max: f32 = 0;
+            for (0..q_valid) |qi| {
+                const qv = q_norm[qi * d ..][0..d];
+                var mx: f32 = -2.0;
+                for (0..ks) |kj| {
+                    const sc = self.mv_scale[s * K + kj];
+                    if (sc <= 0.0) continue;
+                    const dq = self.mv_q[(s * K + kj) * d ..][0..d];
+                    var dot: f32 = 0;
+                    for (0..d) |j| dot += qv[j] * @as(f32, @floatFromInt(dq[j]));
+                    dot *= sc;
+                    if (dot > mx) mx = dot;
+                }
+                if (mx > -1.5) sum_max += mx;
+            }
+            const sim = sum_max * inv_q;
+            if (sim > best_sim) {
+                second_sim = best_sim;
+                best_sim = sim;
+                best_slot = s;
+            } else if (sim > second_sim) {
+                second_sim = sim;
+            }
+        }
+        const s = best_slot orelse return null;
+        if (best_sim < self.min_mv_sim) return null;
+        if (self.n >= 2 and (best_sim - second_sim) < self.min_mv_margin) return null;
+        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_sim };
+    }
+
+    /// N31 fused literal + calibrated salient entity + multi-vector high-surprisal chunk MaxSim + single-vector fallback.
+    pub fn queryMvEntSem(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
+        if (self.queryContent(cue)) |m| return m;
+        if (self.queryEntity(cue)) |m| return m;
+        if (q_mv) |qm| {
+            if (self.queryMultiVec(qm, n_q_mv)) |m| return m;
+        }
+        return self.queryEntSem(cue, q_vec);
+    }
+
     pub fn slotBody(self: *const Store, s: usize) []const u8 {
         const sl = self.slotSlice(s);
         return if (sl.len > ws.tag_len) sl[ws.tag_len..] else sl[0..0];
@@ -335,8 +472,10 @@ pub const Store = struct {
             .embed => self.emb_dim + 4,
             .sem_lex => 32 + self.emb_dim + 4,
             .ent_sem => 32 + self.emb_dim + 4 + max_slot_words * @sizeOf(u32),
+            .mv_sem => 32 + self.emb_dim + 4 + max_slot_words * @sizeOf(u32) + self.mv_k * (self.mv_dim + 4),
         };
-        return self.cap * (self.epi_bytes + meta);
+        const extra_mv: usize = if (self.key_mode != .mv_sem and self.mv_k > 0) self.mv_k * (self.mv_dim + 4) else 0;
+        return self.cap * (self.epi_bytes + meta + extra_mv);
     }
 
     fn slotHasWord(self: *const Store, slot: usize, h: u32) bool {
@@ -897,6 +1036,15 @@ pub const Store = struct {
             .embed => if (q_vec) |qv| self.queryEmbed(qv, null) else null,
             .sem_lex => self.querySemLex(cue, q_vec),
             .ent_sem => self.queryEntSem(cue, q_vec),
+            .mv_sem => self.queryEntSem(cue, q_vec),
+        };
+    }
+
+    /// N31 dispatch query with optional multi-vector high-surprisal chunk embeddings.
+    pub fn queryWithMultiVec(self: *const Store, cue: []const u8, tag: ?u32, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
+        return switch (self.key_mode) {
+            .mv_sem => self.queryMvEntSem(cue, q_vec, q_mv, n_q_mv),
+            else => self.queryWithEmbed(cue, tag, q_vec),
         };
     }
 
@@ -1082,4 +1230,58 @@ test "episodic Store N23: salient-entity accumulation and entity x neural cross-
     const xpara_fp = "#999999\nA completely unrelated essay mentioning the word france once in passing.";
     const q_bad = [_]f32{ 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0 }; // cos = 0.0 against all 6 slots!
     try std.testing.expectEqual(@as(?SlotMatch, null), st.queryEntSem(xpara_fp, &q_bad));
+}
+
+test "episodic Store N31: multi-vector high-surprisal chunk MaxSim recovers buried concept and rejects unseen control" {
+    const gpa = std.testing.allocator;
+    var st = try Store.init(gpa, 8, 128, .intros, .mv_sem);
+    defer st.deinit();
+    try st.add("#200001\nEpisode one with buried rare concept on axis 3.", 200001, true);
+    try st.add("#200002\nEpisode two with background vectors only.", 200002, true);
+    try st.add("#200003\nEpisode three with unrelated concepts.", 200003, true);
+
+    try st.initMultiVec(4, 8);
+    st.min_mv_sim = 0.65;
+    st.min_mv_margin = 0.08;
+
+    // Slot 0 has 3 generic chunks along axis 0 + 1 rare concept chunk along axis 3
+    const s0_chunks = [_]f32{
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1, 0, 0, 0, 0,
+    };
+    // Slot 1 has 4 generic chunks along axis 0
+    const s1_chunks = [_]f32{
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        0, 1, 0, 0, 0, 0, 0, 0,
+        0, 0, 1, 0, 0, 0, 0, 0,
+    };
+    // Slot 2 along axes 4..7
+    const s2_chunks = [_]f32{
+        0, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 0, 1, 0, 0,
+        0, 0, 0, 0, 0, 0, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 1,
+    };
+    st.setSlotMultiVec(st.tag_map.get(200001).?, &s0_chunks, 4);
+    st.setSlotMultiVec(st.tag_map.get(200002).?, &s1_chunks, 4);
+    st.setSlotMultiVec(st.tag_map.get(200003).?, &s2_chunks, 4);
+
+    // Query contains the rare concept (axis 3) + 1 generic chunk (axis 0) -> MaxSim(slot 0) = 1.0 vs slot 1 = 0.5!
+    const q_hit = [_]f32{
+        0, 0, 0, 1, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+    };
+    const m = st.queryMultiVec(&q_hit, 2);
+    try std.testing.expect(m != null);
+    try std.testing.expectEqual(@as(u32, 200001), m.?.tag);
+
+    // Unseen control query with generic axis-0 chunks only -> ties between slot 0 and slot 1 (margin 0.0 < 0.08 -> rejected!)
+    const q_ctrl = [_]f32{
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+    };
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMultiVec(&q_ctrl, 2));
 }
