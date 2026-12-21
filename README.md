@@ -5,23 +5,23 @@ Transformers on **raw UTF-8 bytes** (`V = 256`, no tokenizer):
 
 1. **Learned multi-level byte hierarchies (M2–M4):** deterministic dynamic chunking (`B-det`) vs.
    causal semi-Markov latent hierarchies (`HPGM`).
-2. **Lifelong continual & one-shot learning without catastrophic forgetting (N1–N30):** a
+2. **Lifelong continual & one-shot learning without catastrophic forgetting (N1–N31):** a
    **3-timescale Complementary Learning Systems (CLS)** architecture combining `B-det` dynamic
    chunking (scaled to `339.1M` params), `0`-FLOP routed gated delta-rule **`FastMem`**, sparse
    hybrid-topic **`SlowMoE`** (`256` experts, `0.78%` active) + optional surprisal-gated
-   centered/z-scored/stiffened **`AddonMoE`** domain bank with dream-pool amortization,
+   centered/z-scored/UTF-8-signature-gated **`AddonMoE`** domain bank with dream-pool amortization,
    trust-region/stiffness/contrastive-REM consolidation & revision unlearning, and an optional
    compact LRU **`EpisodicStore`** (`16–66 KB`) with `--epi-delta-alpha` gating and calibrated
-   `entity`/`ent_sem` salient-entity retrieval.
+   `entity`/`ent_sem`/`mv_sem` multi-vector retrieval.
 
 > **Start here — Consolidated Research Reports:**
-> - **Persistent Learning & Continual Adaptation Synthesis (N1–N30):**
+> - **Persistent Learning & Continual Adaptation Synthesis (N1–N31):**
 >   [docs/reports/persistent_learning_summary.md](docs/reports/persistent_learning_summary.md)
->   *(architecture, master results table, solved vs. cleanly falsified hypotheses, CLI recipes, and complete N4–N30 report index)*
+>   *(architecture, master results table, solved vs. cleanly falsified hypotheses, CLI recipes, and complete N4–N31 report index)*
 > - **Learned Hierarchies at Small Scale (M2–M4 & `doclex16`):**
 >   [docs/reports/hierarchy_at_small_scale.md](docs/reports/hierarchy_at_small_scale.md)
 
-## Headline Results (N16–N30, Zero Retraining)
+## Headline Results (N16–N31, Zero Retraining + Lightweight QA SFT)
 
 All continual-learning results below run **zero retraining** on a single Wikipedia-only byte-level
 checkpoint (`n16-bdet384-hmoe256-enwiki-144k`: `145.1M` params, `val = 1.1397` BPB; and scaled
@@ -34,7 +34,8 @@ checkpoint (`n16-bdet384-hmoe256-enwiki-144k`: `145.1M` params, `val = 1.1397` B
 | **Zero-storage OOD & 10-domain 6-script transfer** (`arXiv`, `Code`, `Books`, `DE/FR/RU/EL/AR/JA`) | `SlowMoE` (`0 B` extra) | Single OOD: **`−0.437` arXiv**, **`−0.274` code**, **`−0.061` books** (`< 0.73%` `dEnW`); **10-domain 6-script sequential (N30)**: **`AbsBPB 2.1078 → 1.9602` (`Mean10 −0.1476`)**, **`EnWiki +0.0008`**, **`dEnW +0.0065`**, retains Cyrillic (`83%`), Greek (`95%`), Arabic (`93%`), Japanese (`100%`) at `0 B`! | [N17](docs/reports/persistent_learning_n17.md) · [N30](docs/reports/persistent_learning_n30.md) |
 | **Strict sequential 4-domain** (`EnWiki → arXiv → Code → Books`, `16.8 MB`) | `SlowMoE` REM + quartic stiffness + decoupled z-score `AddonMoE` (`--addon-zscore`, `--addon-route-id-norm`) | `145M` (N26/N28): **`Mean4 = −0.1697` (`98.5%` ceiling)**, `dEnW = +0.0049`; **`339M` (N30)**: all-time record **AbsBPB `1.5794`** (`Mean4 −0.1597`), `arXiv 1.8424 (98.9%)`, `Code 1.5635 (100%)`, `Books 1.6941 (−0.041)`, `dEnW +0.0067`, **`bf1 1.9657` (`60.75%`)** (`5/16` slots); pure frozen-`θ_0` `addon-only`: **`Mean4 −0.0985` at `dEnW = +0.0018`**! | [N19](docs/reports/persistent_learning_n19.md) · [N26](docs/reports/persistent_learning_n26.md) · [N29](docs/reports/persistent_learning_n29.md) · [N30](docs/reports/persistent_learning_n30.md) |
 | **6-phase multi-pass revisit** (`EnWiki₁ → arXiv₁ → Code₁ → Books₁ → arXiv₂ → Code₂`) | `SlowMoE` + decoupled z-score `AddonMoE` (`66 KB` + `6.29M`, `--dream-refresh 16`) | `145M` (N25–N27): **`Mean6 = −0.2266`**; **`339M` (N30)**: all-time record **AbsBPB `1.6236`** (`Mean6 −0.2210`, `lost 0.02`, `dEnW +0.0073`), `arXiv₁ 1.7695 (125%)`, `Code₁ 1.5544 (187%)`, `Books₁ 1.7182 (−0.030)`, `arXiv₂ 1.8852 (94%)`, `Code₂ 1.5756 (100%)`, `top1 58.97%` | [N20](docs/reports/persistent_learning_n20.md) · [N25](docs/reports/persistent_learning_n25.md) · [N29](docs/reports/persistent_learning_n29.md) · [N30](docs/reports/persistent_learning_n30.md) |
-| **Verbatim free recall, Task D & belief revision** (`EnWiki`, `4-domain`, `WorldStream-Mutable`) | 3-timescale CLS (`13–66 KB`, `--epi-delta-alpha 0.25`, `1024d` `lo_hi` keyer, `ent_sem`, `--revision-unlearn`) | **`339M` `1024d` keyer (N28)**: EnWiki `embed` lit **`70.7% @ 0% FP`**, `ent_sem` xpara **`15.6%` (`50.6%` prec)**; `4-dom 1,024w` **`96.3%` lit + `5.1×` xpara (`7.2%`) at `6.2–9.4%` FP**; **`1.94–1.97` 4-dom hits**, **`LCS 30.5 B`**; **belief override `82.8% / 0.0%` stale** (`dEnW +0.0001`); SM-saturated batched `recall` `1.6–2.6×` faster | [N21](docs/reports/persistent_learning_n21.md)–[N25](docs/reports/persistent_learning_n25.md) · [N27](docs/reports/persistent_learning_n27.md) · [N28](docs/reports/persistent_learning_n28.md) |
+| **Verbatim free recall, Task D & belief revision** (`EnWiki`, `4-domain`, `WorldStream-Mutable`) | 3-timescale CLS (`13–66 KB`, `--epi-delta-alpha 0.25`, `1024d` `lo_hi` keyer, `ent_sem`/`mv_sem`, `--revision-unlearn`) | **`339M` `1024d` keyer (N28/N31)**: EnWiki `embed` lit **`70.7% @ 0% FP`**, `ent_sem` xpara **`15.6%` (`50.6%` prec)**; `4-dom 1,024w` **`96.3%` lit + `5.1×` xpara (`7.2%`) at `6.2–9.4%` FP** (`mv_embed` lit **`44.0%`**, `9.4%` FP); **`1.94–1.97` 4-dom hits**, **`LCS 30.5 B`**; **belief override `82.8% / 0.0%` stale** (`dEnW +0.0001`); SM-saturated batched `recall` `1.6–2.6×` faster | [N21](docs/reports/persistent_learning_n21.md)–[N25](docs/reports/persistent_learning_n25.md) · [N27](docs/reports/persistent_learning_n27.md) · [N28](docs/reports/persistent_learning_n28.md) · [N31](docs/reports/persistent_learning_n31.md) |
+| **Downstream continual factual QA & paraphrased belief revision** (`SQuAD val`, `nt-qa-mutable`) | `339M` `--init-from` 15-min QA SFT + 3-timescale CLS (`SlowMoE + FastMem + EpisodicStore`, `mv_sem`) | **Unseen SQuAD `val` (`128w`, N31)**: answer BPB **`1.2792 → 1.1661` (`−0.1131`)**, `hybrid` **`EM 13.22%` (`1.52×`)**, `2.66` hits (`2.71×`), `LCS 34.3 B`, **`dEnW +0.0007`**, `mv_embed` `3×` lower FP (`18.8%` @ `89.4%` prec) & `mv_ent_sem` **`82.8%` xpara exact**; **Paraphrased QA belief revision (`64` $v_1 \to v_2$ + `64` stable)**: **`+0.9660` BPB override margin**, `99.7%` stable retention, `slow_epi` **`EM 0.39% → 40.63%` (`104×`)**, **`56.3–62.5%` win / `0.0%` stale leak**, **`dEnW −0.0005`**! | [N31](docs/reports/persistent_learning_n31.md) |
 
 The original design and research plans live in [docs/planning/](docs/planning/):
 
@@ -67,7 +68,8 @@ The original design and research plans live in [docs/planning/](docs/planning/):
 | **N5–N16** | Natural-text transfer (`WikiText-103` → 1-epoch English Wikipedia), `256E` hybrid `SlowMoE` (`1.1397` BPB), zero-storage dream consolidation, `L_∞` `--anchor-clip` + `--sparse-adamw`, `1,024`-article (`16.8 MB`) handoff | **complete** ([N5](docs/reports/persistent_learning_n5.md)–[N16](docs/reports/persistent_learning_n16.md)) |
 | **N17–N25** | `4.57×` GPU speedups, exact scoped `backwardEx`, `15–20×` `--task-d-only`, OOD transfer, 4-domain (`95.2%` of ceiling) & 6-phase revisit (`Mean6 −0.2254`), `EpisodicStore`, calibrated `entity`/`ent_sem` (`6.2%` FP), `--epi-delta-alpha`, surprisal-gated `AddonMoE`, `WorldStream-Mutable` + `--revision-unlearn` | **complete** ([synthesis](docs/reports/persistent_learning_summary.md), [N17](docs/reports/persistent_learning_n17.md)–[N25](docs/reports/persistent_learning_n25.md)) |
 | **N26–N30** | Dream-pool amortization (`--dream-refresh 16`, `14.4×` faster), SM-saturated KV-decode & batched `recall`, **`339.1M` `d=512` scale-up** (`val 1.1214`), decoupled z-score `AddonMoE` (**`AbsBPB 1.5794` 4-dom / `1.6236` 6-phase**, `addon-only dEnW +0.0018`), and **`0 B` `SlowMoE` 10-domain 6-script multilingual lifelong stream (`Mean10 −0.1476`, `dEnW +0.0065`)** | **complete** ([N26](docs/reports/persistent_learning_n26.md)–[N30](docs/reports/persistent_learning_n30.md)) |
-| **N31+** | Surprisal-triggered `AddonMoE` slot forking for cross-script streams, downstream QA/instruction continual benchmarks & multi-vector chunk retrieval | **open frontier** |
+| **N31** | Warm-start QA SFT (`--init-from`), **downstream continual factual QA (`SQuAD val`, `EM 13.22%`, `dEnW +0.0007`) & paraphrased belief revision (`+0.966 BPB` margin, `slow_epi EM 40.63%`, `0.0%` stale leak, `dEnW −0.0005`)**, multi-vector `mv_sem` Task D (`3×` lower QA FP, `82.8%` xpara exact), causal UTF-8 `AddonMoE` script gating (`ru/el/ar/ja` `93–100%` ret) & additive-gate blowup falsification | **complete** ([N31](docs/reports/persistent_learning_n31.md)) |
+| **N32+** | Bounded/normalized `AddonMoE` routing ($\sum w_m \le 1$) + pure UTF-8 script gating on `seq10`, chunk-level contrastive keyer for `mv_sem`, tag-free Task B QA prefix lookup | **open frontier** |
 
 ## Build and test
 
