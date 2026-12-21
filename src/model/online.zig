@@ -1025,6 +1025,7 @@ fn Driver(comptime M: type) type {
                         if (cfg > 0.0) {
                             const saved_p = self.model.params;
                             const saved_p16 = self.model.opt.params_f16;
+                            const saved_ad = if (comptime M == bdet.Model) (if (self.model.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false) else false;
                             if (ref_params) |rp| {
                                 self.model.params = rp;
                                 self.model.opt.params_f16 = ref_params_f16;
@@ -1035,7 +1036,7 @@ fn Driver(comptime M: type) type {
                                 self.model.params = saved_p;
                                 self.model.opt.params_f16 = saved_p16;
                                 if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
-                                if (comptime M == bdet.Model) self.model.setAddonActive(true);
+                                if (comptime M == bdet.Model) self.model.setAddonActive(saved_ad);
                             };
                             try self.model.forwardDecodeStep(kv_ref.?, bc, pos, step_toks[0..bc], false);
                             if (pos >= prompt_len) {
@@ -1084,6 +1085,7 @@ fn Driver(comptime M: type) type {
                         if (cfg > 0.0) {
                             const saved_p = self.model.params;
                             const saved_p16 = self.model.opt.params_f16;
+                            const saved_ad = if (comptime M == bdet.Model) (if (self.model.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false) else false;
                             if (ref_params) |rp| {
                                 self.model.params = rp;
                                 self.model.opt.params_f16 = ref_params_f16;
@@ -1094,7 +1096,7 @@ fn Driver(comptime M: type) type {
                                 self.model.params = saved_p;
                                 self.model.opt.params_f16 = saved_p16;
                                 if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
-                                if (comptime M == bdet.Model) self.model.setAddonActive(true);
+                                if (comptime M == bdet.Model) self.model.setAddonActive(saved_ad);
                             };
                             try self.model.resetMem();
                             self.model.setMemMode(bc, seq, false);
@@ -2103,7 +2105,15 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const half_self = n_self_anc / 2;
                                 const ref_p = if (o.self_anchor_cfg > 0.0) params_0 else null;
                                 const ref_p16 = if (o.self_anchor_cfg > 0.0) params_0_f16 else gpu.Buffer(u16){};
-                                try drv.generateReplayEx(n_self_anc, ws.tag_len, L_rep, o.replay_temp, half_self, null, o.self_anchor_cfg, ref_p, ref_p16, kv_ptr_anc, kv_ref_anc, &anc_rng, anc_bytes[n_base_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
+                                // N32: disable AddonMoE during SlowMoE self-REM CFG sampling (except addon-only) so
+                                // larger AddonMoE clips/LRs cannot trigger a CFG garbage feedback loop on long streams;
+                                // AddonMoE remains active below when recording `al_pool` teacher logits.
+                                const mute_addon_gen = (comptime M == bdet.Model) and o.consolidate_scope != .addon_only;
+                                if (mute_addon_gen) model.setAddonActive(false);
+                                {
+                                    defer if (mute_addon_gen) model.setAddonActive(true);
+                                    try drv.generateReplayEx(n_self_anc, ws.tag_len, L_rep, o.replay_temp, half_self, null, o.self_anchor_cfg, ref_p, ref_p16, kv_ptr_anc, kv_ref_anc, &anc_rng, anc_bytes[n_base_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
+                                }
 
                                 const b_self_eval: usize = @max(@as(usize, 1), @min(b_gen_cap, n_self_anc));
                                 const self_mbs = (n_self_anc + b_self_eval - 1) / b_self_eval;

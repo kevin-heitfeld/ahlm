@@ -65,6 +65,12 @@ pub const Options = struct {
     epi_key: ?episodic.KeyMode = null,
     /// N21 optional trained contrastive SemanticKeyer binary (`keyer.bin`) for `embed` / `sem_lex`.
     epi_keyer: ?[]const u8 = null,
+    /// N32 optional chunk-level MaxSim SemanticKeyer binary (`keyer.bin` with `mv_k > 0`) for `mv_embed` / `mv_sem`.
+    /// When omitted, `mv_embed` / `mv_sem` falls back to `epi_keyer`.
+    epi_mv_keyer: ?[]const u8 = null,
+    /// N32 enable strictly causal tag-free episodic prefix retrieval on Task B `after` probes
+    /// (queries using ONLY bytes strictly preceding the first `CLS_BODY_FIRST` byte, `#tag\n` stripped).
+    epi_task_b_tagfree: bool = false,
     /// N21 optional cosine similarity threshold override for `embed` / `sem_lex` (null = use keyer calibrated or default 0.25).
     epi_embed_thresh: ?f32 = null,
     /// N24 optional strong multi-entity threshold override for `entity` / `ent_sem` (default 1.75).
@@ -852,11 +858,25 @@ fn runWithModel(
 
     var sem_keyer: ?keyer.Keyer = if (o.epi_keyer) |kp| try keyer.Keyer.load(gpa, io, kp) else null;
     defer if (sem_keyer) |*sk| sk.deinit();
+    var mv_keyer_opt: ?keyer.Keyer = if (o.epi_mv_keyer) |kp| try keyer.Keyer.load(gpa, io, kp) else null;
+    defer if (mv_keyer_opt) |*mk| mk.deinit();
+
+    // Task B `after` probe episodic pre-split (populated inside the frozen-θ_0 episodic block below)
+    var ap_hit_idx: std.ArrayList(usize) = .empty;
+    var ap_hit_ep: std.ArrayList([]const u8) = .empty;
+    var ap_miss_idx: std.ArrayList(usize) = .empty;
+    var epi_b_len: usize = 0;
+    var task_b_correct: usize = 0;
 
     if (epi_store) |*es| {
+        const mv_sk: ?*const keyer.Keyer = if (mv_keyer_opt) |*mk| mk else if (sem_keyer) |*sk| sk else null;
         if (o.epi_ent_thresh) |et| es.min_ent_strong = et;
         if (o.epi_ent_cos) |ec| es.min_ent_cos = ec;
-        if (o.epi_mv_thresh) |mt| es.min_mv_sim = mt;
+        if (o.epi_mv_thresh) |mt| {
+            es.min_mv_sim = mt;
+        } else if (mv_sk) |mk| {
+            if (mk.mv_k > 0) es.min_mv_sim = mk.cal_thresh;
+        }
         if (o.epi_mv_margin) |mm| es.min_mv_margin = mm;
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
         const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem or es.key_mode == .mv_sem);
@@ -870,17 +890,24 @@ fn runWithModel(
         } else raw_dim;
         const proj_emb_h = try gpa.alloc(f32, emb_dim);
         defer gpa.free(proj_emb_h);
-        const mv_k: usize = if ((comptime M == bdet.Model) and (o.epi_mv_k > 0 or es.key_mode == .mv_sem)) (if (o.epi_mv_k > 0) o.epi_mv_k else 8) else 0;
-        const mv_raw_h: []f32 = if (mv_k > 0) try gpa.alloc(f32, mv_k * raw_dim) else &.{};
+        const mv_emode: u8 = if (mv_sk) |mk| mk.embed_mode else emode;
+        const mv_raw_dim: usize = if (mv_emode == 2 and (comptime M == bdet.Model) and c.mem.enabled()) 2 * @as(usize, c.d_model) else c.d_model;
+        const mv_dim: usize = if (mv_sk) |mk| blk: {
+            if (mk.d_in != mv_raw_dim) return error.ParamMismatch;
+            break :blk mk.d_out;
+        } else mv_raw_dim;
+        const default_mv_k: usize = if (mv_sk != null and mv_sk.?.mv_k > 0) @as(usize, mv_sk.?.mv_k) else 8;
+        const mv_k: usize = if ((comptime M == bdet.Model) and (o.epi_mv_k > 0 or es.key_mode == .mv_sem or mv_keyer_opt != null)) (if (o.epi_mv_k > 0) o.epi_mv_k else default_mv_k) else 0;
+        const mv_raw_h: []f32 = if (mv_k > 0) try gpa.alloc(f32, mv_k * mv_raw_dim) else &.{};
         defer if (mv_k > 0) gpa.free(mv_raw_h);
-        const mv_proj_h: []f32 = if (mv_k > 0) try gpa.alloc(f32, mv_k * emb_dim) else &.{};
+        const mv_proj_h: []f32 = if (mv_k > 0) try gpa.alloc(f32, mv_k * mv_dim) else &.{};
         defer if (mv_k > 0) gpa.free(mv_proj_h);
         if (tag_free_mode) {
             // Populate frozen drift-free neural chunk embeddings (θ_0, M = 0, AddonMoE off) for every stored episode
             try model.setParams(p0);
             if (comptime M == bdet.Model) model.setAddonActive(false);
             try es.initEmbeddings(emb_dim);
-            if (mv_k > 0) try es.initMultiVec(mv_k, emb_dim);
+            if (mv_k > 0) try es.initMultiVec(mv_k, mv_dim);
             if (sem_keyer) |*sk| {
                 es.emb_precentered = true;
                 es.min_embed_sim = o.epi_embed_thresh orelse sk.cal_thresh;
@@ -896,9 +923,9 @@ fn runWithModel(
                     es.setSlotEmbed(s_i, raw_emb_h);
                 }
                 if (comptime M == bdet.Model) if (mv_k > 0) {
-                    const n_ch = try model.extractTopChunkEmbeds(es.slotBody(s_i), emode, mv_k, mv_raw_h);
-                    if (sem_keyer) |*sk| {
-                        for (0..n_ch) |ci_k| sk.project(mv_raw_h[ci_k * raw_dim ..][0..raw_dim], mv_proj_h[ci_k * emb_dim ..][0..emb_dim]);
+                    const n_ch = try model.extractTopChunkEmbeds(es.slotBody(s_i), mv_emode, mv_k, mv_raw_h);
+                    if (mv_sk) |mk| {
+                        for (0..n_ch) |ci_k| mk.project(mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
                         es.setSlotMultiVec(s_i, mv_proj_h, n_ch);
                     } else {
                         es.setSlotMultiVec(s_i, mv_raw_h, n_ch);
@@ -921,9 +948,9 @@ fn runWithModel(
                     q_vec_opt = raw_emb_h;
                 }
                 if (comptime M == bdet.Model) if (mv_k > 0) {
-                    q_mv_n = try model.extractTopChunkEmbeds(wr.cue[ws.tag_len..], emode, mv_k, mv_raw_h);
-                    if (sem_keyer) |*sk| {
-                        for (0..q_mv_n) |ci_k| sk.project(mv_raw_h[ci_k * raw_dim ..][0..raw_dim], mv_proj_h[ci_k * emb_dim ..][0..emb_dim]);
+                    q_mv_n = try model.extractTopChunkEmbeds(wr.cue[ws.tag_len..], mv_emode, mv_k, mv_raw_h);
+                    if (mv_sk) |mk| {
+                        for (0..q_mv_n) |ci_k| mk.project(mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
                         q_mv_opt = mv_proj_h;
                     } else {
                         q_mv_opt = mv_raw_h;
@@ -994,9 +1021,9 @@ fn runWithModel(
                 var q_mv_xp: ?[]const f32 = null;
                 var q_mv_xp_n: usize = 0;
                 if (comptime M == bdet.Model) if (mv_k > 0) {
-                    q_mv_xp_n = try model.extractTopChunkEmbeds(doc_b[ws.tag_len..], emode, mv_k, mv_raw_h);
-                    if (sem_keyer) |*sk| {
-                        for (0..q_mv_xp_n) |ci_k| sk.project(mv_raw_h[ci_k * raw_dim ..][0..raw_dim], mv_proj_h[ci_k * emb_dim ..][0..emb_dim]);
+                    q_mv_xp_n = try model.extractTopChunkEmbeds(doc_b[ws.tag_len..], mv_emode, mv_k, mv_raw_h);
+                    if (mv_sk) |mk| {
+                        for (0..q_mv_xp_n) |ci_k| mk.project(mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
                         q_mv_xp = mv_proj_h;
                     } else {
                         q_mv_xp = mv_raw_h;
@@ -1023,6 +1050,56 @@ fn runWithModel(
                     }
                 }
             }
+        }
+        // Pre-split Task B `after` probes: exact tag lookup for tag-keyed stores, or strictly causal
+        // pre-answer tag-free lookup (`--epi-task-b-tagfree`, zero bytes >= first `CLS_BODY_FIRST`).
+        epi_b_len = es.epi_bytes;
+        for (0..after_probe_ids.items.len) |idx| {
+            const pi = after_probe_ids.items[idx];
+            const doc_b = probe[pi * T + N ..][0..N];
+            const cls_b = probe_cls[pi * T + N ..][0..N];
+            const true_tag = ws.parseTag(doc_b) catch std.math.maxInt(u32);
+            const hm: ?episodic.SlotMatch = if (!tag_free_mode) blk: {
+                const tg = ws.parseTag(doc_b) catch null;
+                break :blk if (tg) |t_id| es.queryTag(t_id) else null;
+            } else if (o.epi_task_b_tagfree) blk: {
+                var first_bf1: usize = N;
+                for (cls_b, 0..) |cb, bi| {
+                    if ((cb & 0x0F) == @intFromEnum(ws.Class.body_first)) {
+                        first_bf1 = bi;
+                        break;
+                    }
+                }
+                const q_end: usize = @min(first_bf1, @min(N, @as(usize, 192)));
+                if (q_end <= ws.tag_len + 12) break :blk null;
+                const q_slice = doc_b[0..q_end];
+                if (comptime M == bdet.Model) try model.extractEmbedMode(q_slice[ws.tag_len..], emode, raw_emb_h) else try model.extractEmbed(q_slice[ws.tag_len..], raw_emb_h);
+                const q_v: []const f32 = if (sem_keyer) |*sk| vblk: {
+                    sk.project(raw_emb_h, proj_emb_h);
+                    break :vblk proj_emb_h;
+                } else raw_emb_h;
+                var q_mv_b: ?[]const f32 = null;
+                var q_mv_bn: usize = 0;
+                if (comptime M == bdet.Model) if (mv_k > 0) {
+                    q_mv_bn = try model.extractTopChunkEmbeds(q_slice[ws.tag_len..], mv_emode, mv_k, mv_raw_h);
+                    if (mv_sk) |mk| {
+                        for (0..q_mv_bn) |ci_k| mk.project(mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
+                        q_mv_b = mv_proj_h;
+                    } else {
+                        q_mv_b = mv_raw_h;
+                    }
+                };
+                break :blk es.queryWithMultiVec(q_slice, null, q_v, q_mv_b, q_mv_bn);
+            } else null;
+            if (hm) |m_ep| {
+                if (m_ep.data.len == epi_b_len) {
+                    try ap_hit_idx.append(arena, idx);
+                    try ap_hit_ep.append(arena, m_ep.data);
+                    if (m_ep.tag == true_tag) task_b_correct += 1;
+                    continue;
+                }
+            }
+            try ap_miss_idx.append(arena, idx);
         }
     }
 
@@ -1089,9 +1166,13 @@ fn runWithModel(
         o.online_run, meta_run, data_dir, sch, W_rec, @as(f64, @floatFromInt(total_tgt_words)) / @as(f64, @floatFromInt(W_rec)), W_ctrl, o.cue_bytes, o.gen_bytes, o.temp, o.samples,
     });
     if (epi_store) |*es| {
-        try log.print(", episodic(cap={d}x{d}B {s}/{s} da={d:.2}, {d} B; rec_hit={d}/{d} correct={d}, ctrl_fp={d}/{d})", .{
+        try log.print(", episodic(cap={d}x{d}B {s}/{s} da={d:.2}, {d} B; rec_hit={d}/{d} correct={d}, ctrl_fp={d}/{d}", .{
             es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), o.epi_delta_alpha, es.storedBytes(), epi_rec_hits, W_rec, epi_rec_correct, epi_ctrl_hits, W_ctrl,
         });
+        if (o.epi_task_b_tagfree) {
+            try log.print(", task_b_hit={d}/{d} correct={d}", .{ ap_hit_idx.items.len, after_probe_ids.items.len, task_b_correct });
+        }
+        try log.writeAll(")");
     }
     if (addon_moe) |*am| {
         try log.print(", addon(M={d} r={d} claimed={d})", .{ am.c.experts, am.c.rank, am.n_claimed });
@@ -1136,31 +1217,7 @@ fn runWithModel(
         }
     }
 
-    // Pre-split Task B `after` probes into episodic hits (strictly causal tag lookup when key_mode != .content) and misses
-    var ap_hit_idx: std.ArrayList(usize) = .empty;
-    var ap_hit_ep: std.ArrayList([]const u8) = .empty;
-    var ap_miss_idx: std.ArrayList(usize) = .empty;
-    var epi_b_len: usize = 0;
-    if (epi_store) |*es| {
-        epi_b_len = es.epi_bytes;
-        const tag_free_b = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem or es.key_mode == .mv_sem);
-        for (0..after_probe_ids.items.len) |idx| {
-            const pi = after_probe_ids.items[idx];
-            const doc_b = probe[pi * T + N ..][0..N];
-            const hm: ?episodic.SlotMatch = if (tag_free_b) null else blk: {
-                const tg = ws.parseTag(doc_b) catch null;
-                break :blk if (tg) |t_id| es.queryTag(t_id) else null;
-            };
-            if (hm) |m_ep| {
-                if (m_ep.data.len == epi_b_len) {
-                    try ap_hit_idx.append(arena, idx);
-                    try ap_hit_ep.append(arena, m_ep.data);
-                    continue;
-                }
-            }
-            try ap_miss_idx.append(arena, idx);
-        }
-    }
+    // Task B `after` probes were already pre-split above into `ap_hit_idx` / `ap_hit_ep` / `ap_miss_idx`.
 
     for (regime_cfgs, 0..) |rc, ri| {
         if (!rc.run) continue;
@@ -1668,12 +1725,17 @@ fn runWithModel(
             try j.fieldFloat("task_a_rec_precision", if (epi_rec_hits > 0) @as(f64, @floatFromInt(epi_rec_correct)) / @as(f64, @floatFromInt(epi_rec_hits)) else 0.0);
             try j.fieldFloat("task_a_ctrl_fp_rate", if (W_ctrl > 0) @as(f64, @floatFromInt(epi_ctrl_hits)) / @as(f64, @floatFromInt(W_ctrl)) else 0.0);
             try j.fieldFloat("task_b_hit_rate", if (after_probe_ids.items.len > 0) @as(f64, @floatFromInt(ap_hit_idx.items.len)) / @as(f64, @floatFromInt(after_probe_ids.items.len)) else 0.0);
+            try j.fieldFloat("task_b_precision", if (ap_hit_idx.items.len > 0) @as(f64, @floatFromInt(task_b_correct)) / @as(f64, @floatFromInt(ap_hit_idx.items.len)) else 0.0);
+            try j.fieldBool("task_b_tagfree", o.epi_task_b_tagfree);
             try j.fieldFloat("epi_moe_scale", o.epi_moe_scale);
             try j.fieldFloat("epi_delta_alpha", o.epi_delta_alpha);
             try j.fieldFloat("min_embed_sim", es.min_embed_sim);
             try j.fieldFloat("min_ent_strong", es.min_ent_strong);
             try j.fieldFloat("min_ent_cos", es.min_ent_cos);
+            try j.fieldFloat("min_mv_sim", es.min_mv_sim);
+            try j.fieldFloat("min_mv_margin", es.min_mv_margin);
             if (o.epi_keyer) |kp| try j.fieldStr("epi_keyer", kp);
+            if (o.epi_mv_keyer) |kp| try j.fieldStr("epi_mv_keyer", kp);
             if (sem_keyer) |*sk| try j.fieldInt("keyer_embed_mode", sk.embed_mode);
             try j.endObject();
         }

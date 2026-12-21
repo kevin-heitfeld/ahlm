@@ -1102,6 +1102,7 @@ pub const Store = struct {
             3 => .embed,
             4 => .sem_lex,
             5 => .ent_sem,
+            6 => .mv_sem,
             else => return error.BadDataFile,
         };
         if (n > cap or epi_bytes < ws.tag_len) return error.BadDataFile;

@@ -88,13 +88,14 @@ const usage =
     \\           --run ONLINE_RUN  [--params FILE]  [--out NAME (recall)]  [--cue-bytes N (48)]
     \\           [--gen-bytes N (192)]  [--temp T (0.0: greedy)]  [--samples N (1)]  [--eval-data DIR]
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
-    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem|mv_sem]  [--epi-keyer PATH]
+    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem|mv_sem]  [--epi-keyer PATH]  [--epi-mv-keyer PATH]
     \\           [--epi-embed-thresh X]  [--epi-ent-thresh X (1.75)]  [--epi-ent-cos X (0.35)]
     \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]
-    \\           [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
-    \\  keyer-train  train N21/N22 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
+    \\           [--epi-task-b-tagfree]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
+    \\  keyer-train  train N21/N22/N32 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
-    \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-hid N (256)]  [--keyer-out N (128)]
+    \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-chunks K (0: doc-mean, >0: MaxSim chunks)]
+    \\           [--keyer-hid N (256)]  [--keyer-out N (128)]
     \\           [--keyer-dropout X (0.15)]  [--steps N (1500)]  [--batch N (128)]
     \\           [--lr X (1e-3)]  [--wd X (1e-2)]  [--keyer-tau X (0.07)]  [--target-fp X (0.03)]
     \\  runs     table of all training runs in runs/ (val BPB vs. context, size, FLOPs)
@@ -385,6 +386,8 @@ const Args = struct {
     epi_delta_alpha: f32 = 1.0,
     epi_copy_anchor: bool = false,
     epi_keyer: ?[]const u8 = null,
+    epi_mv_keyer: ?[]const u8 = null,
+    epi_task_b_tagfree: bool = false,
     epi_embed_thresh: ?f32 = null,
     epi_ent_thresh: ?f32 = null,
     epi_ent_cos: ?f32 = null,
@@ -399,6 +402,7 @@ const Args = struct {
     revision_unstiff: f32 = 0.0,
     revision_unlearn: f32 = 0.0,
     embed_mode: []const u8 = "lo_hi",
+    keyer_chunks: usize = 0,
     keyer_hid: usize = 256,
     keyer_out: usize = 128,
     keyer_tau: f32 = 0.07,
@@ -554,6 +558,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--task-d-only")) {
             a.task_d_only = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--epi-task-b-tagfree")) {
+            a.epi_task_b_tagfree = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -831,6 +839,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.epi_key = val;
         } else if (std.mem.eql(u8, opt, "--epi-keyer")) {
             a.epi_keyer = val;
+        } else if (std.mem.eql(u8, opt, "--epi-mv-keyer")) {
+            a.epi_mv_keyer = val;
         } else if (std.mem.eql(u8, opt, "--epi-embed-thresh")) {
             a.epi_embed_thresh = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-ent-thresh")) {
@@ -859,6 +869,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.revision_unlearn = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--embed-mode")) {
             a.embed_mode = val;
+        } else if (std.mem.eql(u8, opt, "--keyer-chunks")) {
+            a.keyer_chunks = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--keyer-hid")) {
             a.keyer_hid = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--keyer-out")) {
@@ -1439,6 +1451,8 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_policy = epi_pol,
             .epi_key = epi_km,
             .epi_keyer = args.epi_keyer,
+            .epi_mv_keyer = args.epi_mv_keyer,
+            .epi_task_b_tagfree = args.epi_task_b_tagfree,
             .epi_embed_thresh = args.epi_embed_thresh,
             .epi_ent_thresh = args.epi_ent_thresh,
             .epi_ent_cos = args.epi_ent_cos,
@@ -1468,6 +1482,7 @@ pub fn main(init: std.process.Init) !u8 {
             .d_hid = args.keyer_hid,
             .d_out = args.keyer_out,
             .embed_mode = emode,
+            .keyer_chunks = args.keyer_chunks,
             .epi_bytes = args.epi_bytes,
             .steps = if (args.steps_given) args.steps else 1500,
             .batch_size = if (args.batch_given) args.batch else 128,
