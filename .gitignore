@@ -21,3 +21,7 @@ zig-dev4/
 
 # Colab upload packages (colab/pack.sh)
 colab-upload/
+
+# Python bytecode
+__pycache__/
+*.pyc

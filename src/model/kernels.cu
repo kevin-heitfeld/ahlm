@@ -4410,11 +4410,12 @@ extern "C" __global__ void lerp_params(float* dst, unsigned short* dst16, const 
     }
 }
 
-// N22/N23 Zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`):
-// Route each token t using mean-centered unit-normalized causal topic vector `(s_topic[t] - mu0)`
-// against `protos[0..n_claimed, d]`, with optional radial EnWiki dead-zone `[id_lo, id_hi]`.
-extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* mu0, const float* protos,
-                                           int* slot_out, float* gate_out,
+// N22/N23/N30 Zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`):
+// Route each token t using mean-centered (and optionally per-dim z-score whitened) unit-normalized
+// causal topic vector `(s_topic[t] - mu0) * inv_std` against `protos[0..n_claimed, d]`,
+// with optional decoupled inference radial dead-zone `[id_lo, id_hi]`.
+extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* mu0, const float* inv_std,
+                                           const float* protos, int* slot_out, float* gate_out,
                                            int N, int d, int n_claimed, float gate_lo, float inv_gate_span,
                                            float inv_sigma0, float id_lo, float inv_id_span,
                                            const int* ccount, int doc_tc) {
@@ -4432,6 +4433,7 @@ extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* mu
     float nsq = 0.f;
     for (int c = lane; c < d; c += 32) {
         float v = sr[c] - (mu0 != nullptr ? mu0[c] : 0.f);
+        if (inv_std != nullptr) v *= inv_std[c];
         nsq += v * v;
     }
     nsq = warp_sum(nsq);
@@ -4444,6 +4446,7 @@ extern "C" __global__ void addon_route_fwd(const float* s_topic, const float* mu
         float dot = 0.f;
         for (int c = lane; c < d; c += 32) {
             float v = sr[c] - (mu0 != nullptr ? mu0[c] : 0.f);
+            if (inv_std != nullptr) v *= inv_std[c];
             dot += v * pr[c];
         }
         dot = warp_sum(dot) * inv_n;

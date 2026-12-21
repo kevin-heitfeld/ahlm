@@ -1690,7 +1690,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}{s} moe={d:.2} da={d:.2}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", if (o.epi_copy_anchor) "+copyAnc" else "", o.epi_moe_scale, o.epi_delta_alpha, es.storedBytes() });
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
-    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} idn={d:.2} cbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", o.addon.id_norm, o.addon.claim_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
+    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} cbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.claim_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
     try log.flush();
@@ -1786,12 +1786,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         try log.print("anchor    pre-generated {d} θ_0 anchor seqs x {d} B (body + header/ctx)\n", .{ n_init_anc, L_rep });
         try log.flush();
     }
-    // N23/N24 calibrate AddonMoE pretrained EnWiki topic mean `mu_0` & centered RMS norm `sigma_0`
-    // on 16 t=0 θ_0 anchor rollouts at matched 512 B body length (0 B stream data).
+    // N23/N24/N30 calibrate AddonMoE pretrained EnWiki topic mean `mu_0`, centered RMS norm `sigma_0`,
+    // and optional diagonal Mahalanobis whitening `inv_std` on t=0 θ_0 anchor rollouts at matched 512 B body length.
     if (comptime M == bdet.Model) {
         if (addon_moe) |*am| if (o.addon.center) {
             const ta_cal = Io.Clock.awake.now(io);
-            const n_cal: usize = 16;
+            const n_cal: usize = if (o.addon.zscore) 32 else 16;
             const L_cal: usize = @min(@as(usize, 512) + ws.tag_len, N);
             const cal_bytes = try gpa.alloc(u8, n_cal * L_cal);
             defer gpa.free(cal_bytes);
@@ -1804,10 +1804,13 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             const d_m: usize = c.d_model;
             const cal_vecs = try arena.alloc([][]f32, n_cal);
             const mu_acc = try arena.alloc([]f32, L_hi);
+            const inv_std_acc = try arena.alloc([]f32, L_hi);
             const sig_h = try arena.alloc(f32, L_hi);
             for (0..L_hi) |l| {
                 mu_acc[l] = try arena.alloc(f32, d_m);
                 @memset(mu_acc[l], 0);
+                inv_std_acc[l] = try arena.alloc(f32, d_m);
+                @memset(inv_std_acc[l], 1.0);
             }
             var bpb_sum: f64 = 0;
             for (0..n_cal) |ri| {
@@ -1821,24 +1824,72 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 }
             }
             const inv_cal: f32 = 1.0 / @as(f32, @floatFromInt(n_cal));
+            const inv_cal64: f64 = 1.0 / @as(f64, @floatFromInt(n_cal));
+            var l0_std_min: f64 = 1e9;
+            var l0_std_max: f64 = 0.0;
             for (0..L_hi) |l| {
                 for (0..d_m) |ci_i| mu_acc[l][ci_i] *= inv_cal;
                 var sum_sq: f64 = 0;
+                const var_c = try arena.alloc(f64, d_m);
+                @memset(var_c, 0);
                 for (0..n_cal) |ri| {
                     var nsq: f64 = 0;
                     for (0..d_m) |ci_i| {
-                        const dv = cal_vecs[ri][l][ci_i] - mu_acc[l][ci_i];
-                        nsq += @as(f64, dv) * @as(f64, dv);
+                        const dv: f64 = @as(f64, cal_vecs[ri][l][ci_i]) - @as(f64, mu_acc[l][ci_i]);
+                        const dv2 = dv * dv;
+                        var_c[ci_i] += dv2;
+                        nsq += dv2;
                     }
                     sum_sq += nsq;
                 }
-                sig_h[l] = @floatCast(@sqrt(sum_sq / @as(f64, @floatFromInt(n_cal))));
+                sig_h[l] = @floatCast(@sqrt(sum_sq * inv_cal64));
+                if (o.addon.zscore) {
+                    var mean_var: f64 = 0;
+                    for (0..d_m) |ci_i| {
+                        var_c[ci_i] *= inv_cal64;
+                        mean_var += var_c[ci_i];
+                    }
+                    mean_var = @max(mean_var / @as(f64, @floatFromInt(d_m)), 1e-6);
+                    // 25% shrinkage toward isotropic mean variance prevents small-sample blowup
+                    const shrink: f64 = 0.25;
+                    var z_sq_sum: f64 = 0;
+                    for (0..n_cal) |ri| {
+                        var z_nsq: f64 = 0;
+                        for (0..d_m) |ci_i| {
+                            const v_reg = (1.0 - shrink) * var_c[ci_i] + shrink * mean_var;
+                            const dv: f64 = @as(f64, cal_vecs[ri][l][ci_i]) - @as(f64, mu_acc[l][ci_i]);
+                            z_nsq += (dv * dv) / v_reg;
+                        }
+                        z_sq_sum += z_nsq / @as(f64, @floatFromInt(d_m));
+                    }
+                    const z_cal_rms = @max(@sqrt(z_sq_sum * inv_cal64), 1e-4);
+                    for (0..d_m) |ci_i| {
+                        const v_reg = (1.0 - shrink) * var_c[ci_i] + shrink * mean_var;
+                        const s_reg = @sqrt(v_reg) * z_cal_rms;
+                        if (l == 0) {
+                            l0_std_min = @min(l0_std_min, s_reg);
+                            l0_std_max = @max(l0_std_max, s_reg);
+                        }
+                        inv_std_acc[l][ci_i] = @floatCast(1.0 / s_reg);
+                    }
+                }
             }
             var mu_ptrs: [16][]const f32 = undefined;
-            for (0..L_hi) |l| mu_ptrs[l] = mu_acc[l];
+            var is_ptrs: [16][]const f32 = undefined;
+            for (0..L_hi) |l| {
+                mu_ptrs[l] = mu_acc[l];
+                is_ptrs[l] = inv_std_acc[l];
+            }
             try am.setBaselineMean(mu_ptrs[0..L_hi], sig_h);
+            if (o.addon.zscore) try am.setBaselineInvStd(is_ptrs[0..L_hi]);
             t_anc_s += secondsSince(io, ta_cal);
-            try log.print("addon     calibrated t=0 EnWiki {d}B baseline μ_0 on {d} θ_0 anchors (layer0 σ_0={d:.3}, mean bpb_0={d:.3})\n", .{ L_cal - ws.tag_len, n_cal, sig_h[0], bpb_sum / @as(f64, @floatFromInt(n_cal)) });
+            if (o.addon.zscore) {
+                try log.print("addon     calibrated t=0 EnWiki {d}B baseline μ_0 + zscore on {d} θ_0 anchors (layer0 σ_0={d:.3}, std_ratio={d:.2}x, mean bpb_0={d:.3})\n", .{
+                    L_cal - ws.tag_len, n_cal, sig_h[0], l0_std_max / @max(l0_std_min, 1e-9), bpb_sum * inv_cal64,
+                });
+            } else {
+                try log.print("addon     calibrated t=0 EnWiki {d}B baseline μ_0 on {d} θ_0 anchors (layer0 σ_0={d:.3}, mean bpb_0={d:.3})\n", .{ L_cal - ws.tag_len, n_cal, sig_h[0], bpb_sum * inv_cal64 });
+            }
             try log.flush();
         };
     }
@@ -3369,7 +3420,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("clip", o.addon.clip);
             try j.fieldFloat("lr_scale", o.addon.lr_scale);
             try j.fieldBool("center", o.addon.center);
+            try j.fieldBool("zscore", o.addon.zscore);
             try j.fieldFloat("id_norm", o.addon.id_norm);
+            try j.fieldFloat("route_id_norm", o.addon.effectiveRouteIdNorm());
             try j.fieldFloat("claim_bpb", o.addon.claim_bpb);
             try j.fieldFloat("slot_stiff", o.addon.slot_stiff);
             try j.fieldInt("in_dist_skips", addon_id_skips);

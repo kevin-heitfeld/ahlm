@@ -80,7 +80,8 @@ const usage =
     \\           --revision-unstiff X (0.0)  --revision-unlearn X (0.0)
     \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.45)
     \\           --addon-gate-lo L (0.35)  --addon-gate-hi H (0.60)  --addon-clip C (0.05)  --addon-lr-scale S (4.0)
-    \\           --addon-no-center  --addon-id-norm X (0.0)  --addon-claim-bpb B (0.0)  --addon-slot-stiff X (0.0)
+    \\           --addon-no-center  --addon-zscore  --addon-id-norm X (0.0)  --addon-route-id-norm X (-1: inherit)
+    \\           --addon-claim-bpb B (0.0)  --addon-slot-stiff X (0.0)
     \\           --router-adapt  --router-free-reg X (0.0)  --router-lr-scale X (0.5)  --router-clip X (0.0)
     \\           --out NAME (default META-S-METHOD)
     \\  recall   7-regime generative recall, Task D & belief-revision evaluator (N17–N24, GPU):
@@ -406,6 +407,8 @@ const Args = struct {
     addon_lr_scale: f32 = 4.0,
     addon_center: bool = true,
     addon_id_norm: f32 = 0.0,
+    addon_route_id_norm: f32 = -1.0,
+    addon_zscore: bool = false,
     addon_claim_bpb: f32 = 0.0,
     addon_slot_stiff: f32 = 0.0,
     batch_given: bool = false,
@@ -535,6 +538,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--addon-no-center")) {
             a.addon_center = false;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--addon-zscore")) {
+            a.addon_zscore = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--task-d-only")) {
@@ -864,6 +871,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.addon_lr_scale = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-id-norm")) {
             a.addon_id_norm = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-route-id-norm")) {
+            a.addon_route_id_norm = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-claim-bpb")) {
             a.addon_claim_bpb = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-slot-stiff")) {
@@ -1376,6 +1385,8 @@ pub fn main(init: std.process.Init) !u8 {
                 .lr_scale = args.addon_lr_scale,
                 .center = args.addon_center,
                 .id_norm = args.addon_id_norm,
+                .route_id_norm = args.addon_route_id_norm,
+                .zscore = args.addon_zscore,
                 .claim_bpb = args.addon_claim_bpb,
                 .slot_stiff = args.addon_slot_stiff,
             },
