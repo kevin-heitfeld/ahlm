@@ -198,6 +198,11 @@ pub const AddonMoE = struct {
     step: usize = 0,
     /// Toggle to temporarily bypass AddonMoE during θ_0 scoring / embedding extraction.
     active: bool = true,
+    /// N33: When > 0, restrict AddonMoE forward/backward to the first `active_batch_limit`
+    /// batch rows (`0 .. active_batch_limit * doc_tc`), masking off trailing `θ_0`/`self_rem`
+    /// anchor rows during consolidation so anchors protect SlowMoE without poisoning AddonMoE slots.
+    active_batch_limit: usize = 0,
+    last_eff_n: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, dev: *Device, c: AddonConfig, n_layers: usize, d: usize, max_n: usize, seed: u64) !AddonMoE {
         try c.validate();
@@ -543,6 +548,9 @@ pub const AddonMoE = struct {
         save_acts: bool,
     ) !void {
         if (!self.active or self.n_claimed == 0 or N == 0) return;
+        const eff_n: usize = if (self.active_batch_limit > 0 and doc_tc > 0) @min(N, self.active_batch_limit * doc_tc) else N;
+        self.last_eff_n = eff_n;
+        if (eff_n == 0) return;
         const la = &self.layers[l];
         const d = self.d;
         const r: usize = self.c.rank;
@@ -563,18 +571,18 @@ pub const AddonMoE = struct {
         const use_sig = self.c.sig_power > 0.0 and self.sig_ready;
         const sig_in_ptr: u64 = if (use_sig) self.sig_cur_d.ptr else 0;
         const sig_pr_ptr: u64 = if (use_sig) self.sig_protos_d.ptr else 0;
-        try self.dev.launch(k.addon_route_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{
+        try self.dev.launch(k.addon_route_fwd, grid1(eff_n * 32, 256), .{ 256, 1, 1 }, 0, .{
             s_topic.ptr, mu0_ptr, inv_std_ptr, la.protos.ptr, sig_in_ptr, sig_pr_ptr,
-            la.slot_idx.ptr, la.gate.ptr, ci(N), ci(d), ci(self.n_claimed),
+            la.slot_idx.ptr, la.gate.ptr, ci(eff_n), ci(d), ci(self.n_claimed),
             self.c.gate_lo, inv_span, inv_sig, id_lo, inv_id_span, self.c.sig_power,
             ccount_ptr, ci(doc_tc),
         });
         const sh_bytes: u32 = @intCast((d + r) * @sizeOf(f32));
         const a_ptr: u64 = if (save_acts) la.a_buf.ptr else 0;
         const u_ptr: u64 = if (save_acts) la.u_buf.ptr else 0;
-        try self.dev.launch(k.addon_ffn_fwd, .{ @intCast(N), 1, 1 }, .{ 128, 1, 1 }, sh_bytes, .{
+        try self.dev.launch(k.addon_ffn_fwd, .{ @intCast(eff_n), 1, 1 }, .{ 128, 1, 1 }, sh_bytes, .{
             h2.ptr, la.A.ptr, la.B.ptr, la.slot_idx.ptr, la.gate.ptr,
-            a_ptr,  u_ptr,    x_out.ptr, ci(N),          ci(d),
+            a_ptr,  u_ptr,    x_out.ptr, ci(eff_n),      ci(d),
             ci(r),
         });
     }
@@ -589,14 +597,16 @@ pub const AddonMoE = struct {
         N: usize,
     ) !void {
         if (!self.active or self.n_claimed == 0 or N == 0) return;
+        const eff_n: usize = if (self.active_batch_limit > 0) @min(N, self.last_eff_n) else N;
+        if (eff_n == 0) return;
         const la = &self.layers[l];
         const d = self.d;
         const r: usize = self.c.rank;
         const sh_bytes: u32 = @intCast((2 * d + 2 * r) * @sizeOf(f32));
-        try self.dev.launch(k.addon_ffn_bwd, .{ @intCast(N), 1, 1 }, .{ 128, 1, 1 }, sh_bytes, .{
-            h2.ptr,      la.A.ptr,  la.B.ptr, la.slot_idx.ptr, la.gate.ptr,
-            la.a_buf.ptr, la.u_buf.ptr, dx_out.ptr, dh2.ptr,   la.gA.ptr,
-            la.gB.ptr,   ci(N),     ci(d),    ci(r),
+        try self.dev.launch(k.addon_ffn_bwd, .{ @intCast(eff_n), 1, 1 }, .{ 128, 1, 1 }, sh_bytes, .{
+            h2.ptr,       la.A.ptr,    la.B.ptr,    la.slot_idx.ptr, la.gate.ptr,
+            la.a_buf.ptr, la.u_buf.ptr, dx_out.ptr, dh2.ptr,         la.gA.ptr,
+            la.gB.ptr,    ci(eff_n),   ci(d),       ci(r),
         });
     }
 
@@ -1242,4 +1252,93 @@ test "AddonMoE N31: causal UTF-8 script signature prevents cross-script collisio
     var xout2_h: [N * d]f32 = undefined;
     try dev.download(f32, &xout2_h, xout_d);
     for (xout_h, xout2_h) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-6);
+}
+
+test "AddonMoE N33: active_batch_limit masks trailing anchor rows in forward and backward" {
+    const gpa = std.testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+    const k = try ops.Kernels.load(&dev, 32);
+
+    const d: usize = 16;
+    const r: u32 = 8;
+    const B: usize = 2;
+    const Tc: usize = 2;
+    const N: usize = B * Tc;
+    var am = try AddonMoE.init(gpa, &dev, .{ .experts = 2, .rank = r, .nov_thresh = 0.70, .gate_lo = 0.50, .gate_hi = 0.80 }, 1, d, N, 99);
+    defer am.deinit();
+
+    var t0: [d]f32 = @splat(0);
+    t0[0] = 1.0;
+    var t1: [d]f32 = @splat(0);
+    t1[1] = 1.0;
+    _ = try am.observeAndMaybeClaim(&.{&t0}, 2.0);
+    _ = try am.observeAndMaybeClaim(&.{&t1}, 2.0);
+
+    const mdr = 2 * d * r;
+    const b_h = try gpa.alloc(f32, mdr);
+    defer gpa.free(b_h);
+    @memset(b_h, 0.1);
+    try dev.upload(f32, am.layers[0].B, b_h);
+
+    // Batch row 0 (chunks 0,1) matches slot 0; batch row 1 (anchor row, chunks 2,3) matches slot 1!
+    var s_h: [N * d]f32 = @splat(0);
+    s_h[0 * d + 0] = 1.0;
+    s_h[1 * d + 0] = 1.0;
+    s_h[2 * d + 1] = 1.0;
+    s_h[3 * d + 1] = 1.0;
+    var h2_h: [N * d]f32 = @splat(1.0);
+    var dx_h: [N * d]f32 = @splat(1.0);
+
+    const s_d = try dev.alloc(f32, N * d);
+    defer dev.free(s_d);
+    const h2_d = try dev.alloc(f32, N * d);
+    defer dev.free(h2_d);
+    const xout_d = try dev.alloc(f32, N * d);
+    defer dev.free(xout_d);
+    const dx_d = try dev.alloc(f32, N * d);
+    defer dev.free(dx_d);
+    const dh2_d = try dev.alloc(f32, N * d);
+    defer dev.free(dh2_d);
+    try dev.upload(f32, s_d, &s_h);
+    try dev.upload(f32, h2_d, &h2_h);
+    try dev.upload(f32, dx_d, &dx_h);
+    try dev.zero(f32, xout_d);
+    try dev.zero(f32, dh2_d);
+    try am.zeroGrads();
+
+    am.active_batch_limit = 1; // mask out trailing anchor row 1!
+    defer am.active_batch_limit = 0;
+    try am.forwardLayer(0, &k, s_d, h2_d, xout_d, N, 0, Tc, true);
+    try am.backwardLayer(0, &k, h2_d, dx_d, dh2_d, N);
+
+    var xout_h: [N * d]f32 = undefined;
+    var dh2_h: [N * d]f32 = undefined;
+    const gA_h = try gpa.alloc(f32, mdr);
+    defer gpa.free(gA_h);
+    const gB_h = try gpa.alloc(f32, mdr);
+    defer gpa.free(gB_h);
+    try dev.download(f32, &xout_h, xout_d);
+    try dev.download(f32, &dh2_h, dh2_d);
+    try dev.download(f32, gA_h, am.layers[0].gA);
+    try dev.download(f32, gB_h, am.layers[0].gB);
+
+    // Row 0 (replay) must have non-zero output & slot-0 gradients
+    var r0_mag: f32 = 0;
+    for (0 .. 2 * d) |i| r0_mag += @abs(xout_h[i]);
+    try std.testing.expect(r0_mag > 1e-3);
+    var g0_mag: f32 = 0;
+    for (0 .. d * r) |i| g0_mag += @abs(gB_h[i]);
+    try std.testing.expect(g0_mag > 1e-3);
+
+    // Row 1 (anchor) must have IDENTICALLY ZERO x_out, dh2, AND slot-1 gradients!
+    for (2 * d .. 4 * d) |i| {
+        try std.testing.expectEqual(@as(f32, 0.0), xout_h[i]);
+        try std.testing.expectEqual(@as(f32, 0.0), dh2_h[i]);
+    }
+    for (d * r .. 2 * d * r) |i| {
+        try std.testing.expectEqual(@as(f32, 0.0), gA_h[i]);
+        try std.testing.expectEqual(@as(f32, 0.0), gB_h[i]);
+    }
 }

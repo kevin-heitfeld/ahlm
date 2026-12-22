@@ -879,7 +879,7 @@ fn runWithModel(
         }
         if (o.epi_mv_margin) |mm| es.min_mv_margin = mm;
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
-        const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem or es.key_mode == .mv_sem);
+        const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem or es.key_mode == .mv_sem or es.key_mode == .mv_embed);
         const emode: u8 = if (sem_keyer) |*sk| sk.embed_mode else 0;
         const raw_dim: usize = if (emode == 2 and (comptime M == bdet.Model) and c.mem.enabled()) 2 * @as(usize, c.d_model) else c.d_model;
         const raw_emb_h = try gpa.alloc(f32, raw_dim);
@@ -897,7 +897,7 @@ fn runWithModel(
             break :blk mk.d_out;
         } else mv_raw_dim;
         const default_mv_k: usize = if (mv_sk != null and mv_sk.?.mv_k > 0) @as(usize, mv_sk.?.mv_k) else 8;
-        const mv_k: usize = if ((comptime M == bdet.Model) and (o.epi_mv_k > 0 or es.key_mode == .mv_sem or mv_keyer_opt != null)) (if (o.epi_mv_k > 0) o.epi_mv_k else default_mv_k) else 0;
+        const mv_k: usize = if ((comptime M == bdet.Model) and (o.epi_mv_k > 0 or es.key_mode == .mv_sem or es.key_mode == .mv_embed or mv_keyer_opt != null)) (if (o.epi_mv_k > 0) o.epi_mv_k else default_mv_k) else 0;
         const mv_raw_h: []f32 = if (mv_k > 0) try gpa.alloc(f32, mv_k * mv_raw_dim) else &.{};
         defer if (mv_k > 0) gpa.free(mv_raw_h);
         const mv_proj_h: []f32 = if (mv_k > 0) try gpa.alloc(f32, mv_k * mv_dim) else &.{};

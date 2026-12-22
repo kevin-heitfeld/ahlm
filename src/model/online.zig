@@ -2105,15 +2105,13 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const half_self = n_self_anc / 2;
                                 const ref_p = if (o.self_anchor_cfg > 0.0) params_0 else null;
                                 const ref_p16 = if (o.self_anchor_cfg > 0.0) params_0_f16 else gpu.Buffer(u16){};
-                                // N32: disable AddonMoE during SlowMoE self-REM CFG sampling (except addon-only) so
-                                // larger AddonMoE clips/LRs cannot trigger a CFG garbage feedback loop on long streams;
-                                // AddonMoE remains active below when recording `al_pool` teacher logits.
-                                const mute_addon_gen = (comptime M == bdet.Model) and o.consolidate_scope != .addon_only;
-                                if (mute_addon_gen) model.setAddonActive(false);
-                                {
-                                    defer if (mute_addon_gen) model.setAddonActive(true);
-                                    try drv.generateReplayEx(n_self_anc, ws.tag_len, L_rep, o.replay_temp, half_self, null, o.self_anchor_cfg, ref_p, ref_p16, kv_ptr_anc, kv_ref_anc, &anc_rng, anc_bytes[n_base_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
-                                }
+                                // N32/N33: disable AddonMoE across BOTH self-REM CFG sampling AND self-REM
+                                // teacher logit recording (except addon-only) so self-REM protects SlowMoE(θ_self)
+                                // cleanly without triggering CFG garbage or poisoning Latin AddonMoE slots.
+                                const mute_addon_anc = (comptime M == bdet.Model) and o.consolidate_scope != .addon_only;
+                                if (mute_addon_anc) model.setAddonActive(false);
+                                defer if (mute_addon_anc) model.setAddonActive(true);
+                                try drv.generateReplayEx(n_self_anc, ws.tag_len, L_rep, o.replay_temp, half_self, null, o.self_anchor_cfg, ref_p, ref_p16, kv_ptr_anc, kv_ref_anc, &anc_rng, anc_bytes[n_base_anc * L_rep .. P_anc * L_rep], step_logits_h, ref_logits_h);
 
                                 const b_self_eval: usize = @max(@as(usize, 1), @min(b_gen_cap, n_self_anc));
                                 const self_mbs = (n_self_anc + b_self_eval - 1) / b_self_eval;
@@ -2575,6 +2573,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 tl_step_buf_cur = st_buf.slice(0, n_tok * 256);
                             }
                             try model.setBatch(inputs[0..n_tok], targets[0..n_tok]);
+                            // N33: mask AddonMoE off on trailing anchor rows (`b >= bn_rep`) during joint
+                            // SlowMoE+AddonMoE consolidation so `θ_0`/`self_rem` anchors protect SlowMoE
+                            // without overwriting Latin AddonMoE slots at `anchor_weight * lr_scale` during
+                            // non-Latin domain blocks.
+                            if (comptime M == bdet.Model) {
+                                if (addon_moe) |*am| {
+                                    if (A_anc > 0 and o.consolidate_scope != .addon_only) am.active_batch_limit = bn_rep;
+                                }
+                            }
+                            defer if (comptime M == bdet.Model) {
+                                if (addon_moe) |*am| am.active_batch_limit = 0;
+                            };
                             try model.forward(false);
                             const gscale: f32 = 1.0 / @as(f32, @floatFromInt(n_act));
                             const mixed_cur_gen = (o.replay_mode == .gen_cur or o.replay_mode == .dream_cur);

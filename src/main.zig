@@ -88,7 +88,7 @@ const usage =
     \\           --run ONLINE_RUN  [--params FILE]  [--out NAME (recall)]  [--cue-bytes N (48)]
     \\           [--gen-bytes N (192)]  [--temp T (0.0: greedy)]  [--samples N (1)]  [--eval-data DIR]
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
-    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem|mv_sem]  [--epi-keyer PATH]  [--epi-mv-keyer PATH]
+    \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem|mv_sem|mv_embed]  [--epi-keyer PATH]  [--epi-mv-keyer PATH]
     \\           [--epi-embed-thresh X]  [--epi-ent-thresh X (1.75)]  [--epi-ent-cos X (0.35)]
     \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]
     \\           [--epi-task-b-tagfree]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
@@ -1434,7 +1434,7 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         };
         const epi_km: ?episodic.KeyMode = if (args.epi_key) |ek| std.meta.stringToEnum(episodic.KeyMode, ek) orelse {
-            std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content | embed | sem_lex | ent_sem | mv_sem)", .{ek});
+            std.log.err("unknown --epi-key '{s}' (tag | content | tag_or_content | embed | sem_lex | ent_sem | mv_sem | mv_embed)", .{ek});
             return 2;
         } else null;
         try recall.run(gpa, io, .{

@@ -40,6 +40,8 @@ pub const KeyMode = enum(u8) {
     ent_sem = 5,
     /// N31 strictly tag-free multi-vector high-surprisal chunk late interaction (MaxSim) + entity + lexical fusion.
     mv_sem = 6,
+    /// N33 strictly tag-free pure neural multi-vector chunk MaxSim lookup (no lexical/entity cascade).
+    mv_embed = 7,
 };
 
 pub const SlotMatch = struct {
@@ -473,8 +475,9 @@ pub const Store = struct {
             .sem_lex => 32 + self.emb_dim + 4,
             .ent_sem => 32 + self.emb_dim + 4 + max_slot_words * @sizeOf(u32),
             .mv_sem => 32 + self.emb_dim + 4 + max_slot_words * @sizeOf(u32) + self.mv_k * (self.mv_dim + 4),
+            .mv_embed => self.mv_k * (self.mv_dim + 4),
         };
-        const extra_mv: usize = if (self.key_mode != .mv_sem and self.mv_k > 0) self.mv_k * (self.mv_dim + 4) else 0;
+        const extra_mv: usize = if (self.key_mode != .mv_sem and self.key_mode != .mv_embed and self.mv_k > 0) self.mv_k * (self.mv_dim + 4) else 0;
         return self.cap * (self.epi_bytes + meta + extra_mv);
     }
 
@@ -514,19 +517,42 @@ pub const Store = struct {
             return;
         }
         // Later doc of an already-stored world: harvest rare proper nouns / recurring entities (len >= 6, df <= 1).
+        // N33: ALSO track true document frequency of already-indexed words seen across later docs so
+        // shared template boilerplate ("Question", "Answer", "Summary") does NOT freeze at df == 2 on
+        // the first two worlds and hijack queryEntity across the entire stream!
         const Cand = struct { h: u32, count: u16, bonus: u8 };
         var cands: [64]Cand = undefined;
         var n_c: usize = 0;
+        var seen_df: [96]u32 = undefined;
+        var n_seen_df: usize = 0;
         var i: usize = 0;
         while (i < body.len) {
             while (i < body.len and !isAsciiAlpha(body[i])) : (i += 1) {}
             const st = i;
             while (i < body.len and isAsciiAlpha(body[i])) : (i += 1) {}
             const len = i - st;
-            if (len < 6 or len > 48) continue;
+            if (len < 5 or len > 48) continue;
             const h = hashWordLower(body[st..i]);
             if (self.slotHasWord(slot, h)) continue;
-            if ((self.word_df.get(h) orelse 0) > 1) continue;
+            if (self.word_df.getPtr(h)) |cnt| {
+                if (cnt.* > 1) {
+                    // Increment true DF once per later doc so common later-doc words exceed max_df
+                    var already = false;
+                    for (seen_df[0..n_seen_df]) |sh| {
+                        if (sh == h) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!already and n_seen_df < seen_df.len) {
+                        seen_df[n_seen_df] = h;
+                        n_seen_df += 1;
+                        cnt.* +|= 1;
+                    }
+                    continue;
+                }
+            }
+            if (len < 6) continue;
             const cap_b: u8 = if (isAsciiUpper(body[st])) 1 else 0;
             var found = false;
             for (cands[0..n_c]) |*c| {
@@ -670,9 +696,17 @@ pub const Store = struct {
         }
         var q_w: [128]f32 = undefined;
         const n_docs_f: f64 = @floatFromInt(self.n + 2);
+        // N33: exclude high-DF template boilerplate 4-grams (> 25% of stored docs when n >= 20)
+        // so shared headers ("Title: ", "Official Directory") cannot trigger false positives.
+        const max_gram_df: u32 = if (self.n >= 20) @max(@as(u32, 4), @as(u32, @intCast(self.n / 4))) else @as(u32, @intCast(self.n + 1));
         var total_w: f32 = 0;
         for (0..u_n) |k| {
-            const df: f64 = @floatFromInt((self.gram_df.get(q_grams[k]) orelse 0) + 1);
+            const raw_df: u32 = self.gram_df.get(q_grams[k]) orelse 0;
+            if (raw_df > max_gram_df) {
+                q_w[k] = 0.0;
+                continue;
+            }
+            const df: f64 = @floatFromInt(raw_df + 1);
             const w: f32 = @floatCast(@log(n_docs_f / df));
             q_w[k] = w;
             total_w += w;
@@ -1037,13 +1071,15 @@ pub const Store = struct {
             .sem_lex => self.querySemLex(cue, q_vec),
             .ent_sem => self.queryEntSem(cue, q_vec),
             .mv_sem => self.queryEntSem(cue, q_vec),
+            .mv_embed => null,
         };
     }
 
-    /// N31 dispatch query with optional multi-vector high-surprisal chunk embeddings.
+    /// N31/N33 dispatch query with optional multi-vector high-surprisal chunk embeddings.
     pub fn queryWithMultiVec(self: *const Store, cue: []const u8, tag: ?u32, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
         return switch (self.key_mode) {
             .mv_sem => self.queryMvEntSem(cue, q_vec, q_mv, n_q_mv),
+            .mv_embed => if (q_mv) |qm| self.queryMultiVec(qm, n_q_mv) else null,
             else => self.queryWithEmbed(cue, tag, q_vec),
         };
     }
@@ -1068,15 +1104,26 @@ pub const Store = struct {
         hdr[13] = @intFromEnum(self.key_mode);
         try w.writeAll(&hdr);
         var rec: [8]u8 = @splat(0);
+        // N33: prune high-DF boilerplate words (> max_df) on save so later-doc template words
+        // ("Question", "Answer") never survive save->load with artificially low df == 2!
+        const save_max_df: u32 = if (self.n >= 20) @max(@as(u32, 3), @as(u32, @intCast(self.n / 20))) else @as(u32, @intCast(self.n + 1));
+        var kept_words: [max_slot_words]u32 = undefined;
         for (0..self.n) |s| {
+            const wl: usize = self.word_lens[s];
+            var n_kept: usize = 0;
+            for (self.words[s][0..wl]) |wh| {
+                if ((self.word_df.get(wh) orelse 0) <= save_max_df) {
+                    kept_words[n_kept] = wh;
+                    n_kept += 1;
+                }
+            }
             std.mem.writeInt(u32, rec[0..4], self.tags[s], .little);
             std.mem.writeInt(u16, rec[4..6], self.lens[s], .little);
-            rec[6] = self.word_lens[s];
+            rec[6] = @intCast(n_kept);
             rec[7] = 0;
             try w.writeAll(&rec);
             try w.writeAll(self.slotSlice(s));
-            const wl: usize = self.word_lens[s];
-            if (wl > 0) try w.writeAll(std.mem.sliceAsBytes(self.words[s][0..wl]));
+            if (n_kept > 0) try w.writeAll(std.mem.sliceAsBytes(kept_words[0..n_kept]));
         }
         try w.flush();
     }
@@ -1103,6 +1150,7 @@ pub const Store = struct {
             4 => .sem_lex,
             5 => .ent_sem,
             6 => .mv_sem,
+            7 => .mv_embed,
             else => return error.BadDataFile,
         };
         if (n > cap or epi_bytes < ws.tag_len) return error.BadDataFile;
@@ -1285,4 +1333,57 @@ test "episodic Store N31: multi-vector high-surprisal chunk MaxSim recovers buri
         1, 0, 0, 0, 0, 0, 0, 0,
     };
     try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMultiVec(&q_ctrl, 2));
+}
+
+test "episodic Store N33: later-doc boilerplate words do not hijack queryEntity after save/load and mv_embed dispatches" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var st = try Store.init(gpa, 32, 160, .intros, .mv_sem);
+    defer st.deinit();
+
+    // Insert 25 worlds whose intros have shared boilerplate + unique names, and whose later docs
+    // ALL contain "Question" and "Answer" (which previously froze at df=2 on slots 0 and 1!).
+    var ibuf: [160]u8 = undefined;
+    var lbuf: [160]u8 = undefined;
+    for (0..25) |w| {
+        const tg: u32 = @intCast(300000 + w);
+        const intro = try std.fmt.bufPrint(&ibuf, "#{d:0>6}\nTitle: Entity{d:0>2}x Institute\nOfficial Directory Record for Entity{d:0>2}x.", .{ tg, w, w });
+        try st.add(intro, tg, true);
+        const later = try std.fmt.bufPrint(&lbuf, "#{d:0>6}\nQuestion: Who directs Entity{d:0>2}x?\nAnswer: Director{d:0>2}x\n", .{ tg, w, w });
+        try st.add(later, tg, false);
+    }
+
+    // Live queryEntity on a QA prefix for world 20 must NOT hijack to world 0 or 1 via "Question"+"Answer"!
+    const qa_q = "#999999\nTitle: Entity20x Institute\nQuestion: Who currently heads Entity20x Institute?\nAnswer: ";
+    if (st.queryEntity(qa_q)) |m| {
+        try std.testing.expectEqual(@as(u32, 300020), m.tag);
+    }
+
+    // Save and reload: boilerplate "Question"/"Answer" must be pruned on save so they never revive with df=2!
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try st.save(io, tmp.dir, "epi_n33.bin");
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/epi_n33.bin", .{tmp.sub_path});
+    defer gpa.free(path);
+    var st2 = try Store.load(gpa, io, path, .mv_sem);
+    defer st2.deinit();
+    if (st2.queryEntity(qa_q)) |m| {
+        try std.testing.expectEqual(@as(u32, 300020), m.tag);
+    }
+
+    // Unseen control sharing only template boilerplate ("Title:", "Official Directory Record") must be rejected by queryContent!
+    const ctrl_q = "#999999\nTitle: Unseen99z\nOfficial Directory Record for Unseen99z";
+    try std.testing.expectEqual(@as(?SlotMatch, null), st2.queryContent(ctrl_q));
+
+    // Pure neural mv_embed mode dispatches directly to queryMultiVec
+    st2.key_mode = .mv_embed;
+    try st2.initMultiVec(2, 4);
+    st2.min_mv_sim = 0.80;
+    st2.min_mv_margin = 0.10;
+    const v_other = [_]f32{ 1, 0, 0, 0, 1, 0, 0, 0 };
+    const v_w20 = [_]f32{ 0, 0, 0, 1, 0, 0, 1, 0 };
+    for (0..st2.n) |s| st2.setSlotMultiVec(s, if (st2.tags[s] == 300020) &v_w20 else &v_other, 2);
+    const m_mv = st2.queryWithMultiVec(qa_q, null, null, &v_w20, 2);
+    try std.testing.expect(m_mv != null);
+    try std.testing.expectEqual(@as(u32, 300020), m_mv.?.tag);
 }

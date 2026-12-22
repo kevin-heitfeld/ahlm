@@ -389,6 +389,39 @@ def build_eval_package(
             )
 
     need_tot = n_worlds + n_controls + 8
+    # N33: when scaling to 512+ SQuAD validation worlds, fall back to single-paragraph worlds (>= 5 Q&As)
+    # if 2-paragraph grouping produces fewer than `need_tot` worlds.
+    if len(worlds_pool) < need_tot:
+        worlds_pool = []
+        for title, paras in squad_val:
+            sec_idx = 0
+            cur_ctxs = []
+            cur_qas = []
+            for ctx, qas in paras:
+                cur_ctxs.append(ctx)
+                cur_qas.extend(qas)
+                if len(cur_qas) >= 5:
+                    sec_idx += 1
+                    worlds_pool.append(
+                        {
+                            "title": title if sec_idx == 1 else f"{title} (Part {sec_idx})",
+                            "base_title": title,
+                            "contexts": list(cur_ctxs),
+                            "qas": list(cur_qas),
+                        }
+                    )
+                    cur_ctxs.clear()
+                    cur_qas.clear()
+            if len(cur_qas) >= 4:
+                sec_idx += 1
+                worlds_pool.append(
+                    {
+                        "title": title if sec_idx == 1 else f"{title} (Part {sec_idx})",
+                        "base_title": title,
+                        "contexts": list(cur_ctxs),
+                        "qas": list(cur_qas),
+                    }
+                )
     if len(worlds_pool) < need_tot:
         raise RuntimeError(f"Need {need_tot} SQuAD validation worlds, built {len(worlds_pool)}")
 
@@ -635,9 +668,23 @@ _SPECIALTIES = [
 ]
 
 
-def _make_entity_facts(idx: int, rng: random.Random) -> tuple[str, dict[str, str], dict[str, str]]:
-    name = f"{_ENT_PREFIX[idx % len(_ENT_PREFIX)]} {_ENT_SUFFIX[(idx // len(_ENT_PREFIX)) % len(_ENT_SUFFIX)]}"
-    if idx >= len(_ENT_PREFIX) * len(_ENT_SUFFIX):
+_ENT_PREFIX_EXTRA = [
+    "Ashford", "Bellwood", "Crestview", "Deepwater", "Eastwick", "Foxglove",
+    "Glendale", "Highridge", "Ivorygate", "Kingsford", "Longreach", "Meadowbrook",
+    "Norwich", "Oakridge", "Pebbleton", "Queensway", "Riverbend", "Stonebridge",
+    "Timberline", "Valemont", "Westbrook", "Yewtree", "Brighton", "Clearwater",
+]
+_ENT_SUFFIX_EXTRA = [
+    "Seismic Station", "Atmospheric Center", "Oceanographic Lab", "Cryogenics Society",
+    "Astrophysics Guild", "Ecological Reserve", "Glaciology Council", "Mineralogy Works",
+]
+
+
+def _make_entity_facts(idx: int, rng: random.Random, large_pool: bool = False) -> tuple[str, dict[str, str], dict[str, str]]:
+    prefixes = (_ENT_PREFIX + _ENT_PREFIX_EXTRA) if large_pool else _ENT_PREFIX
+    suffixes = (_ENT_SUFFIX + _ENT_SUFFIX_EXTRA) if large_pool else _ENT_SUFFIX
+    name = f"{prefixes[idx % len(prefixes)]} {suffixes[(idx // len(prefixes)) % len(suffixes)]}"
+    if idx >= len(prefixes) * len(suffixes):
         name = f"{name} Division {idx}"
 
     def sample_facts(exclude: dict[str, str] | None = None) -> dict[str, str]:
@@ -725,7 +772,8 @@ def build_mutable_qa_package(
 
     w_tot = n_mutable + n_stable
     n_total_ent = w_tot + n_controls + 16
-    entities = [_make_entity_facts(i, rng) for i in range(n_total_ent)]
+    use_large = (w_tot + n_controls) > 160
+    entities = [_make_entity_facts(i, rng, large_pool=use_large) for i in range(n_total_ent)]
     rec_ents = entities[:w_tot]
     ctrl_ents = entities[w_tot : w_tot + n_controls]
     filler_ents = entities[w_tot + n_controls :]
