@@ -2169,7 +2169,14 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             } else cur_doc_bytes[0..ws.tag_len];
                             fillCurSlices(cur_doc_bytes, cur_is_intro, cur_cue, L_rep, gen_start, is_dream, rep_bytes, rep_prompt_lens);
                         }
+                        // N34: in joint SlowMoE+AddonMoE consolidation (`has_cur` + `consolidate_scope != .addon_only`),
+                        // keep AddonMoE OFF on self-generated dream sequences (generation, teacher, and student) so
+                        // Latin AddonMoE slots train strictly on real live `cur` docs (`b < n_lead_cur`), preventing
+                        // dream-loop model collapse while matching `ru/el/ar/ja`'s 94-100% dream-free isolation.
+                        const mute_addon_dream = (comptime M == bdet.Model) and has_cur and o.consolidate_scope != .addon_only;
                         if (gen_start < n_sel) {
+                            if (mute_addon_dream) model.setAddonActive(false);
+                            defer if (mute_addon_dream) model.setAddonActive(true);
                             const n_gen = n_sel - gen_start;
                             const gen_prompt_len: usize = if (is_dream) 0 else cue_len_cfg;
                             const kv_ptr = if (kv_cache != null) &kv_cache.? else null;
@@ -2329,6 +2336,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 }
                             }
                             try model.setBatch(inputs[0 .. bn * L_rep], targets[0 .. bn * L_rep]);
+                            if (mute_addon_dream) {
+                                const cur_in_mb: usize = if (s0 < gen_start) @min(bn, gen_start - s0) else 0;
+                                if (cur_in_mb == 0) {
+                                    model.setAddonActive(false);
+                                } else if (cur_in_mb < bn) {
+                                    if (addon_moe) |*am| am.active_batch_limit = cur_in_mb;
+                                }
+                            }
+                            defer if (mute_addon_dream) {
+                                model.setAddonActive(true);
+                                if (addon_moe) |*am| am.active_batch_limit = 0;
+                            };
                             try model.forward(false);
                             con_teacher_bytes += bn * L_rep;
                             try dev.copy(f32, tl_all.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
@@ -2573,16 +2592,24 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 tl_step_buf_cur = st_buf.slice(0, n_tok * 256);
                             }
                             try model.setBatch(inputs[0..n_tok], targets[0..n_tok]);
-                            // N33: mask AddonMoE off on trailing anchor rows (`b >= bn_rep`) during joint
-                            // SlowMoE+AddonMoE consolidation so `θ_0`/`self_rem` anchors protect SlowMoE
-                            // without overwriting Latin AddonMoE slots at `anchor_weight * lr_scale` during
-                            // non-Latin domain blocks.
-                            if (comptime M == bdet.Model) {
+                            // N34: isolate AddonMoE strictly to leading live `cur` doc slices (`b < n_lead_cur`)
+                            // during joint SlowMoE+AddonMoE consolidation so dream & anchor rows train SlowMoE
+                            // cleanly without exposing Latin AddonMoE slots to dream-loop model collapse.
+                            var n_lead_cur: usize = 0;
+                            if (mute_addon_dream) {
+                                while (n_lead_cur < bn_rep and slot_is_cur[n_lead_cur]) : (n_lead_cur += 1) {}
+                                if (n_lead_cur == 0) {
+                                    model.setAddonActive(false);
+                                } else if (n_lead_cur < bn) {
+                                    if (addon_moe) |*am| am.active_batch_limit = n_lead_cur;
+                                }
+                            } else if (comptime M == bdet.Model) {
                                 if (addon_moe) |*am| {
                                     if (A_anc > 0 and o.consolidate_scope != .addon_only) am.active_batch_limit = bn_rep;
                                 }
                             }
                             defer if (comptime M == bdet.Model) {
+                                if (mute_addon_dream) model.setAddonActive(true);
                                 if (addon_moe) |*am| am.active_batch_limit = 0;
                             };
                             try model.forward(false);

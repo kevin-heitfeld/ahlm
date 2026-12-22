@@ -290,11 +290,6 @@ pub const Store = struct {
             self.gpa.free(self.emb_valid);
             self.gpa.free(self.emb_sum);
         }
-        if (self.mv_k > 0 and self.mv_dim > 0) {
-            self.gpa.free(self.mv_q);
-            self.gpa.free(self.mv_scale);
-            self.gpa.free(self.mv_count);
-        }
         const eq = try self.gpa.alloc(i8, self.cap * dim);
         errdefer self.gpa.free(eq);
         const es = try self.gpa.alloc(f32, self.cap);
@@ -449,12 +444,25 @@ pub const Store = struct {
         return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_sim };
     }
 
-    /// N31 fused literal + calibrated salient entity + multi-vector high-surprisal chunk MaxSim + single-vector fallback.
+    /// N31/N34 fused literal + calibrated salient entity + confidence-ordered multi-vector MaxSim / doc-mean neural lookup.
     pub fn queryMvEntSem(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
         if (self.queryContent(cue)) |m| return m;
         if (self.queryEntity(cue)) |m| return m;
-        if (q_mv) |qm| {
-            if (self.queryMultiVec(qm, n_q_mv)) |m| return m;
+        const m_mv: ?SlotMatch = if (q_mv) |qm| self.queryMultiVec(qm, n_q_mv) else null;
+        if (m_mv) |mv| {
+            // N34: when doc-mean `embed` also fires with high excess confidence above its calibrated
+            // threshold (`exc_emb >= 0.08` and strictly higher excess than `mv_embed`), prefer `embed`
+            // so a weak chunk collision cannot override a decisive whole-document semantic match.
+            if (q_vec) |qv| {
+                if (self.queryEmbed(qv, null)) |em| {
+                    if (em.tag != mv.tag) {
+                        const exc_emb = em.sim - self.min_embed_sim;
+                        const exc_mv = mv.sim - self.min_mv_sim;
+                        if (exc_emb >= 0.08 and exc_emb > exc_mv) return em;
+                    }
+                }
+            }
+            return mv;
         }
         return self.queryEntSem(cue, q_vec);
     }
@@ -1386,4 +1394,35 @@ test "episodic Store N33: later-doc boilerplate words do not hijack queryEntity 
     const m_mv = st2.queryWithMultiVec(qa_q, null, null, &v_w20, 2);
     try std.testing.expect(m_mv != null);
     try std.testing.expectEqual(@as(u32, 300020), m_mv.?.tag);
+
+    // N34 confidence-ordered mv_sem cascade: high-confidence embed overrides low-excess mv_embed disagreement,
+    // while strong mv_embed still wins when embed is weak/borderline.
+    st2.key_mode = .mv_sem;
+    try st2.initEmbeddings(4);
+    st2.emb_precentered = true;
+    st2.min_embed_sim = 0.60;
+    st2.min_mv_sim = 0.80;
+    st2.min_mv_margin = 0.05;
+    const e_other = [_]f32{ 1, 0, 0, 0 };
+    const e_w20 = [_]f32{ 0, 1, 0, 0 };
+    const e_w21 = [_]f32{ 0, 0, 1, 0 };
+    for (0..st2.n) |s| {
+        const tg = st2.tags[s];
+        st2.setSlotEmbed(s, if (tg == 300020) &e_w20 else if (tg == 300021) &e_w21 else &e_other);
+        const mv_v = if (tg == 300021) [_]f32{ 0, 0, 0, 1, 0, 0, 1, 0 } else [_]f32{ 1, 0, 0, 0, 1, 0, 0, 0 };
+        st2.setSlotMultiVec(s, &mv_v, 2);
+    }
+    // Weak mv_embed match to w21 (sim ~ 0.85, exc = 0.05) vs strong embed match to w20 (sim = 1.0, exc = 0.40) -> w20 wins!
+    const q_mv_weak_w21 = [_]f32{ 0, 0.5268, 0, 0.85, 0, 0.5268, 0.85, 0 };
+    const q_emb_strong_w20 = [_]f32{ 0, 1, 0, 0 };
+    const m_conf1 = st2.queryMvEntSem("#999999\nNo literal overlap here at all.", &q_emb_strong_w20, &q_mv_weak_w21, 2);
+    try std.testing.expect(m_conf1 != null);
+    try std.testing.expectEqual(@as(u32, 300020), m_conf1.?.tag);
+
+    // Borderline embed match to w20 (sim = 0.65, exc = 0.05 < 0.08) vs strong mv_embed match to w21 (sim = 1.0, exc = 0.20) -> w21 wins!
+    const q_mv_strong_w21 = [_]f32{ 0, 0, 0, 1, 0, 0, 1, 0 };
+    const q_emb_weak_w20 = [_]f32{ 0, 0.65, 0, 0.76 };
+    const m_conf2 = st2.queryMvEntSem("#999999\nNo literal overlap here at all.", &q_emb_weak_w20, &q_mv_strong_w21, 2);
+    try std.testing.expect(m_conf2 != null);
+    try std.testing.expectEqual(@as(u32, 300021), m_conf2.?.tag);
 }
