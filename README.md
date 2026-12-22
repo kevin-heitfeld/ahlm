@@ -11,7 +11,7 @@ Transformers on **raw UTF-8 bytes** (`V = 256`, no tokenizer):
    hybrid-topic **`SlowMoE`** (`256` experts, `0.78%` active) + optional surprisal-gated
    centered/z-scored/UTF-8-signature-gated **`cur`-only `AddonMoE`** domain bank with dream-pool
    amortization, trust-region/stiffness/contrastive-REM consolidation & revision unlearning, and an
-   optional compact LRU **`EpisodicStore`** (`16–66 KB`) with `--epi-delta-alpha` gating,
+   optional compact LRU **`EpisodicStore`** (`16–133 KB`) with `--epi-delta-alpha` gating,
    chunk-level contrastive MaxSim keyer (`--keyer-chunks`), and strictly causal tag-free Task B lookup.
 
 > **Start here — Consolidated Research Reports:**
@@ -135,18 +135,18 @@ src/
     ops.zig             shared GPU tensor ops & block primitives
     stack.zig           transformer layer stack with optional FastMem & SlowMoE
     fastmem.zig         N4 sparse routed gated delta-rule associative memory (fp16/f32/int8)
-    slowmoe.zig         N7–N22 hybrid local+topic sparse SlowMoE FFN experts (up to 256E)
-    addon.zig           N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`)
-    episodic.zig        N19–N22 compact LRU EpisodicStore (tag, tag-free IDF 4-gram + Bloom, int8 embed)
-    keyer.zig           N21–N22 lightweight contrastive InfoNCE semantic keyer (`lo` / `hi` / `lo_hi` + dropout)
+    slowmoe.zig         N7–N34 hybrid local+topic sparse SlowMoE FFN experts (up to 256E)
+    addon.zig           N22–N34 zero-init z-score + UTF-8 script-gated AddonMoE (`cur`-only isolated)
+    episodic.zig        N19–N34 compact LRU EpisodicStore (tag, DF-pruned IDF 4-gram, entity, embed, mv_sem)
+    keyer.zig           N21–N32 contrastive InfoNCE semantic keyer (`1024d lo_hi` + `K`-chunk ColBERT MaxSim)
     gpt.zig             flat GPU model + O(L) KV-cache + chunk embedding extraction
     bdet.zig            B-det GPU model + O(L) KV-cached decoding + chunk embedding extraction
     hpgm.zig            HPGM GPU model
     auxpred.zig         Architecture A auxiliary multi-horizon latent prediction
     ref.zig / ref_bdet.zig / ref_hpgm.zig   f64 CPU references & finite-difference verifiers
-    train.zig           pretraining driver, resumable checkpoints, evaluation
-    online.zig          N2–N20 online learning & CLS consolidation (dual-anchor REM, stiffness, EpisodicStore)
-    recall.zig          N17–N20 7-regime generative recall & Task A/B/D evaluator (`ahlm-bench recall`)
+    train.zig           pretraining & warm-start SFT driver (`--init-from`), resumable checkpoints, evaluation
+    online.zig          N2–N34 online learning & CLS consolidation (dual-anchor REM, stiffness, AddonMoE, unlearning)
+    recall.zig          N17–N34 7-regime generative recall, Task A/B/D & 100% tag-free QA evaluator (`ahlm-bench recall`)
     generate.zig / chunks.zig / segments.zig / entropy.zig / gradbias.zig   analysis & sampling tools
 scripts/
   build_n6_wiki.py          natural-text WorldStream builder (WikiText-103, EnWiki, arXiv, code, PG-19 books)
@@ -154,12 +154,14 @@ scripts/
   build_n20_revisit.py      6-phase multi-pass revisit stream builder (`nt-revisit6-w768`)
   build_n21_mutable.py      belief-revision stream builder (`nt-mutable-w256`)
   build_n30_multilingual.py 10-domain multilingual & cross-script stream builder (`nt-seq10-multi-w1280`)
+  build_n31_qa.py           downstream continual SQuAD QA & paraphrased belief-revision stream builder
   eval_domains.py           per-domain sequential transfer, forgetting & `bf1` table analyzer
+  eval_qa.py                continual QA & belief-revision checkpoint analyzer
 colab/
   ahlm.ipynb / pack.sh / jobs-*.sh   Colab L4 training & online-sweep harness
 docs/
   planning/             original v0.1–v0.2 research planning documents
-  reports/              consolidated synthesis (`persistent_learning_summary.md`) + M2–M4 & N4–N30 reports
+  reports/              consolidated synthesis (`persistent_learning_summary.md`) + M2–M4 & N4–N34 reports
 ```
 
 ## M2: synthetic HSMM benchmark
@@ -3480,3 +3482,37 @@ Open after M3:
   signal (`5.9–7.0 %` EnWiki, `1.8–3.8 %` 4-domain) but need a contrastive InfoNCE projection head to control
   false positives (`fp = 100 %` vs lexical `content` `98.7 %` precision / `6.2 %` FP); see
   [the N20 multi-pass revisit & semantic retrieval report](docs/reports/persistent_learning_n20.md).
+- N21–N34 (contrastive & chunk MaxSim keyers, `AddonMoE`, `14.4×` dream amortization, `339.1M` scale-up,
+  10-domain / 6-script multilingual adaptation, and 100% tag-free continual QA & belief revision):
+  - **Interference-free episodic interpolation & belief revision (N21–N23):** `--epi-delta-alpha 0.25`
+    (`θ_0 + α Δθ`) cures episodic interference completely; `--revision-unstiff 0.75 --revision-unlearn 2.0`
+    suppresses superseded stale facts (`0.0 %` stale win rate, `dEnW +0.0001`); `ent_sem` and `1024d`
+    `lo_hi` + `K = 6` ColBERT MaxSim chunk keyers lift cross-paragraph Task D recall `5–11×` (`< 10 %` FP).
+  - **Near-ceiling 4-domain / 6-phase scaling & GPU efficiency (N24–N30):** Surprisal-gated z-score
+    `AddonMoE` + `--dream-refresh 16` (`14.4×` faster dreaming) + SM-saturated KV-decode pushes `145M`
+    sequential 4-domain learning to **`98.5 %` of the interleaved ceiling (`Mean4 = −0.1697`,
+    `dEnW +0.0049`)** and scales `2.34×` to **`339.1M` `n28` (`val = 1.1214` BPB in `8.39 h` on 1×L4)**,
+    reaching `AbsBPB 1.5794` on 4-domain and proving `0 B` `SlowMoE` across **10 domains and 6 UTF-8
+    scripts** (`AbsBPB 1.9602`, `dEnW +0.0065`).
+  - **`cur`-only UTF-8 `AddonMoE` & 100% tag-free `512w`/`256w` continual QA (N31–N34):** Isolating
+    UTF-8-gated `AddonMoE` strictly to live `cur` doc slices (OFF on self-generated `dream`/`anchor` rows)
+    eliminates Latin dream-loop collapse (`dEnW` drops `51×` to `+0.0108`) and sets all-time records on
+    **10-domain / 6-script (`AbsBPB 1.9433`, `Mean10 −0.1645`, beating `SlowMoE`-only on all `9/9` OOD
+    domains with `83–100 %` ret on `8/9` domains)** and **6-phase revisit (`AbsBPB 1.6059`)**. On
+    downstream continual QA (`n31-n28-qa-sft`), `512` unseen SQuAD `val` worlds achieve `−0.1275` BPB at
+    `dEnW +0.0003` with strictly causal 100% tag-free `mv_sem` reaching **`EM 11.05 %` (`86.8 %` of oracle
+    `#tag` gain)**, and `256`-world paraphrased belief revision achieves **`+1.0025` BPB override margin**
+    (`99.7 %` stable, `dEnW +0.0005`, `34.38 %` tag-free `embed` EM, `64.1 % / 0.0 %`-stale `mv_sem`).
+    See the consolidated synthesis ([persistent_learning_summary.md](docs/reports/persistent_learning_summary.md))
+    and individual reports:
+    [N21](docs/reports/persistent_learning_n21.md) · [N22](docs/reports/persistent_learning_n22.md) ·
+    [N23](docs/reports/persistent_learning_n23.md) · [N24](docs/reports/persistent_learning_n24.md) ·
+    [N25](docs/reports/persistent_learning_n25.md) · [N26](docs/reports/persistent_learning_n26.md) ·
+    [N27](docs/reports/persistent_learning_n27.md) · [N28](docs/reports/persistent_learning_n28.md) ·
+    [N29](docs/reports/persistent_learning_n29.md) · [N30](docs/reports/persistent_learning_n30.md) ·
+    [N31](docs/reports/persistent_learning_n31.md) · [N32](docs/reports/persistent_learning_n32.md) ·
+    [N33](docs/reports/persistent_learning_n33.md) · [N34](docs/reports/persistent_learning_n34.md).
+- Open research frontiers (N35+): (1) z-calibrated multi-retriever score fusion + QA-trained neural keyer
+  for `> 90 %` tag-free Task B precision at `512–1,024` worlds; (2) multi-hop / compositional continual QA
+  (`HotpotQA` / multi-fact chaining); (3) scaling base pretraining beyond `< 1` epoch English Wikipedia
+  (`1B` / multilingual / instruction-tuned base).

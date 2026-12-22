@@ -7,7 +7,8 @@ The GPU code runs on Linux as well as Windows: on Linux, `ahlm-bench` links libc
 
 GPUs:
 
-- **A100 / L4 (sm_80 / sm_89):** TF32 tensor cores, as on the RTX 3050 Ti.
+- **A100 / L4 (sm_80 / sm_89):** TF32 and `--fp16` Tensor Cores (all N17–N34 `SlowMoE`/`B-det`
+  training, online consolidation, and recall sweeps run in `--fp16` on a single Colab L4).
 - **T4 (sm_75):** works, with strict f32 GEMMs and the f32 attention kernels. The TF32
   `mma.sync` kernels need sm_80, so `Device` turns TF32 off and the log says so.
   - Measured: 70–150 kB/s (HPGM 70–106, B-det 104–153). The laptop does 110–170 when not
@@ -64,3 +65,8 @@ Training runs are resumable:
 
 Online runs are short and start again from the beginning. A failed job does not stop the list;
 the cell ends with `FAILED: <names>` (and an error) when any job failed.
+
+Modern sweep scripts (such as `colab/jobs-n34-phase1.sh`) reuse cached checkpoints and keyers from
+`MyDrive/ahlm/runs/` (or `MyDrive/ahlm/archive/runs/`), e.g. `n28-bdet512-hmoe256-enwiki-144k`,
+`n31-n28-qa-sft`, `n28-keyer-4dom-lohi`, and `n32-keyer-mv-4dom`, building evaluation streams on
+demand into `/content/ahlm/data/` and skipping any run whose `summary.json` is already on Drive.
