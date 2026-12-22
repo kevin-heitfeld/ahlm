@@ -201,8 +201,8 @@ if [ ! -f data/nt-revisit6-w768/summary.json ]; then
     echo "building data/nt-revisit6-w768 $(date +%H:%M:%S)"
     python3 scripts/build_n20_revisit.py --out data/nt-revisit6-w768 \
         --enwiki-cache "$ENWIKI_CACHE" --ood-cache "$OOD_CACHE" --data-seed 1 \
-        --worlds-per-phase 128 --docs-per-world 8 --episodic-per-phase 4 --controls-per-phase 4 \
-        --tests-per-world 2 --blocked-cp-every 64 || exit 1
+        --worlds-per-phase 128 --docs-per-world 8 --episodic-per-domain 6 --controls-per-domain 8 \
+        --tests-per-world 2 --blocked-cp-every 64 --schedules blocked || exit 1
 fi
 
 if [ ! -f data/nt-seq10-multi-w1280/summary.json ]; then
