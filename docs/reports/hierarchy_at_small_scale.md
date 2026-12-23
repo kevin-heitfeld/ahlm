@@ -23,37 +23,31 @@ Three families were tested against flat byte Transformers at equal training FLOP
 1e16 training FLOPs. **A December 2026 revisit overturned two of the three headline conclusions**
 after auditing the training objective, evaluation bounds, generative capacity, and batch size:
 
-- **B-res (HPGM, Gate G1) beats B-det unsupervised under tight likelihood bounds, though
-  continuous latents still collapse after release.** Fixing a mismatch in the score-function
-  boundary reward (`hpgm_train_cost`), adding v0.2 causal segment pooling (`--pool-main`), matching
-  generative capacity (`main = 5`, 5.77 M generative params), and evaluating importance-weighted
-  bounds (`IWAE K = 64`) on 3 seeds of 100 % unsupervised `g1-lex-m5-12k` yields **1.3131 ± 0.0003**
-  bits/byte on the first 64 val docs vs B-det's exact **1.3139** (`bdet-m5-18k`) — all 3 seeds win
-  at **10.5 % fewer inference FLOPs**, beat B-det on `near_gap` (0.0386 ± 0.0017 vs 0.0427) even
-  on the 1-sample ELBO, and retain motif F1 **0.921 ± 0.001**. However, `R_z` still collapses to
-  ~0.0002 (`Δ₁ᶻ ≤ 0.0004`) once boundaries are released; the stochastic gain comes entirely from
-  the discrete boundaries `m`. With true motif ends held fixed, continuous latents *are* active
-  (`R_z = 0.088`, `Δ₁ᶻ = +0.226`) and unconditional prior generation scores 1.3061 vs 1.3327 for
-  B-det.
-- **B-det decisively wins on 16 KiB `doclex16` at equal training FLOPs across 3 seeds once the
-  `batch = 1` noise bottleneck is removed.** Increasing effective batch size from 1 to 4
-  (`--grad-accum 4`, 12k steps) flips the 16 KiB ranking: 3 seeds of `d16-bdet-ga4-12k` reach
-  **1.7033 ± 0.0038** bits/byte (`1.6993 / 1.7037 / 1.7068`) at `1.32 ± 0.05e16` training FLOPs
-  (`5.59 ± 0.22 MFLOP/B` inference), with **every seed beating every flat baseline**:
-  - **−0.0777 bits/byte** ahead of the equal-FLOP flat full-attention control
-    (`d16-flat-full-eqflop-ga4`, 1600 steps, 1.26e16 FLOPs, **1.7810**) at 7.1× lower inference
-    FLOPs;
-  - **−0.0084 bits/byte** ahead of `d16-flat-w1024-ga4-12k` (**1.7116**, 1.76e16 FLOPs,
-    `7.47 MFLOP/B`) at 25 % lower compute (`−0.0270` on distant recurrences >256 B);
-  - **−0.0133 bits/byte** ahead of `d16-flat-w256-ga4-12k` (**1.7165**, 1.58e16 FLOPs) at 16 %
-    lower compute.
-  All 3 seeds also learn above-chance body chunk alignment at offset −1 (syllable F1
-  **0.528 ± 0.023** vs chance 0.419; motif F1 **0.315 ± 0.016** vs chance 0.251). Unsupervised
-  HPGM (`d16-hpgm-ent-ga4-12k`, causal entropy-rise warm start, 4.84 B/seg) reaches **1.7129**
-  (best 1.7113) — beating `W = 256` and equal-FLOP flat-full at `4.83 MFLOP/B` inference, though
-  trailing B-det and collapsing `R_z` to 0.00003; forcing `B-strict` (`--strict`) still collapses
-  `R_z` to 0.00003 (`1.8061`). At 4 KiB (`doclex`), flat full attention still wins cheaply by
-  learning exact in-context lookup.
+- **B-res (HPGM, Gate G1) now passes Gate G1 in full (including active $R_z > 0$) across 3 seeds
+  unsupervised, while discrete categorical latents set a new unsupervised generation record.**
+  In the December 2026 revisit, fixing `hpgm_train_cost`, adding `--pool-main`, matching generative
+  capacity (`main = 5`, 5.77 M generative params), and evaluating `IWAE K = 64` already beat B-det
+  (`1.3131 ± 0.0003` vs `1.31394`) at 10.5 % fewer inference FLOPs, but `R_z` still collapsed to
+  `0.0002` once `free_bits` turned off. Adding a persistent minimum-rate floor (`--free-bits-end 0.25`
+  nats/segment, keeping eval `-ELBO`/`IWAE` 100 % exact) completely cures collapse across 3 seeds of
+  `h2-gauss-fbe025-12k`: **IWAE K = 64 = 1.3130 ± 0.0002** (every seed beats B-det at 10.9 % fewer
+  inference FLOPs), **R_z = 0.1168 ± 0.0036 bits/byte** (0.366 nats/seg, 46 % above the floor),
+  **Δ₁ᶻ = +0.312 ± 0.018 bits/byte**, and motif F1 **0.921 ± 0.001** (prior **0.862**). Discrete
+  categorical latents (`--z-cat`, `K = 64`, `fbe = 0.25`) also remain active (`R_z = 0.0786`,
+  `Δ₁ᶻ = +0.291`) and set the best unsupervised prior generation score (**1.3088 bits/byte**,
+  beating `flat W = 256` at 1.3106 and `B-det` at 1.3327); without `fbe > 0`, even categorical
+  latents collapse (`R_z = 0.0003`) while reaching `IWAE K = 64 = 1.3111`.
+- **1-level B-det decisively wins at both 16 KiB (`doclex16`) and 32 KiB (`doclex32`) at lower
+  compute, while 2-level B-det (`L = 2`) reveals a granularity-matching constraint.** Increasing
+  effective batch size to 4 (`--grad-accum 4`, 12k steps) makes 1-level `B-det` (`~4 B/chunk`) beat
+  every flat baseline on 16 KiB `doclex16` (**1.7033 ± 0.0038** across 3 seeds at `5.59 MFLOP/B`,
+  −0.0777 ahead of equal-FLOP flat-full, −0.0084 ahead of `W = 1024`, −0.0133 ahead of `W = 256`)
+  and on 32 KiB `doclex32` (**1.7008** at `6.91 MFLOP/B` vs `W = 1024` 1.7068 at `7.47 MFLOP/B` and
+  `W = 256` 1.7088, −0.014 on distant recurrences >256 B). A 2-level recursive `B-det` (`L = 2`,
+  `4×4 ≈ 16 B/chunk2`) delivers the theoretical compute/throughput win (`4.80–4.91 MFLOP/B`, 592 kB/s
+  on L4 at 32 KiB — faster than `Flat W = 256` — and 28.6× cheaper than flat full at 64 KiB), but
+  trails 1-level `B-det` on `doclex32` (`1.7146 ± 0.0004` vs `1.7008`) because packing ~3.7 distinct
+  4.4-byte motifs into each 16-byte L2 super-chunk prevents motif-level lookup in global attention.
 - **Architecture A** remains unchanged: −0.0021 ± 0.0006 bits/byte on the flat model (3 seeds),
   below the preregistered 0.003 threshold, and nothing on B-det.
 
@@ -322,6 +316,86 @@ Among the 16 KiB HPGM runs:
   the constant prior mean), stalling val BPB at 1.7732 before gradient norms diverge (`349 →
   25,579`) and boundaries collapse to `16.00 B/seg` (`1.8061`).
 
+### 4.5 Direction 7 (Rounds 1–2): Curing HPGM `R_z` Collapse and 2-Level `B-det` on `doclex32`/`doclex64`
+
+To close the two remaining hierarchy gaps from §4.4, we implemented:
+1. **Persistent minimum-rate floor (`--free-bits-end X`)** in HPGM, holding `free_bits = X` nats/segment
+   after `kl_warmup` (while keeping validation `-ELBO` and `IWAE` 100 % exact with $\beta = 1$,
+   `free_bits = 0`), plus **discrete categorical segment latents (`--z-cat`, Gumbel-Softmax ST, exact
+   Categorical KL & IWAE weights)**.
+2. **2-level recursive `B-det` (`L = 2`)** (`bytes → enc1 → route1 → enc2 → route2 → main → ema2 →
+   dechunk2 → dec2 → ema1 → dechunk1 → dec1 → logits`) and `doclex32` / `doclex64` (32 KiB / 64 KiB
+   per-document lexicon sources; `doclex32`: 384 motifs, 32 regimes, `true_val_bpb = 1.3291`;
+   `doclex64`: 768 motifs, 64 regimes, ~9.2 KiB header, `true_val_bpb = 1.3543`).
+
+**1. Curing latent collapse on `ambiguous` (NVIDIA L4, 12k steps, 100 % unsupervised):**
+
+| Model on `ambiguous` (unsupervised) | Inf MFLOP/B | val ELBO (256 docs) | `near_gap` | **IWAE K = 64** (64 docs) | Motif F1 (post / prior) | **R_z (bits/B)** | **Δ₁ᶻ (prior samp / mean)** | Prior gen score |
+|---|---:|---:|---:|---:|---|---:|---|---:|
+| `bdet-m5-18k` *(exact)* | 6.41 | 1.3104 | 0.0427 | 1.31394 *(exact)* | 0.21 / — | — | — | 1.3327 |
+| `g1-lex-m5-12k` *(3 seeds, Gauss, `fbe = 0`)* | 5.74 | 1.3166 ± 0.0005 | 0.0386 ± 0.0017 | 1.3131 ± 0.0003 | 0.921 / — | 0.0002 | +0.0004 / +0.0002 | 1.342 ± 0.006 |
+| **`h2-gauss-fbe025-12k` *(3 seeds, Gauss, `fbe = 0.25`)*** | **5.71 (−10.9 %)** | **1.3169 ± 0.0004** | **0.0392 ± 0.0026** | **1.3130 ± 0.0002** | **0.921 / 0.862** | **0.1168 ± 0.0036** | **+0.312 / +0.139** | 1.347 ± 0.019 |
+| `h2-gauss-strict-fbe025-12k` *(B-strict, `fbe = 0.25`)* | 5.47 | 1.3691 | 0.0653 | 1.3646 | 0.884 / 0.813 | **0.1294** | **+0.368 / +0.171** | 1.4560 |
+| `h2-gauss-fbe025-scratch-12k` *(no warm start, `1.00 B/seg`)* | 21.85 | 1.3280 | 0.0292 | 1.3233 | 0.371 / 0.371 | 0.6309 | +1.785 / +0.797 | 1.4490 |
+| **`h2-cat64-v2-res-12k-s1` *(Cat K = 64, `fbe = 0.25`)*** | **5.65** | 1.3233 | 0.0509 | 1.3182 | 0.914 / 0.863 | **0.0786** | **+0.291 / +0.066** | **1.3088** |
+| **`h2-cat64-v2-res-nofbe-12k` *(Cat K = 64, `fbe = 0`)*** | **5.76** | **1.3142** | **0.0374** | **1.3111** | **0.924 / 0.865** | 0.0003 | +0.0005 / +0.0002 | 1.3194 |
+| `h2-cat64-v2-strict-12k` *(B-strict, Cat K = 64, `fbe = 0.25`)* | 5.36 | 1.3801 | 0.0783 | 1.3739 | 0.853 / 0.785 | **0.0676** | **+0.405 / +0.059** | 1.4913 |
+
+Key findings from the clean 2×2 (`Gauss/Cat × fbe 0/0.25` + `B-res/B-strict`) ablation:
+- **Gate G1 passes in full across 3 seeds (`h2-gauss-fbe025-12k`):** every seed (`1.3132 / 1.3127 / 1.3130`)
+  beats B-det's exact `1.31394` at 10.9 % fewer inference FLOPs while sustaining **R_z = 0.1168 ± 0.0036**
+  bits/byte (`0.366` nats/seg — 46 % *above* the `0.25 nat` floor, proving genuine active use) and
+  **Δ₁ᶻ = +0.312 ± 0.018** bits/byte, with `0.921` posterior / `0.862` lag-0 prior motif F1.
+- **Persistent `free-bits-end` is the causal cure:** without `fbe > 0`, even discrete categorical
+  latents collapse (`R_z = 0.0003` in `h2-cat64-v2-res-nofbe-12k`, though it sets the best unsupervised
+  HPGM likelihood at `IWAE K = 64 = 1.3111`). With `fbe = 0.25`, collapse is prevented for **both**
+  Gaussian and Categorical and **both** `B-res` and `B-strict` (`h2-gauss-strict-fbe025-12k`: `R_z = 0.1294`,
+  `Δ₁ᶻ = +0.368`, F1 `0.884`; `h2-cat64-v2-strict-12k`: `R_z = 0.0676`, `Δ₁ᶻ = +0.405`, F1 `0.853`).
+- **Discrete categorical latents excel at unconditional prior generation:** `h2-cat64-v2-res-12k-s1`
+  achieves **1.3088 bits/byte** exact source score from its generative prior alone — beating `flat W = 256`
+  (`1.3106`), beating `B-det` (`1.3327`) by −0.024 bits/byte, and matching the oracle-segmented model
+  (`1.3061`) to within `0.0027` bits/byte, because sampling discrete codes avoids Gaussian prior tail mismatch.
+- **Boundary-tax interaction at 16 KiB (`doclex16`):** on `doclex16` (`d16-hpgm-gauss-fbe025-12k` and
+  `d16-hpgm-cat64-v2-ent-12k`), `fbe = 0.25` keeps `R_z > 0` (`0.0371` / `0.0138`, `Δ₁ᶻ = +0.105` / `+0.171`),
+  but because the per-segment floor adds a `0.25 nat/segment` tax into `hpgm_train_cost` whenever
+  `kl_j < 0.25`, the score-function boundary gradient pushes segments to `n_max = 16.00 B/seg` (`R_M = 0`,
+  val `1.7364` / `1.7483`, trailing `d16-hpgm-ent-ga4-12k`'s `1.7129` at `4.84 B/seg`). A per-byte (rather
+  than per-segment) free-bits floor or excluding the floor slack from the SF boundary reward avoids this.
+
+**2. 1-level vs. 2-level `B-det` on 32 KiB `doclex32` (2,048 train / 32 val docs, 12k steps, eff. batch 4, L4):**
+
+| Model (`doclex32`, `true = 1.3291`, 12k steps) | Fwd MFLOP/B | Train FLOPs | L4 speed | **val BPB** | gap | `near_gap` | `first` / `far` *(1.535 / 1.485)* | `B/c1`, `B/c2` |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| **`d32-bdet1-121-12k` (`L = 1`, 4 B/chunk)** | **6.91** | 3.26e16 | 505 kB/s | **1.7008** | **+0.3717** | **0.2250** | 1.873 / **1.856** | **3.69 B** |
+| `d32-flat-w1024-12k` | 7.47 | 3.52e16 | 533 kB/s | 1.7068 | +0.3777 | 0.2385 | 1.870 / 1.870 | — |
+| `d32-flat-w256-12k` | 6.69 | 3.16e16 | 578 kB/s | 1.7088 | +0.3796 | 0.2405 | 1.868 / 1.869 | — |
+| `d32-bdet2-11211-12k` *(3 seeds, `L = 2`, 16 B/chunk2)* | **4.80** | **2.26e16** | **592 kB/s** | 1.7146 ± 0.0004 | +0.3855 | 0.2381 | 1.870 / 1.866 | 4.01 B, 16.2 B |
+
+**3. 2-level `B-det` compute scaling on 64 KiB `doclex64` (512 train / 16 val docs, 4k steps, eff. batch 4, L4):**
+
+| Model (`doclex64`, `true = 1.3543`) | Steps | Fwd MFLOP/B | Train FLOPs | L4 speed | val BPB | gap | `first` / `far` | `B/c1`, `B/c2` |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| **`d64-bdet2-11211` (3 seeds, `L = 2`)** | 4k | **4.91** | **1.54e16** | **547 kB/s** | **1.7209 ± 0.0004** | +0.3666 | 1.870 / 1.867 | 4.02 B, 16.5 B |
+| `d64-bdet2-11411` (`L = 2`, `main = 4`) | 4k | **5.36** | 1.69e16 | 524 kB/s | 1.7198 | +0.3654 | 1.873 / 1.868 | 4.05 B, 16.2 B |
+| `d64-bdet1-121-eqflop` (`L = 1`, eq-FLOP) | 2.3k | 8.37 | 1.51e16 | 422 kB/s | 1.7234 | +0.3690 | 1.869 / 1.867 | 4.10 B |
+| `d64-bdet1-121-4k` (`L = 1`, 1.74× FLOPs) | 4k | 8.57 | 2.70e16 | 422 kB/s | 1.7197 | +0.3653 | 1.872 / 1.870 | 4.00 B |
+| `d64-flat-w256-4k` (1.36× FLOPs) | 4k | 6.69 | 2.10e16 | 575 kB/s | 1.7144 | +0.3601 | 1.872 / 1.870 | — |
+| `d64-flat-w1024-4k` (1.52× FLOPs) | 4k | 7.47 | 2.35e16 | 546 kB/s | 1.7140 | +0.3597 | 1.874 / 1.872 | — |
+| `d64-flat-full-eqflop` (eq-FLOP) | 140 | **140.64** | 1.55e16 | 35.6 kB/s | 1.8587 | +0.5044 | 1.849 / 1.831 | — |
+
+**Architectural takeaway on `L = 1` vs `L = 2`:**
+- **1-level `B-det` (`~4 B/chunk`) extends its compute-matched victory to 32 KiB `doclex32`:** `1.7008`
+  vs `Flat W = 1024` (`1.7068`, −0.0060 at 7.5 % fewer FLOPs, −0.014 on distant recurrences >256 B,
+  −0.0135 on `near_gap`) and `Flat W = 256` (`1.7088`), with above-chance L1 chunk alignment (`syl F1
+  0.440` vs `0.416`, `mot F1 0.264` vs `0.249`).
+- **2-level `B-det` (`4×4 ≈ 16 B/chunk2`) confirms the compute win but exposes a granularity-matching
+  principle:** at 32 KiB it runs at `4.80 MFLOP/B` and `592 kB/s` (faster than `Flat W = 256`!), and at
+  64 KiB it runs 28.6× cheaper / 15.4× faster than `Flat full` and 1.74× cheaper than `L = 1`. Yet on
+  `doclex32` it trails `L = 1` (`1.7146` vs `1.7008`) because each 16-byte L2 super-chunk merges ~3.7
+  distinct 4.4-byte motifs at unaligned phase boundaries (`L2 motif F1 0.02–0.05`, at chance), blocking
+  exact motif-level retrieval in global attention. Multi-level chunking therefore needs either
+  coarser semantic units (16–64 B phrases/regimes) or L1 fine-grained retrieval alongside L2 global context.
+
 ## 5. Diagnostics
 
 ### 5.1 Learned chunks do not follow the source's segments
@@ -421,15 +495,19 @@ reflects the source: content beyond the next motif depends on the past only thro
 
 ## 8. Open questions
 
-- **Preventing continuous-latent collapse (`R_z > 0`) under learned boundaries:** both `B-res`
-  and `B-strict` collapse `q(z) → p(z)` once `free_bits` is annealed to 0 (and `B-strict` stalls
-  at the zero-rate fixed point). Keeping `R_z > 0` robustly without fixed oracle boundaries likely
-  requires a non-collapsing objective (e.g., persistent minimum free-bits / target rate on `z`,
-  or discrete/VQ segment latents) or longer semantic units than 4–5 byte synthetic motifs.
-- **Scaling learned hierarchies beyond 3–6 M parameters:** at 16 KiB `doclex16`, B-det already
-  wins across all 3 seeds against every flat context width at lower compute, while flat full
-  attention still catches up at 7× FLOPs. Larger documents (64 KiB+) or deeper chunk hierarchies
-  test where full attention ceases to be competitive even at generous budgets.
+- **Preventing continuous-latent collapse (`R_z > 0`) under learned boundaries — SOLVED on `ambiguous` (`--free-bits-end 0.25`, 3/3 seeds):**
+  holding a persistent `0.25 nat/segment` floor sustains `R_z = 0.1168 ± 0.0036` bits/byte
+  (`Δ₁ᶻ = +0.312 ± 0.018`), passes Gate G1 (`IWAE K = 64 = 1.3130 ± 0.0002` vs B-det `1.31394`)
+  across all 3 seeds, cures `B-strict` collapse, and with discrete categorical codes (`--z-cat`)
+  achieves `1.3088` bits/byte unconditional prior generation. Remaining refinement: decouple the
+  per-segment floor slack from the SF boundary reward so 16 KiB `doclex16` HPGM keeps `~4–5 B/seg`
+  instead of stretching segments to `n_max = 16`.
+- **Granularity matching in multi-level (`L = 2`) chunk hierarchies:** 1-level `B-det` (`~4 B/chunk`)
+  now beats every flat baseline on both 16 KiB `doclex16` and 32 KiB `doclex32` at lower compute,
+  whereas 2-level `B-det` (`4×4 ≈ 16 B/chunk2`) delivers the compute/throughput win (`4.80 MFLOP/B`,
+  faster than `Flat W = 256`) but merges ~3.7 motifs per L2 token, blocking motif-level lookup.
+  Multi-level chunking needs either coarser retrieval units (16–64 B phrases/regimes) or hybrid
+  L1-retrieval + L2-global architectures.
 
 ## 9. Reproduction
 

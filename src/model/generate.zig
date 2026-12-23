@@ -20,29 +20,36 @@ const AnySummary = struct {
         d_model: u32,
         n_layers: u32 = 4,
         enc_layers: u32 = 1,
+        enc2_layers: u32 = 0,
         post_layers: u32 = 1,
         main_layers: u32 = 2,
+        dec2_layers: u32 = 0,
         dec_layers: u32 = 1,
         n_heads: u32,
         d_ff: u32,
         seq_len: u32,
         context: std.json.Value = .null,
         enc_window: u32 = 31,
+        mid_window: u32 = 31,
         post_window: u32 = 31,
         dec_window: u32 = 31,
         d_z: u32 = 32,
         d_hazard: u32 = 256,
         n_max: u32 = 16,
+        n_max2: u32 = 16,
         lookahead: u32 = 1,
         z_lookahead: u32 = 8,
         init_boundary_prob: f32 = 0.25,
         strict: bool = false,
         pool_main: bool = false,
         pool_z: bool = false,
+        z_cat: bool = false,
         dec_segment: ?u32 = null,
         dec_bytes: bool = true,
         target_ratio: f32 = 4,
+        target_ratio2: f32 = 4,
         ratio_weight: f32 = 0.03,
+        ratio_weight2: f32 = 0.03,
         aux: ?auxmod.SummaryAux = null,
     },
 };
@@ -114,13 +121,19 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs: usize, do
             .n_heads = m.n_heads,
             .d_ff = m.d_ff,
             .enc_layers = m.enc_layers,
+            .enc2_layers = m.enc2_layers,
             .main_layers = m.main_layers,
+            .dec2_layers = m.dec2_layers,
             .dec_layers = m.dec_layers,
             .enc_window = m.enc_window,
+            .mid_window = m.mid_window,
             .dec_window = m.dec_window,
             .n_max = m.n_max,
+            .n_max2 = m.n_max2,
             .target_ratio = m.target_ratio,
+            .target_ratio2 = m.target_ratio2,
             .ratio_weight = m.ratio_weight,
+            .ratio_weight2 = m.ratio_weight2,
             .seq_len = @intCast(T),
             .aux = try auxmod.SummaryAux.config(m.aux),
         };
@@ -150,6 +163,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs: usize, do
             .strict = m.strict,
             .pool_main = m.pool_main,
             .pool_z = m.pool_z,
+            .z_cat = m.z_cat,
             .dec_segment = m.dec_segment,
             .dec_bytes = m.dec_bytes,
             .seq_len = @intCast(T),
@@ -213,6 +227,7 @@ fn genHpgmPrior(gpa: std.mem.Allocator, dev: *gpu.Device, model: *hpgm.Model, do
     const B = model.B;
     const N = B * T;
     const dz: usize = model.c.d_z;
+    const zpd: usize = model.c.zParamDim();
     const n_max: usize = model.c.n_max;
     const inputs = try gpa.alloc(i32, N);
     defer gpa.free(inputs);
@@ -224,14 +239,14 @@ fn genHpgmPrior(gpa: std.mem.Allocator, dev: *gpu.Device, model: *hpgm.Model, do
     defer gpa.free(zhat);
     const logits = try gpa.alloc(f32, N * 256);
     defer gpa.free(logits);
-    const pz = try gpa.alloc(f32, N * 2 * dz);
+    const pz = try gpa.alloc(f32, N * zpd);
     defer gpa.free(pz);
     const lp = try gpa.alloc(f32, N);
     defer gpa.free(lp);
     const params = try gpa.alloc(f32, model.paramTotal());
     defer gpa.free(params);
     try model.getParams(params);
-    const bpz = params[model.lay.b_pz.off..][0 .. 2 * dz];
+    const bpz = params[model.lay.b_pz.off..][0..zpd];
     const seg_len = try gpa.alloc(usize, B);
     defer gpa.free(seg_len);
     const need_z = try gpa.alloc(bool, B);
@@ -286,13 +301,30 @@ fn genHpgmPrior(gpa: std.mem.Allocator, dev: *gpu.Device, model: *hpgm.Model, do
                 try model.forward(false);
                 try dev.download(f32, pz, model.pz);
                 for (0..B) |b| if (need_z[b]) {
-                    const base = (b * T + t) * 2 * dz;
+                    const base = (b * T + t) * zpd;
                     const dst = (b * T + t) * dz;
-                    for (0..dz) |f| {
-                        const mu = pz[base + f] + bpz[f];
-                        const raw = pz[base + dz + f] + bpz[dz + f];
-                        const lsig: f32 = 4.0 * std.math.tanh(raw / 4.0);
-                        zhat[dst + f] = mu + @exp(lsig) * randNormal(rng);
+                    if (model.c.z_cat) {
+                        var mx: f32 = -std.math.inf(f32);
+                        for (0..dz) |f| mx = @max(mx, pz[base + f] + bpz[f]);
+                        var sum_p: f64 = 0;
+                        for (0..dz) |f| sum_p += @exp(@as(f64, pz[base + f] + bpz[f] - mx));
+                        var u = rng.uniform() * sum_p;
+                        var pick: usize = dz - 1;
+                        for (0..dz) |f| {
+                            u -= @exp(@as(f64, pz[base + f] + bpz[f] - mx));
+                            if (u <= 0) {
+                                pick = f;
+                                break;
+                            }
+                        }
+                        for (0..dz) |f| zhat[dst + f] = if (f == pick) 1.0 else 0.0;
+                    } else {
+                        for (0..dz) |f| {
+                            const mu = pz[base + f] + bpz[f];
+                            const raw = pz[base + dz + f] + bpz[dz + f];
+                            const lsig: f32 = 4.0 * std.math.tanh(raw / 4.0);
+                            zhat[dst + f] = mu + @exp(lsig) * randNormal(rng);
+                        }
                     }
                 };
             }

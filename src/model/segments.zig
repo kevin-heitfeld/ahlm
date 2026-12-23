@@ -51,6 +51,7 @@ const RunSummary = struct {
         strict: bool = false,
         pool_main: bool = false,
         pool_z: bool = false,
+        z_cat: bool = false,
         dec_segment: ?u32 = null,
         dec_bytes: bool = true,
     },
@@ -157,6 +158,7 @@ pub fn loadWithLen(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []co
         .strict = m.strict,
         .pool_main = m.pool_main,
         .pool_z = m.pool_z,
+        .z_cat = m.z_cat,
         .dec_segment = m.dec_segment,
         .dec_bytes = m.dec_bytes,
         .seq_len = @intCast(T),
@@ -572,6 +574,7 @@ pub fn probe(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs_limit: ?
     const B = batch;
     const N = B * T;
     const dz: usize = L.c.d_z;
+    const zpd: usize = L.c.zParamDim();
     const docs = @min(L.docs, docs_limit orelse L.docs);
 
     const inputs = try gpa.alloc(i32, N);
@@ -580,16 +583,16 @@ pub fn probe(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs_limit: ?
     defer gpa.free(targets);
     const mend = try gpa.alloc(i32, N);
     defer gpa.free(mend);
-    const pz = try gpa.alloc(f32, N * 2 * dz);
+    const pz = try gpa.alloc(f32, N * zpd);
     defer gpa.free(pz);
-    const bpz = try gpa.alloc(f32, 2 * dz);
+    const bpz = try gpa.alloc(f32, zpd);
     defer gpa.free(bpz);
     const z_buf = try gpa.alloc(f32, N * dz);
     defer gpa.free(z_buf);
     const params = try gpa.alloc(f32, L.model.paramTotal());
     defer gpa.free(params);
     try L.model.getParams(params);
-    @memcpy(bpz, params[L.model.lay.b_pz.off..][0 .. 2 * dz]);
+    @memcpy(bpz, params[L.model.lay.b_pz.off..][0..zpd]);
 
     var d_post: f64 = 0;
     var rm_post: f64 = 0;
@@ -622,27 +625,56 @@ pub fn probe(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs_limit: ?
         try L.dev.download(f32, pz, L.model.pz);
         try L.model.setFixedEnds(mend);
 
-        // 2. Prior sample z ~ N(mu_p, sigma_p)
+        // 2. Prior sample z ~ p(. | u)
         var rng = Rng.derive(0xab1a, doc, 1);
-        for (0..N) |i| {
-            for (0..dz) |f| {
-                const mu = pz[i * 2 * dz + f] + bpz[f];
-                const raw = pz[i * 2 * dz + dz + f] + bpz[dz + f];
-                const lsig: f32 = 4.0 * std.math.tanh(raw / 4.0);
-                const u_1 = @max(rng.uniform(), 1e-300);
-                const u_2 = rng.uniform();
-                const eps: f32 = @floatCast(@sqrt(-2.0 * @log(u_1)) * @cos(2.0 * std.math.pi * u_2));
-                z_buf[i * dz + f] = mu + @exp(lsig) * eps;
+        if (L.c.z_cat) {
+            for (0..N) |i| {
+                var mx: f32 = -std.math.inf(f32);
+                for (0..dz) |f| mx = @max(mx, pz[i * dz + f] + bpz[f]);
+                var sum_p: f64 = 0;
+                for (0..dz) |f| sum_p += @exp(@as(f64, pz[i * dz + f] + bpz[f] - mx));
+                var u = rng.uniform() * sum_p;
+                var pick: usize = dz - 1;
+                for (0..dz) |f| {
+                    u -= @exp(@as(f64, pz[i * dz + f] + bpz[f] - mx));
+                    if (u <= 0) {
+                        pick = f;
+                        break;
+                    }
+                }
+                for (0..dz) |f| z_buf[i * dz + f] = if (f == pick) 1.0 else 0.0;
+            }
+        } else {
+            for (0..N) |i| {
+                for (0..dz) |f| {
+                    const mu = pz[i * 2 * dz + f] + bpz[f];
+                    const raw = pz[i * 2 * dz + dz + f] + bpz[dz + f];
+                    const lsig: f32 = 4.0 * std.math.tanh(raw / 4.0);
+                    const u_1 = @max(rng.uniform(), 1e-300);
+                    const u_2 = rng.uniform();
+                    const eps: f32 = @floatCast(@sqrt(-2.0 * @log(u_1)) * @cos(2.0 * std.math.pi * u_2));
+                    z_buf[i * dz + f] = mu + @exp(lsig) * eps;
+                }
             }
         }
         try L.model.setOverrideZ(z_buf);
         try L.model.forward(false);
         d_prior_samp += (try L.model.stats()).ce * w;
 
-        // 3. Prior mean z = mu_p
-        for (0..N) |i| for (0..dz) |f| {
-            z_buf[i * dz + f] = pz[i * 2 * dz + f] + bpz[f];
-        };
+        // 3. Prior mean z = E_p[z]
+        if (L.c.z_cat) {
+            for (0..N) |i| {
+                var mx: f32 = -std.math.inf(f32);
+                for (0..dz) |f| mx = @max(mx, pz[i * dz + f] + bpz[f]);
+                var sum_p: f64 = 0;
+                for (0..dz) |f| sum_p += @exp(@as(f64, pz[i * dz + f] + bpz[f] - mx));
+                for (0..dz) |f| z_buf[i * dz + f] = @floatCast(@exp(@as(f64, pz[i * dz + f] + bpz[f] - mx)) / sum_p);
+            }
+        } else {
+            for (0..N) |i| for (0..dz) |f| {
+                z_buf[i * dz + f] = pz[i * 2 * dz + f] + bpz[f];
+            };
+        }
         try L.model.setOverrideZ(z_buf);
         try L.model.forward(false);
         d_prior_mean += (try L.model.stats()).ce * w;

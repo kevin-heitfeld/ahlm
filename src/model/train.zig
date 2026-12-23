@@ -46,8 +46,10 @@ pub const Arch = union(enum) {
 pub const HpgmTraining = struct {
     /// Fraction of the steps over which beta_z rises linearly from 0 to 1 (KL warm-up).
     kl_warmup: f32 = 0.1,
-    /// Free bits per segment (nats), applied during the KL warm-up only.
+    /// Free bits per segment (nats), applied during the KL warm-up.
     free_bits: f32 = 0,
+    /// Persistent minimum-rate floor (nats per segment) after KL warm-up (0 = off; eval ELBO/IWAE remains exact).
+    free_bits_end: f32 = 0,
     /// Concrete temperature, annealed geometrically from tau_start to tau_end over the run.
     tau_start: f32 = 1.0,
     tau_end: f32 = 0.3,
@@ -95,7 +97,7 @@ pub const HpgmTraining = struct {
             .freeze_boundaries = s < freeze,
             .beta_m = if (bwarm > 0 and sb < bwarm) h.beta_m * (sb + 1) / bwarm else h.beta_m,
             .beta_z = h.beta_z * (if (in_warmup) (s + 1) / warm else 1),
-            .free_bits = if (in_warmup) h.free_bits else 0,
+            .free_bits = if (in_warmup) h.free_bits else h.free_bits_end,
             .tau = h.tau_start * std.math.pow(f32, h.tau_end / h.tau_start, prog),
         };
     }
@@ -1058,14 +1060,21 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
         try log.writeAll("\n");
     } else if (@TypeOf(cfg) == hc.HpgmConfig) {
         const c = cfg;
-        try log.print("model: HPGM (L=1, {s}), d={d} H={d} ff={d} layers enc/post/main/dec {d}/{d}/{d}/{d}, windows {d}/{d}/{d}, d_z {d}, n_max {d}, lookahead {d}, z lookahead {d}, {d} params\n", .{
-            if (c.strict) "B-strict" else "B-res", c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.post_layers, c.main_layers, c.dec_layers, c.enc_window, c.post_window, c.dec_window, c.d_z, c.n_max, c.lookahead, c.z_lookahead, n_params,
+        try log.print("model: HPGM (L=1, {s}, {s}), d={d} H={d} ff={d} layers enc/post/main/dec {d}/{d}/{d}/{d}, windows {d}/{d}/{d}, d_z {d}, n_max {d}, lookahead {d}, z lookahead {d}, {d} params\n", .{
+            if (c.strict) "B-strict" else "B-res", if (c.z_cat) "cat" else "gauss", c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.post_layers, c.main_layers, c.dec_layers, c.enc_window, c.post_window, c.dec_window, c.d_z, c.n_max, c.lookahead, c.z_lookahead, n_params,
         });
     } else {
         const c = cfg;
-        try log.print("model: B-det, d={d} H={d} ff={d} layers enc/main/dec {d}/{d}/{d}, windows {d}/{d}, n_max {d}, target {d} B/chunk (weight {d}), {d} params", .{
-            c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.main_layers, c.dec_layers, c.enc_window, c.dec_window, c.n_max, c.target_ratio, c.ratio_weight, n_params,
-        });
+        if (c.hasLevel2()) {
+            try log.print("model: B-det (L=2), d={d} H={d} ff={d} layers {d}/{d}/{d}/{d}/{d} (enc1/enc2/main/dec2/dec1), windows {d}/{d}/{d}, n_max {d}/{d}, target {d}x{d} (w {d}/{d}), {d} params", .{
+                c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.enc2_layers, c.main_layers, c.dec2_layers, c.dec_layers,
+                c.enc_window, c.mid_window, c.dec_window, c.n_max, c.n_max2, c.target_ratio, c.target_ratio2, c.ratio_weight, c.ratio_weight2, n_params,
+            });
+        } else {
+            try log.print("model: B-det, d={d} H={d} ff={d} layers enc/main/dec {d}/{d}/{d}, windows {d}/{d}, n_max {d}, target {d} B/chunk (weight {d}), {d} params", .{
+                c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.main_layers, c.dec_layers, c.enc_window, c.dec_window, c.n_max, c.target_ratio, c.ratio_weight, n_params,
+            });
+        }
         if (c.mem.enabled()) {
             try log.print(", FastMem({s} main-L={d} H={d} dk={d} dv={d} topk={d} bb={d:.1} wl1={d:.3} {d}b S={d} B{s}{s})", .{
                 if (c.mem.isRouted()) "routed" else "dense",
@@ -1560,7 +1569,12 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     try log.print("  β̄ {d:.4}", .{last_beta});
                 }
             }
-            if (is_bdet) try log.print("  B/chunk {d:.2}", .{model.bytesPerChunk()});
+            if (is_bdet) {
+                if (model.c.hasLevel2())
+                    try log.print("  B/c1 {d:.2} c1/c2 {d:.2} (B/c2 {d:.1})", .{ model.bytesPerChunk(), model.chunksPerChunk2(), model.bytesPerChunk2() })
+                else
+                    try log.print("  B/chunk {d:.2}", .{model.bytesPerChunk()});
+            }
             if (is_hpgm and o.hpgm.target_rate > 0) try log.print("  rate {d:.3} mu {d:.3}", .{ last_rate, rate_mu });
             if (is_hpgm) try log.print("  B/seg {d:.2}  D/R_M/R_z {d:.3}/{d:.3}/{d:.3}  beta_z {d:.2} tau {d:.2}", .{ model.bytesPerChunk(), train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau });
             if (do_eval) try log.print("  val {d:.4} (true {d:.4}, gap {d:.4})", .{ last_val, bench.splits.val.true_bpb, last_val - bench.splits.val.true_bpb });
@@ -1678,6 +1692,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldBool("strict", c.strict);
         try j.fieldBool("pool_main", c.pool_main);
         try j.fieldBool("pool_z", c.pool_z);
+        try j.fieldBool("z_cat", c.z_cat);
         try j.fieldBool("dec_bytes", c.dec_bytes);
         if (c.dec_segment) |w| try j.fieldInt("dec_segment", w);
         try j.fieldInt("posterior_params", model.lay.countPosterior());
@@ -1725,19 +1740,29 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     } else {
         try j.fieldStr("arch", "bdet");
         try j.fieldInt("d_model", c.d_model);
-        try j.fieldInt("n_layers", c.enc_layers + c.main_layers + c.dec_layers);
+        try j.fieldInt("n_layers", c.enc_layers + c.enc2_layers + c.main_layers + c.dec2_layers + c.dec_layers);
         try j.fieldInt("enc_layers", c.enc_layers);
+        if (c.hasLevel2()) try j.fieldInt("enc2_layers", c.enc2_layers);
         try j.fieldInt("main_layers", c.main_layers);
+        if (c.hasLevel2()) try j.fieldInt("dec2_layers", c.dec2_layers);
         try j.fieldInt("dec_layers", c.dec_layers);
         try j.fieldInt("n_heads", c.n_heads);
         try j.fieldInt("d_ff", c.d_ff);
         try j.fieldInt("seq_len", c.seq_len);
         try j.fieldInt("enc_window", c.enc_window);
+        if (c.hasLevel2()) try j.fieldInt("mid_window", c.mid_window);
         try j.fieldInt("dec_window", c.dec_window);
         try j.fieldInt("n_max", c.n_max);
+        if (c.hasLevel2()) try j.fieldInt("n_max2", c.n_max2);
         try j.fieldFloat("target_ratio", c.target_ratio);
+        if (c.hasLevel2()) try j.fieldFloat("target_ratio2", c.target_ratio2);
         try j.fieldFloat("ratio_weight", c.ratio_weight);
+        if (c.hasLevel2()) try j.fieldFloat("ratio_weight2", c.ratio_weight2);
         try j.fieldFloat("bytes_per_chunk", model.bytesPerChunk());
+        if (c.hasLevel2()) {
+            try j.fieldFloat("chunks1_per_chunk2", model.chunksPerChunk2());
+            try j.fieldFloat("bytes_per_chunk2", model.bytesPerChunk2());
+        }
         try j.key("context");
         try j.str("full");
         try auxJson(&j, c.aux, false);
@@ -1781,10 +1806,13 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("forward_flops_per_byte", hc.generativeFlopsPerByte(c, ev.bytes_per_segment));
         try j.fieldFloat("train_flops_per_byte", 3 * hc.trainingForwardFlopsPerByte(c, ev.bytes_per_segment));
     } else {
-        const fwd_flops = if (comptime is_bdet_type(M)) bc.forwardFlopsPerByte(c, model.bytesPerChunk()) else forwardFlopsPerByte(c);
+        const fwd_flops = if (comptime is_bdet_type(M))
+            bc.forwardFlopsPerByte2(c, model.bytesPerChunk(), if (c.hasLevel2()) model.chunksPerChunk2() else c.target_ratio2)
+        else
+            forwardFlopsPerByte(c);
         try j.fieldFloat("forward_flops_per_byte", fwd_flops);
         // the auxiliary heads are training-only
-        const bytes_per_row: f64 = if (comptime is_bdet_type(M)) model.bytesPerChunk() else @floatFromInt(c.aux.stride);
+        const bytes_per_row: f64 = if (comptime is_bdet_type(M)) (if (c.hasLevel2()) model.bytesPerChunk2() else model.bytesPerChunk()) else @floatFromInt(c.aux.stride);
         const aux_flops = if (c.aux.enabled()) auxTrainFlopsPerByte(c.aux, c.d_model, bytes_per_row) else 0;
         try j.fieldFloat("train_flops_per_byte", 3 * fwd_flops + aux_flops);
         if (c.aux.enabled()) try j.fieldFloat("aux_train_flops_per_byte", aux_flops);
@@ -1809,6 +1837,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     if (comptime M == hpgm.Model) {
         try j.fieldFloat("kl_warmup", o.hpgm.kl_warmup);
         try j.fieldFloat("free_bits", o.hpgm.free_bits);
+        if (o.hpgm.free_bits_end > 0) try j.fieldFloat("free_bits_end", o.hpgm.free_bits_end);
         try j.fieldFloat("tau_start", o.hpgm.tau_start);
         try j.fieldFloat("tau_end", o.hpgm.tau_end);
         try j.fieldFloat("beta_m", o.hpgm.beta_m);

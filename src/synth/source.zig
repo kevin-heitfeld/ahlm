@@ -166,6 +166,22 @@ pub const Config = struct {
         .n_regimes = 16,
     };
 
+    /// `doclex` scaled 8x for 32 KiB documents (gen --doc-len 32768): 384 motifs, 32 regimes.
+    pub const doclex32: Config = .{
+        .doc_lexicon = true,
+        .n_motifs = 384,
+        .n_regimes = 32,
+    };
+
+    /// `doclex` scaled 16x for 64 KiB documents (gen --doc-len 65536): 768 motifs per document
+    /// (header ~9.1 KB, ~14 %) and 64 regimes, testing 2-level learned hierarchies where 1-level
+    /// chunking hits 16k-chunk global attention and flat full attention costs ~140 MFLOP/B.
+    pub const doclex64: Config = .{
+        .doc_lexicon = true,
+        .n_motifs = 768,
+        .n_regimes = 64,
+    };
+
     /// Tiny per-document lexicon source (2 motifs) for exhaustive verification.
     pub const tiny_doclex: Config = blk: {
         var c = tiny;
@@ -223,6 +239,8 @@ pub const Config = struct {
         .{ .name = "topics", .cfg = topics, .description = "ambiguous + level-4 topics (30) over 8 geometric regimes" },
         .{ .name = "doclex", .cfg = doclex, .description = "ambiguous with a per-document motif pool spelled out in a header" },
         .{ .name = "doclex16", .cfg = doclex16, .description = "doclex x4 for 16 KiB documents: 192 motifs, 16 regimes" },
+        .{ .name = "doclex32", .cfg = doclex32, .description = "doclex x8 for 32 KiB documents: 384 motifs, 32 regimes" },
+        .{ .name = "doclex64", .cfg = doclex64, .description = "doclex x16 for 64 KiB documents: 768 motifs, 64 regimes" },
         .{ .name = "tiny", .cfg = tiny, .description = "exhaustive-verification source for unit tests" },
         .{ .name = "tiny-topics", .cfg = tiny_topics, .description = "tiny with a topic level (unit tests)" },
         .{ .name = "tiny-geometric", .cfg = tiny_geometric, .description = "tiny-topics, geometric regime durations (unit tests)" },

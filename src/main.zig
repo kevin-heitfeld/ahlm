@@ -165,6 +165,9 @@ const usage =
     \\  B-det: --enc-layers N --main-layers N --dec-layers N     (default: 1 2 1)
     \\         --window W (encoder/decoder attention window, default 31) --n-max N (default 16)
     \\         --target-ratio R (bytes per chunk, default 4) --ratio-weight X (default 0.03)
+    \\         Level-2 recursive hierarchy (optional, L=2 when --enc2-layers > 0 and --dec2-layers > 0):
+    \\         --enc2-layers N --dec2-layers N (default: 0 0) --mid-window W (L1-chunk window, default 31)
+    \\         --n-max2 N (max L1 chunks per L2 chunk, default 16) --target-ratio2 R (4) --ratio-weight2 X (0.03)
     \\  Auxiliary latent prediction (Architecture A, flat and B-det; auxpred.zig):
     \\         --aux-horizons LIST (e.g. 1,2,4: rows ahead; B-det rows are chunks, flat rows
     \\           patches of --aux-stride bytes, default 4) --aux-weight X (weight of the loss)
@@ -189,6 +192,8 @@ const usage =
     \\         --d-z N (latent dimension, 32) --d-hazard N (hazard MLP width, 256)
     \\         --lookahead K (boundary posterior lookahead, 1) --z-lookahead K (latent posterior, 8)
     \\         --kl-warmup F (fraction of steps, 0.1) --free-bits X (nats per segment in warm-up, 0)
+    \\         --free-bits-end X (persistent minimum-rate floor after kl-warmup, default 0)
+    \\         --z-cat (discrete categorical segment latent of size --d-z via Gumbel-Softmax ST)
     \\         --tau-start X --tau-end X (Concrete temperature, 1.0 -> 0.3) --beta-m X (1) --beta-z X (1)
     \\         --boundary-warmup F (fraction of steps over which beta_m rises from 0, default 0)
     \\         --boundary-freeze F (warm start: posterior boundaries frozen for this fraction, 0)
@@ -257,12 +262,18 @@ const Args = struct {
     tau: f32 = 0.7,
     arch: []const u8 = "flat",
     enc_layers: u32 = 1,
+    enc2_layers: u32 = 0,
     main_layers: u32 = 2,
+    dec2_layers: u32 = 0,
     dec_layers: u32 = 1,
     window: u32 = 31,
+    mid_window: u32 = 31,
     n_max: u32 = 16,
+    n_max2: u32 = 16,
     target_ratio: f32 = 4,
+    target_ratio2: f32 = 4,
     ratio_weight: f32 = 0.03,
+    ratio_weight2: f32 = 0.03,
     aux_horizons: [4]u8 = @splat(0),
     aux_weight: f32 = 0,
     aux_probe: bool = false,
@@ -275,6 +286,8 @@ const Args = struct {
     z_lookahead: u32 = 8,
     kl_warmup: f32 = 0.1,
     free_bits: f32 = 0,
+    free_bits_end: f32 = 0,
+    z_cat: bool = false,
     tau_start: f32 = 1.0,
     tau_end: f32 = 0.3,
     beta_m: f32 = 1,
@@ -482,6 +495,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.pool_z = true;
             continue;
         }
+        if (std.mem.eql(u8, opt, "--z-cat")) {
+            a.z_cat = true;
+            continue;
+        }
         if (std.mem.eql(u8, opt, "--aux-probe")) {
             a.aux_probe = true;
             continue;
@@ -651,18 +668,30 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.arch = val;
         } else if (std.mem.eql(u8, opt, "--enc-layers")) {
             a.enc_layers = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--enc2-layers")) {
+            a.enc2_layers = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--main-layers")) {
             a.main_layers = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--dec2-layers")) {
+            a.dec2_layers = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--dec-layers")) {
             a.dec_layers = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--window")) {
             a.window = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--mid-window")) {
+            a.mid_window = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--n-max")) {
             a.n_max = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--n-max2")) {
+            a.n_max2 = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--target-ratio")) {
             a.target_ratio = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--target-ratio2")) {
+            a.target_ratio2 = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--ratio-weight")) {
             a.ratio_weight = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--ratio-weight2")) {
+            a.ratio_weight2 = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--aux-horizons")) {
             a.aux_horizons = @import("model/auxpred.zig").AuxConfig.parseHorizons(val) catch {
                 std.log.err("--aux-horizons: comma-separated list of up to 4 positive horizons, got '{s}'", .{val});
@@ -688,6 +717,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.kl_warmup = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--free-bits")) {
             a.free_bits = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--free-bits-end")) {
+            a.free_bits_end = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--tau-start")) {
             a.tau_start = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--tau-end")) {
@@ -1116,13 +1147,19 @@ pub fn main(init: std.process.Init) !u8 {
                 .n_heads = args.heads,
                 .d_ff = args.d_ff,
                 .enc_layers = args.enc_layers,
+                .enc2_layers = args.enc2_layers,
                 .main_layers = args.main_layers,
+                .dec2_layers = args.dec2_layers,
                 .dec_layers = args.dec_layers,
                 .enc_window = args.window,
+                .mid_window = args.mid_window,
                 .dec_window = args.window,
                 .n_max = args.n_max,
+                .n_max2 = args.n_max2,
                 .target_ratio = args.target_ratio,
+                .target_ratio2 = args.target_ratio2,
                 .ratio_weight = args.ratio_weight,
+                .ratio_weight2 = args.ratio_weight2,
                 .aux = aux_cfg,
                 .mem = mem_cfg,
                 .moe = .{
@@ -1153,6 +1190,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .strict = args.strict,
                 .pool_main = args.pool_main,
                 .pool_z = args.pool_z,
+                .z_cat = args.z_cat,
                 .dec_segment = args.dec_segment,
                 .dec_bytes = args.dec_bytes,
             } } else if (std.mem.eql(u8, args.arch, "flat")) .{ .flat = .{
@@ -1190,6 +1228,7 @@ pub fn main(init: std.process.Init) !u8 {
             .hpgm = .{
                 .kl_warmup = args.kl_warmup,
                 .free_bits = args.free_bits,
+                .free_bits_end = args.free_bits_end,
                 .tau_start = args.tau_start,
                 .tau_end = args.tau_end,
                 .beta_m = args.beta_m,

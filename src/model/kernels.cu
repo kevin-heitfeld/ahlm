@@ -1104,6 +1104,96 @@ extern "C" __global__ void dechunk_bwd(const float* dy, const float* zs, const i
     if (lane == 0) dp[warp] += (bnd[warp] ? 1.f : -1.f) * s;
 }
 
+// Variable-length sequence variants for 2-level B-det (where sequence b has valid length tlen[b] <= T).
+// segment_scan_var also accumulates sum_{b, t < tlen[b]} p[b*T+t] into psum (caller zeroes psum) and sets cid=-1 for padding.
+extern "C" __global__ void segment_scan_var(const float* p, const int* tlen, int* bnd, int* cid, int* cstart, int* ccount,
+                                            float* psum, int B, int T, int n_max) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    int Tb = tlen[b];
+    int j = -1, len = 0;
+    float ps = 0.f;
+    for (int t = 0; t < Tb; t++) {
+        int i = b * T + t;
+        float pt = p[i];
+        ps += pt;
+        int s = (t == 0) || (pt >= 0.5f) || (len >= n_max);
+        bnd[i] = s;
+        if (s) { j++; len = 0; cstart[b * T + j] = t; }
+        len++;
+        cid[i] = j;
+    }
+    for (int t = Tb; t < T; t++) {
+        int i = b * T + t;
+        bnd[i] = 0;
+        cid[i] = -1;
+    }
+    ccount[b] = j + 1;
+    if (psum != nullptr) atomicAdd(psum, ps);
+}
+
+extern "C" __global__ void dechunk_fwd_var(const float* h, const float* zs, const int* cid, float* y, int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * T * d) return;
+    int f = (int)(i % d);
+    long n = i / d;
+    int c = cid[n];
+    if (c < 0) { y[i] = 0.f; return; }
+    int b = (int)(n / T);
+    y[i] = h[i] + zs[((long)b * Tc + c) * d + f];
+}
+
+extern "C" __global__ void dechunk_bwd_var(const float* dy, const float* zs, const int* cid, const int* bnd, float* dzs, float* dp,
+                                           int B, int T, int Tc, int d) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= B * T) return;
+    int c = cid[warp];
+    if (c < 0) return;
+    int b = warp / T;
+    const float* dyr = dy + (long)warp * d;
+    long zr = ((long)b * Tc + c) * d;
+    float s = 0.f;
+    for (int i = lane; i < d; i += 32) {
+        s += dyr[i] * zs[zr + i];
+        atomicAdd(&dzs[zr + i], dyr[i]);
+    }
+    s = warp_sum(s);
+    if (lane == 0) dp[warp] += (bnd[warp] ? 1.f : -1.f) * s;
+}
+
+extern "C" __global__ void route_bwd_var(const float* q, const float* k, const float* dp, const int* tlen, float dp_extra,
+                                         float* dq, float* dk, int B, int T, int d) {
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp >= B * T) return;
+    int b = warp / T;
+    int t = warp % T;
+    int Tb = tlen[b];
+    float* dqr = dq + (long)warp * d;
+    if (t == 0 || t >= Tb) {
+        for (int i = lane; i < d; i += 32) dqr[i] = 0.f;
+    } else {
+        const float* qr = q + (long)warp * d;
+        const float* kr = k + (long)(warp - 1) * d;
+        float qk = 0.f, qq = 0.f, kk = 0.f;
+        for (int i = lane; i < d; i += 32) { qk += qr[i] * kr[i]; qq += qr[i] * qr[i]; kk += kr[i] * kr[i]; }
+        qk = warp_sum(qk); qq = warp_sum(qq); kk = warp_sum(kk);
+        float inv = rsqrtf(qq * kk + 1e-12f);
+        float c = qk * inv;
+        float g = -0.5f * (dp[warp] + dp_extra);
+        float* dkr = dk + (long)(warp - 1) * d;
+        for (int i = lane; i < d; i += 32) {
+            dqr[i] = g * (kr[i] * inv - c * qr[i] / (qq + 1e-12f));
+            dkr[i] = g * (qr[i] * inv - c * kr[i] / (kk + 1e-12f));
+        }
+    }
+    if (t >= Tb - 1) {
+        float* dkl = dk + (long)warp * d;
+        for (int i = lane; i < d; i += 32) dkl[i] = 0.f;
+    }
+}
+
 // ---------------------------------------------------------------- tensor-core attention (TF32)
 //
 // FlashAttention-2 style on mma.sync.m16n8k8 (TF32 inputs, f32 accumulation). A block of 4 warps
@@ -1920,10 +2010,12 @@ __device__ __forceinline__ unsigned long long hpgm_mix(unsigned long long x) {
     return x ^ (x >> 31);
 }
 
-// Uniform in (0, 1) from a counter-based hash (24-bit mantissa, never 0 or 1).
+// Uniform in (0, 1) from a counter-based hash (clamped strictly inside (0, 1) so float32
+// round-to-even at x>>40 == 2^24-1 can never produce 1.0f and make -log(-log(u)) == +inf).
 __device__ __forceinline__ float hpgm_uniform(unsigned long long seed, unsigned long long i) {
     unsigned long long x = hpgm_mix(seed ^ hpgm_mix(i));
-    return ((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f);
+    float u = ((float)(x >> 40) + 0.5f) * (1.0f / 16777216.0f);
+    return fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
 }
 
 __device__ __forceinline__ float hpgm_bound(float raw) { return 4.f * tanhf(0.25f * raw); }
@@ -1941,6 +2033,20 @@ extern "C" __global__ void hpgm_noise(float* logi, float* eps, int n_log, int n_
         unsigned long long s2 = seed ^ 0xA5A5A5A5DEADBEEFull;
         float u1 = hpgm_uniform(s2, 2ull * i), u2 = hpgm_uniform(s2, 2ull * i + 1);
         eps[i] = sqrtf(-2.f * logf(u1)) * cospif(2.f * u2);
+    }
+}
+
+// Categorical HPGM noise: logi[i] logistic noise; eps[i] Gumbel(0, 1) = -log(-log(u)).
+extern "C" __global__ void hpgm_noise_cat(float* logi, float* eps, int n_log, int n_eps, unsigned long long seed) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_log) {
+        float u = hpgm_uniform(seed, (unsigned long long)i);
+        logi[i] = logf(u) - logf(1.f - u);
+    }
+    if (i < n_eps) {
+        unsigned long long s2 = seed ^ 0xA5A5A5A5DEADBEEFull;
+        float u = hpgm_uniform(s2, (unsigned long long)i);
+        eps[i] = -logf(-logf(u));
     }
 }
 
@@ -2155,6 +2261,158 @@ extern "C" __global__ void hpgm_zhat_bwd(const float* QZ, const float* bqz, cons
     float g = dzhat[i];
     dQZ[(long)n * 2 * dz + f] += g;
     dQZ[(long)n * 2 * dz + dz + f] += g * __expf(lq) * eps[i] * (1.f - 0.0625f * lq * lq);
+}
+
+// Categorical HPGM: one warp per position n, dz <= 256.
+// zhat[n, k] = onehot(argmax_k (QZ[n,k] + bqz[k] + gumbel[n,k])).
+extern "C" __global__ void hpgm_zhat_cat_fwd(const float* QZ, const float* bqz, const float* gumbel, float* zhat, int N, int dz) {
+    int n = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (n >= N) return;
+    const float* q = QZ + (long)n * dz;
+    const float* g = gumbel + (long)n * dz;
+    float* z = zhat + (long)n * dz;
+    float best = NEG_INF;
+    int best_k = 0;
+    for (int f = lane; f < dz; f += 32) {
+        float v = q[f] + bqz[f] + g[f];
+        if (v > best) { best = v; best_k = f; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ob = __shfl_down_sync(0xffffffffu, best, off);
+        int ok = __shfl_down_sync(0xffffffffu, best_k, off);
+        if (ob > best || (ob == best && ok < best_k)) { best = ob; best_k = ok; }
+    }
+    best_k = __shfl_sync(0xffffffffu, best_k, 0);
+    for (int f = lane; f < dz; f += 32) z[f] = (f == best_k) ? 1.f : 0.f;
+}
+
+// Categorical KL(q || p) = sum_k q_k (log q_k - log p_k) and exact importance log-weight
+// lwz = log p(k*) - log q(k*) where k* = argmax_k zhat[n, k]. One warp per position n.
+extern "C" __global__ void hpgm_kl_cat_fwd(const float* QZ, const float* PZ, const float* bqz, const float* bpz,
+                                           const float* zhat, float* kl, float* lwz, int N, int dz) {
+    int n = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (n >= N) return;
+    const float* q = QZ + (long)n * dz;
+    const float* p = PZ + (long)n * dz;
+    const float* z = zhat + (long)n * dz;
+    float mq = NEG_INF, mp = NEG_INF;
+    float best_z = NEG_INF;
+    int kstar = 0;
+    for (int f = lane; f < dz; f += 32) {
+        mq = fmaxf(mq, q[f] + bqz[f]);
+        mp = fmaxf(mp, p[f] + bpz[f]);
+        if (z[f] > best_z) { best_z = z[f]; kstar = f; }
+    }
+    mq = warp_max(mq);
+    mp = warp_max(mp);
+    for (int off = 16; off > 0; off >>= 1) {
+        float oz = __shfl_down_sync(0xffffffffu, best_z, off);
+        int ok = __shfl_down_sync(0xffffffffu, kstar, off);
+        if (oz > best_z || (oz == best_z && ok < kstar)) { best_z = oz; kstar = ok; }
+    }
+    kstar = __shfl_sync(0xffffffffu, kstar, 0);
+    float sq = 0.f, sp = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        sq += __expf(q[f] + bqz[f] - mq);
+        sp += __expf(p[f] + bpz[f] - mp);
+    }
+    float lseq = mq + logf(warp_sum(sq));
+    float lsep = mp + logf(warp_sum(sp));
+    float s = 0.f;
+    float lw = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        float lq = q[f] + bqz[f] - lseq;
+        float lp = p[f] + bpz[f] - lsep;
+        s += __expf(lq) * (lq - lp);
+        if (f == kstar) lw = lp - lq;
+    }
+    s = warp_sum(s);
+    lw = warp_sum(lw);
+    if (lane == 0) {
+        kl[n] = (s < 0.f) ? 0.f : s;
+        lwz[n] = lw;
+    }
+}
+
+// Categorical KL backward:
+// dPZ[n, k] = w * (p_k - q_k), dQZ[n, k] = w * q_k * (log q_k - log p_k - KL_n), dys[n] = scale * max(fb, KL_n).
+extern "C" __global__ void hpgm_kl_cat_bwd(const float* QZ, const float* PZ, const float* bqz, const float* bpz, const float* kl,
+                                           const int* start, float scale, float fb, float* dQZ, float* dPZ, float* dys, int N, int dz) {
+    int n = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (n >= N) return;
+    float k_val = kl[n];
+    float w = (fb > 0.f && k_val < fb) ? 0.f : scale * (float)start[n];
+    const float* q = QZ + (long)n * dz;
+    const float* p = PZ + (long)n * dz;
+    float* gq = dQZ + (long)n * dz;
+    float* gp = dPZ + (long)n * dz;
+    if (w == 0.f) {
+        for (int f = lane; f < dz; f += 32) { gq[f] = 0.f; gp[f] = 0.f; }
+        if (lane == 0) dys[n] = scale * fmaxf(fb, k_val);
+        return;
+    }
+    float mq = NEG_INF, mp = NEG_INF;
+    for (int f = lane; f < dz; f += 32) {
+        mq = fmaxf(mq, q[f] + bqz[f]);
+        mp = fmaxf(mp, p[f] + bpz[f]);
+    }
+    mq = warp_max(mq);
+    mp = warp_max(mp);
+    float sq = 0.f, sp = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        sq += __expf(q[f] + bqz[f] - mq);
+        sp += __expf(p[f] + bpz[f] - mp);
+    }
+    float lseq = mq + logf(warp_sum(sq));
+    float lsep = mp + logf(warp_sum(sp));
+    float kl_exact = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        float lq = q[f] + bqz[f] - lseq;
+        float lp = p[f] + bpz[f] - lsep;
+        kl_exact += __expf(lq) * (lq - lp);
+    }
+    kl_exact = warp_sum(kl_exact);
+    for (int f = lane; f < dz; f += 32) {
+        float lq = q[f] + bqz[f] - lseq;
+        float lp = p[f] + bpz[f] - lsep;
+        float qk = __expf(lq);
+        float pk = __expf(lp);
+        gq[f] = w * qk * ((lq - lp) - kl_exact);
+        gp[f] = w * (pk - qk);
+    }
+    if (lane == 0) dys[n] = scale * fmaxf(fb, k_val);
+}
+
+// Straight-through Gumbel-Softmax backward: y = softmax((QZ + bqz + gumbel) / tau),
+// dQZ[n, k] += (y_k / tau) * (dzhat[n, k] - sum_j y_j dzhat[n, j]). One warp per position n.
+extern "C" __global__ void hpgm_zhat_cat_bwd(const float* QZ, const float* bqz, const float* gumbel, const float* dzhat,
+                                             float inv_tau, float* dQZ, int N, int dz) {
+    int n = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (n >= N) return;
+    const float* q = QZ + (long)n * dz;
+    const float* g = gumbel + (long)n * dz;
+    const float* dzh = dzhat + (long)n * dz;
+    float* gq = dQZ + (long)n * dz;
+    float mv = NEG_INF;
+    for (int f = lane; f < dz; f += 32) mv = fmaxf(mv, (q[f] + bqz[f] + g[f]) * inv_tau);
+    mv = warp_max(mv);
+    float sv = 0.f;
+    for (int f = lane; f < dz; f += 32) sv += __expf((q[f] + bqz[f] + g[f]) * inv_tau - mv);
+    float lse = mv + logf(warp_sum(sv));
+    float dot = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        float yk = __expf((q[f] + bqz[f] + g[f]) * inv_tau - lse);
+        dot += yk * dzh[f];
+    }
+    dot = warp_sum(dot);
+    for (int f = lane; f < dz; f += 32) {
+        float yk = __expf((q[f] + bqz[f] + g[f]) * inv_tau - lse);
+        gq[f] += yk * inv_tau * (dzh[f] - dot);
+    }
 }
 
 // Boundary terms per position: lp = lp_raw + bp[cnt - 1]; on free (valid) positions:

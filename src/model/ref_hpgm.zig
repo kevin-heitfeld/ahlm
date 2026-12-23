@@ -92,6 +92,7 @@ pub const RefHpgm = struct {
         const N = B * T;
         const d: usize = c.d_model;
         const dz: usize = c.d_z;
+        const zpd: usize = c.zParamDim();
         const dh: usize = c.d_hazard;
         const V: usize = 256;
         const kap: usize = c.lookahead;
@@ -201,22 +202,59 @@ pub const RefHpgm = struct {
                 @memcpy(xz[i * d ..][0..d], xin[rz..][0..d]);
             };
         }
-        const QZ = try self.zeros(N * 2 * dz);
+        const QZ = try self.zeros(N * zpd);
         for (0..N) |i| {
-            for (0..2 * dz) |o| {
+            for (0..zpd) |o| {
                 var acc: f64 = p(params, lay.b_qz)[o];
-                for (0..d) |f| acc += xz[i * d + f] * p(params, lay.w_qz)[f * 2 * dz + o];
-                QZ[i * 2 * dz + o] = acc;
+                for (0..d) |f| acc += xz[i * d + f] * p(params, lay.w_qz)[f * zpd + o];
+                QZ[i * zpd + o] = acc;
             }
         }
         const mu_q = try self.zeros(N * dz);
         const lam_q = try self.zeros(N * dz);
+        const y_cat = try self.zeros(N * dz);
         const zhat = try self.zeros(N * dz);
-        for (0..N) |i| for (0..dz) |f| {
-            mu_q[i * dz + f] = QZ[i * 2 * dz + f];
-            lam_q[i * dz + f] = bound(QZ[i * 2 * dz + dz + f]);
-            zhat[i * dz + f] = if (override) |o| o.zhat[i * dz + f] else mu_q[i * dz + f] + @exp(lam_q[i * dz + f]) * noise.eps[i * dz + f];
-        };
+        if (c.z_cat) {
+            for (0..N) |i| {
+                var mq: f64 = -std.math.inf(f64);
+                var mv: f64 = -std.math.inf(f64);
+                var best_v: f64 = -std.math.inf(f64);
+                var best_k: usize = 0;
+                for (0..dz) |f| {
+                    const a_f = QZ[i * dz + f];
+                    const v_f = a_f + noise.eps[i * dz + f];
+                    mq = @max(mq, a_f);
+                    mv = @max(mv, v_f / tau);
+                    if (v_f > best_v) {
+                        best_v = v_f;
+                        best_k = f;
+                    }
+                }
+                var sq: f64 = 0;
+                var sv: f64 = 0;
+                for (0..dz) |f| {
+                    sq += @exp(QZ[i * dz + f] - mq);
+                    sv += @exp((QZ[i * dz + f] + noise.eps[i * dz + f]) / tau - mv);
+                }
+                for (0..dz) |f| {
+                    mu_q[i * dz + f] = @exp(QZ[i * dz + f] - mq) / sq;
+                    y_cat[i * dz + f] = @exp((QZ[i * dz + f] + noise.eps[i * dz + f]) / tau - mv) / sv;
+                    if (override) |o| {
+                        zhat[i * dz + f] = o.zhat[i * dz + f];
+                    } else if (c.relaxed) {
+                        zhat[i * dz + f] = y_cat[i * dz + f];
+                    } else {
+                        zhat[i * dz + f] = if (f == best_k) 1.0 else 0.0;
+                    }
+                }
+            }
+        } else {
+            for (0..N) |i| for (0..dz) |f| {
+                mu_q[i * dz + f] = QZ[i * 2 * dz + f];
+                lam_q[i * dz + f] = bound(QZ[i * 2 * dz + dz + f]);
+                zhat[i * dz + f] = if (override) |o| o.zhat[i * dz + f] else mu_q[i * dz + f] + @exp(lam_q[i * dz + f]) * noise.eps[i * dz + f];
+            };
+        }
 
         // ---- zbar (copy / update) ----
         const zbar = try self.zeros(N * dz);
@@ -266,22 +304,48 @@ pub const RefHpgm = struct {
         const un = try self.zeros(N * d);
         const ru = try self.zeros(N);
         ref.rmsnorm(U, p(params, lay.g_u), un, ru, N, d, c.eps);
-        const PZ = try self.zeros(N * 2 * dz);
-        ref.matmul(un, p(params, lay.w_pz), PZ, N, d, 2 * dz);
-        for (0..N) |i| for (0..2 * dz) |o| {
-            PZ[i * 2 * dz + o] += p(params, lay.b_pz)[o];
+        const PZ = try self.zeros(N * zpd);
+        ref.matmul(un, p(params, lay.w_pz), PZ, N, d, zpd);
+        for (0..N) |i| for (0..zpd) |o| {
+            PZ[i * zpd + o] += p(params, lay.b_pz)[o];
         };
         const kl = try self.zeros(N);
-        for (0..N) |i| {
-            var s: f64 = 0;
-            for (0..dz) |f| {
-                const mq = mu_q[i * dz + f];
-                const lqq = lam_q[i * dz + f];
-                const mp = PZ[i * 2 * dz + f];
-                const lpp = bound(PZ[i * 2 * dz + dz + f]);
-                s += lpp - lqq + (@exp(2 * lqq) + (mq - mp) * (mq - mp)) * @exp(-2 * lpp) / 2 - 0.5;
+        if (c.z_cat) {
+            for (0..N) |i| {
+                var mq: f64 = -std.math.inf(f64);
+                var mp: f64 = -std.math.inf(f64);
+                for (0..dz) |f| {
+                    mq = @max(mq, QZ[i * dz + f]);
+                    mp = @max(mp, PZ[i * dz + f]);
+                }
+                var sq: f64 = 0;
+                var sp: f64 = 0;
+                for (0..dz) |f| {
+                    sq += @exp(QZ[i * dz + f] - mq);
+                    sp += @exp(PZ[i * dz + f] - mp);
+                }
+                const lseq = mq + @log(sq);
+                const lsep = mp + @log(sp);
+                var s: f64 = 0;
+                for (0..dz) |f| {
+                    const lqf = QZ[i * dz + f] - lseq;
+                    const lpf = PZ[i * dz + f] - lsep;
+                    s += @exp(lqf) * (lqf - lpf);
+                }
+                kl[i] = @max(0.0, s);
             }
-            kl[i] = s;
+        } else {
+            for (0..N) |i| {
+                var s: f64 = 0;
+                for (0..dz) |f| {
+                    const mq = mu_q[i * dz + f];
+                    const lqq = lam_q[i * dz + f];
+                    const mp = PZ[i * 2 * dz + f];
+                    const lpp = bound(PZ[i * 2 * dz + dz + f]);
+                    s += lpp - lqq + (@exp(2 * lqq) + (mq - mp) * (mq - mp)) * @exp(-2 * lpp) / 2 - 0.5;
+                }
+                kl[i] = s;
+            }
         }
 
         // ---- decoder ----
@@ -440,33 +504,65 @@ pub const RefHpgm = struct {
         // latent KL
         const dmu_q = try self.zeros(N * dz);
         const dlam_q = try self.zeros(N * dz);
-        const dPZ = try self.zeros(N * 2 * dz);
+        const dQZ = try self.zeros(N * zpd);
+        const dPZ = try self.zeros(N * zpd);
         const dys = try self.zeros(N);
         for (0..N) |i| {
             const w = sched.beta_z * sfw[i] / nf;
             const active = !(fb > 0 and kl[i] < fb);
             dys[i] += sched.beta_z * @max(fb, kl[i]) / nf;
             if (!active) continue;
-            for (0..dz) |f| {
-                const mq = mu_q[i * dz + f];
-                const lqq = lam_q[i * dz + f];
-                const mp = PZ[i * 2 * dz + f];
-                const lpp = bound(PZ[i * 2 * dz + dz + f]);
-                const e = @exp(-2 * lpp);
-                const diff = mq - mp;
-                dmu_q[i * dz + f] += w * diff * e;
-                dlam_q[i * dz + f] += w * (-1 + @exp(2 * lqq - 2 * lpp));
-                dPZ[i * 2 * dz + f] = -w * diff * e;
-                const dlam_p = w * (1 - (@exp(2 * lqq) + diff * diff) * e);
-                dPZ[i * 2 * dz + dz + f] = dlam_p * (1 - (lpp / 4) * (lpp / 4));
+            if (c.z_cat) {
+                var mq: f64 = -std.math.inf(f64);
+                var mp: f64 = -std.math.inf(f64);
+                for (0..dz) |f| {
+                    mq = @max(mq, QZ[i * dz + f]);
+                    mp = @max(mp, PZ[i * dz + f]);
+                }
+                var sq: f64 = 0;
+                var sp: f64 = 0;
+                for (0..dz) |f| {
+                    sq += @exp(QZ[i * dz + f] - mq);
+                    sp += @exp(PZ[i * dz + f] - mp);
+                }
+                const lseq = mq + @log(sq);
+                const lsep = mp + @log(sp);
+                var kl_exact: f64 = 0;
+                for (0..dz) |f| {
+                    const lqf = QZ[i * dz + f] - lseq;
+                    const lpf = PZ[i * dz + f] - lsep;
+                    kl_exact += @exp(lqf) * (lqf - lpf);
+                }
+                for (0..dz) |f| {
+                    const lqf = QZ[i * dz + f] - lseq;
+                    const lpf = PZ[i * dz + f] - lsep;
+                    const qk = @exp(lqf);
+                    const pk = @exp(lpf);
+                    dQZ[i * dz + f] += w * qk * ((lqf - lpf) - kl_exact);
+                    dPZ[i * dz + f] = w * (pk - qk);
+                }
+            } else {
+                for (0..dz) |f| {
+                    const mq = mu_q[i * dz + f];
+                    const lqq = lam_q[i * dz + f];
+                    const mp = PZ[i * 2 * dz + f];
+                    const lpp = bound(PZ[i * 2 * dz + dz + f]);
+                    const e = @exp(-2 * lpp);
+                    const diff = mq - mp;
+                    dmu_q[i * dz + f] += w * diff * e;
+                    dlam_q[i * dz + f] += w * (-1 + @exp(2 * lqq - 2 * lpp));
+                    dPZ[i * 2 * dz + f] = -w * diff * e;
+                    const dlam_p = w * (1 - (@exp(2 * lqq) + diff * diff) * e);
+                    dPZ[i * 2 * dz + dz + f] = dlam_p * (1 - (lpp / 4) * (lpp / 4));
+                }
             }
         }
-        for (0..N) |i| for (0..2 * dz) |o| {
-            g(gr, lay.b_pz)[o] += dPZ[i * 2 * dz + o];
+        for (0..N) |i| for (0..zpd) |o| {
+            g(gr, lay.b_pz)[o] += dPZ[i * zpd + o];
         };
-        ref.matmulTA(un, dPZ, g(gr, lay.w_pz), N, d, 2 * dz);
+        ref.matmulTA(un, dPZ, g(gr, lay.w_pz), N, d, zpd);
         const dun = try self.zeros(N * d);
-        ref.matmulTB(dPZ, p(params, lay.w_pz), dun, N, 2 * dz, d);
+        ref.matmulTB(dPZ, p(params, lay.w_pz), dun, N, zpd, d);
         const dUn = try self.zeros(N * d);
         ref.rmsnormBwd(U, p(params, lay.g_u), ru, dun, dUn, g(gr, lay.g_u), N, d);
         for (dU, dUn) |*u, w| u.* += w;
@@ -538,24 +634,38 @@ pub const RefHpgm = struct {
 
         // reparameterisation (with an override the latents are constants)
         if (override == null) {
-            for (0..N * dz) |k| {
-                dmu_q[k] += dzhat[k];
-                dlam_q[k] += dzhat[k] * @exp(lam_q[k]) * noise.eps[k];
+            if (c.z_cat) {
+                for (0..N) |i| {
+                    var dot: f64 = 0;
+                    for (0..dz) |f| dot += y_cat[i * dz + f] * dzhat[i * dz + f];
+                    for (0..dz) |f| dQZ[i * dz + f] += (y_cat[i * dz + f] / tau) * (dzhat[i * dz + f] - dot);
+                }
+            } else {
+                for (0..N * dz) |k| {
+                    dmu_q[k] += dzhat[k];
+                    dlam_q[k] += dzhat[k] * @exp(lam_q[k]) * noise.eps[k];
+                }
+            }
+        }
+        if (!c.z_cat) {
+            for (0..N) |i| {
+                for (0..dz) |f| {
+                    dQZ[i * 2 * dz + f] = dmu_q[i * dz + f];
+                    const lv = lam_q[i * dz + f];
+                    dQZ[i * 2 * dz + dz + f] = dlam_q[i * dz + f] * (1 - (lv / 4) * (lv / 4));
+                }
             }
         }
         const dxz = try self.zeros(N * d);
         const dxin = try self.zeros(N * d);
         for (0..B) |b| for (0..T) |t| {
             const i = b * T + t;
-            for (0..2 * dz) |o| {
-                const go = if (o < dz) dmu_q[i * dz + o] else blk: {
-                    const lv = lam_q[i * dz + o - dz];
-                    break :blk dlam_q[i * dz + o - dz] * (1 - (lv / 4) * (lv / 4));
-                };
+            for (0..zpd) |o| {
+                const go = dQZ[i * zpd + o];
                 g(gr, lay.b_qz)[o] += go;
                 for (0..d) |f| {
-                    g(gr, lay.w_qz)[f * 2 * dz + o] += xz[i * d + f] * go;
-                    dxz[i * d + f] += go * p(params, lay.w_qz)[f * 2 * dz + o];
+                    g(gr, lay.w_qz)[f * zpd + o] += xz[i * d + f] * go;
+                    dxz[i * d + f] += go * p(params, lay.w_qz)[f * zpd + o];
                 }
             }
             const rb = (b * T + clampT(t, 1 + kap, T)) * d;
@@ -659,6 +769,17 @@ pub fn testNoise(rng: anytype, logi: []f64, eps: []f64) void {
     }
 }
 
+pub fn testNoiseCat(rng: anytype, logi: []f64, gumbel: []f64) void {
+    for (logi) |*x| {
+        const u = @min(@max(rng.uniform(), 1e-12), 1 - 1e-12);
+        x.* = @log(u) - @log(1 - u);
+    }
+    for (gumbel) |*x| {
+        const u = @min(@max(rng.uniform(), 1e-12), 1 - 1e-12);
+        x.* = -@log(-@log(u));
+    }
+}
+
 const test_sched: Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7, .rate_mu = -0.3 };
 
 test "HPGM reference gradients match finite differences (relaxed mode, B-res)" {
@@ -689,11 +810,20 @@ test "HPGM reference gradients match finite differences (pool_main)" {
     try fdCheck(.{ .pool_main = true });
 }
 
+test "HPGM reference gradients match finite differences (categorical z_cat, B-res)" {
+    try fdCheck(.{ .z_cat = true });
+}
+
+test "HPGM reference gradients match finite differences (categorical z_cat, B-strict)" {
+    try fdCheck(.{ .z_cat = true, .strict = true });
+}
+
 /// Variant switches of the gradient tests.
 pub const Variant = struct {
     strict: bool = false,
     pool_main: bool = false,
     pool_z: bool = false,
+    z_cat: bool = false,
     dec_segment: ?u32 = null,
     dec_bytes: bool = true,
     freeze: bool = false,
@@ -708,6 +838,7 @@ fn fdCheck(vr: Variant) !void {
     c.strict = vr.strict;
     c.pool_main = vr.pool_main;
     c.pool_z = vr.pool_z;
+    c.z_cat = vr.z_cat;
     c.dec_segment = vr.dec_segment;
     c.dec_bytes = vr.dec_bytes;
     c.lookahead = vr.lookahead;
@@ -728,7 +859,7 @@ fn fdCheck(vr: Variant) !void {
     ref.testBatch(&rng, &inputs, &targets, B, T);
     var logi: [B * 13]f64 = undefined;
     var eps: [B * 13 * 4]f64 = undefined;
-    testNoise(&rng, &logi, &eps);
+    if (vr.z_cat) testNoiseCat(&rng, &logi, &eps) else testNoise(&rng, &logi, &eps);
     const noise: Noise = .{ .logi = &logi, .eps = &eps };
     const res = try r.lossAndGrad(params, &inputs, &targets, noise, test_sched, null, grad);
     try std.testing.expect(res.segments > B + 2 and res.segments < B * T - 2); // non-trivial segmentation

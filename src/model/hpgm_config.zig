@@ -68,8 +68,11 @@ pub const HpgmConfig = struct {
     enc_window: u32 = 31,
     post_window: u32 = 31,
     dec_window: u32 = 31,
-    /// Latent dimension d_1.
+    /// Latent dimension d_1 (or number of discrete codes K when `z_cat` is true).
     d_z: u32 = 32,
+    /// Discrete categorical segment latent c_j in {0..d_z-1} trained with Gumbel-Softmax ST
+    /// and exact Categorical KL / IWAE weights (anti-collapse alternative to Gaussian z_j).
+    z_cat: bool = false,
     /// Hidden width of the hazard MLP.
     d_hazard: u32 = 256,
     /// Maximum segment length in bytes (forced boundary).
@@ -106,16 +109,21 @@ pub const HpgmConfig = struct {
     /// CPU reference only: relaxed forward pass (see the file comment).
     relaxed: bool = false,
 
+    pub fn zParamDim(c: HpgmConfig) u32 {
+        return if (c.z_cat) c.d_z else 2 * c.d_z;
+    }
+
     pub fn headDim(c: HpgmConfig) u32 {
         return c.d_model / c.n_heads;
     }
 
     pub fn validate(c: HpgmConfig) error{InvalidConfig}!void {
         const D = c.headDim();
+        const dz_min: u32 = if (c.z_cat) 2 else 1;
         const ok = c.n_heads > 0 and c.d_model % c.n_heads == 0 and (D == 32 or D == 64) and c.d_model <= 512 and
             c.enc_layers > 0 and c.post_layers > 0 and c.main_layers > 0 and c.dec_layers > 0 and
             c.enc_layers + c.post_layers + c.main_layers + c.dec_layers <= 64 and
-            c.n_max >= 2 and c.n_max <= 256 and c.z_lookahead >= 1 and c.d_z >= 1 and c.d_z <= 256 and c.d_hazard >= 1 and
+            c.n_max >= 2 and c.n_max <= 256 and c.z_lookahead >= 1 and c.d_z >= dz_min and c.d_z <= 256 and c.d_hazard >= 1 and
             c.init_boundary_prob > 0 and c.init_boundary_prob < 1;
         if (!ok) return error.InvalidConfig;
     }
@@ -185,6 +193,7 @@ pub const Layout = struct {
         errdefer list.deinit(gpa);
         const d: usize = c.d_model;
         const dz: usize = c.d_z;
+        const zpd: usize = c.zParamDim();
         const T = struct {
             fn t(o: *usize, l: *std.ArrayList(Tensor), a: std.mem.Allocator, rows: usize, cols: usize, decay: bool) !Tensor {
                 const r: Tensor = .{ .off = o.*, .rows = rows, .cols = cols, .decay = decay };
@@ -213,8 +222,8 @@ pub const Layout = struct {
         self.main = try T.layers(&off, &list, gpa, c.main_layers, d, c.d_ff);
         errdefer gpa.free(self.main);
         self.g_u = try T.t(&off, &list, gpa, 1, d, false);
-        self.w_pz = try T.t(&off, &list, gpa, d, 2 * dz, true);
-        self.b_pz = try T.t(&off, &list, gpa, 1, 2 * dz, false);
+        self.w_pz = try T.t(&off, &list, gpa, d, zpd, true);
+        self.b_pz = try T.t(&off, &list, gpa, 1, zpd, false);
         self.w_zd = try T.t(&off, &list, gpa, dz, d, true);
         self.dec = try T.layers(&off, &list, gpa, c.dec_layers, d, c.d_ff);
         errdefer gpa.free(self.dec);
@@ -232,8 +241,8 @@ pub const Layout = struct {
         self.g_xi = try T.t(&off, &list, gpa, 1, d, false);
         self.w_qb = try T.t(&off, &list, gpa, d, 1, true);
         self.b_q = try T.t(&off, &list, gpa, 1, c.n_max, false);
-        self.w_qz = try T.t(&off, &list, gpa, d, 2 * dz, true);
-        self.b_qz = try T.t(&off, &list, gpa, 1, 2 * dz, false);
+        self.w_qz = try T.t(&off, &list, gpa, d, zpd, true);
+        self.b_qz = try T.t(&off, &list, gpa, 1, zpd, false);
         self.total = off;
         self.tensors = try list.toOwnedSlice(gpa);
         return self;
@@ -314,10 +323,11 @@ fn localStack(c: HpgmConfig, layers: u32, window: u32) f64 {
 pub fn generativeFlopsPerByte(c: HpgmConfig, bytes_per_segment: f64) f64 {
     const d: f64 = @floatFromInt(c.d_model);
     const dz: f64 = @floatFromInt(c.d_z);
+    const zpd: f64 = @floatFromInt(c.zParamDim());
     const dh: f64 = @floatFromInt(c.d_hazard);
     const T: f64 = @floatFromInt(c.seq_len);
     const K = T / bytes_per_segment;
-    const per_seg = @as(f64, @floatFromInt(c.main_layers)) * (layerMat(c) + 4 * d * (K + 1) / 2) + 2 * dz * d + 2 * d * 2 * dz;
+    const per_seg = @as(f64, @floatFromInt(c.main_layers)) * (layerMat(c) + 4 * d * (K + 1) / 2) + 2 * dz * d + 2 * d * zpd;
     const per_byte = localStack(c, c.enc_layers, c.enc_window) + localStack(c, c.dec_layers, c.dec_window) +
         2 * d * 256 + 2 * dz * d + // head, W_zd
         2 * dz * d + 2 * d * dh + 2 * dh; // hazard
@@ -327,6 +337,6 @@ pub fn generativeFlopsPerByte(c: HpgmConfig, bytes_per_segment: f64) f64 {
 /// Forward FLOPs per byte in training: generative model plus the posterior.
 pub fn trainingForwardFlopsPerByte(c: HpgmConfig, bytes_per_segment: f64) f64 {
     const d: f64 = @floatFromInt(c.d_model);
-    const dz: f64 = @floatFromInt(c.d_z);
-    return generativeFlopsPerByte(c, bytes_per_segment) + localStack(c, c.post_layers, c.post_window) + 2 * d + 2 * d * 2 * dz;
+    const zpd: f64 = @floatFromInt(c.zParamDim());
+    return generativeFlopsPerByte(c, bytes_per_segment) + localStack(c, c.post_layers, c.post_window) + 2 * d + 2 * d * zpd;
 }

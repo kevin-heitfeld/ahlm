@@ -43,8 +43,10 @@ pub const Model = struct {
     inputs: IBuf,
     targets: IBuf,
     enc: stackmod.Stack,
+    enc2: ?stackmod.Stack,
     main: stackmod.Stack,
     main_hi: ?stackmod.Stack,
+    dec2: ?stackmod.Stack,
     fm: fastmem.FastMem,
     fm_out: Buf,
     moe: ?slowmoe.SlowMoE,
@@ -60,6 +62,18 @@ pub const Model = struct {
     ccount: IBuf,
     zs: Buf,
     dzs: Buf,
+    // Optional L2 buffers (allocated only when c.hasLevel2())
+    qr2: Buf,
+    kr2: Buf,
+    prob2: Buf,
+    dprob2: Buf,
+    bnd2: IBuf,
+    cid2: IBuf,
+    cstart2: IBuf,
+    ccount2: IBuf,
+    zs2: Buf,
+    dzs2: Buf,
+    dh2: Buf,
     hf: Buf,
     rf: Buf,
     logits: Buf,
@@ -73,11 +87,16 @@ pub const Model = struct {
     mem_write: bool = false,
     // per-step host state
     Tc: usize = 1,
+    Tc2: usize = 1,
     chunks: usize = 0,
+    chunks2: usize = 0,
     chunks_bytes: usize = 0,
     ratio_loss: f64 = 0,
+    ratio_loss2: f64 = 0,
     dp_extra: f32 = 0,
+    dp_extra2: f32 = 0,
     host_counts: []i32,
+    host_counts2: []i32,
 
     pub fn init(gpa: std.mem.Allocator, dev: *Device, c: bc.BdetConfig, B: usize) !Model {
         try c.validate();
@@ -98,15 +117,21 @@ pub const Model = struct {
         self.mem_streams = B;
         self.mem_write = false;
         self.Tc = 1;
+        self.Tc2 = 1;
         self.chunks = 0;
+        self.chunks2 = 0;
         self.chunks_bytes = 0;
         self.ratio_loss = 0;
+        self.ratio_loss2 = 0;
         self.dp_extra = 0;
+        self.dp_extra2 = 0;
         self.arena = .{ .gpa = gpa, .dev = dev };
         errdefer self.arena.deinit();
         self.k = try ops.Kernels.load(dev, c.headDim());
         self.host_counts = try gpa.alloc(i32, max_b_alloc);
         errdefer gpa.free(self.host_counts);
+        self.host_counts2 = try gpa.alloc(i32, max_b_alloc);
+        errdefer gpa.free(self.host_counts2);
 
         const N = self.N;
         const d: usize = c.d_model;
@@ -120,10 +145,20 @@ pub const Model = struct {
         self.targets = try a.i32s(N);
         const dims: stackmod.Dims = .{ .B = B, .T = self.T, .d = d, .H = c.n_heads, .ff = c.d_ff, .rope_base = c.rope_base, .eps = c.eps };
         var w_enc: [64]u32 = @splat(c.enc_window);
+        var w_mid: [64]u32 = @splat(c.mid_window);
         var w_dec: [64]u32 = @splat(c.dec_window);
         var w_main: [64]u32 = @splat(std.math.maxInt(u32));
         self.enc = try stackmod.Stack.init(gpa, a, dims, self.lay.enc, w_enc[0..c.enc_layers]);
         errdefer self.enc.deinit(gpa);
+        if (c.hasLevel2()) {
+            self.enc2 = try stackmod.Stack.init(gpa, a, dims, self.lay.enc2, w_mid[0..c.enc2_layers]);
+            self.dec2 = try stackmod.Stack.init(gpa, a, dims, self.lay.dec2, w_mid[0..c.dec2_layers]);
+        } else {
+            self.enc2 = null;
+            self.dec2 = null;
+        }
+        errdefer if (self.enc2) |*e2| e2.deinit(gpa);
+        errdefer if (self.dec2) |*d2| d2.deinit(gpa);
         if (c.mem.enabled()) {
             const mid = c.mem.insertAfter(c.main_layers);
             self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main[0..mid], w_main[0..mid]);
@@ -161,6 +196,31 @@ pub const Model = struct {
         self.ccount = try a.i32s(max_b_alloc);
         self.zs = try a.f32s(N * d);
         self.dzs = try a.f32s(N * d);
+        if (c.hasLevel2()) {
+            self.qr2 = try a.f32s(N * d);
+            self.kr2 = try a.f32s(N * d);
+            self.prob2 = try a.f32s(N);
+            self.dprob2 = try a.f32s(N);
+            self.bnd2 = try a.i32s(N);
+            self.cid2 = try a.i32s(N);
+            self.cstart2 = try a.i32s(N);
+            self.ccount2 = try a.i32s(max_b_alloc);
+            self.zs2 = try a.f32s(N * d);
+            self.dzs2 = try a.f32s(N * d);
+            self.dh2 = try a.f32s(N * d);
+        } else {
+            self.qr2 = .{};
+            self.kr2 = .{};
+            self.prob2 = .{};
+            self.dprob2 = .{};
+            self.bnd2 = .{};
+            self.cid2 = .{};
+            self.cstart2 = .{};
+            self.ccount2 = .{};
+            self.zs2 = .{};
+            self.dzs2 = .{};
+            self.dh2 = .{};
+        }
         self.hf = try a.f32s(N * d);
         self.rf = try a.f32s(N);
         self.logits = try a.f32s(N * 256);
@@ -181,11 +241,14 @@ pub const Model = struct {
         self.opt.deinit();
         self.aux.deinit();
         self.enc.deinit(self.gpa);
+        if (self.enc2) |*e2| e2.deinit(self.gpa);
         if (self.moe) |*mo| mo.deinit();
         if (self.main_hi) |*mh| mh.deinit(self.gpa);
         self.main.deinit(self.gpa);
+        if (self.dec2) |*d2| d2.deinit(self.gpa);
         self.dec.deinit(self.gpa);
         self.arena.deinit();
+        self.gpa.free(self.host_counts2);
         self.gpa.free(self.host_counts);
         self.lay.deinit(self.gpa);
     }
@@ -198,6 +261,8 @@ pub const Model = struct {
         self.N = B_cur * T_cur;
         self.enc.dims.B = B_cur;
         self.enc.dims.T = T_cur;
+        if (self.enc2) |*e2| e2.dims.B = B_cur;
+        if (self.dec2) |*d2| d2.dims.B = B_cur;
         self.dec.dims.B = B_cur;
         self.dec.dims.T = T_cur;
         self.main.dims.B = B_cur;
@@ -275,9 +340,19 @@ pub const Model = struct {
         try self.dev.download(f32, host, self.loss_tok.slice(0, host.len));
     }
 
-    /// Mean chunk length (bytes per chunk) of the last forward pass.
+    /// Mean L1 chunk length (bytes per chunk) of the last forward pass.
     pub fn bytesPerChunk(self: *const Model) f64 {
         return @as(f64, @floatFromInt(self.chunks_bytes)) / @as(f64, @floatFromInt(@max(1, self.chunks)));
+    }
+
+    /// Mean L2 super-chunk length in L1 chunks (only meaningful when c.hasLevel2()).
+    pub fn chunksPerChunk2(self: *const Model) f64 {
+        return @as(f64, @floatFromInt(self.chunks)) / @as(f64, @floatFromInt(@max(1, self.chunks2)));
+    }
+
+    /// Mean L2 super-chunk length in bytes (only meaningful when c.hasLevel2()).
+    pub fn bytesPerChunk2(self: *const Model) f64 {
+        return @as(f64, @floatFromInt(self.chunks_bytes)) / @as(f64, @floatFromInt(@max(1, self.chunks2)));
     }
 
     pub fn forward(self: *Model, want_grad: bool) !void {
@@ -312,43 +387,95 @@ pub const Model = struct {
         self.chunks = chunks;
         self.chunks_bytes = N;
 
-        self.main.dims.B = B;
-        self.main.dims.T = Tc;
-        try dev.launch(k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
-        try self.main.forward(dev, k, P);
-        const main_out = if (c.mem.enabled()) blk: {
-            const fm_dst = if (self.main_hi) |*mh| mh.input() else self.fm_out;
-            const n_str = @min(self.mem_streams, B);
-            std.debug.assert(B % n_str == 0);
-            const l_seq_c = (B / n_str) * Tc;
-            try self.fm.forwardMasked(dev, k, P, self.main.output(), fm_dst, n_str, l_seq_c, c.eps, self.mem_write, want_grad, self.ccount.ptr, Tc, chunks);
-            if (self.main_hi) |*mh| {
-                mh.dims.B = B;
-                mh.dims.T = Tc;
-                mh.dims.ccount_ptr = self.ccount.ptr;
-                mh.dims.n_valid = chunks;
-                mh.dims.want_grad = want_grad;
-                mh.moe = if (self.moe) |*mo| mo else null;
-                if (self.moe) |*mo| if (mo.addon) |ad| {
-                    if (ad.active and ad.n_claimed > 0 and ad.c.sig_power > 0.0) {
-                        try dev.launch(k.addon_byte_sig_chunks, .{ @intCast(B), 1, 1 }, .{ 16, 1, 1 }, 0, .{
-                            self.inputs.ptr, self.cstart.ptr, self.ccount.ptr, ad.sig_cur_d.ptr,
-                            ci(B),           ci(T),           ci(Tc),          addonmod.sig_ema,
-                        });
-                        ad.sig_ready = true;
-                    } else {
-                        ad.sig_ready = false;
-                    }
-                };
-                defer if (self.moe) |*mo| if (mo.addon) |ad| {
-                    ad.sig_ready = false;
-                };
-                try mh.forward(dev, k, P);
-                break :blk mh.output();
+        const main_out = if (c.hasLevel2()) blk_l2: {
+            const e2 = &self.enc2.?;
+            const d2 = &self.dec2.?;
+            e2.dims.B = B;
+            e2.dims.T = Tc;
+            try dev.launch(k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, e2.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            try e2.forward(dev, k, P);
+            const h2 = e2.output();
+            const N1 = B * Tc;
+            try dev.gemm(false, false, N1, d, d, 1, h2, t(P, lay.wq2), 0, self.qr2);
+            try dev.gemm(false, false, N1, d, d, 1, h2, t(P, lay.wk2), 0, self.kr2);
+            try dev.launch(k.route_fwd, grid1(N1 * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qr2.ptr, self.kr2.ptr, self.prob2.ptr, ci(B), ci(Tc), ci(d) });
+            if (want_grad) try dev.zero(f32, self.scalar);
+            const psum2_ptr: u64 = if (want_grad) self.scalar.ptr else 0;
+            try dev.launch(k.segment_scan_var, grid1(B, 64), .{ 64, 1, 1 }, 0, .{
+                self.prob2.ptr, self.ccount.ptr, self.bnd2.ptr, self.cid2.ptr, self.cstart2.ptr, self.ccount2.ptr,
+                psum2_ptr,      ci(B),           ci(Tc),        ci(c.n_max2),
+            });
+            try dev.download(i32, self.host_counts2[0..B], self.ccount2.slice(0, B));
+            var Tc2: usize = 1;
+            var chunks2: usize = 0;
+            for (self.host_counts2[0..B]) |n| {
+                Tc2 = @max(Tc2, @as(usize, @intCast(n)));
+                chunks2 += @intCast(n);
             }
-            break :blk self.fm_out;
-        } else self.main.output();
-        if (self.aux.nh > 0) try self.aux.forward(dev, k, P, main_out, self.main.input(), self.ccount, self.host_counts[0..B], B, Tc, want_grad);
+            self.Tc2 = Tc2;
+            self.chunks2 = chunks2;
+            if (want_grad) {
+                var psum2: [1]f32 = undefined;
+                try dev.download(f32, &psum2, self.scalar);
+                const nc1: f64 = @floatFromInt(chunks);
+                const G2: f64 = @as(f64, psum2[0]) / nc1;
+                const F2 = @as(f64, @floatFromInt(chunks2)) / nc1;
+                const R2: f64 = c.target_ratio2;
+                self.ratio_loss2 = R2 / (R2 - 1) * ((R2 - 1) * F2 * G2 + (1 - F2) * (1 - G2));
+                self.dp_extra2 = @floatCast(c.ratio_weight2 * R2 / (R2 - 1) * ((R2 - 1) * F2 - (1 - F2)) / nc1);
+            }
+            self.main.dims.B = B;
+            self.main.dims.T = Tc2;
+            try dev.launch(k.gather_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.main.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            try self.main.forward(dev, k, P);
+            const zhat2 = self.main.output();
+            if (self.aux.nh > 0) try self.aux.forward(dev, k, P, zhat2, self.main.input(), self.ccount2, self.host_counts2[0..B], B, Tc2, want_grad);
+            try dev.launch(k.ema_fwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ zhat2.ptr, self.prob2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.zs2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            d2.dims.B = B;
+            d2.dims.T = Tc;
+            try dev.launch(k.dechunk_fwd_var, grid1(N1 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.zs2.ptr, self.cid2.ptr, d2.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            try d2.forward(dev, k, P);
+            break :blk_l2 d2.output();
+        } else blk_l1: {
+            self.main.dims.B = B;
+            self.main.dims.T = Tc;
+            try dev.launch(k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            try self.main.forward(dev, k, P);
+            const mo_out = if (c.mem.enabled()) blk: {
+                const fm_dst = if (self.main_hi) |*mh| mh.input() else self.fm_out;
+                const n_str = @min(self.mem_streams, B);
+                std.debug.assert(B % n_str == 0);
+                const l_seq_c = (B / n_str) * Tc;
+                try self.fm.forwardMasked(dev, k, P, self.main.output(), fm_dst, n_str, l_seq_c, c.eps, self.mem_write, want_grad, self.ccount.ptr, Tc, chunks);
+                if (self.main_hi) |*mh| {
+                    mh.dims.B = B;
+                    mh.dims.T = Tc;
+                    mh.dims.ccount_ptr = self.ccount.ptr;
+                    mh.dims.n_valid = chunks;
+                    mh.dims.want_grad = want_grad;
+                    mh.moe = if (self.moe) |*mo| mo else null;
+                    if (self.moe) |*mo| if (mo.addon) |ad| {
+                        if (ad.active and ad.n_claimed > 0 and ad.c.sig_power > 0.0) {
+                            try dev.launch(k.addon_byte_sig_chunks, .{ @intCast(B), 1, 1 }, .{ 16, 1, 1 }, 0, .{
+                                self.inputs.ptr, self.cstart.ptr, self.ccount.ptr, ad.sig_cur_d.ptr,
+                                ci(B),           ci(T),           ci(Tc),          addonmod.sig_ema,
+                            });
+                            ad.sig_ready = true;
+                        } else {
+                            ad.sig_ready = false;
+                        }
+                    };
+                    defer if (self.moe) |*mo| if (mo.addon) |ad| {
+                        ad.sig_ready = false;
+                    };
+                    try mh.forward(dev, k, P);
+                    break :blk mh.output();
+                }
+                break :blk self.fm_out;
+            } else self.main.output();
+            if (self.aux.nh > 0) try self.aux.forward(dev, k, P, mo_out, self.main.input(), self.ccount, self.host_counts[0..B], B, Tc, want_grad);
+            break :blk_l1 mo_out;
+        };
         try dev.launch(k.ema_fwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ main_out.ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.zs.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try dev.launch(k.dechunk_fwd, grid1(N * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.zs.ptr, self.cid.ptr, self.dec.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
         try self.dec.forward(dev, k, P);
@@ -419,23 +546,50 @@ pub const Model = struct {
         try dev.launch(k.dechunk_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.dx.ptr, self.zs.ptr, self.cid.ptr, self.bnd.ptr, self.dzs.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         if (!scoped_hi) try dev.copy(f32, self.dh.slice(0, N * d), self.dx.slice(0, N * d));
         // smoothing -> d(main output) into dx (reused as chunk gradient buffer [B, Tc, d])
-        const main_out = if (self.main_hi) |*mh| mh.output() else if (c.mem.enabled()) self.fm_out else self.main.output();
+        const main_out = if (c.hasLevel2()) self.dec2.?.output() else if (self.main_hi) |*mh| mh.output() else if (c.mem.enabled()) self.fm_out else self.main.output();
         const dmain = self.dx.slice(0, B * Tc * d);
         try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ main_out.ptr, self.zs.ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.dzs.ptr, dmain.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
-        if (!scoped_hi and self.aux.nh > 0) try self.aux.backward(dev, P, G, main_out, dmain, B * Tc);
-        if (c.mem.enabled()) {
-            if (self.main_hi) |*mh| {
-                mh.moe = if (self.moe) |*mo| mo else null;
-                if (scoped_hi) {
-                    try mh.backwardEx(dev, k, P, G, self.ws, dmain, true, scope == .addon_only, true, scope == .main_moe and allow_wrt, true);
-                    return;
+        if (c.hasLevel2()) {
+            const N1 = B * Tc;
+            const Tc2 = self.Tc2;
+            const e2 = &self.enc2.?;
+            const d2 = &self.dec2.?;
+            const h2 = e2.output();
+            try d2.backward(dev, k, P, G, self.ws, dmain);
+            try dev.zero(f32, self.dprob2.slice(0, N1));
+            try dev.zero(f32, self.dzs2.slice(0, B * Tc2 * d));
+            try dev.launch(k.dechunk_bwd_var, grid1(N1 * 32, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.zs2.ptr, self.cid2.ptr, self.bnd2.ptr, self.dzs2.ptr, self.dprob2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            try dev.copy(f32, self.dh2.slice(0, N1 * d), dmain);
+            const dmain2 = self.dx.slice(0, B * Tc2 * d);
+            try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ self.main.output().ptr, self.zs2.ptr, self.prob2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.dzs2.ptr, dmain2.ptr, self.dprob2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            if (self.aux.nh > 0) try self.aux.backward(dev, P, G, self.main.output(), dmain2, B * Tc2);
+            try self.main.backward(dev, k, P, G, self.ws, dmain2);
+            try dev.launch(k.scatter_add_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ dmain2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.dh2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            const dq2 = self.ws.dO.slice(0, N1 * d);
+            const dk2 = self.ws.dh.slice(0, N1 * d);
+            try dev.launch(k.route_bwd_var, grid1(N1 * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qr2.ptr, self.kr2.ptr, self.dprob2.ptr, self.ccount.ptr, self.dp_extra2, dq2.ptr, dk2.ptr, ci(B), ci(Tc), ci(d) });
+            try dev.gemm(true, false, d, d, N1, 1, h2, dq2, 0, t(G, lay.wq2));
+            try dev.gemm(true, false, d, d, N1, 1, h2, dk2, 0, t(G, lay.wk2));
+            try dev.gemm(false, true, N1, d, d, 1, dq2, t(P, lay.wq2), 1, self.dh2);
+            try dev.gemm(false, true, N1, d, d, 1, dk2, t(P, lay.wk2), 1, self.dh2);
+            try e2.backward(dev, k, P, G, self.ws, self.dh2.slice(0, N1 * d));
+            try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.dh2.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+        } else {
+            if (!scoped_hi and self.aux.nh > 0) try self.aux.backward(dev, P, G, main_out, dmain, B * Tc);
+            if (c.mem.enabled()) {
+                if (self.main_hi) |*mh| {
+                    mh.moe = if (self.moe) |*mo| mo else null;
+                    if (scoped_hi) {
+                        try mh.backwardEx(dev, k, P, G, self.ws, dmain, true, scope == .addon_only, true, scope == .main_moe and allow_wrt, true);
+                        return;
+                    }
+                    try mh.backward(dev, k, P, G, self.ws, dmain);
                 }
-                try mh.backward(dev, k, P, G, self.ws, dmain);
+                try self.fm.backward(dev, k, P, G, self.main.output(), dmain);
             }
-            try self.fm.backward(dev, k, P, G, self.main.output(), dmain);
+            try self.main.backward(dev, k, P, G, self.ws, dmain);
+            try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         }
-        try self.main.backward(dev, k, P, G, self.ws, dmain);
-        try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         // routing (dq -> qr buffer is still needed: write dq/dk into ws scratch)
         const dq = self.ws.dO.slice(0, N * d);
         const dk = self.ws.dh.slice(0, N * d);
@@ -1130,6 +1284,10 @@ test "B-det GPU loss and gradients match the CPU reference" {
     try compareWithReference(ref_bdet.test_config);
 }
 
+test "B-det 2-level GPU loss and gradients match the CPU reference" {
+    try compareWithReference(ref_bdet.test_config_l2);
+}
+
 test "B-det GPU matches the CPU reference with auxiliary prediction (A) and probes (C)" {
     var c = ref_bdet.test_config;
     c.aux = .{ .weight = 0.7, .horizons = .{ 1, 2, 0, 0 } };
@@ -1144,7 +1302,7 @@ fn compareWithReference(c: bc.BdetConfig) !void {
     defer dev.deinit();
     try dev.setTf32(false);
     const B = 2;
-    const T = c.seq_len;
+    const T: usize = c.seq_len;
     var model = try Model.init(gpa, &dev, c, B);
     defer model.deinit();
     const lay = &model.lay;
@@ -1156,34 +1314,41 @@ fn compareWithReference(c: bc.BdetConfig) !void {
     for (p32, p64) |*a, b| a.* = @floatCast(b);
     for (p64, p32) |*a, b| a.* = b; // identical (f32-representable) parameters on both sides
 
-    var inputs: [B * 13]u32 = undefined;
-    var targets: [B * 13]u32 = undefined;
+    const inputs = try gpa.alloc(u32, B * T);
+    defer gpa.free(inputs);
+    const targets = try gpa.alloc(u32, B * T);
+    defer gpa.free(targets);
     var rng = Rng.init(3);
-    ref.testBatch(&rng, &inputs, &targets, B, T);
-    var in32: [B * 13]i32 = undefined;
-    var tg32: [B * 13]i32 = undefined;
-    for (&in32, inputs) |*a, b| a.* = @intCast(b);
-    for (&tg32, targets) |*a, b| a.* = @intCast(b);
+    ref.testBatch(&rng, inputs, targets, B, T);
+    const in32 = try gpa.alloc(i32, B * T);
+    defer gpa.free(in32);
+    const tg32 = try gpa.alloc(i32, B * T);
+    defer gpa.free(tg32);
+    for (in32, inputs) |*a, b| a.* = @intCast(b);
+    for (tg32, targets) |*a, b| a.* = @intCast(b);
 
     var r = ref_bdet.RefBdet.init(gpa, c, lay, B, T);
     defer r.deinit();
     const g64 = try gpa.alloc(f64, lay.total);
     defer gpa.free(g64);
-    const res = try r.lossAndGrad(p64, &inputs, &targets, g64);
+    const res = try r.lossAndGrad(p64, inputs, targets, g64);
 
     try model.setParams(p32);
-    try model.setBatch(&in32, &tg32);
+    try model.setBatch(in32, tg32);
     try model.forward(true);
     try model.backward();
     try testing.expectEqual(res.chunks, model.chunks);
-    var losses: [B * 13]f32 = undefined;
-    try model.getLosses(&losses);
+    if (c.hasLevel2()) try testing.expectEqual(res.chunks2, model.chunks2);
+    const losses = try gpa.alloc(f32, B * T);
+    defer gpa.free(losses);
+    try model.getLosses(losses);
     var ce: f64 = 0;
     for (losses) |x| ce += x;
     ce /= @floatFromInt(B * T);
     try testing.expectApproxEqRel(res.ce, ce, 1e-5);
     const aux_in_loss = if (c.aux.probe) 0 else res.aux;
-    try testing.expectApproxEqRel(res.loss - res.ce - aux_in_loss, c.ratio_weight * model.ratio_loss, 1e-5);
+    const ratio_gpu = c.ratio_weight * model.ratio_loss + (if (c.hasLevel2()) c.ratio_weight2 * model.ratio_loss2 else 0);
+    try testing.expectApproxEqRel(res.loss - res.ce - aux_in_loss, ratio_gpu, 1e-5);
     if (c.aux.enabled()) {
         try testing.expect(res.aux > 0);
         try testing.expectApproxEqRel(res.aux, model.aux.weightedLoss(), 1e-5);

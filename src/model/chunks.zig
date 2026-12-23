@@ -145,16 +145,22 @@ const RunSummary = struct {
         arch: []const u8,
         d_model: u32,
         enc_layers: u32 = 0,
+        enc2_layers: u32 = 0,
         main_layers: u32 = 0,
+        dec2_layers: u32 = 0,
         dec_layers: u32 = 0,
         n_heads: u32,
         d_ff: u32,
         seq_len: u32,
         enc_window: u32 = 0,
+        mid_window: u32 = 31,
         dec_window: u32 = 0,
         n_max: u32 = 0,
+        n_max2: u32 = 16,
         target_ratio: f32 = 0,
+        target_ratio2: f32 = 4,
         ratio_weight: f32 = 0,
+        ratio_weight2: f32 = 0.03,
         aux: ?@import("auxpred.zig").SummaryAux = null,
     },
     result: struct { val_bpb: f64 },
@@ -204,13 +210,19 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
         .n_heads = m.n_heads,
         .d_ff = m.d_ff,
         .enc_layers = m.enc_layers,
+        .enc2_layers = m.enc2_layers,
         .main_layers = m.main_layers,
+        .dec2_layers = m.dec2_layers,
         .dec_layers = m.dec_layers,
         .enc_window = m.enc_window,
+        .mid_window = m.mid_window,
         .dec_window = m.dec_window,
         .n_max = m.n_max,
+        .n_max2 = m.n_max2,
         .target_ratio = m.target_ratio,
+        .target_ratio2 = m.target_ratio2,
         .ratio_weight = m.ratio_weight,
+        .ratio_weight2 = m.ratio_weight2,
         .seq_len = m.seq_len,
         .aux = try @import("auxpred.zig").SummaryAux.config(m.aux),
     };
@@ -254,8 +266,16 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
     defer gpa.free(losses);
     const bnd = try gpa.alloc(i32, B * T);
     defer gpa.free(bnd);
+    const has_l2 = c.hasLevel2();
+    const cstart1: []i32 = if (has_l2) try gpa.alloc(i32, B * T) else &.{};
+    defer if (has_l2) gpa.free(cstart1);
+    const cstart2: []i32 = if (has_l2) try gpa.alloc(i32, B * T) else &.{};
+    defer if (has_l2) gpa.free(cstart2);
+    const bnd2_bytes: []i32 = if (has_l2) try gpa.alloc(i32, T) else &.{};
+    defer if (has_l2) gpa.free(bnd2_bytes);
 
     var st: Stats = .{};
+    var st2: Stats = .{};
     var bits: f64 = 0;
     var doc: usize = 0;
     while (doc < docs) {
@@ -273,9 +293,24 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
         try model.forward(false);
         try model.getLosses(losses);
         try dev.download(i32, bnd, model.bnd);
+        if (has_l2) {
+            try dev.download(i32, cstart1, model.cstart);
+            try dev.download(i32, cstart2[0 .. B * model.Tc], model.cstart2.slice(0, B * model.Tc));
+        }
         for (0..n) |b| {
             for (losses[b * T ..][0..T]) |x| bits += x;
-            st.addDoc(bnd[b * T ..][0..T], labels[(doc + b) * T ..][0..T], c.n_max);
+            const lab = labels[(doc + b) * T ..][0..T];
+            st.addDoc(bnd[b * T ..][0..T], lab, c.n_max);
+            if (has_l2) {
+                @memset(bnd2_bytes, 0);
+                const k2: usize = @intCast(model.host_counts2[b]);
+                for (0..k2) |m2| {
+                    const c1_idx: usize = @intCast(cstart2[b * model.Tc + m2]);
+                    const byte_pos: usize = @intCast(cstart1[b * T + c1_idx]);
+                    bnd2_bytes[byte_pos] = 1;
+                }
+                st2.addDoc(bnd2_bytes, lab, c.n_max * c.n_max2);
+            }
         }
         doc += n;
     }
@@ -284,7 +319,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
     // ---- report ----
     const npos: f64 = @floatFromInt(st.positions);
     try log.print("run {s}: {d} val docs, val BPB {d:.4} (summary.json: {d:.4})\n", .{ run_name, docs, val_bpb, rs.result.val_bpb });
-    try log.print("chunks: {d:.3} bytes/chunk, {d:.2}% forced by n_max={d}\n", .{
+    try log.print("chunks (L1): {d:.3} bytes/chunk, {d:.2}% forced by n_max={d}\n", .{
         @as(f64, @floatFromInt(docs * T)) / @as(f64, @floatFromInt(st.chunks)), 100 * @as(f64, @floatFromInt(st.forced)) / @as(f64, @floatFromInt(st.chunks)), c.n_max,
     });
     try log.print("predicted boundary rate {d:.4} (1 per {d:.2} bytes)\n\n", .{ @as(f64, @floatFromInt(st.predicted)) / npos, npos / @as(f64, @floatFromInt(st.predicted)) });
@@ -296,6 +331,23 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
         });
         for (st.counts[l]) |cc| try log.print(" {d:.3}", .{cc.f1()});
         try log.writeAll("\n");
+    }
+    if (has_l2) {
+        const npos2: f64 = @floatFromInt(st2.positions);
+        try log.print("\nchunks (L2): {d:.3} bytes/chunk2 ({d:.3} L1-chunks/chunk2)\n", .{
+            @as(f64, @floatFromInt(docs * T)) / @as(f64, @floatFromInt(st2.chunks)),
+            @as(f64, @floatFromInt(st.chunks)) / @as(f64, @floatFromInt(st2.chunks)),
+        });
+        try log.print("predicted L2 boundary rate {d:.4} (1 per {d:.2} bytes)\n", .{ @as(f64, @floatFromInt(st2.predicted)) / npos2, npos2 / @as(f64, @floatFromInt(@max(1, st2.predicted))) });
+        try log.print("{s:<9} {s:>9} {s:>7} {s:>7} {s:>7} {s:>7} {s:>7}   F1 at label offset -2..+2\n", .{ "level", "true rate", "P", "R", "F1", "chance", "oracle" });
+        for (0..n_levels) |l| {
+            const c0 = st2.counts[l][max_offset];
+            try log.print("{s:<9} {d:>9.4} {d:>7.4} {d:>7.4} {d:>7.4} {d:>7.4} {d:>7.4}  ", .{
+                level_names[l], @as(f64, @floatFromInt(st2.true_ends[l])) / npos2, c0.precision(), c0.recall(), c0.f1(), st2.chanceF1(l), oracle[l],
+            });
+            for (st2.counts[l]) |cc| try log.print(" {d:.3}", .{cc.f1()});
+            try log.writeAll("\n");
+        }
     }
     try log.writeAll("(oracle = exact posterior with the whole document, threshold 0.5; the model is causal)\n");
     try log.writeAll("chunk lengths:");
@@ -341,6 +393,34 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
     var hist: [65]u64 = st.chunk_len;
     try j.key("chunk_len_hist");
     try j.intArray(&hist);
+    if (has_l2) {
+        const npos2: f64 = @floatFromInt(st2.positions);
+        try j.key("level2");
+        try j.beginObject();
+        try j.fieldFloat("bytes_per_chunk2", @as(f64, @floatFromInt(docs * T)) / @as(f64, @floatFromInt(st2.chunks)));
+        try j.fieldFloat("chunks1_per_chunk2", @as(f64, @floatFromInt(st.chunks)) / @as(f64, @floatFromInt(st2.chunks)));
+        try j.fieldFloat("predicted_rate", @as(f64, @floatFromInt(st2.predicted)) / npos2);
+        try j.key("levels");
+        try j.beginArray();
+        for (0..n_levels) |l| {
+            const c0 = st2.counts[l][max_offset];
+            try j.beginObject();
+            try j.fieldStr("name", level_names[l]);
+            try j.fieldFloat("true_rate", @as(f64, @floatFromInt(st2.true_ends[l])) / npos2);
+            try j.fieldFloat("precision", c0.precision());
+            try j.fieldFloat("recall", c0.recall());
+            try j.fieldFloat("f1", c0.f1());
+            try j.fieldFloat("chance_f1", st2.chanceF1(l));
+            try j.fieldFloat("oracle_f1", oracle[l]);
+            var by_off2: [n_offsets]f64 = undefined;
+            for (st2.counts[l], 0..) |cc, oi| by_off2[oi] = cc.f1();
+            try j.key("f1_by_offset");
+            try j.floatArray(&by_off2);
+            try j.endObject();
+        }
+        try j.endArray();
+        try j.endObject();
+    }
     try j.endObject();
     try fw.interface.writeAll("\n");
     try fw.interface.flush();

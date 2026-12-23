@@ -38,6 +38,17 @@ pub const BdetConfig = struct {
     /// Target bytes per chunk for the ratio loss.
     target_ratio: f32 = 4,
     ratio_weight: f32 = 0.03,
+    /// Optional Level-2 recursive hierarchy (enc2 -> route2 -> main -> dec2) over Level-1 chunks.
+    /// When `enc2_layers > 0` (and `dec2_layers > 0`), `main` attends globally over L2 super-chunks.
+    enc2_layers: u32 = 0,
+    dec2_layers: u32 = 0,
+    /// Attention window (in L1 chunks) of enc2 and dec2 layers.
+    mid_window: u32 = 31,
+    /// Maximum L1 chunks per L2 super-chunk (forced boundary).
+    n_max2: u32 = 16,
+    /// Target L1 chunks per L2 super-chunk for the L2 ratio loss.
+    target_ratio2: f32 = 4,
+    ratio_weight2: f32 = 0.03,
     seq_len: u32 = 4096,
     rope_base: f32 = 10000,
     eps: f32 = 1e-5,
@@ -52,16 +63,25 @@ pub const BdetConfig = struct {
     /// Optional sparse routed residual FFN experts attached to `main_hi` layers strictly above FastMem (N7).
     moe: slowmoe.MoeConfig = .{},
 
+    pub fn hasLevel2(c: BdetConfig) bool {
+        return c.enc2_layers > 0 or c.dec2_layers > 0;
+    }
+
     pub fn headDim(c: BdetConfig) u32 {
         return c.d_model / c.n_heads;
     }
 
     pub fn validate(c: BdetConfig) error{InvalidConfig}!void {
         const D = c.headDim();
+        const total_layers = c.enc_layers + c.enc2_layers + c.main_layers + c.dec2_layers + c.dec_layers;
         const ok = c.n_heads > 0 and c.d_model % c.n_heads == 0 and (D == 32 or D == 64) and c.d_model <= 512 and
             c.enc_layers > 0 and c.main_layers > 0 and c.dec_layers > 0 and c.n_max >= 1 and c.target_ratio > 1 and
-            c.enc_layers + c.main_layers + c.dec_layers <= 64;
+            total_layers <= 64;
         if (!ok) return error.InvalidConfig;
+        if (c.hasLevel2()) {
+            if (c.enc2_layers == 0 or c.dec2_layers == 0 or c.n_max2 < 1 or c.target_ratio2 <= 1) return error.InvalidConfig;
+            if (c.mem.enabled() or c.moe.enabled()) return error.InvalidConfig;
+        }
         try c.aux.validate();
         try c.mem.validate();
         try c.moe.validate();
@@ -80,7 +100,11 @@ pub const Layout = struct {
     enc: []LayerParams,
     wq: Tensor,
     wk: Tensor,
+    enc2: []LayerParams,
+    wq2: Tensor,
+    wk2: Tensor,
     main: []LayerParams,
+    dec2: []LayerParams,
     dec: []LayerParams,
     gf: Tensor,
     wout: Tensor,
@@ -125,8 +149,24 @@ pub const Layout = struct {
         errdefer gpa.free(self.enc);
         self.wq = try T.t(&off, &list, gpa, d, d, false);
         self.wk = try T.t(&off, &list, gpa, d, d, false);
+        if (c.hasLevel2()) {
+            self.enc2 = try T.layers(&off, &list, gpa, c.enc2_layers, d, c.d_ff);
+            self.wq2 = try T.t(&off, &list, gpa, d, d, false);
+            self.wk2 = try T.t(&off, &list, gpa, d, d, false);
+        } else {
+            self.enc2 = &.{};
+            self.wq2 = .{ .off = 0, .rows = 0, .cols = 0, .decay = false };
+            self.wk2 = .{ .off = 0, .rows = 0, .cols = 0, .decay = false };
+        }
+        errdefer if (self.enc2.len > 0) gpa.free(self.enc2);
         self.main = try T.layers(&off, &list, gpa, c.main_layers, d, c.d_ff);
         errdefer gpa.free(self.main);
+        if (c.hasLevel2()) {
+            self.dec2 = try T.layers(&off, &list, gpa, c.dec2_layers, d, c.d_ff);
+        } else {
+            self.dec2 = &.{};
+        }
+        errdefer if (self.dec2.len > 0) gpa.free(self.dec2);
         self.dec = try T.layers(&off, &list, gpa, c.dec_layers, d, c.d_ff);
         errdefer gpa.free(self.dec);
         self.gf = try T.t(&off, &list, gpa, 1, d, false);
@@ -153,7 +193,9 @@ pub const Layout = struct {
 
     pub fn deinit(self: *Layout, gpa: std.mem.Allocator) void {
         gpa.free(self.enc);
+        if (self.enc2.len > 0) gpa.free(self.enc2);
         gpa.free(self.main);
+        if (self.dec2.len > 0) gpa.free(self.dec2);
         gpa.free(self.dec);
         if (self.moe.len > 0) gpa.free(self.moe);
         gpa.free(self.tensors);
@@ -172,17 +214,18 @@ pub fn initParams(lay: *const Layout, c: BdetConfig, params: []f32, seed: u64) v
     const Rng = @import("../core/rng.zig").Rng;
     var rng = Rng.init(seed);
     @memset(params, 0);
-    const L: f64 = @floatFromInt(c.enc_layers + c.main_layers + c.dec_layers);
+    const L: f64 = @floatFromInt(c.enc_layers + c.enc2_layers + c.main_layers + c.dec2_layers + c.dec_layers);
     const rs = 1.0 / @sqrt(2.0 * L);
+    const has_l2 = c.hasLevel2();
     for (lay.tensors) |t| {
         const dst = params[t.off..][0..t.len()];
         if (t.rows == 1) {
             @memset(dst, 1);
-        } else if (t.off == lay.wq.off or t.off == lay.wk.off) {
+        } else if (t.off == lay.wq.off or t.off == lay.wk.off or (has_l2 and (t.off == lay.wq2.off or t.off == lay.wk2.off))) {
             for (0..t.rows) |i| dst[i * t.cols + i] = 1;
         } else {
             var sd: f64 = 0.02;
-            for ([_][]LayerParams{ lay.enc, lay.main, lay.dec }) |group| for (group) |lp| {
+            for ([_][]LayerParams{ lay.enc, lay.enc2, lay.main, lay.dec2, lay.dec }) |group| for (group) |lp| {
                 if (t.off == lp.wo.off or t.off == lp.w2.off) sd *= rs;
             };
             for (dst) |*x| {
@@ -196,18 +239,31 @@ pub fn initParams(lay: *const Layout, c: BdetConfig, params: []f32, seed: u64) v
     if (lay.moe.len > 0) slowmoe.scaleInitParams(lay.moe, params, rs);
 }
 
-/// Analytic forward FLOPs per byte given the mean chunk length (bytes per chunk).
+/// Analytic forward FLOPs per byte given the mean L1 chunk length (bytes per chunk).
 pub fn forwardFlopsPerByte(c: BdetConfig, bytes_per_chunk: f64) f64 {
+    return forwardFlopsPerByte2(c, bytes_per_chunk, c.target_ratio2);
+}
+
+/// Analytic forward FLOPs per byte for 1-level or 2-level B-det given L1 bytes/chunk and L2 chunks1/chunk2.
+pub fn forwardFlopsPerByte2(c: BdetConfig, bytes_per_chunk: f64, chunks1_per_chunk2: f64) f64 {
     const d: f64 = @floatFromInt(c.d_model);
     const ff: f64 = @floatFromInt(c.d_ff);
     const layer_mat = 2 * (d * 3 * d + d * d + 2 * d * ff);
     const T: f64 = @floatFromInt(c.seq_len);
-    const Tc = T / bytes_per_chunk;
-    const local = @as(f64, @floatFromInt(c.enc_layers)) * (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.enc_window)) + 1, T / 2)) +
+    const Tc1 = T / bytes_per_chunk;
+    const local1 = @as(f64, @floatFromInt(c.enc_layers)) * (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.enc_window)) + 1, T / 2)) +
         @as(f64, @floatFromInt(c.dec_layers)) * (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.dec_window)) + 1, T / 2));
-    const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc + 1) / 2) / bytes_per_chunk;
+    if (c.hasLevel2()) {
+        const Tc2 = Tc1 / chunks1_per_chunk2;
+        const local2 = @as(f64, @floatFromInt(c.enc2_layers + c.dec2_layers)) *
+            (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.mid_window)) + 1, Tc1 / 2)) / bytes_per_chunk;
+        const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc2 + 1) / 2) / (bytes_per_chunk * chunks1_per_chunk2);
+        const route2 = (2 * 2 * d * d) / bytes_per_chunk;
+        return local1 + local2 + main + route2 + 2 * 2 * d * d + 2 * d * 256;
+    }
+    const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc1 + 1) / 2) / bytes_per_chunk;
     const mem_f = c.mem.flopsPerByte(c.d_model) / bytes_per_chunk;
     const n_hi: f64 = if (c.moe.enabled()) @floatFromInt(c.main_layers - c.mem.insertAfter(c.main_layers)) else 0;
     const moe_f = n_hi * c.moe.flopsPerChunk(c.d_model) / bytes_per_chunk;
-    return local + main + mem_f + moe_f + 2 * 2 * d * d + 2 * d * 256;
+    return local1 + main + mem_f + moe_f + 2 * 2 * d * d + 2 * d * 256;
 }

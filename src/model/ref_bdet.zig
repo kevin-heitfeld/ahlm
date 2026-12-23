@@ -13,10 +13,11 @@ const p = ref.p;
 const g = ref.g;
 
 pub const Result = struct {
-    loss: f64, // cross-entropy + ratio_weight * ratio loss (+ aux unless probing)
+    loss: f64, // cross-entropy + ratio_weight * ratio loss (+ ratio2 + aux unless probing)
     ce: f64, // mean cross-entropy (nats)
     aux: f64 = 0, // aux weight * L_aux
     chunks: usize,
+    chunks2: usize = 0,
 };
 
 pub const RefBdet = struct {
@@ -27,6 +28,8 @@ pub const RefBdet = struct {
     T: usize,
     /// Boundary pattern of the last forward pass (B*T), for tests.
     last_bnd: []u8 = &.{},
+    /// Level-2 boundary pattern of the last forward pass (concatenated over B sequences, len = chunks), for tests.
+    last_bnd2: []u8 = &.{},
     /// Auxiliary targets of the last forward pass (per sequence), and an override for
     /// finite-difference tests: the targets are stop-gradient, so the check holds them fixed.
     last_targets: []const []const f64 = &.{},
@@ -58,13 +61,16 @@ pub const RefBdet = struct {
         const V: usize = 256;
         const dm: ref.StackDims = .{ .d = d, .ff = c.d_ff, .H = c.n_heads, .rope_base = c.rope_base, .eps = c.eps };
         var w_enc: [64]u32 = undefined;
+        var w_mid: [64]u32 = undefined;
         var w_dec: [64]u32 = undefined;
         var w_main: [64]u32 = undefined;
         for (0..64) |i| {
             w_enc[i] = c.enc_window;
+            w_mid[i] = c.mid_window;
             w_dec[i] = c.dec_window;
             w_main[i] = std.math.maxInt(u32);
         }
+        const has_l2 = c.hasLevel2();
 
         // ---- encoder ----
         const x0 = try self.zeros(N * d);
@@ -122,18 +128,116 @@ pub const RefBdet = struct {
         }
         self.last_bnd = bnd;
 
-        // ---- main network per sequence, EMA smoothing ----
+        // ---- main network (or L2 enc2 -> route2 -> main -> dec2) per sequence, EMA smoothing ----
         const zs = try a.alloc([]f64, B);
         const zhat = try a.alloc([]f64, B);
         const xcs = try a.alloc([]f64, B);
         const mains = try a.alloc(ref.StackCache, B);
+        // Optional L2 caches per sequence
+        const enc2s = try a.alloc(ref.StackCache, B);
+        const dec2s = try a.alloc(ref.StackCache, B);
+        const qr2s = try a.alloc([]f64, B);
+        const kr2s = try a.alloc([]f64, B);
+        const prob2s = try a.alloc([]f64, B);
+        const bnd2s = try a.alloc([]u8, B);
+        const cid2s = try a.alloc([]usize, B);
+        const starts2s = try a.alloc([]usize, B);
+        const kcount2 = try a.alloc(usize, B);
+        const xcs2 = try a.alloc([]f64, B);
+        const zhat2s = try a.alloc([]f64, B);
+        const zs2s = try a.alloc([]f64, B);
+        const conf2s = try a.alloc([]f64, B);
+        var chunks2: usize = 0;
+        var G2: f64 = 0;
+        const bnd2_flat: []u8 = if (has_l2) try a.alloc(u8, chunks) else &.{};
+        var bnd2_off: usize = 0;
+
         for (0..B) |b| {
             const K = kcount[b];
             const xc = try self.zeros(K * d);
             for (0..K) |j| @memcpy(xc[j * d ..][0..d], h[(b * T + starts[b * T + j]) * d ..][0..d]);
             xcs[b] = xc;
-            mains[b] = try ref.stackForward(a, params, lay.main, w_main[0..lay.main.len], dm, xc, 1, K);
-            zhat[b] = mains[b].out;
+            if (has_l2) {
+                enc2s[b] = try ref.stackForward(a, params, lay.enc2, w_mid[0..lay.enc2.len], dm, xc, 1, K);
+                const h2 = enc2s[b].out;
+                const qr2 = try self.zeros(K * d);
+                const kr2 = try self.zeros(K * d);
+                ref.matmul(h2, p(params, lay.wq2), qr2, K, d, d);
+                ref.matmul(h2, p(params, lay.wk2), kr2, K, d, d);
+                qr2s[b] = qr2;
+                kr2s[b] = kr2;
+                const prob2 = try self.zeros(K);
+                for (0..K) |t| {
+                    if (t == 0) {
+                        prob2[t] = 1;
+                        continue;
+                    }
+                    var qk: f64 = 0;
+                    var qq: f64 = 0;
+                    var kk: f64 = 0;
+                    for (0..d) |f| {
+                        qk += qr2[t * d + f] * kr2[(t - 1) * d + f];
+                        qq += qr2[t * d + f] * qr2[t * d + f];
+                        kk += kr2[(t - 1) * d + f] * kr2[(t - 1) * d + f];
+                    }
+                    prob2[t] = 0.5 * (1 - qk / @sqrt(qq * kk + 1e-12));
+                }
+                prob2s[b] = prob2;
+                for (prob2) |v| G2 += v;
+                const bnd2 = try a.alloc(u8, K);
+                const cid2 = try a.alloc(usize, K);
+                const starts2 = try a.alloc(usize, K);
+                var j2: usize = 0;
+                var len2: usize = 0;
+                var first2 = true;
+                for (0..K) |t| {
+                    const s2 = t == 0 or prob2[t] >= 0.5 or len2 >= c.n_max2;
+                    bnd2[t] = @intFromBool(s2);
+                    if (s2) {
+                        if (!first2) j2 += 1;
+                        first2 = false;
+                        len2 = 0;
+                        starts2[j2] = t;
+                    }
+                    len2 += 1;
+                    cid2[t] = j2;
+                }
+                const K2 = j2 + 1;
+                kcount2[b] = K2;
+                chunks2 += K2;
+                bnd2s[b] = bnd2;
+                cid2s[b] = cid2;
+                starts2s[b] = starts2;
+                @memcpy(bnd2_flat[bnd2_off..][0..K], bnd2);
+                bnd2_off += K;
+
+                const xc2 = try self.zeros(K2 * d);
+                for (0..K2) |jj| @memcpy(xc2[jj * d ..][0..d], h2[starts2[jj] * d ..][0..d]);
+                xcs2[b] = xc2;
+                mains[b] = try ref.stackForward(a, params, lay.main, w_main[0..lay.main.len], dm, xc2, 1, K2);
+                zhat2s[b] = mains[b].out;
+                const zs2 = try self.zeros(K2 * d);
+                for (0..K2) |jj| {
+                    const P2 = prob2[starts2[jj]];
+                    for (0..d) |f| {
+                        const prev = if (jj > 0) zs2[(jj - 1) * d + f] else 0;
+                        zs2[jj * d + f] = P2 * zhat2s[b][jj * d + f] + (1 - P2) * prev;
+                    }
+                }
+                zs2s[b] = zs2;
+                const conf2 = try self.zeros(K);
+                const y2 = try self.zeros(K * d);
+                for (0..K) |t| {
+                    conf2[t] = if (!c.exact_confidence) 1 else if (bnd2[t] == 1) prob2[t] else 1 - prob2[t];
+                    for (0..d) |f| y2[t * d + f] = h2[t * d + f] + conf2[t] * zs2[cid2[t] * d + f];
+                }
+                conf2s[b] = conf2;
+                dec2s[b] = try ref.stackForward(a, params, lay.dec2, w_mid[0..lay.dec2.len], dm, y2, 1, K);
+                zhat[b] = dec2s[b].out;
+            } else {
+                mains[b] = try ref.stackForward(a, params, lay.main, w_main[0..lay.main.len], dm, xc, 1, K);
+                zhat[b] = mains[b].out;
+            }
             zs[b] = try self.zeros(K * d);
             for (0..K) |j| {
                 const P = prob[b * T + starts[b * T + j]];
@@ -143,6 +247,7 @@ pub const RefBdet = struct {
                 }
             }
         }
+        self.last_bnd2 = bnd2_flat;
         // ---- dechunk ----
         const conf = try self.zeros(N);
         const y = try self.zeros(N * d);
@@ -180,15 +285,33 @@ pub const RefBdet = struct {
         for (prob) |v| G += v;
         G /= nf;
         const ratio = R / (R - 1) * ((R - 1) * F * G + (1 - F) * (1 - G));
+        var ratio2: f64 = 0;
+        var dratio2: f64 = 0;
+        if (has_l2) {
+            const nc1: f64 = @floatFromInt(chunks);
+            const R2: f64 = c.target_ratio2;
+            const F2 = @as(f64, @floatFromInt(chunks2)) / nc1;
+            G2 /= nc1;
+            ratio2 = R2 / (R2 - 1) * ((R2 - 1) * F2 * G2 + (1 - F2) * (1 - G2));
+            dratio2 = c.ratio_weight2 * R2 / (R2 - 1) * ((R2 - 1) * F2 - (1 - F2)) / nc1;
+        }
         const dzaux = try a.alloc([]f64, B);
-        for (0..B) |b| dzaux[b] = try self.zeros(kcount[b] * d);
-        self.last_targets = xcs;
-        const targ: []const []const f64 = self.fixed_targets orelse xcs;
-        const aux = auxmod.refLoss(c.aux, lay.aux, params, null, d, zhat, targ, dzaux);
-        const res: Result = .{ .loss = ce + c.ratio_weight * ratio + (if (c.aux.probe) 0 else aux), .ce = ce, .aux = aux, .chunks = chunks };
+        for (0..B) |b| dzaux[b] = try self.zeros((if (has_l2) kcount2[b] else kcount[b]) * d);
+        const aux_preds: []const []const f64 = if (has_l2) zhat2s else zhat;
+        const aux_raw_targs: []const []const f64 = if (has_l2) xcs2 else xcs;
+        self.last_targets = aux_raw_targs;
+        const targ: []const []const f64 = self.fixed_targets orelse aux_raw_targs;
+        const aux = auxmod.refLoss(c.aux, lay.aux, params, null, d, aux_preds, targ, dzaux);
+        const res: Result = .{
+            .loss = ce + c.ratio_weight * ratio + (if (has_l2) c.ratio_weight2 * ratio2 else 0) + (if (c.aux.probe) 0 else aux),
+            .ce = ce,
+            .aux = aux,
+            .chunks = chunks,
+            .chunks2 = chunks2,
+        };
         const gr = grad orelse return res;
         @memset(gr, 0);
-        _ = auxmod.refLoss(c.aux, lay.aux, params, gr, d, zhat, targ, dzaux);
+        _ = auxmod.refLoss(c.aux, lay.aux, params, gr, d, aux_preds, targ, dzaux);
 
         // ---------------- backward ----------------
         ref.matmulTA(hf, dlogits, g(gr, lay.wout), N, d, V);
@@ -229,8 +352,75 @@ pub const RefBdet = struct {
                     carry[f] = (1 - P) * gv;
                 }
             }
-            for (dz, dzaux[b]) |*u, v| u.* += v;
-            const dxc = try ref.stackBackward(a, params, gr, lay.main, dm, mains[b], dz);
+            const dxc = if (has_l2) blk: {
+                const K2 = kcount2[b];
+                const h2 = enc2s[b].out;
+                const dy2 = try ref.stackBackward(a, params, gr, lay.dec2, dm, dec2s[b], dz);
+                const dh2 = try self.zeros(K * d);
+                const dprob2 = try self.zeros(K);
+                const dzs2 = try self.zeros(K2 * d);
+                for (0..K) |t| {
+                    var dc2: f64 = 0;
+                    for (0..d) |f| {
+                        dh2[t * d + f] += dy2[t * d + f];
+                        dzs2[cid2s[b][t] * d + f] += conf2s[b][t] * dy2[t * d + f];
+                        dc2 += dy2[t * d + f] * zs2s[b][cid2s[b][t] * d + f];
+                    }
+                    dprob2[t] += if (bnd2s[b][t] == 1) dc2 else -dc2;
+                }
+                const dz2 = try self.zeros(K2 * d);
+                var j2 = K2;
+                const carry2 = try self.zeros(d);
+                while (j2 > 0) {
+                    j2 -= 1;
+                    const pi2 = starts2s[b][j2];
+                    const P2 = prob2s[b][pi2];
+                    for (0..d) |f| {
+                        const gv = dzs2[j2 * d + f] + carry2[f];
+                        const prev = if (j2 > 0) zs2s[b][(j2 - 1) * d + f] else 0;
+                        dz2[j2 * d + f] = P2 * gv;
+                        dprob2[pi2] += gv * (zhat2s[b][j2 * d + f] - prev);
+                        carry2[f] = (1 - P2) * gv;
+                    }
+                }
+                for (dz2, dzaux[b]) |*u, v| u.* += v;
+                const dxc2 = try ref.stackBackward(a, params, gr, lay.main, dm, mains[b], dz2);
+                for (0..K2) |jj| {
+                    const row = starts2s[b][jj] * d;
+                    for (0..d) |f| dh2[row + f] += dxc2[jj * d + f];
+                }
+                for (dprob2) |*v| v.* += dratio2;
+                const dq2 = try self.zeros(K * d);
+                const dk2 = try self.zeros(K * d);
+                for (1..K) |t| {
+                    var qk: f64 = 0;
+                    var qq: f64 = 0;
+                    var kk: f64 = 0;
+                    for (0..d) |f| {
+                        qk += qr2s[b][t * d + f] * kr2s[b][(t - 1) * d + f];
+                        qq += qr2s[b][t * d + f] * qr2s[b][t * d + f];
+                        kk += kr2s[b][(t - 1) * d + f] * kr2s[b][(t - 1) * d + f];
+                    }
+                    const inv = 1 / @sqrt(qq * kk + 1e-12);
+                    const cs = qk * inv;
+                    const gc = -0.5 * dprob2[t];
+                    for (0..d) |f| {
+                        dq2[t * d + f] = gc * (kr2s[b][(t - 1) * d + f] * inv - cs * qr2s[b][t * d + f] / (qq + 1e-12));
+                        dk2[(t - 1) * d + f] = gc * (qr2s[b][t * d + f] * inv - cs * kr2s[b][(t - 1) * d + f] / (kk + 1e-12));
+                    }
+                }
+                ref.matmulTA(h2, dq2, g(gr, lay.wq2), K, d, d);
+                ref.matmulTA(h2, dk2, g(gr, lay.wk2), K, d, d);
+                const tmp2 = try self.zeros(K * d);
+                ref.matmulTB(dq2, p(params, lay.wq2), tmp2, K, d, d);
+                for (dh2, tmp2) |*u, v| u.* += v;
+                ref.matmulTB(dk2, p(params, lay.wk2), tmp2, K, d, d);
+                for (dh2, tmp2) |*u, v| u.* += v;
+                break :blk try ref.stackBackward(a, params, gr, lay.enc2, dm, enc2s[b], dh2);
+            } else blk: {
+                for (dz, dzaux[b]) |*u, v| u.* += v;
+                break :blk try ref.stackBackward(a, params, gr, lay.main, dm, mains[b], dz);
+            };
             for (0..K) |jj| {
                 const row = (b * T + starts[b * T + jj]) * d;
                 for (0..d) |f| dh[row + f] += dxc[jj * d + f];
@@ -290,6 +480,27 @@ pub const test_config: BdetConfig = .{
     .seq_len = 13,
 };
 
+pub const test_config_l2: BdetConfig = .{
+    .d_model = 64,
+    .n_heads = 2,
+    .d_ff = 64,
+    .enc_layers = 1,
+    .enc2_layers = 1,
+    .main_layers = 1,
+    .dec2_layers = 1,
+    .dec_layers = 1,
+    .enc_window = 3,
+    .mid_window = 3,
+    .dec_window = 3,
+    .n_max = 3,
+    .n_max2 = 3,
+    .target_ratio = 2,
+    .target_ratio2 = 2,
+    .ratio_weight = 0.5,
+    .ratio_weight2 = 0.5,
+    .seq_len = 24,
+};
+
 /// Parameters for tests: standard init, then routing projections perturbed so that the
 /// boundaries are data-dependent and not all near p = 0.5.
 pub fn testParams(lay: *const Layout, c: BdetConfig, out: []f64, seed: u64) void {
@@ -301,6 +512,11 @@ pub fn testParams(lay: *const Layout, c: BdetConfig, out: []f64, seed: u64) void
     for (out, p32) |*o, v| o.* = v;
     for ([_]@import("config.zig").Tensor{ lay.wq, lay.wk }) |t| {
         for (out[t.off..][0..t.len()]) |*x| x.* += (rng.uniform() - 0.5) * 0.6;
+    }
+    if (c.hasLevel2()) {
+        for ([_]@import("config.zig").Tensor{ lay.wq2, lay.wk2 }) |t| {
+            for (out[t.off..][0..t.len()]) |*x| x.* += (rng.uniform() - 0.5) * 0.6;
+        }
     }
     for (lay.tensors) |t| {
         if (t.rows != 1) continue;
@@ -318,6 +534,10 @@ test "B-det reference gradients match finite differences (auxiliary prediction, 
     try fdCheck(c);
 }
 
+test "B-det 2-level reference gradients match finite differences (exact confidence)" {
+    try fdCheck(test_config_l2);
+}
+
 fn fdCheck(c_in: BdetConfig) !void {
     const gpa = std.testing.allocator;
     const Rng = @import("../core/rng.zig").Rng;
@@ -326,7 +546,7 @@ fn fdCheck(c_in: BdetConfig) !void {
     var lay = try Layout.init(gpa, c);
     defer lay.deinit(gpa);
     const B = 2;
-    const T = c.seq_len;
+    const T: usize = c.seq_len;
     var r = RefBdet.init(gpa, c, &lay, B, T);
     defer r.deinit();
     const params = try gpa.alloc(f64, lay.total);
@@ -334,14 +554,19 @@ fn fdCheck(c_in: BdetConfig) !void {
     testParams(&lay, c, params, 7);
     const grad = try gpa.alloc(f64, lay.total);
     defer gpa.free(grad);
-    var inputs: [B * 13]u32 = undefined;
-    var targets: [B * 13]u32 = undefined;
+    const inputs = try gpa.alloc(u32, B * T);
+    defer gpa.free(inputs);
+    const targets = try gpa.alloc(u32, B * T);
+    defer gpa.free(targets);
     var rng = Rng.init(3);
-    ref.testBatch(&rng, &inputs, &targets, B, T);
-    const res = try r.lossAndGrad(params, &inputs, &targets, grad);
-    try std.testing.expect(res.chunks > B and res.chunks < B * T); // non-trivial segmentation
+    ref.testBatch(&rng, inputs, targets, B, T);
+    const res = try r.lossAndGrad(params, inputs, targets, grad);
+    try std.testing.expect(res.chunks > B and res.chunks < B * T); // non-trivial L1 segmentation
+    if (c.hasLevel2()) try std.testing.expect(res.chunks2 > B and res.chunks2 < res.chunks); // non-trivial L2 segmentation
     const bnd0 = try gpa.dupe(u8, r.last_bnd);
     defer gpa.free(bnd0);
+    const bnd2_0 = try gpa.dupe(u8, r.last_bnd2);
+    defer gpa.free(bnd2_0);
     // hold the (stop-gradient) auxiliary targets fixed
     var targ_arena: std.heap.ArenaAllocator = .init(gpa);
     defer targ_arena.deinit();
@@ -356,11 +581,11 @@ fn fdCheck(c_in: BdetConfig) !void {
             const old = params[i];
             const hstep = 1e-6;
             params[i] = old + hstep;
-            const lp = try r.lossAndGrad(params, &inputs, &targets, null);
-            const same_p = std.mem.eql(u8, bnd0, r.last_bnd);
+            const lp = try r.lossAndGrad(params, inputs, targets, null);
+            const same_p = std.mem.eql(u8, bnd0, r.last_bnd) and std.mem.eql(u8, bnd2_0, r.last_bnd2);
             params[i] = old - hstep;
-            const lm = try r.lossAndGrad(params, &inputs, &targets, null);
-            const same_m = std.mem.eql(u8, bnd0, r.last_bnd);
+            const lm = try r.lossAndGrad(params, inputs, targets, null);
+            const same_m = std.mem.eql(u8, bnd0, r.last_bnd) and std.mem.eql(u8, bnd2_0, r.last_bnd2);
             params[i] = old;
             if (!same_p or !same_m) continue; // a boundary flipped: not differentiable here
             const num = (lp.loss - lm.loss) / (2 * hstep);
