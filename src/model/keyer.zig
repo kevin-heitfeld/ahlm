@@ -1386,6 +1386,7 @@ pub const CliOptions = struct {
     d_out: usize = 128,
     embed_mode: EmbedMode = .lo_hi,
     keyer_chunks: usize = 0, // N32: 0=doc-mean mode, >0=chunk-level MaxSim mode (e.g. 6 or 8)
+    qa_views: bool = true, // N35: auto-slice QA later docs strictly pre-answer (`Answer: `) + title-stripped question view
     epi_bytes: usize = 256,
     steps: usize = 1500,
     batch_size: usize = 128,
@@ -1403,6 +1404,25 @@ fn readFileFmt(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: a
     var buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, fmt, args);
     return Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+}
+
+/// N35 QA-aware causal view extractor for `keyer-train`:
+///   - For ordinary prose docs (no `"\nAnswer: "`), returns `body[0..@min(body.len, max_len)]` unchanged.
+///   - For QA docs containing `"\nAnswer: "`, slices strictly up to `"\nAnswer: "` (<= 192 B), matching
+///     `recall.zig` Task B's causal pre-answer boundary with zero answer leakage; when `strip_title` is
+///     true and `"Question: "` is present, strips the `"Title: ..."` line so the keyer also learns pure
+///     question-to-passage semantic matching without relying on title overlap.
+pub fn extractViewSlice(body: []const u8, max_len: usize, qa_views: bool, strip_title: bool) []const u8 {
+    if (!qa_views) return body[0..@min(body.len, max_len)];
+    const ans_marker = "\nAnswer: ";
+    const ans_idx = std.mem.indexOf(u8, body, ans_marker) orelse return body[0..@min(body.len, max_len)];
+    const pre_end = @min(body.len, @min(@as(usize, 192), ans_idx + ans_marker.len));
+    if (strip_title) {
+        if (std.mem.indexOf(u8, body[0..pre_end], "Question: ")) |q_idx| {
+            if (pre_end - q_idx >= 16) return body[q_idx..pre_end];
+        }
+    }
+    return body[0..pre_end];
 }
 
 fn tryReadFileFmt(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: anytype) !?[]u8 {
@@ -1502,6 +1522,7 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
     var all_view_cnt: std.ArrayList(u8) = .empty;
     defer all_view_cnt.deinit(gpa);
     var n_worlds_tot: usize = 0;
+    var n_qa_worlds: usize = 0;
 
     const emb_tmp = try gpa.alloc(f32, stride_k * d_in);
     defer gpa.free(emb_tmp);
@@ -1558,6 +1579,8 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
             const intro_i = wd.intro.?;
             const d0 = stream[intro_i * N ..][0..N];
             const b0_end = @min(N, intro_len);
+            const first_later_body = stream[wd.laters[0] * N + ws.tag_len .. wd.laters[0] * N + @min(N, intro_len)];
+            if (o.qa_views and std.mem.indexOf(u8, first_later_body, "\nAnswer: ") != null) n_qa_worlds += 1;
             if (mv_k > 0) {
                 @memset(emb_tmp, 0);
                 const n_i = try model.extractTopChunkEmbeds(d0[ws.tag_len..b0_end], emode, mv_k, emb_tmp);
@@ -1569,21 +1592,23 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
                 const n_v0 = try model.extractTopChunkEmbeds(d0[ws.tag_len..@min(N, 48)], emode, mv_k, emb_tmp);
                 try all_views.appendSlice(gpa, emb_tmp);
                 try all_view_cnt.append(gpa, @intCast(n_v0));
-                // Views 1..3: cross-paragraph 96B probes
+                // Views 1..3: cross-paragraph 96B probes (or causal pre-answer QA slices; View 3 title-stripped on QA docs)
                 for (0..3) |li| {
                     const di = wd.laters[li % wd.n_later];
                     const db = stream[di * N ..][0..N];
+                    const vslice = extractViewSlice(db[ws.tag_len..@min(N, intro_len)], 96 - ws.tag_len, o.qa_views, li == 2);
                     @memset(emb_tmp, 0);
-                    const n_vl = try model.extractTopChunkEmbeds(db[ws.tag_len..@min(N, 96)], emode, mv_k, emb_tmp);
+                    const n_vl = try model.extractTopChunkEmbeds(vslice, emode, mv_k, emb_tmp);
                     try all_views.appendSlice(gpa, emb_tmp);
                     try all_view_cnt.append(gpa, @intCast(n_vl));
                 }
-                // View 4: longer cross-paragraph 248B probe
+                // View 4: longer cross-paragraph 248B probe (or causal pre-answer QA slice)
                 {
                     const di = wd.laters[(wd.n_later - 1) % wd.n_later];
                     const db = stream[di * N ..][0..N];
+                    const vslice = extractViewSlice(db[ws.tag_len..@min(N, intro_len)], intro_len - ws.tag_len, o.qa_views, false);
                     @memset(emb_tmp, 0);
-                    const n_v4 = try model.extractTopChunkEmbeds(db[ws.tag_len..@min(N, intro_len)], emode, mv_k, emb_tmp);
+                    const n_v4 = try model.extractTopChunkEmbeds(vslice, emode, mv_k, emb_tmp);
                     try all_views.appendSlice(gpa, emb_tmp);
                     try all_view_cnt.append(gpa, @intCast(n_v4));
                 }
@@ -1594,18 +1619,20 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
                 // View 0: literal 48B cue (bytes 8..48)
                 try model.extractEmbedMode(d0[ws.tag_len..@min(N, 48)], emode, emb_tmp);
                 try all_views.appendSlice(gpa, emb_tmp);
-                // Views 1..3: cross-paragraph 96B probes (bytes 8..96) from later docs
+                // Views 1..3: cross-paragraph 96B probes (or causal pre-answer QA slices; View 3 title-stripped on QA docs)
                 for (0..3) |li| {
                     const di = wd.laters[li % wd.n_later];
                     const db = stream[di * N ..][0..N];
-                    try model.extractEmbedMode(db[ws.tag_len..@min(N, 96)], emode, emb_tmp);
+                    const vslice = extractViewSlice(db[ws.tag_len..@min(N, intro_len)], 96 - ws.tag_len, o.qa_views, li == 2);
+                    try model.extractEmbedMode(vslice, emode, emb_tmp);
                     try all_views.appendSlice(gpa, emb_tmp);
                 }
-                // View 4: longer cross-paragraph 248B probe (bytes 8..256)
+                // View 4: longer cross-paragraph 248B probe (or causal pre-answer QA slice)
                 {
                     const di = wd.laters[(wd.n_later - 1) % wd.n_later];
                     const db = stream[di * N ..][0..N];
-                    try model.extractEmbedMode(db[ws.tag_len..@min(N, intro_len)], emode, emb_tmp);
+                    const vslice = extractViewSlice(db[ws.tag_len..@min(N, intro_len)], intro_len - ws.tag_len, o.qa_views, false);
+                    try model.extractEmbedMode(vslice, emode, emb_tmp);
                     try all_views.appendSlice(gpa, emb_tmp);
                 }
             }
@@ -1719,6 +1746,8 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
         try j.fieldInt("d_out", o.d_out);
         try j.fieldStr("embed_mode", @tagName(o.embed_mode));
         try j.fieldInt("keyer_chunks", mv_k);
+        try j.fieldBool("qa_views", o.qa_views);
+        try j.fieldInt("qa_worlds", n_qa_worlds);
         try j.fieldFloat("dropout", o.dropout);
         try j.fieldInt("params", keyer.paramCount());
         try j.fieldInt("worlds_total", n_worlds_tot);
@@ -1746,15 +1775,15 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
     var stdout_w = Io.File.stdout().writer(io, &out_buf);
     const out = &stdout_w.interface;
     try out.print(
-        "keyer-train: {d} worlds (tr={d}, val={d}, ctrl={d}), {d}->{d}->{d} ({d} params), loss={d:.4}, best_step={d}, cal_thresh={d:.3}\n" ++
+        "keyer-train: {d} worlds (tr={d}, val={d}, ctrl={d}, qa={d}), {d}->{d}->{d} ({d} params), loss={d:.4}, best_step={d}, cal_thresh={d:.3}\n" ++
             "  val_lit48 : R@1={d:.1}% exact@th={d:.1}% prec={d:.1}% ctrl_fp={d:.1}%\n" ++
             "  val_xpara : R@1={d:.1}% exact@th={d:.1}% prec={d:.1}% ctrl_fp={d:.1}% (pos={d:.3} vs neg_max={d:.3})\n" ++
             "  saved: {s}/keyer.bin\n",
         .{
             n_worlds_tot,                  n_tr,                                 n_val_rec,                           n_val_ctrl,
-            d_in,                          o.d_hid,                              o.d_out,                             keyer.paramCount(),
-            res.final_loss,                res.best_step,                        res.cal_thresh,                      res.val_lit.recall1 * 100.0,
-            res.val_lit.exact_at_thresh * 100.0, res.val_lit.precision * 100.0, res.val_lit.ctrl_fp * 100.0,
+            n_qa_worlds,                   d_in,                                 o.d_hid,                             o.d_out,
+            keyer.paramCount(),            res.final_loss,                       res.best_step,                       res.cal_thresh,
+            res.val_lit.recall1 * 100.0,   res.val_lit.exact_at_thresh * 100.0,  res.val_lit.precision * 100.0,       res.val_lit.ctrl_fp * 100.0,
             res.val_xpara.recall1 * 100.0, res.val_xpara.exact_at_thresh * 100.0, res.val_xpara.precision * 100.0,    res.val_xpara.ctrl_fp * 100.0,
             res.val_xpara.mean_pos_sim,    res.val_xpara.mean_neg_max,           o.out_dir,
         },
@@ -2027,4 +2056,24 @@ test "keyer N32: chunk-level MaxSim InfoNCE finite-difference gradient check and
     try std.testing.expectEqual(@as(u8, Km), kmv.mv_k);
     try std.testing.expect(res.val_xpara.recall1 >= 0.85);
     try std.testing.expect(res.val_xpara.mean_pos_sim > res.val_xpara.mean_neg_max + 0.15);
+}
+
+test "keyer N35: QA-aware causal view slicing strips Answer payload and supports title-free questions" {
+    const prose = "The Normans were the people who in the 10th and 11th centuries gave their name to Normandy, a region in France.";
+    try std.testing.expectEqualStrings(prose[0..40], extractViewSlice(prose, 40, true, false));
+    try std.testing.expectEqualStrings(prose[0..40], extractViewSlice(prose, 40, true, true));
+
+    const qa_doc = "Title: Normans\nQuestion: In what country is Normandy located?\nAnswer: France\n\nQuestion: When were the Normans in Normandy?\nAnswer: 10th century\n";
+    // Causal pre-answer slice stops right after "\nAnswer: " with zero answer token leakage!
+    const full_view = extractViewSlice(qa_doc, 88, true, false);
+    try std.testing.expectEqualStrings("Title: Normans\nQuestion: In what country is Normandy located?\nAnswer: ", full_view);
+    try std.testing.expect(std.mem.indexOf(u8, full_view, "France") == null);
+
+    // Title-stripped view starts at "Question: " and stops right after "\nAnswer: "
+    const q_only = extractViewSlice(qa_doc, 88, true, true);
+    try std.testing.expectEqualStrings("Question: In what country is Normandy located?\nAnswer: ", q_only);
+    try std.testing.expect(std.mem.indexOf(u8, q_only, "Title:") == null);
+
+    // Disabled qa_views falls back to raw byte prefix
+    try std.testing.expectEqualStrings(qa_doc[0..88], extractViewSlice(qa_doc, 88, false, true));
 }

@@ -83,6 +83,8 @@ pub const Options = struct {
     epi_mv_thresh: ?f32 = null,
     /// N31 optional top-2 margin threshold for `mv_embed` / `mv_sem` (default 0.03).
     epi_mv_margin: ?f32 = null,
+    /// N35 enable scale-invariant query-time background Z-calibrated fusion in `mv_sem`.
+    epi_z_fusion: bool = false,
     /// N21 SlowMoE residual scale on episodic prefix hits (`1.0` = full, `0.0..0.5` = damped).
     epi_moe_scale: f32 = 1.0,
     /// N22 delta-interpolated SlowMoE on episodic prefix hits (`θ_epi = θ_0 + α(θ_end − θ_0)`).
@@ -853,8 +855,8 @@ fn runWithModel(
         }
     };
     var sem_bench_active = false;
-    var sem_lit: [7]SemRetStat = @splat(.{}); // [0]=content, [1]=embed, [2]=sem_lex, [3]=entity, [4]=ent_sem, [5]=mv_embed, [6]=mv_ent_sem
-    var sem_xpara: [7]SemRetStat = @splat(.{});
+    var sem_lit: [8]SemRetStat = @splat(.{}); // [0]=content, [1]=embed, [2]=sem_lex, [3]=entity, [4]=ent_sem, [5]=mv_embed, [6]=mv_ent_sem, [7]=z_mv_sem
+    var sem_xpara: [8]SemRetStat = @splat(.{});
 
     var sem_keyer: ?keyer.Keyer = if (o.epi_keyer) |kp| try keyer.Keyer.load(gpa, io, kp) else null;
     defer if (sem_keyer) |*sk| sk.deinit();
@@ -878,6 +880,7 @@ fn runWithModel(
             if (mk.mv_k > 0) es.min_mv_sim = mk.cal_thresh;
         }
         if (o.epi_mv_margin) |mm| es.min_mv_margin = mm;
+        es.z_fusion = o.epi_z_fusion;
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
         const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem or es.key_mode == .mv_sem or es.key_mode == .mv_embed);
         const emode: u8 = if (sem_keyer) |*sk| sk.embed_mode else 0;
@@ -965,8 +968,9 @@ fn runWithModel(
                 const m_ent = es.queryEntity(wr.cue);
                 const m_es = es.queryEntSem(wr.cue, q_vec_opt);
                 const m_mv = if (q_mv_opt) |qm| es.queryMultiVec(qm, q_mv_n) else null;
-                const m_mves = es.queryMvEntSem(wr.cue, q_vec_opt, q_mv_opt, q_mv_n);
-                const ms = [7]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves };
+                const m_mves = es.queryMvEntSemRaw(wr.cue, q_vec_opt, q_mv_opt, q_mv_n);
+                const m_zmves = es.queryMvEntSemZ(wr.cue, q_vec_opt, q_mv_opt, q_mv_n);
+                const ms = [8]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves, m_zmves };
                 for (ms, 0..) |hm, k_i| {
                     if (wr.is_control) {
                         sem_lit[k_i].ctrl_n += 1;
@@ -1035,8 +1039,9 @@ fn runWithModel(
                 const m_ent = es.queryEntity(doc_b);
                 const m_es = es.queryEntSem(doc_b, q_xp);
                 const m_mv = if (q_mv_xp) |qm| es.queryMultiVec(qm, q_mv_xp_n) else null;
-                const m_mves = es.queryMvEntSem(doc_b, q_xp, q_mv_xp, q_mv_xp_n);
-                const ms = [7]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves };
+                const m_mves = es.queryMvEntSemRaw(doc_b, q_xp, q_mv_xp, q_mv_xp_n);
+                const m_zmves = es.queryMvEntSemZ(doc_b, q_xp, q_mv_xp, q_mv_xp_n);
+                const ms = [8]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves, m_zmves };
                 for (ms, 0..) |hm, k_i| {
                     if (is_ctrl_never) {
                         sem_xpara[k_i].ctrl_n += 1;
@@ -1734,6 +1739,7 @@ fn runWithModel(
             try j.fieldFloat("min_ent_cos", es.min_ent_cos);
             try j.fieldFloat("min_mv_sim", es.min_mv_sim);
             try j.fieldFloat("min_mv_margin", es.min_mv_margin);
+            try j.fieldBool("z_fusion", es.z_fusion);
             if (o.epi_keyer) |kp| try j.fieldStr("epi_keyer", kp);
             if (o.epi_mv_keyer) |kp| try j.fieldStr("epi_mv_keyer", kp);
             if (sem_keyer) |*sk| try j.fieldInt("keyer_embed_mode", sk.embed_mode);
@@ -1770,8 +1776,8 @@ fn runWithModel(
             try j.endObject();
         }
         if (sem_bench_active) {
-            const mnames = [7][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem" };
-            const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) 7 else 5;
+            const mnames = [8][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem", "z_mv_sem" };
+            const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) 8 else 5;
             try j.key("sem_bench");
             try j.beginObject();
             inline for (.{ .{ "literal_cue", sem_lit }, .{ "cross_para", sem_xpara } }) |pair| {
@@ -1886,8 +1892,8 @@ fn runWithModel(
         }
     }
     if (sem_bench_active) {
-        const mnames = [7][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem" };
-        const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) 7 else 5;
+        const mnames = [8][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem", "z_mv_sem" };
+        const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) 8 else 5;
         try log.writeAll("Task D tag-free retrieval benchmark (literal 48B cue | cross-paragraph unseen 96B probe):\n");
         for (mnames[0..n_m], 0..) |mn, k_i| {
             const sl = sem_lit[k_i];

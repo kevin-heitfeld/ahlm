@@ -985,6 +985,105 @@ def build_mutable_qa_package(
 
 
 # ---------------------------------------------------------------------------
+# Mode 4 (N35): QA-Aware Keyer Training Stream (`nt-qa-keyer-train`, SQuAD train ONLY!)
+# ---------------------------------------------------------------------------
+
+def build_keyer_qa_package(
+    out_dir: Path,
+    squad_tr: list[tuple[str, list[tuple[str, list[tuple[str, str]]]]]],
+    n_worlds: int,
+    docs_per_world: int,
+    doc_len: int,
+    data_seed: int,
+):
+    """Build a strictly disjoint SQuAD-train WorldStream for N35 QA-aware `keyer-train`.
+
+    Each world has:
+      - k == 0: passage intro doc (`Title: <title>\\n<context>\\n`) matching Task B stored episodes
+      - k >= 1: pure QA probe docs (`Title: <title>\\nQuestion: <q>\\nAnswer: <a>\\n`) with NO
+        leaked passage excerpt, so `keyer-train`'s causal pre-answer slicer aligns 1:1 with Task B!
+    Up to 6 paragraphs per SQuAD train article are included so mini-batches contain hard
+    same-article distractors (forcing question-to-passage semantic matching, not just Title copying).
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    N = doc_len
+    T = 2 * N
+    rng = random.Random(data_seed * 1009 + 3501)
+
+    need_qas = max(3, docs_per_world - 1)
+    worlds_pool: list[dict] = []
+    for title, paras in squad_tr:
+        sec_idx = 0
+        for ctx, qas in paras:
+            if len(qas) < need_qas or len(ctx) < 120:
+                continue
+            sec_idx += 1
+            if sec_idx > 6:
+                break
+            worlds_pool.append(
+                {
+                    "title": title if sec_idx == 1 else f"{title} (Part {sec_idx})",
+                    "context": ctx,
+                    "qas": list(qas),
+                }
+            )
+    if len(worlds_pool) < n_worlds:
+        raise RuntimeError(f"Need {n_worlds} SQuAD train keyer worlds, built {len(worlds_pool)}")
+
+    rng.shuffle(worlds_pool)
+    rec_worlds = worlds_pool[:n_worlds]
+
+    s_bytes = bytearray()
+    s_cls = bytearray()
+    doc_csv = ["doc,world,world_kind,k,intro_doc,gap,tag,exact_bits\n"]
+    doc_idx = 0
+    for wi, w in enumerate(rec_worlds):
+        wid = bw.world_id(3, wi)
+        tg = bw.world_tag(wid, data_seed)
+        qas = list(w["qas"])
+        rng.shuffle(qas)
+        intro_i = doc_idx
+        intro_txt = f"Title: {w['title']}\n{w['context']}\n"
+        db0, dc0 = make_passage_doc(tg, intro_txt, N, bw.ROLE_STREAM_INTRO)
+        s_bytes.extend(db0)
+        s_cls.extend(dc0)
+        doc_csv.append(f"{doc_idx},{wid},recurring,0,{intro_i},0,{tg:06d},0.000000\n")
+        doc_idx += 1
+
+        n_later = max(1, docs_per_world - 1)
+        for k in range(1, n_later + 1):
+            q_k = [qas[(k - 1) % len(qas)]]
+            dbk, dck = make_qa_doc(tg, f"Title: {w['title']}", q_k, N, bw.ROLE_STREAM_LATER, mark_answers=True)
+            s_bytes.extend(dbk)
+            s_cls.extend(dck)
+            gap = doc_idx - intro_i
+            doc_csv.append(f"{doc_idx},{wid},recurring,{k},{intro_i},{gap},{tg:06d},0.000000\n")
+            doc_idx += 1
+
+    (out_dir / "stream_blocked.bytes").write_bytes(s_bytes)
+    (out_dir / "stream_blocked.cls").write_bytes(s_cls)
+    (out_dir / "stream_blocked.docs.csv").write_text("".join(doc_csv), encoding="utf-8", newline="\n")
+
+    summary = {
+        "benchmark": "ahlm-worldstream-natural",
+        "format_version": 1,
+        "preset": "n35_squad_qa_keyer_train",
+        "model_seed": 1,
+        "data_seed": data_seed,
+        "doc_len": T,
+        "ws_doc_len": N,
+        "window_docs": 2,
+        "ctx_prob_train": 0.5,
+        "tag_len": bw.TAG_LEN,
+        "classes": ["tag", "header_known", "header_world", "body_shared", "body_first", "body_recur"],
+        "roles": ["prefix", "ctx", "never", "after", "stream_intro", "stream_later"],
+        "streams": {"blocked": {"docs": doc_idx, "worlds": n_worlds}},
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return doc_idx, n_worlds
+
+
+# ---------------------------------------------------------------------------
 # Offline Synthetic Smoke Test
 # ---------------------------------------------------------------------------
 
@@ -1051,17 +1150,26 @@ def run_synthetic_smoke(out_root: Path):
     (mut_dir / "stream_blocked.bytes").read_bytes().decode("utf-8")
     (mut_dir / "probe_blocked.bytes").read_bytes().decode("utf-8")
 
+    # 4. N35 QA Keyer training stream mode
+    key_dir = out_root / "smoke_keyer"
+    k_docs, k_worlds = build_keyer_qa_package(key_dir, syn_squad, n_worlds=40, docs_per_world=4, doc_len=2048, data_seed=35)
+    assert (key_dir / "stream_blocked.bytes").stat().st_size == k_docs * 2048
+    k_txt = (key_dir / "stream_blocked.bytes").read_bytes().decode("utf-8")
+    assert "\nQuestion: " in k_txt and "\nAnswer: " in k_txt
+    assert "Passage:" not in k_txt, "Keyer QA later docs must NOT leak Passage: excerpts before Question:"
+
     print(
-        f"N31 QA smoke test PASSED: "
+        f"N31/N35 QA smoke test PASSED: "
         f"sft({n_tr} tr, {n_val} val, bf1={n_bf1_tr} B), "
         f"eval({n_docs} docs, {n_probes} probes, {n_ev} cps, bf1={n_bf1_ev} B), "
-        f"mutable({m_docs} docs, {m_probes} probes, {m_ev} cps)"
+        f"mutable({m_docs} docs, {m_probes} probes, {m_ev} cps), "
+        f"keyer({k_docs} docs, {k_worlds} worlds)"
     )
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build N31 Continual Factual QA & Paraphrased Belief-Revision packages.")
-    ap.add_argument("--mode", choices=["sft", "eval", "mutable"], default="eval")
+    ap = argparse.ArgumentParser(description="Build N31/N35 Continual Factual QA, Keyer & Paraphrased Belief-Revision packages.")
+    ap.add_argument("--mode", choices=["sft", "eval", "mutable", "keyer"], default="eval")
     ap.add_argument("--out", default="", help="Output package directory")
     ap.add_argument("--qa-cache", default="/content/cache_qa", help="SQuAD Parquet cache directory")
     ap.add_argument("--enwiki-cache", default="/content/cache_enwiki", help="Optional EnWiki Parquet cache dir (for sft fluency mix)")
@@ -1119,6 +1227,14 @@ def main():
             out_dir, squad_va, args.worlds, args.controls, args.docs_per_world, args.doc_len, args.cp_every, args.data_seed
         )
         print(f"Wrote {out_dir} in {time.time() - t0:.1f}s: {n_docs} stream docs, {n_probes} probes, {n_ev} checkpoints")
+    elif args.mode == "keyer":
+        print(f"Loading rajpurkar/squad train split into {qa_cache} (strictly disjoint from validation)...")
+        squad_tr = load_squad_grouped("train", qa_cache)
+        print(f"  loaded {len(squad_tr)} SQuAD train articles")
+        n_docs, n_w = build_keyer_qa_package(
+            out_dir, squad_tr, args.worlds, args.docs_per_world, args.doc_len, args.data_seed
+        )
+        print(f"Wrote {out_dir} in {time.time() - t0:.1f}s: {n_docs} stream docs across {n_w} QA keyer worlds")
     else:
         n_docs, n_probes, n_ev = build_mutable_qa_package(
             out_dir,

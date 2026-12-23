@@ -90,11 +90,11 @@ const usage =
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
     \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem|mv_sem|mv_embed]  [--epi-keyer PATH]  [--epi-mv-keyer PATH]
     \\           [--epi-embed-thresh X]  [--epi-ent-thresh X (1.75)]  [--epi-ent-cos X (0.35)]
-    \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]
+    \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]  [--epi-z-fusion]
     \\           [--epi-task-b-tagfree]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
-    \\  keyer-train  train N21/N22/N32 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
+    \\  keyer-train  train N21/N22/N32/N35 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
-    \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-chunks K (0: doc-mean, >0: MaxSim chunks)]
+    \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-chunks K (0: doc-mean, >0: MaxSim chunks)]  [--keyer-no-qa-views]
     \\           [--keyer-hid N (256)]  [--keyer-out N (128)]
     \\           [--keyer-dropout X (0.15)]  [--steps N (1500)]  [--batch N (128)]
     \\           [--lr X (1e-3)]  [--wd X (1e-2)]  [--keyer-tau X (0.07)]  [--target-fp X (0.03)]
@@ -407,6 +407,7 @@ const Args = struct {
     epi_mv_k: usize = 0,
     epi_mv_thresh: ?f32 = null,
     epi_mv_margin: ?f32 = null,
+    epi_z_fusion: bool = false,
     task_d_only: bool = false,
     router_adapt: bool = false,
     router_free_reg: f32 = 0.0,
@@ -416,6 +417,7 @@ const Args = struct {
     revision_unlearn: f32 = 0.0,
     embed_mode: []const u8 = "lo_hi",
     keyer_chunks: usize = 0,
+    keyer_qa_views: bool = true,
     keyer_hid: usize = 256,
     keyer_out: usize = 128,
     keyer_tau: f32 = 0.07,
@@ -579,6 +581,14 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--epi-task-b-tagfree")) {
             a.epi_task_b_tagfree = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--epi-z-fusion")) {
+            a.epi_z_fusion = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--keyer-no-qa-views")) {
+            a.keyer_qa_views = false;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -1498,6 +1508,7 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_mv_k = args.epi_mv_k,
             .epi_mv_thresh = args.epi_mv_thresh,
             .epi_mv_margin = args.epi_mv_margin,
+            .epi_z_fusion = args.epi_z_fusion,
             .epi_moe_scale = args.epi_moe_scale,
             .epi_delta_alpha = args.epi_delta_alpha,
             .task_d_only = args.task_d_only,
@@ -1522,6 +1533,7 @@ pub fn main(init: std.process.Init) !u8 {
             .d_out = args.keyer_out,
             .embed_mode = emode,
             .keyer_chunks = args.keyer_chunks,
+            .qa_views = args.keyer_qa_views,
             .epi_bytes = args.epi_bytes,
             .steps = if (args.steps_given) args.steps else 1500,
             .batch_size = if (args.batch_given) args.batch else 128,

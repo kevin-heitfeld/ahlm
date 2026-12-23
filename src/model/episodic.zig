@@ -206,6 +206,8 @@ pub const Store = struct {
     mv_count: []u8 = &.{},
     min_mv_sim: f32 = 0.55,
     min_mv_margin: f32 = 0.03,
+    /// N35 scale-invariant query-time background Z-calibrated multi-retriever fusion in `queryMvEntSem`.
+    z_fusion: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, cap: usize, epi_bytes: usize, policy: Policy, key_mode: KeyMode) !Store {
         const data_buf = try gpa.alloc(u8, cap * epi_bytes);
@@ -386,8 +388,176 @@ pub const Store = struct {
         }
     }
 
-    /// N31 ColBERT-style MaxSim late interaction over high-surprisal chunk vectors with top-2 margin gating.
-    pub fn queryMultiVec(self: *const Store, q_vecs: []const f32, n_q: usize) ?SlotMatch {
+    /// N35 per-retriever detailed similarity & query-time background Z-score statistics.
+    pub const ScoreDetail = struct {
+        slot: usize,
+        sim: f32,
+        second_sim: f32,
+        bg_mean: f32,
+        bg_std: f32,
+        z_score: f32,
+        z_margin: f32,
+    };
+
+    fn makeMatch(self: *const Store, s: usize, sim: f32) SlotMatch {
+        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = sim };
+    }
+
+    fn finalizeScoreDetail(best_slot: usize, best_sim: f32, second_sim: f32, valid_n: usize, sum: f64, sumsq: f64) ScoreDetail {
+        var bg_mean: f32 = 0.0;
+        var bg_std: f32 = 0.25;
+        if (valid_n >= 3) {
+            const bg_n: f64 = @floatFromInt(valid_n - 1);
+            const b_f: f64 = best_sim;
+            const mu = (sum - b_f) / bg_n;
+            const var_raw = (sumsq - b_f * b_f) / bg_n - mu * mu;
+            bg_mean = @floatCast(mu);
+            bg_std = @max(@as(f32, @floatCast(@sqrt(@max(0.0, var_raw)))), 0.02);
+        }
+        const z_score: f32 = (best_sim - bg_mean) / bg_std;
+        const z_margin: f32 = if (valid_n >= 2) (best_sim - second_sim) / bg_std else z_score;
+        return .{
+            .slot = best_slot,
+            .sim = best_sim,
+            .second_sim = second_sim,
+            .bg_mean = bg_mean,
+            .bg_std = bg_std,
+            .z_score = z_score,
+            .z_margin = z_margin,
+        };
+    }
+
+    /// N35 compute doc-mean centered cosine of `q_vec` against a single slot `s`.
+    fn evalEmbedAtSlot(self: *const Store, q_vec: []const f32, s: usize) ?f32 {
+        const d = self.emb_dim;
+        if (d == 0 or self.emb_count == 0 or q_vec.len != d or s >= self.n or !self.emb_valid[s]) return null;
+        const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
+        var mu_buf: [1024]f32 = undefined;
+        var qc_buf: [1024]f32 = undefined;
+        std.debug.assert(d <= mu_buf.len);
+        const mu = mu_buf[0..d];
+        const qc = qc_buf[0..d];
+        var q_norm_sq: f64 = 0;
+        for (0..d) |j| {
+            const mj: f32 = if (self.emb_precentered) 0.0 else @floatCast(self.emb_sum[j] * inv_n);
+            mu[j] = mj;
+            const c = q_vec[j] - mj;
+            qc[j] = c;
+            q_norm_sq += @as(f64, c) * @as(f64, c);
+        }
+        if (q_norm_sq <= 1e-12) return null;
+        const inv_qn: f64 = 1.0 / @sqrt(q_norm_sq);
+        const sc: f32 = self.emb_scale[s];
+        const sq = self.emb_q[s * d ..][0..d];
+        var dot: f64 = 0;
+        var s_norm_sq: f64 = 0;
+        for (0..d) |j| {
+            const vc = @as(f32, @floatFromInt(sq[j])) * sc - mu[j];
+            dot += @as(f64, qc[j]) * @as(f64, vc);
+            s_norm_sq += @as(f64, vc) * @as(f64, vc);
+        }
+        if (s_norm_sq <= 1e-12) return null;
+        return @floatCast(dot * inv_qn / @sqrt(s_norm_sq));
+    }
+
+    /// N35 scan all valid doc-mean embeddings and return top-1, top-2, and background-excluded Z statistics.
+    pub fn scoreEmbedDetailed(self: *const Store, q_vec: []const f32) ?ScoreDetail {
+        const d = self.emb_dim;
+        if (d == 0 or self.emb_count == 0 or q_vec.len != d) return null;
+        const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
+        var mu_buf: [1024]f32 = undefined;
+        var qc_buf: [1024]f32 = undefined;
+        std.debug.assert(d <= mu_buf.len);
+        const mu = mu_buf[0..d];
+        const qc = qc_buf[0..d];
+        var q_norm_sq: f64 = 0;
+        for (0..d) |j| {
+            const mj: f32 = if (self.emb_precentered) 0.0 else @floatCast(self.emb_sum[j] * inv_n);
+            mu[j] = mj;
+            const c = q_vec[j] - mj;
+            qc[j] = c;
+            q_norm_sq += @as(f64, c) * @as(f64, c);
+        }
+        if (q_norm_sq <= 1e-12) return null;
+        const inv_qn: f64 = 1.0 / @sqrt(q_norm_sq);
+
+        var best_slot: ?usize = null;
+        var best_sim: f32 = -2.0;
+        var second_sim: f32 = -2.0;
+        var sum: f64 = 0;
+        var sumsq: f64 = 0;
+        var valid_n: usize = 0;
+        for (0..self.n) |s| {
+            if (!self.emb_valid[s]) continue;
+            const sc: f32 = self.emb_scale[s];
+            const sq = self.emb_q[s * d ..][0..d];
+            var dot: f64 = 0;
+            var s_norm_sq: f64 = 0;
+            for (0..d) |j| {
+                const vc = @as(f32, @floatFromInt(sq[j])) * sc - mu[j];
+                dot += @as(f64, qc[j]) * @as(f64, vc);
+                s_norm_sq += @as(f64, vc) * @as(f64, vc);
+            }
+            if (s_norm_sq <= 1e-12) continue;
+            const cos: f32 = @floatCast(dot * inv_qn / @sqrt(s_norm_sq));
+            const cf: f64 = cos;
+            sum += cf;
+            sumsq += cf * cf;
+            valid_n += 1;
+            if (cos > best_sim) {
+                second_sim = best_sim;
+                best_sim = cos;
+                best_slot = s;
+            } else if (cos > second_sim) {
+                second_sim = cos;
+            }
+        }
+        const s = best_slot orelse return null;
+        return finalizeScoreDetail(s, best_sim, second_sim, valid_n, sum, sumsq);
+    }
+
+    /// N35 compute ColBERT MaxSim of `q_vecs` against a single slot `s`.
+    fn evalMultiVecAtSlot(self: *const Store, q_vecs: []const f32, n_q: usize, s: usize) ?f32 {
+        const d = self.mv_dim;
+        const K = self.mv_k;
+        if (s >= self.n or d == 0 or K == 0 or n_q == 0) return null;
+        const ks: usize = self.mv_count[s];
+        if (ks == 0) return null;
+        const nq = @min(n_q, 16);
+        var q_norm: [16 * 1024]f32 = undefined;
+        std.debug.assert(d <= 1024);
+        var q_valid: usize = 0;
+        for (0..nq) |i| {
+            const src = q_vecs[i * d ..][0..d];
+            var nsq: f64 = 0;
+            for (src) |v| nsq += @as(f64, v) * @as(f64, v);
+            if (nsq <= 1e-12) continue;
+            const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
+            const dst = q_norm[q_valid * d ..][0..d];
+            for (0..d) |j| dst[j] = src[j] * inv_n;
+            q_valid += 1;
+        }
+        if (q_valid == 0) return null;
+        var sum_max: f32 = 0;
+        for (0..q_valid) |qi| {
+            const qv = q_norm[qi * d ..][0..d];
+            var mx: f32 = -2.0;
+            for (0..ks) |kj| {
+                const sc = self.mv_scale[s * K + kj];
+                if (sc <= 0.0) continue;
+                const dq = self.mv_q[(s * K + kj) * d ..][0..d];
+                var dot: f32 = 0;
+                for (0..d) |j| dot += qv[j] * @as(f32, @floatFromInt(dq[j]));
+                dot *= sc;
+                if (dot > mx) mx = dot;
+            }
+            if (mx > -1.5) sum_max += mx;
+        }
+        return sum_max / @as(f32, @floatFromInt(q_valid));
+    }
+
+    /// N35 scan all valid multi-vector slots and return top-1, top-2, and background-excluded Z statistics.
+    pub fn scoreMultiVecDetailed(self: *const Store, q_vecs: []const f32, n_q: usize) ?ScoreDetail {
         const d = self.mv_dim;
         const K = self.mv_k;
         if (self.n == 0 or d == 0 or K == 0 or n_q == 0) return null;
@@ -410,6 +580,9 @@ pub const Store = struct {
         var best_slot: ?usize = null;
         var best_sim: f32 = -2.0;
         var second_sim: f32 = -2.0;
+        var sum: f64 = 0;
+        var sumsq: f64 = 0;
+        var valid_n: usize = 0;
         const inv_q: f32 = 1.0 / @as(f32, @floatFromInt(q_valid));
         for (0..self.n) |s| {
             const ks: usize = self.mv_count[s];
@@ -430,6 +603,10 @@ pub const Store = struct {
                 if (mx > -1.5) sum_max += mx;
             }
             const sim = sum_max * inv_q;
+            const sf: f64 = sim;
+            sum += sf;
+            sumsq += sf * sf;
+            valid_n += 1;
             if (sim > best_sim) {
                 second_sim = best_sim;
                 best_sim = sim;
@@ -439,13 +616,19 @@ pub const Store = struct {
             }
         }
         const s = best_slot orelse return null;
-        if (best_sim < self.min_mv_sim) return null;
-        if (self.n >= 2 and (best_sim - second_sim) < self.min_mv_margin) return null;
-        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_sim };
+        return finalizeScoreDetail(s, best_sim, second_sim, valid_n, sum, sumsq);
     }
 
-    /// N31/N34 fused literal + calibrated salient entity + confidence-ordered multi-vector MaxSim / doc-mean neural lookup.
-    pub fn queryMvEntSem(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
+    /// N31 ColBERT-style MaxSim late interaction over high-surprisal chunk vectors with top-2 margin gating.
+    pub fn queryMultiVec(self: *const Store, q_vecs: []const f32, n_q: usize) ?SlotMatch {
+        const det = self.scoreMultiVecDetailed(q_vecs, n_q) orelse return null;
+        if (det.sim < self.min_mv_sim) return null;
+        if (self.n >= 2 and (det.sim - det.second_sim) < self.min_mv_margin) return null;
+        return self.makeMatch(det.slot, det.sim);
+    }
+
+    /// N34 raw-excess confidence-ordered multi-vector MaxSim / doc-mean neural lookup (baseline).
+    pub fn queryMvEntSemRaw(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
         if (self.queryContent(cue)) |m| return m;
         if (self.queryEntity(cue)) |m| return m;
         const m_mv: ?SlotMatch = if (q_mv) |qm| self.queryMultiVec(qm, n_q_mv) else null;
@@ -465,6 +648,85 @@ pub const Store = struct {
             return mv;
         }
         return self.queryEntSem(cue, q_vec);
+    }
+
+    /// N35 scale-invariant query-time background Z-calibrated multi-retriever fusion:
+    ///   1. Literal 4-gram overlap (`queryContent`) & strong multi-entity IDF (`queryEntity`)
+    ///   2. Joint Z-calibrated resolution when `mv_embed` and doc-mean `embed` disagree:
+    ///      `score(s) = z_own(s) + 0.25 * z_margin_own + clamp(z_other(s), -2, 12)`
+    ///   3. Unanimous Z-verified cross-retriever agreement boost when both pick the exact same
+    ///      slot slightly below solo calibrated thresholds (`z_mv >= 3, z_emb >= 3, sum >= 7, z_margin >= 0.75`).
+    pub fn queryMvEntSemZ(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
+        if (self.queryContent(cue)) |m| return m;
+        if (self.queryEntity(cue)) |m| return m;
+
+        const dmv_opt: ?ScoreDetail = if (q_mv) |qm| self.scoreMultiVecDetailed(qm, n_q_mv) else null;
+        const demb_opt: ?ScoreDetail = if (q_vec) |qv| self.scoreEmbedDetailed(qv) else null;
+
+        const mv_pass = if (dmv_opt) |dmv|
+            (dmv.sim >= self.min_mv_sim and (self.n < 2 or (dmv.sim - dmv.second_sim) >= self.min_mv_margin))
+        else
+            false;
+        const emb_pass = if (demb_opt) |demb| (demb.sim >= self.min_embed_sim) else false;
+
+        if (mv_pass and emb_pass) {
+            const dmv = dmv_opt.?;
+            const demb = demb_opt.?;
+            if (dmv.slot == demb.slot) return self.makeMatch(dmv.slot, dmv.sim);
+            const sim_emb_at_mv = self.evalEmbedAtSlot(q_vec.?, dmv.slot) orelse demb.bg_mean;
+            const sim_mv_at_emb = self.evalMultiVecAtSlot(q_mv.?, n_q_mv, demb.slot) orelse dmv.bg_mean;
+            const z_emb_at_mv = std.math.clamp((sim_emb_at_mv - demb.bg_mean) / demb.bg_std, -2.0, 12.0);
+            const z_mv_at_emb = std.math.clamp((sim_mv_at_emb - dmv.bg_mean) / dmv.bg_std, -2.0, 12.0);
+            const score_mv = dmv.z_score + 0.25 * dmv.z_margin + z_emb_at_mv;
+            const score_emb = demb.z_score + 0.25 * demb.z_margin + z_mv_at_emb;
+            if (score_emb > score_mv) return self.makeMatch(demb.slot, demb.sim);
+            return self.makeMatch(dmv.slot, dmv.sim);
+        }
+
+        if (mv_pass) {
+            const dmv = dmv_opt.?;
+            if (demb_opt) |demb| {
+                if (demb.slot != dmv.slot and demb.sim >= self.min_embed_sim - 0.05 and demb.z_score >= 3.5) {
+                    const sim_emb_at_mv = self.evalEmbedAtSlot(q_vec.?, dmv.slot) orelse demb.bg_mean;
+                    const sim_mv_at_emb = self.evalMultiVecAtSlot(q_mv.?, n_q_mv, demb.slot) orelse dmv.bg_mean;
+                    const z_emb_at_mv = std.math.clamp((sim_emb_at_mv - demb.bg_mean) / demb.bg_std, -2.0, 12.0);
+                    const z_mv_at_emb = std.math.clamp((sim_mv_at_emb - dmv.bg_mean) / dmv.bg_std, -2.0, 12.0);
+                    const score_mv = dmv.z_score + 0.25 * dmv.z_margin + z_emb_at_mv;
+                    const score_emb = demb.z_score + 0.25 * demb.z_margin + z_mv_at_emb;
+                    if (score_emb > score_mv + 1.5) return self.makeMatch(demb.slot, demb.sim);
+                }
+            }
+            return self.makeMatch(dmv.slot, dmv.sim);
+        }
+
+        if (emb_pass) {
+            return self.queryEntSem(cue, q_vec);
+        }
+
+        // Unanimous Z-verified cross-retriever agreement boost for near-threshold true positives
+        if (dmv_opt != null and demb_opt != null and self.n >= 8) {
+            const dmv = dmv_opt.?;
+            const demb = demb_opt.?;
+            if (dmv.slot == demb.slot and
+                dmv.sim >= self.min_mv_sim - 0.05 and
+                demb.sim >= self.min_embed_sim - 0.05 and
+                dmv.z_score >= 3.0 and
+                demb.z_score >= 3.0 and
+                (dmv.z_score + demb.z_score) >= 7.0 and
+                dmv.z_margin >= 0.75 and
+                demb.z_margin >= 0.75)
+            {
+                return self.makeMatch(dmv.slot, 0.5 * (dmv.sim + demb.sim));
+            }
+        }
+
+        return self.queryEntSem(cue, q_vec);
+    }
+
+    /// N31/N34/N35 fused literal + calibrated salient entity + multi-vector MaxSim / doc-mean neural lookup.
+    pub fn queryMvEntSem(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
+        if (self.z_fusion) return self.queryMvEntSemZ(cue, q_vec, q_mv, n_q_mv);
+        return self.queryMvEntSemRaw(cue, q_vec, q_mv, n_q_mv);
     }
 
     pub fn slotBody(self: *const Store, s: usize) []const u8 {
@@ -1425,4 +1687,103 @@ test "episodic Store N33: later-doc boilerplate words do not hijack queryEntity 
     const m_conf2 = st2.queryMvEntSem("#999999\nNo literal overlap here at all.", &q_emb_weak_w20, &q_mv_strong_w21, 2);
     try std.testing.expect(m_conf2 != null);
     try std.testing.expectEqual(@as(u32, 300021), m_conf2.?.tag);
+}
+
+test "episodic Store N35: Z-calibrated fusion fixes scale mismatch, preserves buried-chunk wins, and boosts unanimous agreement" {
+    const gpa = std.testing.allocator;
+    var st = try Store.init(gpa, 24, 128, .intros, .mv_sem);
+    defer st.deinit();
+    var buf: [128]u8 = undefined;
+    for (0..20) |w| {
+        const tg: u32 = @intCast(400000 + w);
+        const txt = try std.fmt.bufPrint(&buf, "#{d:0>6}\nEpisode alpha{d:0>2}x beta{d:0>2}y.", .{ tg, w, w });
+        try st.add(txt, tg, true);
+    }
+    try st.initEmbeddings(8);
+    try st.initMultiVec(2, 8);
+    st.emb_precentered = true;
+    st.min_embed_sim = 0.55;
+    st.min_mv_sim = 0.70;
+    st.min_mv_margin = 0.03;
+
+    // Populate background slots:
+    // - doc-mean embed background has small spread around ~0.0..0.15 along axis 0/1
+    // - mv_embed background has wide high-cosine boilerplate spread (~0.55..0.80 along axis 0/1)
+    for (0..20) |s| {
+        const phase: f32 = @as(f32, @floatFromInt(s % 5)) * 0.04;
+        var ev = [8]f32{ 0.10 + phase, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.98 };
+        var mv = [16]f32{
+            0.70 + phase, 0.30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.45,
+            0.65 + phase, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.50,
+        };
+        if (s == 10) {
+            // World 10: true sharp whole-doc match on axis 2, moderate mv support
+            ev = .{ 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+            mv = .{ 0.65, 0.25, 0.60, 0.0, 0.0, 0.0, 0.0, 0.38, 0.63, 0.25, 0.58, 0.0, 0.0, 0.0, 0.0, 0.42 };
+        } else if (s == 11) {
+            // World 11: noisy boilerplate chunk match on axis 0 (sim ~ 0.88 vs bg 0.75 +/- 0.06)
+            ev = .{ 0.12, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.98 };
+            mv = .{ 0.93, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.20, 0.90, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25 };
+        } else if (s == 12) {
+            // World 12: sharp buried-fact chunk match on axis 3, weak doc-mean
+            ev = .{ 0.15, 0.05, 0.0, 0.45, 0.0, 0.0, 0.0, 0.88 };
+            mv = .{ 0.65, 0.30, 0.0, 0.0, 0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0 };
+        } else if (s == 13) {
+            // World 13: slightly-below-threshold unanimous match on axis 4
+            ev = .{ 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+            mv = .{ 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+        }
+        st.setSlotEmbed(s, &ev);
+        st.setSlotMultiVec(s, &mv, 2);
+    }
+
+    const no_lex = "#999999\nCompletely paraphrased question with zero literal words.";
+
+    // Case 1 (Scale mismatch — N34 mutable-QA failure mode):
+    //   embed hits world 10 with sim=0.65 (exc=0.10, bg~0.00 +/- 0.03 -> huge z > 15!)
+    //   mv    hits world 11 with sim=0.90 (exc=0.20 > 0.10, bg~0.76 +/- 0.06 -> modest z ~ 2.3)
+    // Raw N34 picks world 11 (exc_mv 0.20 > exc_emb 0.10), whereas N35 Z-fusion decisively picks world 10!
+    const q1_emb = [_]f32{ 0.0, 0.0, 0.65, 0.0, 0.0, 0.76, 0.0, 0.0 };
+    const q1_mv = [_]f32{
+        0.92, 0.25, 0.28, 0.0, 0.0, 0.0, 0.0, 0.10,
+        0.90, 0.25, 0.32, 0.0, 0.0, 0.0, 0.0, 0.12,
+    };
+    const m1_raw = st.queryMvEntSemRaw(no_lex, &q1_emb, &q1_mv, 2);
+    try std.testing.expect(m1_raw != null);
+    try std.testing.expectEqual(@as(u32, 400011), m1_raw.?.tag);
+
+    st.z_fusion = true;
+    const m1_z = st.queryMvEntSem(no_lex, &q1_emb, &q1_mv, 2);
+    try std.testing.expect(m1_z != null);
+    try std.testing.expectEqual(@as(u32, 400010), m1_z.?.tag);
+
+    // Case 2 (Buried fact — SQuAD val):
+    //   mv sharply hits world 12 (axis 3 buried chunk), while embed weakly favors world 10.
+    //   Z-fusion preserves mv's sharp win on world 12!
+    const q2_emb = [_]f32{ 0.0, 0.0, 0.58, 0.35, 0.0, 0.73, 0.0, 0.0 };
+    const q2_mv = [_]f32{
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.95, 0.0, 0.31, 0.0, 0.0,
+    };
+    const m2_z = st.queryMvEntSemZ(no_lex, &q2_emb, &q2_mv, 2);
+    try std.testing.expect(m2_z != null);
+    try std.testing.expectEqual(@as(u32, 400012), m2_z.?.tag);
+
+    // Case 3 (Unanimous Z-verified agreement boost):
+    //   World 13 sits slightly below BOTH solo thresholds (emb=0.52 < 0.55, mv=0.67 < 0.70)
+    //   but has huge Z-score & margin on both -> raw misses, Z-fusion recovers world 13!
+    const q3_emb = [_]f32{ 0.0, 0.0, 0.0, 0.0, 0.52, 0.854, 0.0, 0.0 };
+    const q3_mv = [_]f32{
+        0.0, 0.0, 0.0, 0.0, 0.67, 0.742, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.67, 0.742, 0.0, 0.0,
+    };
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMvEntSemRaw(no_lex, &q3_emb, &q3_mv, 2));
+    const m3_z = st.queryMvEntSemZ(no_lex, &q3_emb, &q3_mv, 2);
+    try std.testing.expect(m3_z != null);
+    try std.testing.expectEqual(@as(u32, 400013), m3_z.?.tag);
+
+    // Case 4 (Unseen control on orthogonal axis 6 -> rejected cleanly!)
+    const q_ctrl = [_]f32{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0 };
+    const q_ctrl_mv = [_]f32{ 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMvEntSemZ(no_lex, &q_ctrl, &q_ctrl_mv, 2));
 }
