@@ -1652,6 +1652,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     var con_rev_unlearn_cycles: u64 = 0;
     var con_bridge_links: u64 = 0;
     var con_bridge_hop3: u64 = 0;
+    var con_bridge_rev_links: u64 = 0;
     var con_bridge_unlearns: u64 = 0;
     var addon_id_skips: u64 = 0;
     var moe_stiff_d: ?ops.Buf = null;
@@ -2252,18 +2253,28 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 break :blk sw.cue[0..sw.cue_len];
                             } else cur_doc_bytes[0..ws.tag_len];
                             fillCurSlices(cur_doc_bytes, cur_is_intro, cur_cue, L_rep, gen_start, is_dream, rep_bytes, rep_prompt_lens);
-                            // N37 Sleep-Time Bridge-Dreaming Consolidation: if `cur` forward-bridges to a stored
-                            // episode `B` (and optionally `B -> C`), stitch `[#tag\nTitle(cur)\n + B (+ C)]` into
-                            // the final live `cur` slot so `SlowMoE` consolidates multi-hop facts parametrically.
+                            // N37/N38 Sleep-Time Bidirectional Bridge-Dreaming Consolidation: if `cur` forward-bridges
+                            // (or reverse-bridges on asymmetric links) to a stored episode `B` (and optionally `B -> C`),
+                            // stitch `[#tag\nTitle(cur)\n + B (+ C)]` into the final live `cur` slot so `SlowMoE`
+                            // consolidates multi-hop facts parametrically.
                             if (o.bridge_consolidate) {
                                 if (epi_store) |*es| {
-                                    if (es.queryForwardBridge(cur_doc_bytes, &.{tag})) |b1| {
-                                        const b2_opt = es.queryForwardBridge(b1.data, &.{ tag, b1.tag });
+                                    var is_rev_bridge = false;
+                                    const b1_opt: ?episodic.SlotMatch = es.queryForwardBridge(cur_doc_bytes, &.{tag}) orelse blk_rev: {
+                                        if (es.queryReverseBridge(cur_doc_bytes, &.{tag})) |rb| {
+                                            is_rev_bridge = true;
+                                            break :blk_rev rb;
+                                        }
+                                        break :blk_rev null;
+                                    };
+                                    if (b1_opt) |b1| {
+                                        const b2_opt = if (!is_rev_bridge) es.queryForwardBridge(b1.data, &.{ tag, b1.tag }) else null;
                                         const target_bs: ?usize = if (gen_start >= 2) (gen_start - 1) else if (n_sel >= 2) @as(usize, 1) else null;
                                         if (target_bs) |bs| {
                                             rep_prompt_lens[bs] = fillBridgeSlice(cur_doc_bytes, b1.data, if (b2_opt) |b2| b2.data else null, L_rep, rep_bytes[bs * L_rep ..][0..L_rep]);
                                             bridge_slot = bs;
                                             con_bridge_links += 1;
+                                            if (is_rev_bridge) con_bridge_rev_links += 1;
                                             if (b2_opt != null) con_bridge_hop3 += 1;
                                         }
                                     }
@@ -3561,6 +3572,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldBool("bridge_consolidate", o.bridge_consolidate);
             try j.fieldInt("bridge_links_consolidated", con_bridge_links);
             try j.fieldInt("bridge_hop3_links", con_bridge_hop3);
+            try j.fieldInt("bridge_rev_links", con_bridge_rev_links);
             try j.fieldInt("bridge_unlearns", con_bridge_unlearns);
             try j.fieldBool("epi_copy_anchor", o.epi_copy_anchor);
             try j.fieldInt("cue_bytes", cue_len_cfg);
@@ -3766,8 +3778,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             });
         }
         if (o.bridge_consolidate) {
-            try log.print("bridge_consolidate: links={d} (hop3={d}), ripple_unlearns={d}\n", .{
-                con_bridge_links, con_bridge_hop3, con_bridge_unlearns,
+            try log.print("bridge_consolidate: links={d} (hop3={d}, rev={d}), ripple_unlearns={d}\n", .{
+                con_bridge_links, con_bridge_hop3, con_bridge_rev_links, con_bridge_unlearns,
             });
         }
         if (addon_moe) |*am| {

@@ -59,8 +59,9 @@ pub const Keyer = struct {
     d_in: usize,
     d_hid: usize,
     d_out: usize,
-    embed_mode: u8 = 0, // 0=lo, 1=hi, 2=lo_hi (stored in magic byte 6)
+    embed_mode: u8 = 0, // 0=lo, 1=hi, 2=lo_hi (stored in magic byte 6 low nibble)
     mv_k: u8 = 0, // N32: 0=doc-mean keyer, >0=chunk-level MaxSim keyer (stored in magic byte 7)
+    strip_templates: bool = false, // N38: strip Title:/Question:/Answer: wrapper markers (stored in magic byte 6 bit 7)
     cal_thresh: f32 = 0.45,
     cal_sem_lex: f32 = 0.45,
     mean: []f32, // [d_in]
@@ -159,7 +160,8 @@ pub const Keyer = struct {
         var buf: [1 << 15]u8 = undefined;
         var fw = f.writer(io, &buf);
         const w = &fw.interface;
-        var magic_hdr: [8]u8 = .{ 'A', 'H', 'L', 'K', '0', '1', self.embed_mode, self.mv_k };
+        const mode_byte: u8 = (self.embed_mode & 0x0F) | (if (self.strip_templates) @as(u8, 0x80) else 0);
+        var magic_hdr: [8]u8 = .{ 'A', 'H', 'L', 'K', '0', '1', mode_byte, self.mv_k };
         try w.writeAll(&magic_hdr);
         var hdr: [20]u8 = @splat(0);
         std.mem.writeInt(u32, hdr[0..4], @intCast(self.d_in), .little);
@@ -181,7 +183,8 @@ pub const Keyer = struct {
         const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
         defer gpa.free(raw);
         if (raw.len < 28 or !std.mem.eql(u8, raw[0..6], file_magic_prefix)) return error.BadDataFile;
-        const embed_mode: u8 = raw[6];
+        const embed_mode: u8 = raw[6] & 0x0F;
+        const strip_templates: bool = (raw[6] & 0x80) != 0;
         const mv_k: u8 = raw[7];
         const d_in: usize = std.mem.readInt(u32, raw[8..12], .little);
         const d_hid: usize = std.mem.readInt(u32, raw[12..16], .little);
@@ -195,6 +198,7 @@ pub const Keyer = struct {
         errdefer k.deinit();
         k.embed_mode = embed_mode;
         k.mv_k = mv_k;
+        k.strip_templates = strip_templates;
         k.cal_thresh = cal_thresh;
         k.cal_sem_lex = cal_sem_lex;
         var off: usize = 28;
@@ -1387,6 +1391,7 @@ pub const CliOptions = struct {
     embed_mode: EmbedMode = .lo_hi,
     keyer_chunks: usize = 0, // N32: 0=doc-mean mode, >0=chunk-level MaxSim mode (e.g. 6 or 8)
     qa_views: bool = true, // N35: auto-slice QA later docs strictly pre-answer (`Answer: `) + title-stripped question view
+    strip_templates: bool = false, // N38: strip literal Title:/Question:/Answer: template markers before embedding
     epi_bytes: usize = 256,
     steps: usize = 1500,
     batch_size: usize = 128,
@@ -1446,6 +1451,70 @@ pub fn extractViewSlice(body: []const u8, max_len: usize, qa_views: bool, strip_
         }
     }
     return body[0..pre_end];
+}
+
+/// N38 template-marker stripper: removes structural QA/passage wrapper syntax (`Title: `, ` (Part N)`,
+/// `Question: `, and `Answer: ...` strictly pre-answer) before frozen B-det embedding extraction so
+/// mixed prose+QA keyers align on semantic content instead of separating QA templates from prose.
+/// Plain prose without these markers passes through unchanged.
+pub fn stripTemplateMarkers(src: []const u8, dst: []u8) []const u8 {
+    if (src.len == 0 or dst.len == 0) return src[0..0];
+    var out_n: usize = 0;
+    var i: usize = 0;
+    var at_line_start = true;
+    while (i < src.len and out_n < dst.len) {
+        if (at_line_start) {
+            if (std.mem.startsWith(u8, src[i..], "Answer:")) break;
+            if (std.mem.startsWith(u8, src[i..], "Title: ")) {
+                i += "Title: ".len;
+                const nl = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse src.len;
+                var line = src[i..nl];
+                if (std.mem.indexOf(u8, line, " (Part ")) |p_idx| {
+                    line = std.mem.trimEnd(u8, line[0..p_idx], " \t");
+                }
+                const cp = @min(line.len, dst.len - out_n);
+                @memcpy(dst[out_n .. out_n + cp], line[0..cp]);
+                out_n += cp;
+                i = nl;
+                if (i < src.len and src[i] == '\n') {
+                    if (out_n > 0 and out_n < dst.len) {
+                        dst[out_n] = '\n';
+                        out_n += 1;
+                    }
+                    i += 1;
+                }
+                at_line_start = true;
+                continue;
+            }
+            if (std.mem.startsWith(u8, src[i..], "Question: ")) {
+                i += "Question: ".len;
+                at_line_start = false;
+                continue;
+            }
+        }
+        if (std.mem.startsWith(u8, src[i..], "\nAnswer:")) break;
+        const c = src[i];
+        dst[out_n] = c;
+        out_n += 1;
+        i += 1;
+        at_line_start = (c == '\n');
+    }
+    while (out_n > 0 and (dst[out_n - 1] == '\n' or dst[out_n - 1] == '\r' or dst[out_n - 1] == ' ' or dst[out_n - 1] == '\t')) {
+        out_n -= 1;
+    }
+    if (out_n < 8) {
+        const fb = @min(src.len, dst.len);
+        @memcpy(dst[0..fb], src[0..fb]);
+        return dst[0..fb];
+    }
+    return dst[0..out_n];
+}
+
+/// Helper for both `keyer-train` and `recall`: returns template-stripped slice into `buf` when
+/// `strip == true`, or zero-copy `raw` when `strip == false`.
+pub fn prepareEmbedText(raw: []const u8, strip: bool, buf: []u8) []const u8 {
+    if (!strip) return raw;
+    return stripTemplateMarkers(raw, buf);
 }
 
 fn tryReadFileFmt(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: anytype) !?[]u8 {
@@ -1608,15 +1677,18 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
             try all_groups.append(gpa, extractBaseTitleHash(d0[ws.tag_len..b0_end], fallback_grp));
             const first_later_body = stream[wd.laters[0] * N + ws.tag_len .. wd.laters[0] * N + @min(N, intro_len)];
             if (o.qa_views and std.mem.indexOf(u8, first_later_body, "\nAnswer: ") != null) n_qa_worlds += 1;
+            var sbuf: [512]u8 = undefined;
             if (mv_k > 0) {
                 @memset(emb_tmp, 0);
-                const n_i = try model.extractTopChunkEmbeds(d0[ws.tag_len..b0_end], emode, mv_k, emb_tmp);
+                const intro_txt = prepareEmbedText(d0[ws.tag_len..b0_end], o.strip_templates, &sbuf);
+                const n_i = try model.extractTopChunkEmbeds(intro_txt, emode, mv_k, emb_tmp);
                 try all_intros.appendSlice(gpa, emb_tmp);
                 try all_intro_cnt.append(gpa, @intCast(n_i));
 
                 // View 0: literal 48B cue
                 @memset(emb_tmp, 0);
-                const n_v0 = try model.extractTopChunkEmbeds(d0[ws.tag_len..@min(N, 48)], emode, mv_k, emb_tmp);
+                const lit_txt = prepareEmbedText(d0[ws.tag_len..@min(N, 48)], o.strip_templates, &sbuf);
+                const n_v0 = try model.extractTopChunkEmbeds(lit_txt, emode, mv_k, emb_tmp);
                 try all_views.appendSlice(gpa, emb_tmp);
                 try all_view_cnt.append(gpa, @intCast(n_v0));
                 // Views 1..3: cross-paragraph 96B probes (or causal pre-answer QA slices; View 3 title-stripped on QA docs)
@@ -1624,8 +1696,9 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
                     const di = wd.laters[li % wd.n_later];
                     const db = stream[di * N ..][0..N];
                     const vslice = extractViewSlice(db[ws.tag_len..@min(N, intro_len)], 96 - ws.tag_len, o.qa_views, li == 2);
+                    const vtxt = prepareEmbedText(vslice, o.strip_templates, &sbuf);
                     @memset(emb_tmp, 0);
-                    const n_vl = try model.extractTopChunkEmbeds(vslice, emode, mv_k, emb_tmp);
+                    const n_vl = try model.extractTopChunkEmbeds(vtxt, emode, mv_k, emb_tmp);
                     try all_views.appendSlice(gpa, emb_tmp);
                     try all_view_cnt.append(gpa, @intCast(n_vl));
                 }
@@ -1634,24 +1707,28 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
                     const di = wd.laters[(wd.n_later - 1) % wd.n_later];
                     const db = stream[di * N ..][0..N];
                     const vslice = extractViewSlice(db[ws.tag_len..@min(N, intro_len)], intro_len - ws.tag_len, o.qa_views, false);
+                    const vtxt = prepareEmbedText(vslice, o.strip_templates, &sbuf);
                     @memset(emb_tmp, 0);
-                    const n_v4 = try model.extractTopChunkEmbeds(vslice, emode, mv_k, emb_tmp);
+                    const n_v4 = try model.extractTopChunkEmbeds(vtxt, emode, mv_k, emb_tmp);
                     try all_views.appendSlice(gpa, emb_tmp);
                     try all_view_cnt.append(gpa, @intCast(n_v4));
                 }
             } else {
-                try model.extractEmbedMode(d0[ws.tag_len..b0_end], emode, emb_tmp);
+                const intro_txt = prepareEmbedText(d0[ws.tag_len..b0_end], o.strip_templates, &sbuf);
+                try model.extractEmbedMode(intro_txt, emode, emb_tmp);
                 try all_intros.appendSlice(gpa, emb_tmp);
 
                 // View 0: literal 48B cue (bytes 8..48)
-                try model.extractEmbedMode(d0[ws.tag_len..@min(N, 48)], emode, emb_tmp);
+                const lit_txt = prepareEmbedText(d0[ws.tag_len..@min(N, 48)], o.strip_templates, &sbuf);
+                try model.extractEmbedMode(lit_txt, emode, emb_tmp);
                 try all_views.appendSlice(gpa, emb_tmp);
                 // Views 1..3: cross-paragraph 96B probes (or causal pre-answer QA slices; View 3 title-stripped on QA docs)
                 for (0..3) |li| {
                     const di = wd.laters[li % wd.n_later];
                     const db = stream[di * N ..][0..N];
                     const vslice = extractViewSlice(db[ws.tag_len..@min(N, intro_len)], 96 - ws.tag_len, o.qa_views, li == 2);
-                    try model.extractEmbedMode(vslice, emode, emb_tmp);
+                    const vtxt = prepareEmbedText(vslice, o.strip_templates, &sbuf);
+                    try model.extractEmbedMode(vtxt, emode, emb_tmp);
                     try all_views.appendSlice(gpa, emb_tmp);
                 }
                 // View 4: longer cross-paragraph 248B probe (or causal pre-answer QA slice)
@@ -1659,7 +1736,8 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
                     const di = wd.laters[(wd.n_later - 1) % wd.n_later];
                     const db = stream[di * N ..][0..N];
                     const vslice = extractViewSlice(db[ws.tag_len..@min(N, intro_len)], intro_len - ws.tag_len, o.qa_views, false);
-                    try model.extractEmbedMode(vslice, emode, emb_tmp);
+                    const vtxt = prepareEmbedText(vslice, o.strip_templates, &sbuf);
+                    try model.extractEmbedMode(vtxt, emode, emb_tmp);
                     try all_views.appendSlice(gpa, emb_tmp);
                 }
             }
@@ -1773,6 +1851,7 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
     defer keyer.deinit();
     keyer.embed_mode = emode;
     keyer.mv_k = @intCast(mv_k);
+    keyer.strip_templates = o.strip_templates;
     const tcfg: TrainConfig = .{
         .steps = o.steps,
         .batch_size = o.batch_size,
@@ -1810,6 +1889,7 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
         try j.fieldStr("embed_mode", @tagName(o.embed_mode));
         try j.fieldInt("keyer_chunks", mv_k);
         try j.fieldBool("qa_views", o.qa_views);
+        try j.fieldBool("strip_templates", o.strip_templates);
         try j.fieldInt("qa_worlds", n_qa_worlds);
         try j.fieldFloat("dropout", o.dropout);
         try j.fieldInt("params", keyer.paramCount());
@@ -2153,4 +2233,20 @@ test "keyer N35: QA-aware causal view slicing strips Answer payload and supports
     try std.testing.expect(g1 != g_other);
     try std.testing.expectEqual(@as(u64, 100), g_prose1);
     try std.testing.expectEqual(@as(u64, 200), g_prose2);
+}
+
+test "keyer N38: template marker stripping removes Title/Part/Question/Answer without touching plain prose" {
+    var buf: [256]u8 = undefined;
+    const qa_full = "Title: Normans (Part 4)\nQuestion: In what country is Normandy located?\nAnswer: France\n";
+    try std.testing.expectEqualStrings("Normans\nIn what country is Normandy located?", stripTemplateMarkers(qa_full, &buf));
+
+    const intro = "Title: Super Bowl 50 (Part 2)\nSuper Bowl 50 was played in Santa Clara.";
+    try std.testing.expectEqualStrings("Super Bowl 50\nSuper Bowl 50 was played in Santa Clara.", stripTemplateMarkers(intro, &buf));
+
+    const raw_hp = "Question: Were Scott Derrickson and Ed Wood of the same nationality?\nAnswer: ";
+    try std.testing.expectEqualStrings("Were Scott Derrickson and Ed Wood of the same nationality?", stripTemplateMarkers(raw_hp, &buf));
+
+    const plain = "Plain Wikipedia prose with zero QA template headers.";
+    try std.testing.expectEqualStrings(plain, stripTemplateMarkers(plain, &buf));
+    try std.testing.expectEqualStrings(qa_full, prepareEmbedText(qa_full, false, &buf));
 }

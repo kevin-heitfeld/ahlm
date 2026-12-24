@@ -94,7 +94,7 @@ const usage =
     \\           [--epi-task-b-tagfree]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
     \\  keyer-train  train N21/N22/N32/N35 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
-    \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-chunks K (0: doc-mean, >0: MaxSim chunks)]  [--keyer-no-qa-views]
+    \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-chunks K (0: doc-mean, >0: MaxSim chunks)]  [--keyer-no-qa-views]  [--keyer-strip-templates]
     \\           [--keyer-hid N (256)]  [--keyer-out N (128)]
     \\           [--keyer-dropout X (0.15)]  [--steps N (1500)]  [--batch N (128)]
     \\           [--lr X (1e-3)]  [--wd X (1e-2)]  [--keyer-tau X (0.07)]  [--target-fp X (0.03)]
@@ -422,6 +422,7 @@ const Args = struct {
     embed_mode: []const u8 = "lo_hi",
     keyer_chunks: usize = 0,
     keyer_qa_views: bool = true,
+    keyer_strip_templates: bool = false,
     keyer_hid: usize = 256,
     keyer_out: usize = 128,
     keyer_tau: f32 = 0.07,
@@ -601,6 +602,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--keyer-no-qa-views")) {
             a.keyer_qa_views = false;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--keyer-strip-templates")) {
+            a.keyer_strip_templates = true;
             continue;
         }
         if (i + 1 >= argv.len) {
@@ -1554,6 +1559,7 @@ pub fn main(init: std.process.Init) !u8 {
             .embed_mode = emode,
             .keyer_chunks = args.keyer_chunks,
             .qa_views = args.keyer_qa_views,
+            .strip_templates = args.keyer_strip_templates,
             .epi_bytes = args.epi_bytes,
             .steps = if (args.steps_given) args.steps else 1500,
             .batch_size = if (args.batch_given) args.batch else 128,

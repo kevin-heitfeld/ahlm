@@ -936,6 +936,10 @@ fn runWithModel(
         es.z_admit = o.epi_z_admit;
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
         const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem or es.key_mode == .mv_sem or es.key_mode == .mv_embed);
+        const doc_strip: bool = if (sem_keyer) |*sk| sk.strip_templates else false;
+        const mv_strip: bool = if (mv_sk) |mk| mk.strip_templates else doc_strip;
+        var st_buf1: [512]u8 = undefined;
+        var st_buf2: [512]u8 = undefined;
         const emode: u8 = if (sem_keyer) |*sk| sk.embed_mode else 0;
         const raw_dim: usize = if (emode == 2 and (comptime M == bdet.Model) and c.mem.enabled()) 2 * @as(usize, c.d_model) else c.d_model;
         const raw_emb_h = try gpa.alloc(f32, raw_dim);
@@ -973,7 +977,8 @@ fn runWithModel(
             for (0..es.n) |s_i| {
                 const sb_full = es.slotBody(s_i);
                 const sb_emb = sb_full[0..@min(sb_full.len, 248)];
-                if (comptime M == bdet.Model) try model.extractEmbedMode(sb_emb, emode, raw_emb_h) else try model.extractEmbed(sb_emb, raw_emb_h);
+                const sb_doc = keyer.prepareEmbedText(sb_emb, doc_strip, &st_buf1);
+                if (comptime M == bdet.Model) try model.extractEmbedMode(sb_doc, emode, raw_emb_h) else try model.extractEmbed(sb_doc, raw_emb_h);
                 if (sem_keyer) |*sk| {
                     sk.project(raw_emb_h, proj_emb_h);
                     es.setSlotEmbed(s_i, proj_emb_h);
@@ -981,7 +986,8 @@ fn runWithModel(
                     es.setSlotEmbed(s_i, raw_emb_h);
                 }
                 if (comptime M == bdet.Model) if (mv_k > 0) {
-                    const n_ch = try model.extractTopChunkEmbeds(sb_emb, mv_emode, mv_k, mv_raw_h);
+                    const sb_mv = keyer.prepareEmbedText(sb_emb, mv_strip, &st_buf2);
+                    const n_ch = try model.extractTopChunkEmbeds(sb_mv, mv_emode, mv_k, mv_raw_h);
                     if (mv_sk) |mk| {
                         for (0..n_ch) |ci_k| mk.project(mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
                         es.setSlotMultiVec(s_i, mv_proj_h, n_ch);
@@ -998,7 +1004,8 @@ fn runWithModel(
             var q_mv_opt: ?[]const f32 = null;
             var q_mv_n: usize = 0;
             if (tag_free_mode and wr.cue.len > ws.tag_len) {
-                if (comptime M == bdet.Model) try model.extractEmbedMode(wr.cue[ws.tag_len..], emode, raw_emb_h) else try model.extractEmbed(wr.cue[ws.tag_len..], raw_emb_h);
+                const cue_doc = keyer.prepareEmbedText(wr.cue[ws.tag_len..], doc_strip, &st_buf1);
+                if (comptime M == bdet.Model) try model.extractEmbedMode(cue_doc, emode, raw_emb_h) else try model.extractEmbed(cue_doc, raw_emb_h);
                 if (sem_keyer) |*sk| {
                     sk.project(raw_emb_h, proj_emb_h);
                     q_vec_opt = proj_emb_h;
@@ -1006,7 +1013,8 @@ fn runWithModel(
                     q_vec_opt = raw_emb_h;
                 }
                 if (comptime M == bdet.Model) if (mv_k > 0) {
-                    q_mv_n = try model.extractTopChunkEmbeds(wr.cue[ws.tag_len..], mv_emode, mv_k, mv_raw_h);
+                    const cue_mv = keyer.prepareEmbedText(wr.cue[ws.tag_len..], mv_strip, &st_buf2);
+                    q_mv_n = try model.extractTopChunkEmbeds(cue_mv, mv_emode, mv_k, mv_raw_h);
                     if (mv_sk) |mk| {
                         for (0..q_mv_n) |ci_k| mk.project(mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
                         q_mv_opt = mv_proj_h;
@@ -1072,7 +1080,8 @@ fn runWithModel(
                 }
                 const doc_b = probe[pi * T + N ..][0..xpara_len];
                 const true_tag = ws.parseTag(doc_b) catch std.math.maxInt(u32);
-                if (comptime M == bdet.Model) try model.extractEmbedMode(doc_b[ws.tag_len..], emode, raw_emb_h) else try model.extractEmbed(doc_b[ws.tag_len..], raw_emb_h);
+                const xp_doc = keyer.prepareEmbedText(doc_b[ws.tag_len..], doc_strip, &st_buf1);
+                if (comptime M == bdet.Model) try model.extractEmbedMode(xp_doc, emode, raw_emb_h) else try model.extractEmbed(xp_doc, raw_emb_h);
                 const q_xp: []const f32 = if (sem_keyer) |*sk| blk: {
                     sk.project(raw_emb_h, proj_emb_h);
                     break :blk proj_emb_h;
@@ -1080,7 +1089,8 @@ fn runWithModel(
                 var q_mv_xp: ?[]const f32 = null;
                 var q_mv_xp_n: usize = 0;
                 if (comptime M == bdet.Model) if (mv_k > 0) {
-                    q_mv_xp_n = try model.extractTopChunkEmbeds(doc_b[ws.tag_len..], mv_emode, mv_k, mv_raw_h);
+                    const xp_mv = keyer.prepareEmbedText(doc_b[ws.tag_len..], mv_strip, &st_buf2);
+                    q_mv_xp_n = try model.extractTopChunkEmbeds(xp_mv, mv_emode, mv_k, mv_raw_h);
                     if (mv_sk) |mk| {
                         for (0..q_mv_xp_n) |ci_k| mk.project(mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
                         q_mv_xp = mv_proj_h;
@@ -1151,14 +1161,16 @@ fn runWithModel(
                 if (q_end <= ws.tag_len + 12) break :blk null;
                 const q_slice = doc_b[0..q_end];
                 q_slice_opt = q_slice;
-                if (comptime M == bdet.Model) try model.extractEmbedMode(q_slice[ws.tag_len..], emode, raw_emb_h) else try model.extractEmbed(q_slice[ws.tag_len..], raw_emb_h);
+                const qb_doc = keyer.prepareEmbedText(q_slice[ws.tag_len..], doc_strip, &st_buf1);
+                if (comptime M == bdet.Model) try model.extractEmbedMode(qb_doc, emode, raw_emb_h) else try model.extractEmbed(qb_doc, raw_emb_h);
                 const q_v: []const f32 = if (sem_keyer) |*sk| vblk: {
                     sk.project(raw_emb_h, proj_emb_h);
                     break :vblk proj_emb_h;
                 } else raw_emb_h;
                 q_v_opt = q_v;
                 if (comptime M == bdet.Model) if (mv_k > 0) {
-                    q_mv_bn = try model.extractTopChunkEmbeds(q_slice[ws.tag_len..], mv_emode, mv_k, mv_raw_h);
+                    const qb_mv = keyer.prepareEmbedText(q_slice[ws.tag_len..], mv_strip, &st_buf2);
+                    q_mv_bn = try model.extractTopChunkEmbeds(qb_mv, mv_emode, mv_k, mv_raw_h);
                     if (mv_sk) |mk| {
                         for (0..q_mv_bn) |ci_k| mk.project(mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
                         q_mv_b = mv_proj_h;
@@ -1213,13 +1225,15 @@ fn runWithModel(
                                 bbuf[n1] = '\n';
                                 @memcpy(bbuf[n1 + 1 ..][0..n2], q_b[0..n2]);
                                 const bridge_txt = bbuf[0 .. n1 + 1 + n2];
-                                if (comptime M == bdet.Model) try model.extractEmbedMode(bridge_txt, emode, h2_raw_h) else try model.extractEmbed(bridge_txt, h2_raw_h);
+                                const br_doc = keyer.prepareEmbedText(bridge_txt, doc_strip, &st_buf1);
+                                if (comptime M == bdet.Model) try model.extractEmbedMode(br_doc, emode, h2_raw_h) else try model.extractEmbed(br_doc, h2_raw_h);
                                 h_v_opt = if (sem_keyer) |*sk| vblk2: {
                                     sk.project(h2_raw_h, h2_proj_h);
                                     break :vblk2 h2_proj_h;
                                 } else h2_raw_h;
                                 if (comptime M == bdet.Model) if (mv_k > 0) {
-                                    h_mvn = try model.extractTopChunkEmbeds(bridge_txt, mv_emode, mv_k, h2_mv_raw_h);
+                                    const br_mv = keyer.prepareEmbedText(bridge_txt, mv_strip, &st_buf2);
+                                    h_mvn = try model.extractTopChunkEmbeds(br_mv, mv_emode, mv_k, h2_mv_raw_h);
                                     if (mv_sk) |mk| {
                                         for (0..h_mvn) |ci_k| mk.project(h2_mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], h2_mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
                                         h_mv_opt = h2_mv_proj_h;
@@ -1942,7 +1956,10 @@ fn runWithModel(
             }
             if (o.epi_keyer) |kp| try j.fieldStr("epi_keyer", kp);
             if (o.epi_mv_keyer) |kp| try j.fieldStr("epi_mv_keyer", kp);
-            if (sem_keyer) |*sk| try j.fieldInt("keyer_embed_mode", sk.embed_mode);
+            if (sem_keyer) |*sk| {
+                try j.fieldInt("keyer_embed_mode", sk.embed_mode);
+                try j.fieldBool("keyer_strip_templates", sk.strip_templates);
+            }
             try j.endObject();
         }
         if (addon_moe) |*am| {

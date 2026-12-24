@@ -957,6 +957,33 @@ pub const Store = struct {
         return self.makeMatch(s, best_sc);
     }
 
+    /// N38 strict structural reverse bridge (`slotBody(s)` explicitly mentions `Title(frontier)` at a word
+    /// boundary, requiring `Title(frontier).len >= 6` and distinct canonical titles). Complements
+    /// `queryForwardBridge` during sleep-time consolidation on asymmetric Wikipedia links (`Actor A <- Film B`).
+    pub fn queryReverseBridge(self: *const Store, frontier_data: []const u8, exclude_tags: []const u32) ?SlotMatch {
+        if (self.n < 2 or frontier_data.len <= ws.tag_len + 6) return null;
+        const body = frontier_data[ws.tag_len..];
+        const f_title = extractSlotTitle(body) orelse return null;
+        if (f_title.len < 6) return null;
+        var best_s: ?usize = null;
+        var best_sc: f32 = -1e9;
+        for (0..self.n) |s| {
+            if (tagInSlice(self.tags[s], exclude_tags)) continue;
+            const sb = self.slotBody(s);
+            const st = extractSlotTitle(sb) orelse continue;
+            if (st.len < 5 or asciiEqIgnoreCase(f_title, st)) continue;
+            if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+            if (!containsTitleBoundary(sb, f_title)) continue;
+            const sc: f32 = @floatFromInt(st.len);
+            if (best_s == null or sc > best_sc) {
+                best_sc = sc;
+                best_s = s;
+            }
+        }
+        const s = best_s orelse return null;
+        return self.makeMatch(s, best_sc);
+    }
+
     /// N36 strictly tag-free Hop-1 retrieval for multi-hop questions:
     /// literal 4-gram -> salient entity -> explicit stored-title mention -> Z-calibrated `mv_sem`.
     pub fn queryHop1(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
@@ -2511,4 +2538,13 @@ test "episodic Store N37: 3-hop ripple chaining and adaptive stopping (1-hop, 2-
     try std.testing.expectEqual(@as(u32, 600001), s1.tag);
     const s2 = st.queryHopNext(s1.data, q1, null, null, 0, null, null, 0, &.{s1.tag}, true);
     try std.testing.expectEqual(@as(?SlotMatch, null), s2);
+
+    // 4. N38 reverse structural bridge catches asymmetric Actor <- Film link without false-triggering on SQuAD parts
+    try st.add("#700001\nTitle: Midnight Horizon\nMidnight Horizon is a 2005 film starring Arthur Pendelton and shot in Iceland.", 700001, true);
+    try st.add("#700002\nTitle: Arthur Pendelton\nArthur Pendelton is a stage actor born in Bristol in 1972.", 700002, true);
+    const arthur = st.queryTag(700002).?;
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryForwardBridge(arthur.data, &.{arthur.tag}));
+    const rev_m = st.queryReverseBridge(arthur.data, &.{arthur.tag}).?;
+    try std.testing.expectEqual(@as(u32, 700001), rev_m.tag);
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryReverseBridge(s1.data, &.{s1.tag}));
 }

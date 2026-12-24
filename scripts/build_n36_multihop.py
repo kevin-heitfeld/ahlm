@@ -1226,6 +1226,222 @@ def build_multihop_sft_package(
 
 
 # ---------------------------------------------------------------------------
+# Mode 3b (N38): Mixed-Format Compositional SFT
+#   35% EnWiki fluency + 20% SQuAD 1-hop + 35% HotpotQA 2-hop + 10% disjoint 3-hop chains
+# ---------------------------------------------------------------------------
+
+_TRAIN3_ORGS = [
+    "Meridian Geodesy Bureau", "Caledon Optics Syndicate", "Solstice Telemetry Center",
+    "Boreal Acoustics Office", "Vespera Metrology Board", "Halcyon Cartography Unit",
+    "Pelagic Photometry Lab", "Tundra Spectroscopy Group", "Zephyr Gravimetry Center",
+    "Aurelia Seismology Corps", "Kestrel Hydrography Unit", "Ochre Barometry Bureau",
+    "Saffron Cryogenics Lab", "Cinder Magnetics Office", "Linden Interferometry Group",
+    "Rowan Radiometry Board", "Gorse Polarimetry Unit", "Thistle Altimetry Center",
+    "Mallow Dosimetry Office", "Clover Chronometry Lab", "Bramble Calorimetry Unit",
+    "Fennel Densitometry Group", "Yarrow Photogrammetry Lab", "Sorrel Viscometry Bureau",
+]
+_TRAIN3_PEOPLE = [
+    "Prof. Tobias Lindqvist", "Prof. Miriam Alverez", "Prof. Henrik Odegard", "Prof. Simone Bouchard",
+    "Prof. Lukas Varga", "Prof. Amara Osei", "Prof. Kenji Takahashi", "Prof. Clara Lindstrom",
+    "Prof. Rafael Mendoza", "Prof. Freja Holm", "Prof. Viktor Novak", "Prof. Leila Haddad",
+    "Prof. Matteo Conti", "Prof. Ingrid Solheim", "Prof. Rohan Kulkarni", "Prof. Anouk Vermeulen",
+    "Prof. David Kowalski", "Prof. Nora Bergstrom", "Prof. Tariq Mansour", "Prof. Elena Popescu",
+    "Prof. Owen Gallagher", "Prof. Mei-Ling Zhou", "Prof. Jakob Nielsen", "Prof. Sofia Duarte",
+]
+_TRAIN3_ACADEMIES = [
+    ("Academy of Karlstad", "Varmland", "Dean Oskar Holmberg", "1584"),
+    ("Institute of Brig", "Valais", "Dean Celine Rochat", "1642"),
+    ("College of Aveiro", "Beira", "Dean Tiago Nogueira", "1719"),
+    ("Polytechnic of Zwolle", "Overijssel", "Dean Bram Hendriks", "1831"),
+    ("Academy of Tromso", "Troms", "Dean Astrid Bakke", "1795"),
+    ("College of Vicenza", "Veneto", "Dean Marco Bellini", "1528"),
+    ("Institute of Odense", "Funen", "Dean Mette Sorensen", "1673"),
+    ("Academy of Namur", "Wallonia", "Dean Luc Deschamps", "1746"),
+    ("College of Klagenfurt", "Carinthia", "Dean Petra Gruber", "1612"),
+    ("Institute of Parnu", "Parnu", "Dean Kati Tamm", "1804"),
+    ("Academy of Ulm", "Swabia", "Dean Stefan Weber", "1561"),
+    ("College of Inverness", "Highlands", "Dean Callum Reid", "1768"),
+    ("Institute of Nelson", "Tasman", "Dean Fiona Kerr", "1872"),
+    ("Academy of Moncton", "Acadia", "Dean Andre Arsenault", "1849"),
+    ("College of Sendai", "Miyagi", "Dean Haruto Sato", "1736"),
+    ("Institute of Kuopio", "Savonia", "Dean Mikko Laine", "1817"),
+]
+
+
+def _make_disjoint_3hop_example(rng: random.Random) -> tuple[str, str, str, str]:
+    """Generate a strictly training-only 3-hop chain (`Org -> Prof -> Academy`) using disjoint entities."""
+    org = rng.choice(_TRAIN3_ORGS)
+    person = rng.choice(_TRAIN3_PEOPLE)
+    acad, region, dean, year = rng.choice(_TRAIN3_ACADEMIES)
+    d_org = f"Title: {org}\nOfficial Bulletin: {org} is overseen by {person}."
+    d_per = f"Title: {person}\nCurriculum Record: {person} studied at {acad} before leading technical audits."
+    d_aca = f"Title: {acad}\nCharter Archive: {acad} sits in {region}, headed by {dean}, and opened in {year}."
+    parts = [d_org, d_per, d_aca]
+    rng.shuffle(parts)
+    prefix = "\n\n".join(parts) + "\n"
+    qtype = rng.randrange(3)
+    if qtype == 0:
+        q = f"In which region is the academy where the leader of {org} studied located?"
+        a = region
+    elif qtype == 1:
+        q = f"Who heads the academy where the leader of {org} studied?"
+        a = dean
+    else:
+        q = f"In what year did the academy where the leader of {org} studied open?"
+        a = year
+    return prefix, org, q, a
+
+
+def build_sft_mix_package(
+    out_dir: Path,
+    hotpot_items: list[dict],
+    squad_grouped: list[tuple[str, list[tuple[str, list[tuple[str, str]]]]]],
+    enwiki_chunked: list[tuple[str, list[bytes]]],
+    train_windows: int,
+    val_pairs: int,
+    enwiki_mix: float,
+    squad_mix: float,
+    chain3_mix: float,
+    doc_len: int,
+    data_seed: int,
+):
+    """N38 Mixed-Format Compositional SFT: EnWiki + SQuAD 1-hop + HotpotQA 2-hop + disjoint 3-hop chains."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    N = doc_len
+    T = 2 * N
+    rng = random.Random(data_seed * 1009 + 3808)
+
+    items = list(hotpot_items)
+    rng.shuffle(items)
+    val_n = min(val_pairs, max(16, len(items) // 10))
+    val_items = items[:val_n]
+    tr_items = items[val_n:]
+    if not tr_items:
+        tr_items = items
+
+    sq_flat: list[tuple[str, str, list[tuple[str, str]]]] = []
+    for title, paras in squad_grouped:
+        for ctx, qas in paras:
+            if qas:
+                sq_flat.append((title, ctx, qas))
+    rng.shuffle(sq_flat)
+
+    tr_bytes = bytearray()
+    tr_cls = bytearray()
+    ctx_count = 0
+    counts = {"enwiki": 0, "squad": 0, "hotpot": 0, "chain3": 0}
+    for wi in range(train_windows):
+        u = rng.random()
+        tg = bw.world_tag(bw.world_id(0, wi), data_seed)
+        if len(enwiki_chunked) >= 4 and u < enwiki_mix:
+            _, chs = enwiki_chunked[rng.randrange(len(enwiki_chunked))]
+            pb, pc = bw.make_intro_doc(tg, chs[0], bw.ROLE_PREFIX)
+            tb, tc = bw.make_later_doc(tg, chs[1], set(), bw.ROLE_CTX)
+            ctx_count += 1
+            counts["enwiki"] += 1
+        elif sq_flat and u < enwiki_mix + squad_mix:
+            title, ctx, qas = sq_flat[wi % len(sq_flat)]
+            q_sel, a_sel = rng.choice(qas)
+            if rng.random() < 0.20:
+                ot, oc, _ = sq_flat[(wi + 13) % len(sq_flat)]
+                p_txt = f"Title: {ot}\n{oc[:1200]}\n"
+                role = bw.ROLE_NEVER
+            else:
+                p_txt = f"Title: {title}\n{ctx[:1200]}\n"
+                role = bw.ROLE_CTX
+                ctx_count += 1
+            pb, pc = qa31.make_passage_doc(tg, p_txt, N, bw.ROLE_PREFIX)
+            hdr = f"Title: {title}" if rng.random() < 0.65 else ""
+            tb, tc = qa31.make_qa_doc(tg, hdr, [(q_sel, a_sel)], N, role, mark_answers=True)
+            counts["squad"] += 1
+        elif u < enwiki_mix + squad_mix + chain3_mix:
+            p_txt, org_name, q3, a3 = _make_disjoint_3hop_example(rng)
+            if rng.random() < 0.15:
+                p_txt, _, _, _ = _make_disjoint_3hop_example(rng)
+                role = bw.ROLE_NEVER
+            else:
+                role = bw.ROLE_CTX
+                ctx_count += 1
+            pb, pc = qa31.make_passage_doc(tg, p_txt, N, bw.ROLE_PREFIX)
+            hdr = f"Title: {org_name}" if rng.random() < 0.65 else ""
+            tb, tc = qa31.make_qa_doc(tg, hdr, [(q3, a3)], N, role, mark_answers=True)
+            counts["chain3"] += 1
+        else:
+            ex = tr_items[wi % len(tr_items)]
+            if rng.random() < 0.5:
+                p_txt = f"Title: {ex['hop1_title']}\n{ex['hop1_text'][:900]}\n\nTitle: {ex['hop2_title']}\n{ex['hop2_text'][:900]}\n"
+            else:
+                p_txt = f"Title: {ex['hop2_title']}\n{ex['hop2_text'][:900]}\n\nTitle: {ex['hop1_title']}\n{ex['hop1_text'][:900]}\n"
+            if rng.random() < 0.20:
+                oth = tr_items[(wi + 17) % len(tr_items)]
+                p_txt = f"Title: {oth['hop1_title']}\n{oth['hop1_text'][:900]}\n"
+                role = bw.ROLE_NEVER
+            else:
+                role = bw.ROLE_CTX
+                ctx_count += 1
+            pb, pc = qa31.make_passage_doc(tg, p_txt, N, bw.ROLE_PREFIX)
+            hdr = f"Title: {ex['hop1_title']}" if rng.random() < 0.35 else ""
+            tb, tc = qa31.make_qa_doc(tg, hdr, [(ex["question"], ex["answer"])], N, role, mark_answers=True)
+            counts["hotpot"] += 1
+        tr_bytes.extend(pb)
+        tr_bytes.extend(tb)
+        tr_cls.extend(pc)
+        tr_cls.extend(tc)
+
+    val_bytes = bytearray()
+    val_cls = bytearray()
+    for vi in range(val_pairs):
+        ex = val_items[vi % len(val_items)]
+        tg = bw.world_tag(bw.world_id(1, vi), data_seed)
+        p_txt = f"Title: {ex['hop1_title']}\n{ex['hop1_text'][:900]}\n\nTitle: {ex['hop2_title']}\n{ex['hop2_text'][:900]}\n"
+        pb, pc = qa31.make_passage_doc(tg, p_txt, N, bw.ROLE_PREFIX)
+        tb, tc = qa31.make_qa_doc(tg, "", [(ex["question"], ex["answer"])], N, bw.ROLE_CTX, mark_answers=True)
+        val_bytes.extend(pb)
+        val_bytes.extend(tb)
+        val_cls.extend(pc)
+        val_cls.extend(tc)
+
+        oth = val_items[(vi + 7) % len(val_items)]
+        otg = bw.world_tag(bw.world_id(1, val_pairs + vi), data_seed)
+        pb2, pc2 = qa31.make_passage_doc(otg, f"Title: {oth['hop1_title']}\n{oth['hop1_text'][:900]}\n", N, bw.ROLE_PREFIX)
+        tb2, tc2 = qa31.make_qa_doc(tg, "", [(ex["question"], ex["answer"])], N, bw.ROLE_NEVER, mark_answers=True)
+        val_bytes.extend(pb2)
+        val_bytes.extend(tb2)
+        val_cls.extend(pc2)
+        val_cls.extend(tc2)
+
+    (out_dir / "train.bytes").write_bytes(tr_bytes)
+    (out_dir / "train.cls").write_bytes(tr_cls)
+    (out_dir / "train.nll").write_bytes(b"\x00" * (4 * len(tr_bytes)))
+    (out_dir / "val.bytes").write_bytes(val_bytes)
+    (out_dir / "val.cls").write_bytes(val_cls)
+    (out_dir / "val.nll").write_bytes(b"\x00" * (4 * len(val_bytes)))
+
+    summary = {
+        "benchmark": "ahlm-worldstream-natural",
+        "format_version": 1,
+        "preset": "n38_mixed_compositional_sft",
+        "model_seed": 1,
+        "data_seed": data_seed,
+        "doc_len": T,
+        "ws_doc_len": N,
+        "window_docs": 2,
+        "ctx_prob_train": ctx_count / max(1, train_windows),
+        "mix_counts": counts,
+        "tag_len": bw.TAG_LEN,
+        "classes": ["tag", "header_known", "header_world", "body_shared", "body_first", "body_recur"],
+        "roles": ["prefix", "ctx", "never", "after", "stream_intro", "stream_later"],
+        "splits": {
+            "train": {"docs": train_windows, "windows": train_windows, "ctx_windows": ctx_count, "paired": False, "bytes": len(tr_bytes), "true_bpb": 0.0},
+            "val": {"docs": 2 * val_pairs, "windows": 2 * val_pairs, "paired": True, "bytes": len(val_bytes), "true_bpb": 0.0},
+        },
+        "streams": {},
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return train_windows, 2 * val_pairs
+
+
+# ---------------------------------------------------------------------------
 # Offline Synthetic Smoke Test (All 3 Modes)
 # ---------------------------------------------------------------------------
 
@@ -1290,22 +1506,32 @@ def run_synthetic_smoke(out_root: Path):
     assert (s_dir / "train.bytes").stat().st_size == nt * 4096
     assert (s_dir / "val.bytes").stat().st_size == nv * 4096
 
+    # 3b. N38 Mixed-Format Compositional SFT mode
+    sm_dir = out_root / "smoke_sft_mix"
+    syn_sq = [("Synthetic Topic", [("Synthetic Topic was founded in 1991 in Geneva.", [("When was Synthetic Topic founded?", "1991")])])]
+    ntm, nvm = build_sft_mix_package(sm_dir, syn_hp, syn_sq, [], train_windows=64, val_pairs=16, enwiki_mix=0.0, squad_mix=0.25, chain3_mix=0.25, doc_len=2048, data_seed=1)
+    assert (sm_dir / "train.bytes").stat().st_size == ntm * 4096
+    assert (sm_dir / "val.bytes").stat().st_size == nvm * 4096
+
     print(
-        f"N36/N37 multi-hop smoke test PASSED: "
+        f"N36/N37/N38 multi-hop smoke test PASSED: "
         f"ripple({rd} docs, {rp} probes, {re} cps), "
         f"ripple3({r3d} docs, {r3p} probes, {r3e} cps), "
         f"hotpot({hd} docs, {hp} probes, {he} cps), "
-        f"sft({nt} tr, {nv} val)"
+        f"sft({nt} tr, {nv} val), sft_mix({ntm} tr, {nvm} val)"
     )
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build N36/N37 Multi-Hop Compositional Continual QA & Ripple Belief Revision packages.")
-    ap.add_argument("--mode", choices=["ripple", "ripple3", "hotpot", "sft"], default="ripple")
+    ap = argparse.ArgumentParser(description="Build N36/N37/N38 Multi-Hop Compositional Continual QA & Ripple Belief Revision packages.")
+    ap.add_argument("--mode", choices=["ripple", "ripple3", "hotpot", "sft", "sft_mix"], default="ripple")
     ap.add_argument("--out", default="", help="Output package directory")
     ap.add_argument("--hotpot-cache", default="/content/cache_hotpot", help="HotpotQA Parquet cache directory")
+    ap.add_argument("--qa-cache", default="/content/cache_qa", help="SQuAD Parquet cache directory (for sft_mix mode)")
     ap.add_argument("--enwiki-cache", default="/content/cache_enwiki", help="Optional EnWiki Parquet cache dir (for sft fluency mix)")
     ap.add_argument("--enwiki-mix", type=float, default=0.20, help="Fraction of EnWiki fluency windows in sft mode (default 0.20)")
+    ap.add_argument("--squad-mix", type=float, default=0.20, help="Fraction of SQuAD 1-hop QA windows in sft_mix mode (default 0.20)")
+    ap.add_argument("--chain3-mix", type=float, default=0.10, help="Fraction of disjoint 3-hop chain windows in sft_mix mode (default 0.10)")
     ap.add_argument("--train-windows", type=int, default=8000, help="SFT train windows (default 8000)")
     ap.add_argument("--val-pairs", type=int, default=128, help="SFT paired val windows (default 128)")
     ap.add_argument("--worlds", type=int, default=192, help="Recurring 2-hop worlds for hotpot mode (default 192)")
@@ -1346,6 +1572,31 @@ def main():
             out_dir, items, args.worlds, args.controls, args.doc_len, args.cp_every, args.data_seed
         )
         print(f"Wrote {out_dir} in {time.time() - t0:.1f}s: {nd} stream docs, {np_} probes, {ne} checkpoints")
+    elif args.mode == "sft_mix":
+        print(f"Loading hotpotqa/hotpot_qa train split into {args.hotpot_cache}...")
+        items = load_hotpot_items("train", Path(args.hotpot_cache), max_items=12000)
+        print(f"  loaded {len(items)} clean 2-hop HotpotQA train items")
+        sq_grouped = qa31.load_squad_grouped("train", Path(args.qa_cache))
+        print(f"  loaded {len(sq_grouped)} SQuAD train articles for {args.squad_mix:.0%} 1-hop mix")
+        enw_chunked: list[tuple[str, list[bytes]]] = []
+        if args.enwiki_mix > 0 and args.enwiki_cache:
+            try:
+                enw_chunked = bw.load_enwiki_chunked(
+                    Path(args.enwiki_cache),
+                    payload_len=args.doc_len - bw.TAG_LEN,
+                    need_rec=2,
+                    target_articles=4000,
+                    shard_offset=10,
+                )
+                print(f"  loaded {len(enw_chunked)} EnWiki fluency articles for {args.enwiki_mix:.0%} mix")
+            except Exception as e:
+                print(f"  warning: EnWiki fluency mix unavailable ({e}); proceeding without EnWiki mix")
+        nt, nv = build_sft_mix_package(
+            out_dir, items, sq_grouped, enw_chunked,
+            args.train_windows, args.val_pairs, args.enwiki_mix, args.squad_mix, args.chain3_mix,
+            args.doc_len, args.data_seed,
+        )
+        print(f"Wrote {out_dir} in {time.time() - t0:.1f}s: {nt} train windows, {nv} val windows")
     else:
         print(f"Loading hotpotqa/hotpot_qa train split into {args.hotpot_cache}...")
         items = load_hotpot_items("train", Path(args.hotpot_cache), max_items=12000)
