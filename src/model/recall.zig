@@ -85,6 +85,8 @@ pub const Options = struct {
     epi_mv_margin: ?f32 = null,
     /// N35 enable scale-invariant query-time background Z-calibrated fusion in `mv_sem`.
     epi_z_fusion: bool = false,
+    /// N35b optional query-time Z-score admission threshold (`0.0` = off, e.g. `4.5`).
+    epi_z_admit: f32 = 0.0,
     /// N21 SlowMoE residual scale on episodic prefix hits (`1.0` = full, `0.0..0.5` = damped).
     epi_moe_scale: f32 = 1.0,
     /// N22 delta-interpolated SlowMoE on episodic prefix hits (`θ_epi = θ_0 + α(θ_end − θ_0)`).
@@ -881,6 +883,7 @@ fn runWithModel(
         }
         if (o.epi_mv_margin) |mm| es.min_mv_margin = mm;
         es.z_fusion = o.epi_z_fusion;
+        es.z_admit = o.epi_z_admit;
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
         const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem or es.key_mode == .mv_sem or es.key_mode == .mv_embed);
         const emode: u8 = if (sem_keyer) |*sk| sk.embed_mode else 0;
@@ -1740,6 +1743,7 @@ fn runWithModel(
             try j.fieldFloat("min_mv_sim", es.min_mv_sim);
             try j.fieldFloat("min_mv_margin", es.min_mv_margin);
             try j.fieldBool("z_fusion", es.z_fusion);
+            try j.fieldFloat("z_admit", es.z_admit);
             if (o.epi_keyer) |kp| try j.fieldStr("epi_keyer", kp);
             if (o.epi_mv_keyer) |kp| try j.fieldStr("epi_mv_keyer", kp);
             if (sem_keyer) |*sk| try j.fieldInt("keyer_embed_mode", sk.embed_mode);

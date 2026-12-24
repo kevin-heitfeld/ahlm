@@ -1406,6 +1406,29 @@ fn readFileFmt(gpa: std.mem.Allocator, io: Io, comptime fmt: []const u8, args: a
     return Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
 }
 
+/// N35b extract a canonical article-level grouping hash from an intro document body so
+/// multi-paragraph worlds from the same article (`"Title: Normans"` and `"Title: Normans (Part 4)"`)
+/// are assigned together during the train/val/ctrl split, preventing sibling paragraphs from leaking
+/// into `val_ctrl` and inflating `cal_thresh`. Non-titled prose docs return `fallback_id`.
+pub fn extractBaseTitleHash(intro_body: []const u8, fallback_id: u64) u64 {
+    const prefix = "Title: ";
+    if (!std.mem.startsWith(u8, intro_body, prefix)) return fallback_id;
+    const rest = intro_body[prefix.len..];
+    const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    var title = std.mem.trim(u8, rest[0..nl], " \t\r");
+    if (std.mem.indexOf(u8, title, " (Part ")) |p_idx| {
+        title = std.mem.trimEnd(u8, title[0..p_idx], " \t");
+    }
+    if (title.len == 0) return fallback_id;
+    var h: u64 = 14695981039346656037;
+    for (title) |ch| {
+        const lc: u8 = if (ch >= 'A' and ch <= 'Z') ch + 32 else ch;
+        h ^= lc;
+        h *%= 1099511628211;
+    }
+    return h;
+}
+
 /// N35 QA-aware causal view extractor for `keyer-train`:
 ///   - For ordinary prose docs (no `"\nAnswer: "`), returns `body[0..@min(body.len, max_len)]` unchanged.
 ///   - For QA docs containing `"\nAnswer: "`, slices strictly up to `"\nAnswer: "` (<= 192 B), matching
@@ -1521,6 +1544,8 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
     defer all_views.deinit(gpa);
     var all_view_cnt: std.ArrayList(u8) = .empty;
     defer all_view_cnt.deinit(gpa);
+    var all_groups: std.ArrayList(u64) = .empty;
+    defer all_groups.deinit(gpa);
     var n_worlds_tot: usize = 0;
     var n_qa_worlds: usize = 0;
 
@@ -1579,6 +1604,8 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
             const intro_i = wd.intro.?;
             const d0 = stream[intro_i * N ..][0..N];
             const b0_end = @min(N, intro_len);
+            const fallback_grp = wid ^ (@as(u64, n_worlds_tot) *% 0x9E37_79B9_7F4A_7C15);
+            try all_groups.append(gpa, extractBaseTitleHash(d0[ws.tag_len..b0_end], fallback_grp));
             const first_later_body = stream[wd.laters[0] * N + ws.tag_len .. wd.laters[0] * N + @min(N, intro_len)];
             if (o.qa_views and std.mem.indexOf(u8, first_later_body, "\nAnswer: ") != null) n_qa_worlds += 1;
             if (mv_k > 0) {
@@ -1645,15 +1672,51 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
         return error.BadDataFile;
     }
 
-    // Deterministic shuffled split: 80% train, 13% val-recurring, 7% val-unseen-controls
+    // N35b deterministic article/group-disjoint split: 80% train, 13% val-recurring, 7% val-unseen-controls
+    // Grouping by canonical base title ensures sibling paragraphs from the same Wikipedia article stay
+    // in the same split (hard negatives inside train, zero sibling leakage into val_ctrl calibration!).
+    var gmap = std.AutoHashMap(u64, usize).init(arena);
+    var groups: std.ArrayList(std.ArrayList(usize)) = .empty;
+    for (0..n_worlds_tot) |wi| {
+        const gh = all_groups.items[wi];
+        const gop = try gmap.getOrPut(gh);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = groups.items.len;
+            try groups.append(arena, .empty);
+        }
+        try groups.items[gop.value_ptr.*].append(arena, wi);
+    }
+    const n_groups_tot = groups.items.len;
+    const g_order = try gpa.alloc(usize, n_groups_tot);
+    defer gpa.free(g_order);
+    for (0..n_groups_tot) |i| g_order[i] = i;
+    var shuf_rng = Rng.init(o.seed ^ 0x5350_4C49_5401);
+    shuf_rng.shuffle(usize, g_order);
+
+    const target_val_ctrl: usize = @max(@as(usize, 4), (n_worlds_tot * 7) / 100);
+    const target_val_rec: usize = @max(@as(usize, 8), (n_worlds_tot * 13) / 100);
+    var ctrl_ids: std.ArrayList(usize) = .empty;
+    var rec_ids: std.ArrayList(usize) = .empty;
+    var tr_ids: std.ArrayList(usize) = .empty;
+    for (g_order) |gi| {
+        const members = groups.items[gi].items;
+        if (ctrl_ids.items.len < target_val_ctrl and (tr_ids.items.len + rec_ids.items.len + members.len < n_worlds_tot)) {
+            try ctrl_ids.appendSlice(arena, members);
+        } else if (rec_ids.items.len < target_val_rec and (ctrl_ids.items.len + rec_ids.items.len + members.len < n_worlds_tot)) {
+            try rec_ids.appendSlice(arena, members);
+        } else {
+            try tr_ids.appendSlice(arena, members);
+        }
+    }
+    const n_tr: usize = tr_ids.items.len;
+    const n_val_rec: usize = rec_ids.items.len;
+    const n_val_ctrl: usize = ctrl_ids.items.len;
     const order = try gpa.alloc(usize, n_worlds_tot);
     defer gpa.free(order);
-    for (0..n_worlds_tot) |i| order[i] = i;
-    var shuf_rng = Rng.init(o.seed ^ 0x5350_4C49_5401);
-    shuf_rng.shuffle(usize, order);
-    const n_val_ctrl: usize = @max(@as(usize, 4), (n_worlds_tot * 7) / 100);
-    const n_val_rec: usize = @max(@as(usize, 8), (n_worlds_tot * 13) / 100);
-    const n_tr: usize = n_worlds_tot - n_val_ctrl - n_val_rec;
+    @memcpy(order[0..n_tr], tr_ids.items);
+    @memcpy(order[n_tr .. n_tr + n_val_rec], rec_ids.items);
+    @memcpy(order[n_tr + n_val_rec ..][0..n_val_ctrl], ctrl_ids.items);
+    shuf_rng.shuffle(usize, order[0..n_tr]);
 
     const w_elems = stride_k * d_in;
     const tr_intros = try gpa.alloc(f32, n_tr * w_elems);
@@ -1751,6 +1814,7 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
         try j.fieldFloat("dropout", o.dropout);
         try j.fieldInt("params", keyer.paramCount());
         try j.fieldInt("worlds_total", n_worlds_tot);
+        try j.fieldInt("groups_total", n_groups_tot);
         try j.fieldInt("worlds_train", n_tr);
         try j.fieldInt("worlds_val_rec", n_val_rec);
         try j.fieldInt("worlds_val_ctrl", n_val_ctrl);
@@ -2076,4 +2140,17 @@ test "keyer N35: QA-aware causal view slicing strips Answer payload and supports
 
     // Disabled qa_views falls back to raw byte prefix
     try std.testing.expectEqualStrings(qa_doc[0..88], extractViewSlice(qa_doc, 88, false, true));
+
+    // N35b article-disjoint grouping collapses "Title: Normans" and "Title: Normans (Part 4)" to the same hash
+    const g1 = extractBaseTitleHash("Title: Normans\nThe Normans were...", 1);
+    const g2 = extractBaseTitleHash("Title: Normans (Part 4)\nIn 1066...", 2);
+    const g3 = extractBaseTitleHash("Title: normans (Part 2)\nLater...", 3);
+    const g_other = extractBaseTitleHash("Title: Vikings\nThe Vikings...", 4);
+    const g_prose1 = extractBaseTitleHash("Plain prose without title header.", 100);
+    const g_prose2 = extractBaseTitleHash("Plain prose without title header.", 200);
+    try std.testing.expectEqual(g1, g2);
+    try std.testing.expectEqual(g1, g3);
+    try std.testing.expect(g1 != g_other);
+    try std.testing.expectEqual(@as(u64, 100), g_prose1);
+    try std.testing.expectEqual(@as(u64, 200), g_prose2);
 }

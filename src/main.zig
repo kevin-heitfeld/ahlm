@@ -90,7 +90,7 @@ const usage =
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
     \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem|mv_sem|mv_embed]  [--epi-keyer PATH]  [--epi-mv-keyer PATH]
     \\           [--epi-embed-thresh X]  [--epi-ent-thresh X (1.75)]  [--epi-ent-cos X (0.35)]
-    \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]  [--epi-z-fusion]
+    \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]  [--epi-z-fusion]  [--epi-z-admit X (0.0)]
     \\           [--epi-task-b-tagfree]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
     \\  keyer-train  train N21/N22/N32/N35 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
@@ -408,6 +408,7 @@ const Args = struct {
     epi_mv_thresh: ?f32 = null,
     epi_mv_margin: ?f32 = null,
     epi_z_fusion: bool = false,
+    epi_z_admit: f32 = 0.0,
     task_d_only: bool = false,
     router_adapt: bool = false,
     router_free_reg: f32 = 0.0,
@@ -894,6 +895,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.epi_mv_thresh = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-mv-margin")) {
             a.epi_mv_margin = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-z-admit")) {
+            a.epi_z_admit = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
             a.epi_moe_scale = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-delta-alpha")) {
@@ -1509,6 +1512,7 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_mv_thresh = args.epi_mv_thresh,
             .epi_mv_margin = args.epi_mv_margin,
             .epi_z_fusion = args.epi_z_fusion,
+            .epi_z_admit = args.epi_z_admit,
             .epi_moe_scale = args.epi_moe_scale,
             .epi_delta_alpha = args.epi_delta_alpha,
             .task_d_only = args.task_d_only,

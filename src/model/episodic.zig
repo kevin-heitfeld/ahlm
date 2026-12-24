@@ -208,6 +208,9 @@ pub const Store = struct {
     min_mv_margin: f32 = 0.03,
     /// N35 scale-invariant query-time background Z-calibrated multi-retriever fusion in `queryMvEntSem`.
     z_fusion: bool = false,
+    /// N35b optional query-time Z-score admission threshold (`0.0` = off; e.g. `4.5`): admits high-Z
+    /// sharp matches (`z >= z_admit`, `z_margin >= 1.25`, `sim >= 0.35`) even below inflated raw `cal_thresh`.
+    z_admit: f32 = 0.0,
 
     pub fn init(gpa: std.mem.Allocator, cap: usize, epi_bytes: usize, policy: Policy, key_mode: KeyMode) !Store {
         const data_buf = try gpa.alloc(u8, cap * epi_bytes);
@@ -663,11 +666,23 @@ pub const Store = struct {
         const dmv_opt: ?ScoreDetail = if (q_mv) |qm| self.scoreMultiVecDetailed(qm, n_q_mv) else null;
         const demb_opt: ?ScoreDetail = if (q_vec) |qv| self.scoreEmbedDetailed(qv) else null;
 
-        const mv_pass = if (dmv_opt) |dmv|
+        const z_admit_on = (self.z_admit > 0.0 and self.n >= 16);
+        const mv_raw_pass = if (dmv_opt) |dmv|
             (dmv.sim >= self.min_mv_sim and (self.n < 2 or (dmv.sim - dmv.second_sim) >= self.min_mv_margin))
         else
             false;
-        const emb_pass = if (demb_opt) |demb| (demb.sim >= self.min_embed_sim) else false;
+        const mv_z_pass = if (dmv_opt) |dmv|
+            (z_admit_on and dmv.sim >= 0.35 and dmv.z_score >= self.z_admit and dmv.z_margin >= 1.25)
+        else
+            false;
+        const mv_pass = mv_raw_pass or mv_z_pass;
+
+        const emb_raw_pass = if (demb_opt) |demb| (demb.sim >= self.min_embed_sim) else false;
+        const emb_z_pass = if (demb_opt) |demb|
+            (z_admit_on and demb.sim >= 0.35 and demb.z_score >= self.z_admit and demb.z_margin >= 1.25)
+        else
+            false;
+        const emb_pass = emb_raw_pass or emb_z_pass;
 
         if (mv_pass and emb_pass) {
             const dmv = dmv_opt.?;
@@ -686,7 +701,8 @@ pub const Store = struct {
         if (mv_pass) {
             const dmv = dmv_opt.?;
             if (demb_opt) |demb| {
-                if (demb.slot != dmv.slot and demb.sim >= self.min_embed_sim - 0.05 and demb.z_score >= 3.5) {
+                const emb_near = demb.sim >= self.min_embed_sim - 0.05 or (z_admit_on and demb.sim >= 0.35);
+                if (demb.slot != dmv.slot and emb_near and demb.z_score >= 3.5) {
                     const sim_emb_at_mv = self.evalEmbedAtSlot(q_vec.?, dmv.slot) orelse demb.bg_mean;
                     const sim_mv_at_emb = self.evalMultiVecAtSlot(q_mv.?, n_q_mv, demb.slot) orelse dmv.bg_mean;
                     const z_emb_at_mv = std.math.clamp((sim_emb_at_mv - demb.bg_mean) / demb.bg_std, -2.0, 12.0);
@@ -700,22 +716,34 @@ pub const Store = struct {
         }
 
         if (emb_pass) {
-            return self.queryEntSem(cue, q_vec);
+            const demb = demb_opt.?;
+            if (emb_raw_pass) return self.queryEntSem(cue, q_vec);
+            return self.queryEntSem(cue, q_vec) orelse self.makeMatch(demb.slot, demb.sim);
         }
 
         // Unanimous Z-verified cross-retriever agreement boost for near-threshold true positives
         if (dmv_opt != null and demb_opt != null and self.n >= 8) {
             const dmv = dmv_opt.?;
             const demb = demb_opt.?;
-            if (dmv.slot == demb.slot and
-                dmv.sim >= self.min_mv_sim - 0.05 and
-                demb.sim >= self.min_embed_sim - 0.05 and
-                dmv.z_score >= 3.0 and
-                demb.z_score >= 3.0 and
-                (dmv.z_score + demb.z_score) >= 7.0 and
-                dmv.z_margin >= 0.75 and
-                demb.z_margin >= 0.75)
-            {
+            const agree_ok = if (z_admit_on)
+                (dmv.slot == demb.slot and
+                    dmv.sim >= 0.35 and
+                    demb.sim >= 0.35 and
+                    dmv.z_score >= 3.2 and
+                    demb.z_score >= 3.2 and
+                    (dmv.z_score + demb.z_score) >= 7.5 and
+                    dmv.z_margin >= 0.75 and
+                    demb.z_margin >= 0.75)
+            else
+                (dmv.slot == demb.slot and
+                    dmv.sim >= self.min_mv_sim - 0.05 and
+                    demb.sim >= self.min_embed_sim - 0.05 and
+                    dmv.z_score >= 3.0 and
+                    demb.z_score >= 3.0 and
+                    (dmv.z_score + demb.z_score) >= 7.0 and
+                    dmv.z_margin >= 0.75 and
+                    demb.z_margin >= 0.75);
+            if (agree_ok) {
                 return self.makeMatch(dmv.slot, 0.5 * (dmv.sim + demb.sim));
             }
         }
@@ -1785,5 +1813,19 @@ test "episodic Store N35: Z-calibrated fusion fixes scale mismatch, preserves bu
     // Case 4 (Unseen control on orthogonal axis 6 -> rejected cleanly!)
     const q_ctrl = [_]f32{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0 };
     const q_ctrl_mv = [_]f32{ 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMvEntSemZ(no_lex, &q_ctrl, &q_ctrl_mv, 2));
+
+    // Case 5 (N35b Z-admission rescues a sharp true match even under inflated raw thresholds 0.80 / 0.90,
+    // while still rejecting a low-margin unseen control!)
+    st.min_embed_sim = 0.80;
+    st.min_mv_sim = 0.90;
+    // Without z_admit, q3 (sim=0.52 / 0.67 on world 13) misses under inflated thresholds 0.80 / 0.90
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMvEntSemZ(no_lex, &q3_emb, &q3_mv, 2));
+    // With z_admit = 4.5, world 13 (z > 10, z_margin > 8, sim >= 0.35) is rescued cleanly!
+    st.z_admit = 4.5;
+    const m5 = st.queryMvEntSemZ(no_lex, &q3_emb, &q3_mv, 2);
+    try std.testing.expect(m5 != null);
+    try std.testing.expectEqual(@as(u32, 400013), m5.?.tag);
+    // Orthogonal unseen control is STILL rejected cleanly even with z_admit = 4.5!
     try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMvEntSemZ(no_lex, &q_ctrl, &q_ctrl_mv, 2));
 }
