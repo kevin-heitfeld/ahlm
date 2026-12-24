@@ -757,6 +757,461 @@ pub const Store = struct {
         return self.queryMvEntSemRaw(cue, q_vec, q_mv, n_q_mv);
     }
 
+    // ---- N36 Multi-Hop Iterative Episodic Chaining (`queryHop1`, `queryHop2`) ----
+
+    fn isAsciiAlphaNum(c: u8) bool {
+        return isAsciiAlpha(c) or (c >= '0' and c <= '9');
+    }
+
+    fn toLower(c: u8) u8 {
+        return if (c >= 'A' and c <= 'Z') c + 32 else c;
+    }
+
+    fn extractSlotTitle(body: []const u8) ?[]const u8 {
+        const prefix = "Title: ";
+        if (!std.mem.startsWith(u8, body, prefix)) return null;
+        const rest = body[prefix.len..];
+        const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+        var title = std.mem.trim(u8, rest[0..nl], " \t\r");
+        if (std.mem.indexOf(u8, title, " (Part ")) |p_idx| {
+            title = std.mem.trimEnd(u8, title[0..p_idx], " \t");
+        }
+        return if (title.len >= 4) title else null;
+    }
+
+    fn asciiEqIgnoreCase(a: []const u8, b: []const u8) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |ca, cb| {
+            if (toLower(ca) != toLower(cb)) return false;
+        }
+        return true;
+    }
+
+    fn containsTitleBoundary(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len < 4 or needle.len > haystack.len) return false;
+        // Skip very short single-word titles that are generic English stopwords
+        if (needle.len < 6 and std.mem.indexOfScalar(u8, needle, ' ') == null) {
+            const stop_short = [_][]const u8{ "title", "about", "there", "their", "where", "which", "world", "state", "group", "music", "films", "books", "water", "light", "sound", "power", "house", "place", "story", "union" };
+            for (stop_short) |sw| {
+                if (asciiEqIgnoreCase(needle, sw)) return false;
+            }
+        }
+        const first_lc = toLower(needle[0]);
+        var i: usize = 0;
+        const limit = haystack.len - needle.len + 1;
+        while (i < limit) : (i += 1) {
+            if (toLower(haystack[i]) != first_lc) continue;
+            if (i > 0 and isAsciiAlphaNum(haystack[i - 1])) continue;
+            const end = i + needle.len;
+            if (end < haystack.len and isAsciiAlphaNum(haystack[end])) continue;
+            var ok = true;
+            for (1..needle.len) |k| {
+                if (toLower(haystack[i + k]) != toLower(needle[k])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+        return false;
+    }
+
+    fn isQueryStopword(word: []const u8) bool {
+        const stops = [_][]const u8{
+            "title", "question", "answer", "which", "where", "about", "their", "there",
+            "these", "those", "would", "could", "should", "being", "other", "after",
+            "first", "under", "between", "currently", "official", "record", "known",
+        };
+        for (stops) |sw| {
+            if (asciiEqIgnoreCase(word, sw)) return true;
+        }
+        return false;
+    }
+
+    fn questionWordOverlap(q_body: []const u8, s_body: []const u8) f32 {
+        var q_hashes: [32]u32 = undefined;
+        var q_n: usize = 0;
+        var i: usize = 0;
+        while (i < q_body.len and q_n < q_hashes.len) {
+            while (i < q_body.len and !isAsciiAlpha(q_body[i])) : (i += 1) {}
+            const st = i;
+            while (i < q_body.len and isAsciiAlpha(q_body[i])) : (i += 1) {}
+            const len = i - st;
+            if (len < 5 or len > 48) continue;
+            if (isQueryStopword(q_body[st..i])) continue;
+            const h = hashWordLower(q_body[st..i]);
+            var dup = false;
+            for (q_hashes[0..q_n]) |ph| {
+                if (ph == h) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                q_hashes[q_n] = h;
+                q_n += 1;
+            }
+        }
+        if (q_n == 0) return 0.0;
+        var hit_mask: u32 = 0;
+        var j: usize = 0;
+        const s_lim = @min(s_body.len, 512);
+        while (j < s_lim) {
+            while (j < s_lim and !isAsciiAlpha(s_body[j])) : (j += 1) {}
+            const st = j;
+            while (j < s_lim and isAsciiAlpha(s_body[j])) : (j += 1) {}
+            const len = j - st;
+            if (len < 5 or len > 48) continue;
+            const h = hashWordLower(s_body[st..j]);
+            for (q_hashes[0..q_n], 0..) |qh, qi| {
+                if (qh == h) {
+                    hit_mask |= (@as(u32, 1) << @intCast(qi));
+                    break;
+                }
+            }
+        }
+        return @floatFromInt(@popCount(hit_mask));
+    }
+
+    /// N36 match stored episodes whose canonical `Title:` appears at a word boundary inside `cue`.
+    /// Disambiguates multiple title mentions using title specificity + question lexical/neural alignment.
+    pub fn queryTitleMention(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize, exclude_tag: ?u32) ?SlotMatch {
+        if (self.n == 0 or cue.len <= ws.tag_len + 4) return null;
+        const body = cue[ws.tag_len..];
+        var best_slot: ?usize = null;
+        var best_sc: f32 = -1e9;
+        for (0..self.n) |s| {
+            if (exclude_tag) |et| {
+                if (self.tags[s] == et) continue;
+            }
+            const sb = self.slotBody(s);
+            const st = extractSlotTitle(sb) orelse continue;
+            if (st.len < 5) continue;
+            if (!containsTitleBoundary(body, st)) continue;
+            const len_b: f32 = @min(@as(f32, @floatFromInt(st.len)), 40.0) * 0.03;
+            const q_lex: f32 = questionWordOverlap(body, sb) * 0.25;
+            const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
+            const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
+            const sc: f32 = 1.0 + len_b + q_lex + 1.25 * q_emb + 1.25 * q_mvs;
+            if (best_slot == null or sc > best_sc) {
+                best_sc = sc;
+                best_slot = s;
+            }
+        }
+        const s = best_slot orelse return null;
+        return self.makeMatch(s, best_sc);
+    }
+
+    /// N36 strictly tag-free Hop-1 retrieval for multi-hop questions:
+    /// literal 4-gram -> salient entity -> explicit stored-title mention -> Z-calibrated `mv_sem`.
+    pub fn queryHop1(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
+        if (self.queryContent(cue)) |m| return m;
+        if (self.queryEntity(cue)) |m| return m;
+        if (self.queryTitleMention(cue, q_vec, q_mv, n_q_mv, null)) |m| return m;
+        return self.queryMvEntSem(cue, q_vec, q_mv, n_q_mv);
+    }
+
+    fn scoreEmbedDetailedExcluding(self: *const Store, q_vec: []const f32, exclude_tag: u32) ?ScoreDetail {
+        const d = self.emb_dim;
+        if (d == 0 or self.emb_count == 0 or q_vec.len != d) return null;
+        const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
+        var mu_buf: [1024]f32 = undefined;
+        var qc_buf: [1024]f32 = undefined;
+        std.debug.assert(d <= mu_buf.len);
+        const mu = mu_buf[0..d];
+        const qc = qc_buf[0..d];
+        var q_norm_sq: f64 = 0;
+        for (0..d) |j| {
+            const mj: f32 = if (self.emb_precentered) 0.0 else @floatCast(self.emb_sum[j] * inv_n);
+            mu[j] = mj;
+            const c = q_vec[j] - mj;
+            qc[j] = c;
+            q_norm_sq += @as(f64, c) * @as(f64, c);
+        }
+        if (q_norm_sq <= 1e-12) return null;
+        const inv_qn: f64 = 1.0 / @sqrt(q_norm_sq);
+
+        var best_slot: ?usize = null;
+        var best_sim: f32 = -2.0;
+        var second_sim: f32 = -2.0;
+        var sum: f64 = 0;
+        var sumsq: f64 = 0;
+        var valid_n: usize = 0;
+        for (0..self.n) |s| {
+            if (self.tags[s] == exclude_tag or !self.emb_valid[s]) continue;
+            const sc: f32 = self.emb_scale[s];
+            const sq = self.emb_q[s * d ..][0..d];
+            var dot: f64 = 0;
+            var s_norm_sq: f64 = 0;
+            for (0..d) |j| {
+                const vc = @as(f32, @floatFromInt(sq[j])) * sc - mu[j];
+                dot += @as(f64, qc[j]) * @as(f64, vc);
+                s_norm_sq += @as(f64, vc) * @as(f64, vc);
+            }
+            if (s_norm_sq <= 1e-12) continue;
+            const cos: f32 = @floatCast(dot * inv_qn / @sqrt(s_norm_sq));
+            const cf: f64 = cos;
+            sum += cf;
+            sumsq += cf * cf;
+            valid_n += 1;
+            if (cos > best_sim) {
+                second_sim = best_sim;
+                best_sim = cos;
+                best_slot = s;
+            } else if (cos > second_sim) {
+                second_sim = cos;
+            }
+        }
+        const s = best_slot orelse return null;
+        return finalizeScoreDetail(s, best_sim, second_sim, valid_n, sum, sumsq);
+    }
+
+    fn scoreMultiVecDetailedExcluding(self: *const Store, q_vecs: []const f32, n_q: usize, exclude_tag: u32) ?ScoreDetail {
+        const d = self.mv_dim;
+        const K = self.mv_k;
+        if (self.n == 0 or d == 0 or K == 0 or n_q == 0) return null;
+        const nq = @min(n_q, 16);
+        var q_norm: [16 * 1024]f32 = undefined;
+        std.debug.assert(d <= 1024);
+        var q_valid: usize = 0;
+        for (0..nq) |i| {
+            const src = q_vecs[i * d ..][0..d];
+            var nsq: f64 = 0;
+            for (src) |v| nsq += @as(f64, v) * @as(f64, v);
+            if (nsq <= 1e-12) continue;
+            const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
+            const dst = q_norm[q_valid * d ..][0..d];
+            for (0..d) |j| dst[j] = src[j] * inv_n;
+            q_valid += 1;
+        }
+        if (q_valid == 0) return null;
+
+        var best_slot: ?usize = null;
+        var best_sim: f32 = -2.0;
+        var second_sim: f32 = -2.0;
+        var sum: f64 = 0;
+        var sumsq: f64 = 0;
+        var valid_n: usize = 0;
+        const inv_q: f32 = 1.0 / @as(f32, @floatFromInt(q_valid));
+        for (0..self.n) |s| {
+            if (self.tags[s] == exclude_tag) continue;
+            const ks: usize = self.mv_count[s];
+            if (ks == 0) continue;
+            var sum_max: f32 = 0;
+            for (0..q_valid) |qi| {
+                const qv = q_norm[qi * d ..][0..d];
+                var mx: f32 = -2.0;
+                for (0..ks) |kj| {
+                    const sc = self.mv_scale[s * K + kj];
+                    if (sc <= 0.0) continue;
+                    const dq = self.mv_q[(s * K + kj) * d ..][0..d];
+                    var dot: f32 = 0;
+                    for (0..d) |j| dot += qv[j] * @as(f32, @floatFromInt(dq[j]));
+                    dot *= sc;
+                    if (dot > mx) mx = dot;
+                }
+                if (mx > -1.5) sum_max += mx;
+            }
+            const sim = sum_max * inv_q;
+            const sf: f64 = sim;
+            sum += sf;
+            sumsq += sf * sf;
+            valid_n += 1;
+            if (sim > best_sim) {
+                second_sim = best_sim;
+                best_sim = sim;
+                best_slot = s;
+            } else if (sim > second_sim) {
+                second_sim = sim;
+            }
+        }
+        const s = best_slot orelse return null;
+        return finalizeScoreDetail(s, best_sim, second_sim, valid_n, sum, sumsq);
+    }
+
+    fn queryEntityExcluding(self: *const Store, cue: []const u8, q_body: []const u8, exclude_tag: u32) ?SlotMatch {
+        if (self.n < 2 or cue.len < ws.tag_len + 5) return null;
+        const body = cue[ws.tag_len..];
+        var qw_h: [48]u32 = undefined;
+        var qw_w: [48]f32 = undefined;
+        var q_n: usize = 0;
+        const max_df: u32 = if (self.n >= 20) @max(@as(u32, 3), @as(u32, @intCast(self.n / 20))) else @as(u32, @intCast(self.n));
+        const n_docs_f: f64 = @floatFromInt(self.n + 2);
+        var i: usize = 0;
+        while (i < body.len and q_n < qw_h.len) {
+            while (i < body.len and !isAsciiAlpha(body[i])) : (i += 1) {}
+            const st = i;
+            while (i < body.len and isAsciiAlpha(body[i])) : (i += 1) {}
+            const len = i - st;
+            if (len < 5 or len > 48) continue;
+            const h = hashWordLower(body[st..i]);
+            const df = self.word_df.get(h) orelse continue;
+            if (df == 0 or df > max_df) continue;
+            var dup = false;
+            for (qw_h[0..q_n]) |prev| {
+                if (prev == h) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            const idf: f32 = @floatCast(@log(n_docs_f / @as(f64, @floatFromInt(df + 1))));
+            const lbonus: f32 = 1.0 + 0.02 * @as(f32, @floatFromInt(@min(len - 5, 7)));
+            qw_h[q_n] = h;
+            qw_w[q_n] = idf * lbonus;
+            q_n += 1;
+        }
+        if (q_n == 0) return null;
+
+        const single_rare: f32 = @floatCast(@log(n_docs_f / 2.0));
+        const thresh: f32 = self.min_ent_strong * single_rare;
+        var best_slot: ?usize = null;
+        var best_sc: f32 = thresh;
+        for (0..self.n) |s| {
+            if (self.tags[s] == exclude_tag) continue;
+            const wl: usize = self.word_lens[s];
+            if (wl == 0) continue;
+            const sw = self.words[s][0..wl];
+            var sc: f32 = 0;
+            for (0..q_n) |k| {
+                for (sw) |wh| {
+                    if (wh == qw_h[k]) {
+                        sc += qw_w[k];
+                        break;
+                    }
+                }
+            }
+            if (sc >= thresh) {
+                const sc_aug = sc + 0.15 * single_rare * questionWordOverlap(q_body, self.slotBody(s));
+                if (best_slot == null or sc_aug > best_sc) {
+                    best_sc = sc_aug;
+                    best_slot = s;
+                }
+            }
+        }
+        const s = best_slot orelse return null;
+        return self.makeMatch(s, best_sc / @max(@as(f32, 1e-4), single_rare));
+    }
+
+    /// N36 strictly causal, 100% tag-free Hop-2 bridge retrieval (excluding `exclude_tag`):
+    ///   Tier 1a: Forward bridge — `e1_data` mentions `Title(s)` (disambiguated by `Q` lexical + neural score)
+    ///   Tier 1b: Comparison bridge — `q_cue` mentions a second distinct `Title(s)`
+    ///   Tier 1c: Reverse bridge — `slot(s)` mentions `Title(e1)`
+    ///   Tier 2 : Salient multi-entity IDF bridge from `e1_data`
+    ///   Tier 3 : Z-calibrated neural bridge (`h2_vec` / `h2_mv` over `[E1 + Q]`)
+    pub fn queryHop2(
+        self: *const Store,
+        e1_data: []const u8,
+        q_cue: []const u8,
+        q_vec: ?[]const f32,
+        q_mv: ?[]const f32,
+        n_q_mv: usize,
+        h2_vec: ?[]const f32,
+        h2_mv: ?[]const f32,
+        n_h2_mv: usize,
+        exclude_tag: u32,
+    ) ?SlotMatch {
+        if (self.n < 2) return null;
+        const e1_body = if (e1_data.len > ws.tag_len) e1_data[ws.tag_len..] else e1_data[0..0];
+        const q_body = if (q_cue.len > ws.tag_len) q_cue[ws.tag_len..] else q_cue[0..0];
+        const e1_title = extractSlotTitle(e1_body);
+
+        // Tier 1a: Strict Forward Bridge (`e1_body` contains `Title(s)`, `s != exclude_tag`)
+        {
+            var best_s: ?usize = null;
+            var best_sc: f32 = -1e9;
+            for (0..self.n) |s| {
+                if (self.tags[s] == exclude_tag) continue;
+                const sb = self.slotBody(s);
+                const st = extractSlotTitle(sb) orelse continue;
+                if (st.len < 4) continue;
+                if (e1_title) |et| {
+                    if (asciiEqIgnoreCase(et, st)) continue;
+                }
+                if (!containsTitleBoundary(e1_body, st)) continue;
+                const len_b: f32 = @min(@as(f32, @floatFromInt(st.len)), 40.0) * 0.02;
+                const q_lex: f32 = questionWordOverlap(q_body, sb) * 0.35;
+                const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
+                const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
+                const sc: f32 = 1.0 + len_b + q_lex + 1.5 * q_emb + 1.5 * q_mvs;
+                if (best_s == null or sc > best_sc) {
+                    best_sc = sc;
+                    best_s = s;
+                }
+            }
+            if (best_s) |s| return self.makeMatch(s, best_sc);
+        }
+
+        // Tier 1b: Comparison Bridge (`q_cue` mentions a second stored title distinct from `exclude_tag`)
+        if (self.queryTitleMention(q_cue, q_vec, q_mv, n_q_mv, exclude_tag)) |m| return m;
+
+        // Tier 1c: Reverse Bridge (`slotBody(s)` mentions `Title(E1)`)
+        if (e1_title) |et| {
+            if (et.len >= 5) {
+                var best_s: ?usize = null;
+                var best_sc: f32 = -1e9;
+                for (0..self.n) |s| {
+                    if (self.tags[s] == exclude_tag) continue;
+                    const sb = self.slotBody(s);
+                    if (extractSlotTitle(sb)) |st| {
+                        if (asciiEqIgnoreCase(et, st)) continue;
+                    }
+                    if (!containsTitleBoundary(sb, et)) continue;
+                    const q_lex: f32 = questionWordOverlap(q_body, sb) * 0.35;
+                    const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
+                    const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
+                    const sc: f32 = 1.0 + q_lex + 1.5 * q_emb + 1.5 * q_mvs;
+                    if (best_s == null or sc > best_sc) {
+                        best_sc = sc;
+                        best_s = s;
+                    }
+                }
+                if (best_s) |s| return self.makeMatch(s, best_sc);
+            }
+        }
+
+        // Tier 2: Salient multi-entity IDF bridge from `e1_data` (excluding `exclude_tag`)
+        if (self.queryEntityExcluding(e1_data, q_body, exclude_tag)) |m| return m;
+
+        // Tier 3: Z-calibrated neural bridge (`[E1 + Q]` embeddings, excluding `exclude_tag`)
+        const dmv_opt: ?ScoreDetail = if (h2_mv) |qm| self.scoreMultiVecDetailedExcluding(qm, n_h2_mv, exclude_tag) else null;
+        const demb_opt: ?ScoreDetail = if (h2_vec) |qv| self.scoreEmbedDetailedExcluding(qv, exclude_tag) else null;
+        const z_admit_on = (self.z_admit > 0.0 and self.n >= 16);
+        const mv_pass = if (dmv_opt) |dmv|
+            ((dmv.sim >= self.min_mv_sim and (self.n < 3 or (dmv.sim - dmv.second_sim) >= self.min_mv_margin)) or
+                (z_admit_on and dmv.sim >= 0.35 and dmv.z_score >= self.z_admit and dmv.z_margin >= 1.25))
+        else
+            false;
+        const emb_pass = if (demb_opt) |demb|
+            (demb.sim >= self.min_embed_sim or
+                (z_admit_on and demb.sim >= 0.35 and demb.z_score >= self.z_admit and demb.z_margin >= 1.25))
+        else
+            false;
+        if (mv_pass and emb_pass) {
+            const dmv = dmv_opt.?;
+            const demb = demb_opt.?;
+            if (dmv.slot == demb.slot) return self.makeMatch(dmv.slot, dmv.sim);
+            const sim_emb_at_mv = self.evalEmbedAtSlot(h2_vec.?, dmv.slot) orelse demb.bg_mean;
+            const sim_mv_at_emb = self.evalMultiVecAtSlot(h2_mv.?, n_h2_mv, demb.slot) orelse dmv.bg_mean;
+            const z_emb_at_mv = std.math.clamp((sim_emb_at_mv - demb.bg_mean) / demb.bg_std, -2.0, 12.0);
+            const z_mv_at_emb = std.math.clamp((sim_mv_at_emb - dmv.bg_mean) / dmv.bg_std, -2.0, 12.0);
+            if (demb.z_score + 0.25 * demb.z_margin + z_mv_at_emb > dmv.z_score + 0.25 * dmv.z_margin + z_emb_at_mv) {
+                return self.makeMatch(demb.slot, demb.sim);
+            }
+            return self.makeMatch(dmv.slot, dmv.sim);
+        }
+        if (mv_pass) return self.makeMatch(dmv_opt.?.slot, dmv_opt.?.sim);
+        if (emb_pass) return self.makeMatch(demb_opt.?.slot, demb_opt.?.sim);
+        if (dmv_opt != null and demb_opt != null and self.n >= 8) {
+            const dmv = dmv_opt.?;
+            const demb = demb_opt.?;
+            if (dmv.slot == demb.slot and dmv.sim >= 0.35 and demb.sim >= 0.35 and dmv.z_score >= 3.2 and demb.z_score >= 3.2 and (dmv.z_score + demb.z_score) >= 7.5 and dmv.z_margin >= 0.75 and demb.z_margin >= 0.75) {
+                return self.makeMatch(dmv.slot, 0.5 * (dmv.sim + demb.sim));
+            }
+        }
+        return null;
+    }
+
     pub fn slotBody(self: *const Store, s: usize) []const u8 {
         const sl = self.slotSlice(s);
         return if (sl.len > ws.tag_len) sl[ws.tag_len..] else sl[0..0];
@@ -1828,4 +2283,64 @@ test "episodic Store N35: Z-calibrated fusion fixes scale mismatch, preserves bu
     try std.testing.expectEqual(@as(u32, 400013), m5.?.tag);
     // Orthogonal unseen control is STILL rejected cleanly even with z_admit = 4.5!
     try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMvEntSemZ(no_lex, &q_ctrl, &q_ctrl_mv, 2));
+}
+
+test "episodic Store N36: 2-hop iterative chaining (ripple revision, question-guided disambiguation, comparison, reverse bridge)" {
+    const gpa = std.testing.allocator;
+    var st = try Store.init(gpa, 16, 256, .intros, .mv_sem);
+    defer st.deinit();
+
+    // 1. Ripple-effect belief revision: Org A initially led by Dr. Helena Vance (Uppsala),
+    //    then revised in-place to Dr. Marcus Thorne (ETH Zurich) without touching either biography.
+    try st.add("#200001\nTitle: Dr. Helena Vance\nBiographical Record: Dr. Helena Vance earned her doctorate at University of Uppsala.", 200001, true);
+    try st.add("#200002\nTitle: Dr. Marcus Thorne\nBiographical Record: Dr. Marcus Thorne earned his doctorate at ETH Zurich.", 200002, true);
+    try st.add("#100001\nTitle: Alderbrook Hydrological Institute\nOfficial Directory Record: Alderbrook Hydrological Institute is currently led by Dr. Helena Vance.", 100001, true);
+    // Phase 2 revision: ONLY Org A (#100001) updated to Dr. Marcus Thorne!
+    try st.add("#100001\nTitle: Alderbrook Hydrological Institute\nUpdated Official Record: Alderbrook Hydrological Institute is currently led by Dr. Marcus Thorne.", 100001, true);
+
+    const q_ripple = "#999999\nTitle: Alderbrook Hydrological Institute\nQuestion: At which university did the director of Alderbrook Hydrological Institute earn their doctorate?\nAnswer: ";
+    const h1 = st.queryHop1(q_ripple, null, null, 0);
+    try std.testing.expect(h1 != null);
+    try std.testing.expectEqual(@as(u32, 100001), h1.?.tag);
+    const h2 = st.queryHop2(h1.?.data, q_ripple, null, null, 0, null, null, 0, h1.?.tag);
+    try std.testing.expect(h2 != null);
+    try std.testing.expectEqual(@as(u32, 200002), h2.?.tag); // chains automatically to Dr. Marcus Thorne (ETH Zurich), ZERO stale Vance!
+
+    // 2. Question-guided disambiguation when E1 mentions TWO stored bridge titles (director vs composer)
+    try st.add("#300001\nTitle: Inception\nInception is a 2010 science fiction film directed by Christopher Nolan with music composed by Hans Zimmer.", 300001, true);
+    try st.add("#300002\nTitle: Christopher Nolan\nChristopher Nolan is a British-American film director and screenwriter born in London.", 300002, true);
+    try st.add("#300003\nTitle: Hans Zimmer\nHans Zimmer is a German film score composer and music producer born in Frankfurt.", 300003, true);
+
+    const q_dir = "#999999\nQuestion: Where was the director of Inception born?\nAnswer: ";
+    const q_comp = "#999999\nQuestion: Where was the composer of Inception born?\nAnswer: ";
+    const m_inc = st.queryHop1(q_dir, null, null, 0);
+    try std.testing.expect(m_inc != null);
+    try std.testing.expectEqual(@as(u32, 300001), m_inc.?.tag);
+    const m_dir = st.queryHop2(m_inc.?.data, q_dir, null, null, 0, null, null, 0, m_inc.?.tag);
+    try std.testing.expect(m_dir != null);
+    try std.testing.expectEqual(@as(u32, 300002), m_dir.?.tag);
+    const m_comp = st.queryHop2(m_inc.?.data, q_comp, null, null, 0, null, null, 0, m_inc.?.tag);
+    try std.testing.expect(m_comp != null);
+    try std.testing.expectEqual(@as(u32, 300003), m_comp.?.tag);
+
+    // 3. HotpotQA comparison 2-hop (question mentions BOTH titles, neither doc mentions the other)
+    try st.add("#400001\nTitle: Scott Derrickson\nScott Derrickson is an American film director and screenwriter.", 400001, true);
+    try st.add("#400002\nTitle: Ed Wood\nEdward Davis Wood Jr. was an American filmmaker, actor, and writer.", 400002, true);
+    const q_cmp = "#999999\nQuestion: Were Scott Derrickson and Ed Wood of the same nationality?\nAnswer: ";
+    const c1 = st.queryHop1(q_cmp, null, null, 0);
+    try std.testing.expect(c1 != null);
+    try std.testing.expect(c1.?.tag == 400001 or c1.?.tag == 400002);
+    const c2 = st.queryHop2(c1.?.data, q_cmp, null, null, 0, null, null, 0, c1.?.tag);
+    try std.testing.expect(c2 != null);
+    try std.testing.expect(c2.?.tag != c1.?.tag);
+    try std.testing.expect(c2.?.tag == 400001 or c2.?.tag == 400002);
+
+    // 4. Reverse bridge (E1 does not mention E2, but E2 mentions Title(E1))
+    try st.add("#500001\nTitle: Arthur Pendelton\nArthur Pendelton is a stage actor born in 1972 in Bristol.", 500001, true);
+    try st.add("#500002\nTitle: Midnight Horizon\nMidnight Horizon is a 2005 drama starring Arthur Pendelton and filmed in Iceland.", 500002, true);
+    const q_rev = "#999999\nQuestion: Where was the work featuring Arthur Pendelton filmed?\nAnswer: ";
+    const e1_arthur = st.queryTag(500001).?;
+    const r2 = st.queryHop2(e1_arthur.data, q_rev, null, null, 0, null, null, 0, e1_arthur.tag);
+    try std.testing.expect(r2 != null);
+    try std.testing.expectEqual(@as(u32, 500002), r2.?.tag);
 }
