@@ -873,20 +873,36 @@ pub const Store = struct {
         return @floatFromInt(@popCount(hit_mask));
     }
 
-    /// N36 match stored episodes whose canonical `Title:` appears at a word boundary inside `cue`.
-    /// Disambiguates multiple title mentions using title specificity + question lexical/neural alignment.
-    pub fn queryTitleMention(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize, exclude_tag: ?u32) ?SlotMatch {
+    fn tagInSlice(tag: u32, excl: []const u32) bool {
+        for (excl) |et| {
+            if (et == tag) return true;
+        }
+        return false;
+    }
+
+    fn slotTitleMatchesExcluded(self: *const Store, title: []const u8, excl: []const u32) bool {
+        for (0..self.n) |s| {
+            if (!tagInSlice(self.tags[s], excl)) continue;
+            if (extractSlotTitle(self.slotBody(s))) |et| {
+                if (asciiEqIgnoreCase(et, title)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// N36/N37 match stored episodes whose canonical `Title:` appears at a word boundary inside `cue`,
+    /// excluding any tag in `exclude_tags` and any slot sharing a canonical title with an excluded tag.
+    pub fn queryTitleMentionEx(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize, exclude_tags: []const u32) ?SlotMatch {
         if (self.n == 0 or cue.len <= ws.tag_len + 4) return null;
         const body = cue[ws.tag_len..];
         var best_slot: ?usize = null;
         var best_sc: f32 = -1e9;
         for (0..self.n) |s| {
-            if (exclude_tag) |et| {
-                if (self.tags[s] == et) continue;
-            }
+            if (tagInSlice(self.tags[s], exclude_tags)) continue;
             const sb = self.slotBody(s);
             const st = extractSlotTitle(sb) orelse continue;
             if (st.len < 5) continue;
+            if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
             if (!containsTitleBoundary(body, st)) continue;
             const len_b: f32 = @min(@as(f32, @floatFromInt(st.len)), 40.0) * 0.03;
             const q_lex: f32 = questionWordOverlap(body, sb) * 0.25;
@@ -902,6 +918,45 @@ pub const Store = struct {
         return self.makeMatch(s, best_sc);
     }
 
+    /// N36 match stored episodes whose canonical `Title:` appears at a word boundary inside `cue`.
+    /// Disambiguates multiple title mentions using title specificity + question lexical/neural alignment.
+    pub fn queryTitleMention(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize, exclude_tag: ?u32) ?SlotMatch {
+        if (exclude_tag) |et| {
+            const excl = [_]u32{et};
+            return self.queryTitleMentionEx(cue, q_vec, q_mv, n_q_mv, &excl);
+        }
+        return self.queryTitleMentionEx(cue, q_vec, q_mv, n_q_mv, &.{});
+    }
+
+    /// N37 strict structural forward bridge (`frontier_data` explicitly mentions `Title(s)` at a word
+    /// boundary, excluding `exclude_tags` and same-title slots). Used by sleep-time bridge consolidation
+    /// and ripple unlearning with zero false positives.
+    pub fn queryForwardBridge(self: *const Store, frontier_data: []const u8, exclude_tags: []const u32) ?SlotMatch {
+        if (self.n < 2 or frontier_data.len <= ws.tag_len + 4) return null;
+        const body = frontier_data[ws.tag_len..];
+        const f_title = extractSlotTitle(body);
+        var best_s: ?usize = null;
+        var best_sc: f32 = -1e9;
+        for (0..self.n) |s| {
+            if (tagInSlice(self.tags[s], exclude_tags)) continue;
+            const sb = self.slotBody(s);
+            const st = extractSlotTitle(sb) orelse continue;
+            if (st.len < 5) continue;
+            if (f_title) |ft| {
+                if (asciiEqIgnoreCase(ft, st)) continue;
+            }
+            if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+            if (!containsTitleBoundary(body, st)) continue;
+            const sc: f32 = @floatFromInt(st.len);
+            if (best_s == null or sc > best_sc) {
+                best_sc = sc;
+                best_s = s;
+            }
+        }
+        const s = best_s orelse return null;
+        return self.makeMatch(s, best_sc);
+    }
+
     /// N36 strictly tag-free Hop-1 retrieval for multi-hop questions:
     /// literal 4-gram -> salient entity -> explicit stored-title mention -> Z-calibrated `mv_sem`.
     pub fn queryHop1(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
@@ -911,7 +966,7 @@ pub const Store = struct {
         return self.queryMvEntSem(cue, q_vec, q_mv, n_q_mv);
     }
 
-    fn scoreEmbedDetailedExcluding(self: *const Store, q_vec: []const f32, exclude_tag: u32) ?ScoreDetail {
+    fn scoreEmbedDetailedExcluding(self: *const Store, q_vec: []const f32, exclude_tags: []const u32, skip_same_title: bool) ?ScoreDetail {
         const d = self.emb_dim;
         if (d == 0 or self.emb_count == 0 or q_vec.len != d) return null;
         const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
@@ -938,7 +993,12 @@ pub const Store = struct {
         var sumsq: f64 = 0;
         var valid_n: usize = 0;
         for (0..self.n) |s| {
-            if (self.tags[s] == exclude_tag or !self.emb_valid[s]) continue;
+            if (tagInSlice(self.tags[s], exclude_tags) or !self.emb_valid[s]) continue;
+            if (skip_same_title and exclude_tags.len > 0) {
+                if (extractSlotTitle(self.slotBody(s))) |st| {
+                    if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                }
+            }
             const sc: f32 = self.emb_scale[s];
             const sq = self.emb_q[s * d ..][0..d];
             var dot: f64 = 0;
@@ -966,7 +1026,7 @@ pub const Store = struct {
         return finalizeScoreDetail(s, best_sim, second_sim, valid_n, sum, sumsq);
     }
 
-    fn scoreMultiVecDetailedExcluding(self: *const Store, q_vecs: []const f32, n_q: usize, exclude_tag: u32) ?ScoreDetail {
+    fn scoreMultiVecDetailedExcluding(self: *const Store, q_vecs: []const f32, n_q: usize, exclude_tags: []const u32, skip_same_title: bool) ?ScoreDetail {
         const d = self.mv_dim;
         const K = self.mv_k;
         if (self.n == 0 or d == 0 or K == 0 or n_q == 0) return null;
@@ -994,7 +1054,12 @@ pub const Store = struct {
         var valid_n: usize = 0;
         const inv_q: f32 = 1.0 / @as(f32, @floatFromInt(q_valid));
         for (0..self.n) |s| {
-            if (self.tags[s] == exclude_tag) continue;
+            if (tagInSlice(self.tags[s], exclude_tags)) continue;
+            if (skip_same_title and exclude_tags.len > 0) {
+                if (extractSlotTitle(self.slotBody(s))) |st| {
+                    if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                }
+            }
             const ks: usize = self.mv_count[s];
             if (ks == 0) continue;
             var sum_max: f32 = 0;
@@ -1029,7 +1094,7 @@ pub const Store = struct {
         return finalizeScoreDetail(s, best_sim, second_sim, valid_n, sum, sumsq);
     }
 
-    fn queryEntityExcluding(self: *const Store, cue: []const u8, q_body: []const u8, exclude_tag: u32) ?SlotMatch {
+    fn queryEntityExcluding(self: *const Store, cue: []const u8, q_body: []const u8, exclude_tags: []const u32, adaptive_strict: bool) ?SlotMatch {
         if (self.n < 2 or cue.len < ws.tag_len + 5) return null;
         const body = cue[ws.tag_len..];
         var qw_h: [48]u32 = undefined;
@@ -1064,11 +1129,18 @@ pub const Store = struct {
         if (q_n == 0) return null;
 
         const single_rare: f32 = @floatCast(@log(n_docs_f / 2.0));
-        const thresh: f32 = self.min_ent_strong * single_rare;
+        const base_thresh: f32 = self.min_ent_strong * single_rare;
+        const strict_thresh: f32 = @max(base_thresh, 2.25 * single_rare);
         var best_slot: ?usize = null;
-        var best_sc: f32 = thresh;
+        var best_sc: f32 = base_thresh;
         for (0..self.n) |s| {
-            if (self.tags[s] == exclude_tag) continue;
+            if (tagInSlice(self.tags[s], exclude_tags)) continue;
+            const sb = self.slotBody(s);
+            if (adaptive_strict and exclude_tags.len > 0) {
+                if (extractSlotTitle(sb)) |st| {
+                    if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                }
+            }
             const wl: usize = self.word_lens[s];
             if (wl == 0) continue;
             const sw = self.words[s][0..wl];
@@ -1081,8 +1153,10 @@ pub const Store = struct {
                     }
                 }
             }
-            if (sc >= thresh) {
-                const sc_aug = sc + 0.15 * single_rare * questionWordOverlap(q_body, self.slotBody(s));
+            if (sc >= base_thresh) {
+                const q_ov = questionWordOverlap(q_body, sb);
+                if (adaptive_strict and sc < strict_thresh and q_ov < 1.0) continue;
+                const sc_aug = sc + 0.15 * single_rare * q_ov;
                 if (best_slot == null or sc_aug > best_sc) {
                     best_sc = sc_aug;
                     best_slot = s;
@@ -1093,41 +1167,45 @@ pub const Store = struct {
         return self.makeMatch(s, best_sc / @max(@as(f32, 1e-4), single_rare));
     }
 
-    /// N36 strictly causal, 100% tag-free Hop-2 bridge retrieval (excluding `exclude_tag`):
-    ///   Tier 1a: Forward bridge — `e1_data` mentions `Title(s)` (disambiguated by `Q` lexical + neural score)
-    ///   Tier 1b: Comparison bridge — `q_cue` mentions a second distinct `Title(s)`
-    ///   Tier 1c: Reverse bridge — `slot(s)` mentions `Title(e1)`
-    ///   Tier 2 : Salient multi-entity IDF bridge from `e1_data`
-    ///   Tier 3 : Z-calibrated neural bridge (`h2_vec` / `h2_mv` over `[E1 + Q]`)
-    pub fn queryHop2(
+    /// N37 generalized strictly causal, 100% tag-free iterative bridge retrieval for hop `k >= 2`
+    /// (excluding all previously visited tags in `exclude_tags`):
+    ///   Tier 1a: Forward bridge — `frontier_data` mentions `Title(s)` (disambiguated by `Q` lexical + neural score)
+    ///   Tier 1b: Comparison bridge — `q_cue` mentions another distinct `Title(s)`
+    ///   Tier 1c: Reverse bridge — `slot(s)` mentions `Title(frontier)` (Hop 2 only when `adaptive_strict`)
+    ///   Tier 2 : Salient multi-entity IDF bridge from `frontier_data` (Hop 2 only when `adaptive_strict`)
+    ///   Tier 3 : Z-calibrated neural bridge (`h_vec` / `h_mv` over `[frontier + Q]`; Hop 2 only + high-confidence when `adaptive_strict`)
+    pub fn queryHopNext(
         self: *const Store,
-        e1_data: []const u8,
+        frontier_data: []const u8,
         q_cue: []const u8,
         q_vec: ?[]const f32,
         q_mv: ?[]const f32,
         n_q_mv: usize,
-        h2_vec: ?[]const f32,
-        h2_mv: ?[]const f32,
-        n_h2_mv: usize,
-        exclude_tag: u32,
+        h_vec: ?[]const f32,
+        h_mv: ?[]const f32,
+        n_h_mv: usize,
+        exclude_tags: []const u32,
+        adaptive_strict: bool,
     ) ?SlotMatch {
-        if (self.n < 2) return null;
-        const e1_body = if (e1_data.len > ws.tag_len) e1_data[ws.tag_len..] else e1_data[0..0];
+        if (self.n <= exclude_tags.len) return null;
+        const e1_body = if (frontier_data.len > ws.tag_len) frontier_data[ws.tag_len..] else frontier_data[0..0];
         const q_body = if (q_cue.len > ws.tag_len) q_cue[ws.tag_len..] else q_cue[0..0];
         const e1_title = extractSlotTitle(e1_body);
+        const min_fwd_len: usize = if (adaptive_strict) 5 else 4;
 
-        // Tier 1a: Strict Forward Bridge (`e1_body` contains `Title(s)`, `s != exclude_tag`)
+        // Tier 1a: Strict Forward Bridge (`e1_body` contains `Title(s)`, `s` not visited)
         {
             var best_s: ?usize = null;
             var best_sc: f32 = -1e9;
             for (0..self.n) |s| {
-                if (self.tags[s] == exclude_tag) continue;
+                if (tagInSlice(self.tags[s], exclude_tags)) continue;
                 const sb = self.slotBody(s);
                 const st = extractSlotTitle(sb) orelse continue;
-                if (st.len < 4) continue;
+                if (st.len < min_fwd_len) continue;
                 if (e1_title) |et| {
                     if (asciiEqIgnoreCase(et, st)) continue;
                 }
+                if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
                 if (!containsTitleBoundary(e1_body, st)) continue;
                 const len_b: f32 = @min(@as(f32, @floatFromInt(st.len)), 40.0) * 0.02;
                 const q_lex: f32 = questionWordOverlap(q_body, sb) * 0.35;
@@ -1142,25 +1220,31 @@ pub const Store = struct {
             if (best_s) |s| return self.makeMatch(s, best_sc);
         }
 
-        // Tier 1b: Comparison Bridge (`q_cue` mentions a second stored title distinct from `exclude_tag`)
-        if (self.queryTitleMention(q_cue, q_vec, q_mv, n_q_mv, exclude_tag)) |m| return m;
+        // Tier 1b: Comparison Bridge (`q_cue` mentions another stored title distinct from `exclude_tags`)
+        if (self.queryTitleMentionEx(q_cue, q_vec, q_mv, n_q_mv, exclude_tags)) |m| return m;
 
-        // Tier 1c: Reverse Bridge (`slotBody(s)` mentions `Title(E1)`)
+        // Under adaptive stopping on Hop 3+ (`exclude_tags.len >= 2`), stop cleanly unless an explicit
+        // structural Forward or Comparison title bridge exists (prevents hub reverse-chaining & noise!).
+        if (adaptive_strict and exclude_tags.len >= 2) return null;
+
+        // Tier 1c: Reverse Bridge (`slotBody(s)` mentions `Title(frontier)`)
         if (e1_title) |et| {
             if (et.len >= 5) {
                 var best_s: ?usize = null;
                 var best_sc: f32 = -1e9;
                 for (0..self.n) |s| {
-                    if (self.tags[s] == exclude_tag) continue;
+                    if (tagInSlice(self.tags[s], exclude_tags)) continue;
                     const sb = self.slotBody(s);
                     if (extractSlotTitle(sb)) |st| {
                         if (asciiEqIgnoreCase(et, st)) continue;
+                        if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
                     }
                     if (!containsTitleBoundary(sb, et)) continue;
-                    const q_lex: f32 = questionWordOverlap(q_body, sb) * 0.35;
+                    const q_ov: f32 = questionWordOverlap(q_body, sb);
                     const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
                     const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
-                    const sc: f32 = 1.0 + q_lex + 1.5 * q_emb + 1.5 * q_mvs;
+                    if (adaptive_strict and q_ov < 1.0 and q_emb < 0.30 and q_mvs < 0.45) continue;
+                    const sc: f32 = 1.0 + q_ov * 0.35 + 1.5 * q_emb + 1.5 * q_mvs;
                     if (best_s == null or sc > best_sc) {
                         best_sc = sc;
                         best_s = s;
@@ -1170,12 +1254,34 @@ pub const Store = struct {
             }
         }
 
-        // Tier 2: Salient multi-entity IDF bridge from `e1_data` (excluding `exclude_tag`)
-        if (self.queryEntityExcluding(e1_data, q_body, exclude_tag)) |m| return m;
+        // Tier 2: Salient multi-entity IDF bridge from `frontier_data`
+        if (self.queryEntityExcluding(frontier_data, q_body, exclude_tags, adaptive_strict)) |m| return m;
 
-        // Tier 3: Z-calibrated neural bridge (`[E1 + Q]` embeddings, excluding `exclude_tag`)
-        const dmv_opt: ?ScoreDetail = if (h2_mv) |qm| self.scoreMultiVecDetailedExcluding(qm, n_h2_mv, exclude_tag) else null;
-        const demb_opt: ?ScoreDetail = if (h2_vec) |qv| self.scoreEmbedDetailedExcluding(qv, exclude_tag) else null;
+        // Tier 3: Z-calibrated neural bridge (`[frontier + Q]` embeddings)
+        const dmv_opt: ?ScoreDetail = if (h_mv) |qm| self.scoreMultiVecDetailedExcluding(qm, n_h_mv, exclude_tags, adaptive_strict) else null;
+        const demb_opt: ?ScoreDetail = if (h_vec) |qv| self.scoreEmbedDetailedExcluding(qv, exclude_tags, adaptive_strict) else null;
+        if (adaptive_strict) {
+            const z_req: f32 = @max(self.z_admit, 4.5);
+            if (dmv_opt != null and demb_opt != null and self.n >= 8) {
+                const dmv = dmv_opt.?;
+                const demb = demb_opt.?;
+                if (dmv.slot == demb.slot and dmv.sim >= 0.40 and demb.sim >= 0.40 and dmv.z_score >= 3.5 and demb.z_score >= 3.5 and (dmv.z_score + demb.z_score) >= 8.0 and dmv.z_margin >= 0.90 and demb.z_margin >= 0.90) {
+                    return self.makeMatch(dmv.slot, 0.5 * (dmv.sim + demb.sim));
+                }
+            }
+            if (dmv_opt) |dmv| {
+                if (self.n >= 16 and dmv.sim >= 0.45 and dmv.z_score >= z_req and dmv.z_margin >= 1.50) {
+                    return self.makeMatch(dmv.slot, dmv.sim);
+                }
+            }
+            if (demb_opt) |demb| {
+                if (self.n >= 16 and demb.sim >= 0.45 and demb.z_score >= z_req and demb.z_margin >= 1.50) {
+                    return self.makeMatch(demb.slot, demb.sim);
+                }
+            }
+            return null;
+        }
+
         const z_admit_on = (self.z_admit > 0.0 and self.n >= 16);
         const mv_pass = if (dmv_opt) |dmv|
             ((dmv.sim >= self.min_mv_sim and (self.n < 3 or (dmv.sim - dmv.second_sim) >= self.min_mv_margin)) or
@@ -1191,8 +1297,8 @@ pub const Store = struct {
             const dmv = dmv_opt.?;
             const demb = demb_opt.?;
             if (dmv.slot == demb.slot) return self.makeMatch(dmv.slot, dmv.sim);
-            const sim_emb_at_mv = self.evalEmbedAtSlot(h2_vec.?, dmv.slot) orelse demb.bg_mean;
-            const sim_mv_at_emb = self.evalMultiVecAtSlot(h2_mv.?, n_h2_mv, demb.slot) orelse dmv.bg_mean;
+            const sim_emb_at_mv = self.evalEmbedAtSlot(h_vec.?, dmv.slot) orelse demb.bg_mean;
+            const sim_mv_at_emb = self.evalMultiVecAtSlot(h_mv.?, n_h_mv, demb.slot) orelse dmv.bg_mean;
             const z_emb_at_mv = std.math.clamp((sim_emb_at_mv - demb.bg_mean) / demb.bg_std, -2.0, 12.0);
             const z_mv_at_emb = std.math.clamp((sim_mv_at_emb - dmv.bg_mean) / dmv.bg_std, -2.0, 12.0);
             if (demb.z_score + 0.25 * demb.z_margin + z_mv_at_emb > dmv.z_score + 0.25 * dmv.z_margin + z_emb_at_mv) {
@@ -1210,6 +1316,23 @@ pub const Store = struct {
             }
         }
         return null;
+    }
+
+    /// N36 strictly causal, 100% tag-free Hop-2 bridge retrieval (compatibility wrapper around `queryHopNext`).
+    pub fn queryHop2(
+        self: *const Store,
+        e1_data: []const u8,
+        q_cue: []const u8,
+        q_vec: ?[]const f32,
+        q_mv: ?[]const f32,
+        n_q_mv: usize,
+        h2_vec: ?[]const f32,
+        h2_mv: ?[]const f32,
+        n_h2_mv: usize,
+        exclude_tag: u32,
+    ) ?SlotMatch {
+        const excl = [_]u32{exclude_tag};
+        return self.queryHopNext(e1_data, q_cue, q_vec, q_mv, n_q_mv, h2_vec, h2_mv, n_h2_mv, &excl, false);
     }
 
     pub fn slotBody(self: *const Store, s: usize) []const u8 {
@@ -2343,4 +2466,49 @@ test "episodic Store N36: 2-hop iterative chaining (ripple revision, question-gu
     const r2 = st.queryHop2(e1_arthur.data, q_rev, null, null, 0, null, null, 0, e1_arthur.tag);
     try std.testing.expect(r2 != null);
     try std.testing.expectEqual(@as(u32, 500002), r2.?.tag);
+}
+
+test "episodic Store N37: 3-hop ripple chaining and adaptive stopping (1-hop, 2-hop, 3-hop)" {
+    const gpa = std.testing.allocator;
+    var st = try Store.init(gpa, 24, 256, .intros, .mv_sem);
+    defer st.deinit();
+
+    // 3-hop ripple chain: Org -> Director -> University (revised Org -> Director_v2 -> University_v2)
+    try st.add("#300001\nTitle: University of Uppsala\nUniversity Archive: University of Uppsala is located in Sweden, led by Chancellor Astrid Lindholm, and was founded in 1477.", 300001, true);
+    try st.add("#300002\nTitle: University of Coimbra\nUniversity Archive: University of Coimbra is located in Portugal, led by Chancellor Mateo Ferreira, and was founded in 1290.", 300002, true);
+    try st.add("#200001\nTitle: Dr. Helena Vance\nBiographical Record: Dr. Helena Vance earned a doctorate at University of Uppsala and invented the Cryo-Sonar Array.", 200001, true);
+    try st.add("#200002\nTitle: Dr. Marcus Thorne\nBiographical Record: Dr. Marcus Thorne earned a doctorate at University of Coimbra and invented the Quantum Gravimeter.", 200002, true);
+    try st.add("#200003\nTitle: Dr. Nadia Solberg\nBiographical Record: Dr. Nadia Solberg earned a doctorate at University of Coimbra and invented the Lidar Spectrometer.", 200003, true);
+    try st.add("#100001\nTitle: Alderbrook Hydrological Institute\nOfficial Directory Record: Alderbrook Hydrological Institute is currently directed by Dr. Helena Vance.", 100001, true);
+    // Revise ONLY Org #100001 to Dr. Marcus Thorne!
+    try st.add("#100001\nTitle: Alderbrook Hydrological Institute\nUpdated Official Record: Alderbrook Hydrological Institute is now directed by Dr. Marcus Thorne.", 100001, true);
+
+    // Self-contained 1-hop SQuAD-style episode (2 parts of the same Wikipedia article)
+    try st.add("#600001\nTitle: Super Bowl 50 (Part 1)\nSuper Bowl 50 was an American football game to determine the champion of the National Football League.", 600001, true);
+    try st.add("#600002\nTitle: Super Bowl 50 (Part 2)\nSuper Bowl 50 was played on February 7, 2016 at Levi's Stadium in Santa Clara, California.", 600002, true);
+
+    // 1. 3-hop chain Org_v2 -> Director_v2 -> University_v2, then adaptive stop at Hop 4 (does NOT reverse-hop to Dr. Nadia Solberg!)
+    const q3 = "#999999\nTitle: Alderbrook Hydrological Institute\nQuestion: Who is the chancellor of the university where the current director of Alderbrook Hydrological Institute earned a doctorate?\nAnswer: ";
+    const h1 = st.queryHop1(q3, null, null, 0).?;
+    try std.testing.expectEqual(@as(u32, 100001), h1.tag);
+    const h2 = st.queryHopNext(h1.data, q3, null, null, 0, null, null, 0, &.{h1.tag}, true).?;
+    try std.testing.expectEqual(@as(u32, 200002), h2.tag);
+    const h3 = st.queryHopNext(h2.data, q3, null, null, 0, null, null, 0, &.{ h1.tag, h2.tag }, true).?;
+    try std.testing.expectEqual(@as(u32, 300002), h3.tag);
+    const h4 = st.queryHopNext(h3.data, q3, null, null, 0, null, null, 0, &.{ h1.tag, h2.tag, h3.tag }, true);
+    try std.testing.expectEqual(@as(?SlotMatch, null), h4);
+
+    // 2. Forward bridge helper used by sleep-time bridge consolidation
+    const fb1 = st.queryForwardBridge(h1.data, &.{h1.tag}).?;
+    try std.testing.expectEqual(@as(u32, 200002), fb1.tag);
+    const fb2 = st.queryForwardBridge(fb1.data, &.{ h1.tag, fb1.tag }).?;
+    try std.testing.expectEqual(@as(u32, 300002), fb2.tag);
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryForwardBridge(fb2.data, &.{ h1.tag, fb1.tag, fb2.tag }));
+
+    // 3. 1-hop SQuAD article stops cleanly at 1 hop under adaptive_strict (never hops to Part 2!)
+    const q1 = "#999999\nTitle: Super Bowl 50 (Part 1)\nQuestion: What league champion did Super Bowl 50 determine?\nAnswer: ";
+    const s1 = st.queryHop1(q1, null, null, 0).?;
+    try std.testing.expectEqual(@as(u32, 600001), s1.tag);
+    const s2 = st.queryHopNext(s1.data, q1, null, null, 0, null, null, 0, &.{s1.tag}, true);
+    try std.testing.expectEqual(@as(?SlotMatch, null), s2);
 }

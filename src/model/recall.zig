@@ -87,8 +87,10 @@ pub const Options = struct {
     epi_z_fusion: bool = false,
     /// N35b optional query-time Z-score admission threshold (`0.0` = off, e.g. `4.5`).
     epi_z_admit: f32 = 0.0,
-    /// N36 iterative episodic retrieval hops for Task B (`1` = single-hop default; `2` = 2-hop bridge chaining).
+    /// N36/N37 iterative episodic retrieval hops for Task B (`1` = single-hop default; `2..4` = multi-hop chaining).
     epi_hops: usize = 1,
+    /// N37 confidence-gated adaptive hop stopping: stop chaining once no high-confidence bridge exists.
+    epi_hops_adaptive: bool = false,
     /// N21 SlowMoE residual scale on episodic prefix hits (`1.0` = full, `0.0..0.5` = damped).
     epi_moe_scale: f32 = 1.0,
     /// N22 delta-interpolated SlowMoE on episodic prefix hits (`θ_epi = θ_0 + α(θ_end − θ_0)`).
@@ -875,16 +877,48 @@ fn runWithModel(
     var task_b_correct: usize = 0;
     var task_b_hop2_hits: usize = 0;
     var task_b_hop2_correct: usize = 0;
+    var task_b_hop3_hits: usize = 0;
+    var task_b_hop3_correct: usize = 0;
     var task_b_joint2_correct: usize = 0;
-    const epi_hops: usize = @max(@as(usize, 1), @min(o.epi_hops, 2));
+    var task_b_joint_all_correct: usize = 0;
+    var task_b_hops_sum: usize = 0;
+    const epi_hops: usize = @max(@as(usize, 1), @min(o.epi_hops, 4));
 
-    // Optional N36 `multihop_map.json` sidecar (strictly for oracle tag upper bound & post-hoc hop metrics)
-    var hop_map = std.AutoHashMap(usize, [2]u32).init(arena);
+    // Optional N36/N37 `multihop_map.json` sidecar (strictly for oracle tag upper bound & post-hoc hop metrics;
+    // supports both legacy `{hop1_tag, hop2_tag}` and generalized `{hop_tags: [...]}` for 2..4 hops).
+    const GoldChain = struct {
+        tags: [4]u32 = @splat(0),
+        len: u8 = 0,
+        fn contains(self: @This(), tag: u32) bool {
+            for (self.tags[0..self.len]) |t| {
+                if (t == tag) return true;
+            }
+            return false;
+        }
+    };
+    var hop_map = std.AutoHashMap(usize, GoldChain).init(arena);
     if (try tryReadFile(arena, io, "{s}/multihop_map.json", .{data_dir})) |mh_raw| {
-        const HopEntry = struct { probe: usize, hop1_tag: u32, hop2_tag: u32 };
+        const HopEntry = struct {
+            probe: usize,
+            hop1_tag: ?u32 = null,
+            hop2_tag: ?u32 = null,
+            hop_tags: ?[]const u32 = null,
+        };
         const MultihopMap = struct { probes: []HopEntry = &.{} };
         if (std.json.parseFromSliceLeaky(MultihopMap, arena, mh_raw, .{ .ignore_unknown_fields = true })) |mh| {
-            for (mh.probes) |he| try hop_map.put(he.probe, .{ he.hop1_tag, he.hop2_tag });
+            for (mh.probes) |he| {
+                var gc: GoldChain = .{};
+                if (he.hop_tags) |ht| {
+                    const n_ht = @min(ht.len, 4);
+                    for (0..n_ht) |k| gc.tags[k] = ht[k];
+                    gc.len = @intCast(n_ht);
+                } else if (he.hop1_tag != null and he.hop2_tag != null) {
+                    gc.tags[0] = he.hop1_tag.?;
+                    gc.tags[1] = he.hop2_tag.?;
+                    gc.len = 2;
+                }
+                if (gc.len > 0) try hop_map.put(he.probe, gc);
+            }
         } else |_| {}
     }
 
@@ -1096,14 +1130,14 @@ fn runWithModel(
             const doc_b = probe[pi * T + N ..][0..N];
             const cls_b = probe_cls[pi * T + N ..][0..N];
             const true_tag = ws.parseTag(doc_b) catch std.math.maxInt(u32);
-            const gold_pair: ?[2]u32 = hop_map.get(pi);
+            const gold_chain: ?GoldChain = hop_map.get(pi);
             var q_slice_opt: ?[]const u8 = null;
             var q_v_opt: ?[]const f32 = null;
             var q_mv_b: ?[]const f32 = null;
             var q_mv_bn: usize = 0;
 
             const hm1: ?episodic.SlotMatch = if (!tag_free_mode) blk: {
-                const t1_opt: ?u32 = if (gold_pair) |gp| gp[0] else (ws.parseTag(doc_b) catch null);
+                const t1_opt: ?u32 = if (gold_chain) |gc| gc.tags[0] else (ws.parseTag(doc_b) catch null);
                 break :blk if (t1_opt) |t_id| es.queryTag(t_id) else null;
             } else if (o.epi_task_b_tagfree) blk: {
                 var first_bf1: usize = N;
@@ -1139,67 +1173,120 @@ fn runWithModel(
             } else null;
 
             if (hm1) |m1| {
-                const h1_ok = if (gold_pair) |gp| (m1.tag == gp[0] or m1.tag == gp[1]) else (m1.tag == true_tag);
+                const h1_ok = if (gold_chain) |gc| gc.contains(m1.tag) else (m1.tag == true_tag);
                 if (epi_hops == 1) {
                     if (m1.data.len >= hop_bytes) {
                         try ap_hit_idx.append(arena, idx);
                         try ap_hit_ep.append(arena, m1.data[0..hop_bytes]);
                         if (h1_ok) task_b_correct += 1;
+                        task_b_hops_sum += 1;
                         continue;
                     }
                 } else {
-                    // N36 Hop 2: oracle tag pair or strictly causal tag-free bridge chaining (excluding m1.tag)
-                    const hm2: ?episodic.SlotMatch = if (!tag_free_mode) h2blk: {
-                        break :h2blk if (gold_pair) |gp| es.queryTag(gp[1]) else null;
-                    } else if (q_slice_opt) |qs| h2blk: {
-                        var bbuf: [320]u8 = undefined;
-                        const e1_b = if (m1.data.len > ws.tag_len) m1.data[ws.tag_len..] else m1.data[0..0];
-                        const q_b = if (qs.len > ws.tag_len) qs[ws.tag_len..] else qs[0..0];
-                        const n1 = @min(e1_b.len, 160);
-                        const n2 = @min(q_b.len, 128);
-                        @memcpy(bbuf[0..n1], e1_b[0..n1]);
-                        bbuf[n1] = '\n';
-                        @memcpy(bbuf[n1 + 1 ..][0..n2], q_b[0..n2]);
-                        const bridge_txt = bbuf[0 .. n1 + 1 + n2];
-                        if (comptime M == bdet.Model) try model.extractEmbedMode(bridge_txt, emode, h2_raw_h) else try model.extractEmbed(bridge_txt, h2_raw_h);
-                        const h2_v: []const f32 = if (sem_keyer) |*sk| vblk2: {
-                            sk.project(h2_raw_h, h2_proj_h);
-                            break :vblk2 h2_proj_h;
-                        } else h2_raw_h;
-                        var h2_mv: ?[]const f32 = null;
-                        var h2_mvn: usize = 0;
-                        if (comptime M == bdet.Model) if (mv_k > 0) {
-                            h2_mvn = try model.extractTopChunkEmbeds(bridge_txt, mv_emode, mv_k, h2_mv_raw_h);
-                            if (mv_sk) |mk| {
-                                for (0..h2_mvn) |ci_k| mk.project(h2_mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], h2_mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
-                                h2_mv = h2_mv_proj_h;
-                            } else {
-                                h2_mv = h2_mv_raw_h;
-                            }
-                        };
-                        break :h2blk es.queryHop2(m1.data, qs, q_v_opt, q_mv_b, q_mv_bn, h2_v, h2_mv, h2_mvn, m1.tag);
-                    } else null;
+                    // N36/N37 iterative k-hop chaining (2..4 hops, optional adaptive stopping)
+                    var visited_tags: [4]u32 = @splat(0);
+                    var chain_data: [4][]const u8 = undefined;
+                    visited_tags[0] = m1.tag;
+                    chain_data[0] = m1.data;
+                    var n_found: usize = 1;
 
+                    var hop_i: usize = 1;
+                    while (hop_i < epi_hops) : (hop_i += 1) {
+                        const hm_next: ?episodic.SlotMatch = if (!tag_free_mode) hblk: {
+                            if (gold_chain) |gc| {
+                                if (hop_i < gc.len) break :hblk es.queryTag(gc.tags[hop_i]);
+                            }
+                            break :hblk null;
+                        } else if (q_slice_opt) |qs| hblk: {
+                            var h_v_opt: ?[]const f32 = null;
+                            var h_mv_opt: ?[]const f32 = null;
+                            var h_mvn: usize = 0;
+                            // Skip neural bridge embedding extraction on Hop 3+ under adaptive_strict (Tier 1a/1b only)
+                            if (hop_i == 1 or !o.epi_hops_adaptive) {
+                                var bbuf: [320]u8 = undefined;
+                                const frontier = chain_data[n_found - 1];
+                                const f_b = if (frontier.len > ws.tag_len) frontier[ws.tag_len..] else frontier[0..0];
+                                const q_b = if (qs.len > ws.tag_len) qs[ws.tag_len..] else qs[0..0];
+                                const n1 = @min(f_b.len, 160);
+                                const n2 = @min(q_b.len, 128);
+                                @memcpy(bbuf[0..n1], f_b[0..n1]);
+                                bbuf[n1] = '\n';
+                                @memcpy(bbuf[n1 + 1 ..][0..n2], q_b[0..n2]);
+                                const bridge_txt = bbuf[0 .. n1 + 1 + n2];
+                                if (comptime M == bdet.Model) try model.extractEmbedMode(bridge_txt, emode, h2_raw_h) else try model.extractEmbed(bridge_txt, h2_raw_h);
+                                h_v_opt = if (sem_keyer) |*sk| vblk2: {
+                                    sk.project(h2_raw_h, h2_proj_h);
+                                    break :vblk2 h2_proj_h;
+                                } else h2_raw_h;
+                                if (comptime M == bdet.Model) if (mv_k > 0) {
+                                    h_mvn = try model.extractTopChunkEmbeds(bridge_txt, mv_emode, mv_k, h2_mv_raw_h);
+                                    if (mv_sk) |mk| {
+                                        for (0..h_mvn) |ci_k| mk.project(h2_mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], h2_mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
+                                        h_mv_opt = h2_mv_proj_h;
+                                    } else {
+                                        h_mv_opt = h2_mv_raw_h;
+                                    }
+                                };
+                            }
+                            break :hblk es.queryHopNext(chain_data[n_found - 1], qs, q_v_opt, q_mv_b, q_mv_bn, h_v_opt, h_mv_opt, h_mvn, visited_tags[0..n_found], o.epi_hops_adaptive);
+                        } else null;
+
+                        if (hm_next) |mn| {
+                            visited_tags[n_found] = mn.tag;
+                            chain_data[n_found] = mn.data;
+                            n_found += 1;
+                            const hn_ok = if (gold_chain) |gc| gc.contains(mn.tag) else false;
+                            if (hop_i == 1) {
+                                task_b_hop2_hits += 1;
+                                if (hn_ok) task_b_hop2_correct += 1;
+                            } else if (hop_i == 2) {
+                                task_b_hop3_hits += 1;
+                                if (hn_ok) task_b_hop3_correct += 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if (gold_chain) |gc| {
+                        var all_ok = true;
+                        for (gc.tags[0..gc.len]) |gt| {
+                            var found_gt = false;
+                            for (visited_tags[0..n_found]) |vt| {
+                                if (vt == gt) {
+                                    found_gt = true;
+                                    break;
+                                }
+                            }
+                            if (!found_gt) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if (all_ok) task_b_joint_all_correct += 1;
+                        if (gc.len >= 2) {
+                            var has0 = false;
+                            var has1 = false;
+                            for (visited_tags[0..n_found]) |vt| {
+                                if (vt == gc.tags[0]) has0 = true;
+                                if (vt == gc.tags[1]) has1 = true;
+                            }
+                            if (has0 and has1) task_b_joint2_correct += 1;
+                        }
+                    }
+
+                    // Right-align retrieved chain `[E1, ..., E_n_found]` adjacent to `doc_b`
                     const ep_cat = try arena.alloc(u8, epi_b_len);
                     @memset(ep_cat, ' ');
-                    if (hm2) |m2| {
-                        const c1 = @min(m1.data.len, hop_bytes);
-                        const c2 = @min(m2.data.len, hop_bytes);
-                        @memcpy(ep_cat[0..c1], m1.data[0..c1]);
-                        @memcpy(ep_cat[hop_bytes..][0..c2], m2.data[0..c2]);
-                        task_b_hop2_hits += 1;
-                        if (gold_pair) |gp| {
-                            const h2_ok = (m2.tag != m1.tag) and (m2.tag == gp[0] or m2.tag == gp[1]);
-                            if (h2_ok) task_b_hop2_correct += 1;
-                            if (h1_ok and h2_ok) task_b_joint2_correct += 1;
-                        }
-                    } else {
-                        const c1 = @min(m1.data.len, hop_bytes);
-                        @memcpy(ep_cat[hop_bytes..][0..c1], m1.data[0..c1]);
+                    const start_slot = epi_hops - n_found;
+                    for (0..n_found) |ci| {
+                        const c_len = @min(chain_data[ci].len, hop_bytes);
+                        @memcpy(ep_cat[(start_slot + ci) * hop_bytes ..][0..c_len], chain_data[ci][0..c_len]);
                     }
                     try ap_hit_idx.append(arena, idx);
                     try ap_hit_ep.append(arena, ep_cat);
                     if (h1_ok) task_b_correct += 1;
+                    task_b_hops_sum += n_found;
                     continue;
                 }
             }
@@ -1841,10 +1928,17 @@ fn runWithModel(
             try j.fieldBool("z_fusion", es.z_fusion);
             try j.fieldFloat("z_admit", es.z_admit);
             try j.fieldInt("epi_hops", epi_hops);
+            try j.fieldBool("epi_hops_adaptive", o.epi_hops_adaptive);
+            try j.fieldFloat("task_b_mean_hops", if (ap_hit_idx.items.len > 0) @as(f64, @floatFromInt(task_b_hops_sum)) / @as(f64, @floatFromInt(ap_hit_idx.items.len)) else 0.0);
             if (epi_hops > 1) {
                 try j.fieldFloat("task_b_hop2_hit_rate", if (after_probe_ids.items.len > 0) @as(f64, @floatFromInt(task_b_hop2_hits)) / @as(f64, @floatFromInt(after_probe_ids.items.len)) else 0.0);
                 try j.fieldFloat("task_b_hop2_precision", if (task_b_hop2_hits > 0) @as(f64, @floatFromInt(task_b_hop2_correct)) / @as(f64, @floatFromInt(task_b_hop2_hits)) else 0.0);
                 try j.fieldFloat("task_b_joint2_recall", if (after_probe_ids.items.len > 0) @as(f64, @floatFromInt(task_b_joint2_correct)) / @as(f64, @floatFromInt(after_probe_ids.items.len)) else 0.0);
+                if (epi_hops >= 3) {
+                    try j.fieldFloat("task_b_hop3_hit_rate", if (after_probe_ids.items.len > 0) @as(f64, @floatFromInt(task_b_hop3_hits)) / @as(f64, @floatFromInt(after_probe_ids.items.len)) else 0.0);
+                    try j.fieldFloat("task_b_hop3_precision", if (task_b_hop3_hits > 0) @as(f64, @floatFromInt(task_b_hop3_correct)) / @as(f64, @floatFromInt(task_b_hop3_hits)) else 0.0);
+                }
+                try j.fieldFloat("task_b_joint_all_recall", if (after_probe_ids.items.len > 0) @as(f64, @floatFromInt(task_b_joint_all_correct)) / @as(f64, @floatFromInt(after_probe_ids.items.len)) else 0.0);
             }
             if (o.epi_keyer) |kp| try j.fieldStr("epi_keyer", kp);
             if (o.epi_mv_keyer) |kp| try j.fieldStr("epi_mv_keyer", kp);
@@ -2024,9 +2118,19 @@ fn runWithModel(
         const h2_hit = @as(f64, @floatFromInt(task_b_hop2_hits)) / na_f * 100.0;
         const h2_prec = if (task_b_hop2_hits > 0) @as(f64, @floatFromInt(task_b_hop2_correct)) / @as(f64, @floatFromInt(task_b_hop2_hits)) * 100.0 else 0.0;
         const j2_rec = @as(f64, @floatFromInt(task_b_joint2_correct)) / na_f * 100.0;
-        try log.print("Multi-hop Task B ({d} hops, {d} probes): hop1 hit={d:.1}% prec={d:.1}% | hop2 hit={d:.1}% prec={d:.1}% | joint2_exact={d:.1}%\n", .{
-            epi_hops, after_probe_ids.items.len, h1_hit, h1_prec, h2_hit, h2_prec, j2_rec,
-        });
+        const jall_rec = @as(f64, @floatFromInt(task_b_joint_all_correct)) / na_f * 100.0;
+        const mean_h = if (ap_hit_idx.items.len > 0) @as(f64, @floatFromInt(task_b_hops_sum)) / @as(f64, @floatFromInt(ap_hit_idx.items.len)) else 0.0;
+        if (epi_hops >= 3) {
+            const h3_hit = @as(f64, @floatFromInt(task_b_hop3_hits)) / na_f * 100.0;
+            const h3_prec = if (task_b_hop3_hits > 0) @as(f64, @floatFromInt(task_b_hop3_correct)) / @as(f64, @floatFromInt(task_b_hop3_hits)) * 100.0 else 0.0;
+            try log.print("Multi-hop Task B ({d} hops{s}, mean={d:.2}, {d} probes): hop1 hit={d:.1}% prec={d:.1}% | hop2 hit={d:.1}% prec={d:.1}% | hop3 hit={d:.1}% prec={d:.1}% | joint_all={d:.1}%\n", .{
+                epi_hops, if (o.epi_hops_adaptive) " adaptive" else "", mean_h, after_probe_ids.items.len, h1_hit, h1_prec, h2_hit, h2_prec, h3_hit, h3_prec, jall_rec,
+            });
+        } else {
+            try log.print("Multi-hop Task B ({d} hops{s}, mean={d:.2}, {d} probes): hop1 hit={d:.1}% prec={d:.1}% | hop2 hit={d:.1}% prec={d:.1}% | joint2_exact={d:.1}%\n", .{
+                epi_hops, if (o.epi_hops_adaptive) " adaptive" else "", mean_h, after_probe_ids.items.len, h1_hit, h1_prec, h2_hit, h2_prec, j2_rec,
+            });
+        }
     }
     if (ef.active) {
         try log.print("cross-domain forgetting ({s}, {d} val windows, M=0): all {d:.4} -> {d:.4} (delta {d:.4}), ctx {d:.4} -> {d:.4} (delta {d:.4}), never {d:.4} -> {d:.4} (delta {d:.4})\n", .{

@@ -77,7 +77,7 @@ const usage =
     \\           --epi-cap N (0: off)  --epi-bytes B (256)  --epi-policy intros|fifo (intros)
     \\           --epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem (tag)  --epi-gate-fm
     \\           --epi-moe-scale X (1.0)  --epi-delta-alpha X (1.0)  --epi-copy-anchor
-    \\           --revision-unstiff X (0.0)  --revision-unlearn X (0.0)
+    \\           --revision-unstiff X (0.0)  --revision-unlearn X (0.0)  --bridge-consolidate
     \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.45)
     \\           --addon-gate-lo L (0.35)  --addon-gate-hi H (0.60)  --addon-clip C (0.05)  --addon-lr-scale S (4.0)
     \\           --addon-no-center  --addon-zscore  --addon-id-norm X (0.0)  --addon-route-id-norm X (-1: inherit)
@@ -90,7 +90,7 @@ const usage =
     \\           [--epi-cap N]  [--epi-bytes B (256)]  [--epi-policy intros|fifo]
     \\           [--epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem|mv_sem|mv_embed]  [--epi-keyer PATH]  [--epi-mv-keyer PATH]
     \\           [--epi-embed-thresh X]  [--epi-ent-thresh X (1.75)]  [--epi-ent-cos X (0.35)]
-    \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]  [--epi-z-fusion]  [--epi-z-admit X (0.0)]  [--epi-hops K (1)]
+    \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]  [--epi-z-fusion]  [--epi-z-admit X (0.0)]  [--epi-hops K (1..4)]  [--epi-hops-adaptive]
     \\           [--epi-task-b-tagfree]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
     \\  keyer-train  train N21/N22/N32/N35 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
@@ -410,6 +410,8 @@ const Args = struct {
     epi_z_fusion: bool = false,
     epi_z_admit: f32 = 0.0,
     epi_hops: usize = 1,
+    epi_hops_adaptive: bool = false,
+    bridge_consolidate: bool = false,
     task_d_only: bool = false,
     router_adapt: bool = false,
     router_free_reg: f32 = 0.0,
@@ -587,6 +589,14 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--epi-z-fusion")) {
             a.epi_z_fusion = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--epi-hops-adaptive")) {
+            a.epi_hops_adaptive = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--bridge-consolidate")) {
+            a.bridge_consolidate = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--keyer-no-qa-views")) {
@@ -1463,6 +1473,7 @@ pub fn main(init: std.process.Init) !u8 {
             .router_clip = args.router_clip,
             .revision_unstiff = args.revision_unstiff,
             .revision_unlearn = args.revision_unlearn,
+            .bridge_consolidate = args.bridge_consolidate,
             .addon = .{
                 .experts = args.addon_experts,
                 .rank = args.addon_rank,
@@ -1517,6 +1528,7 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_z_fusion = args.epi_z_fusion,
             .epi_z_admit = args.epi_z_admit,
             .epi_hops = args.epi_hops,
+            .epi_hops_adaptive = args.epi_hops_adaptive,
             .epi_moe_scale = args.epi_moe_scale,
             .epi_delta_alpha = args.epi_delta_alpha,
             .task_d_only = args.task_d_only,

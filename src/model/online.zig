@@ -284,6 +284,63 @@ fn fillCurSlices(cur_doc_bytes: []const u8, cur_is_intro: bool, cue_prefix: []co
     }
 }
 
+/// N37 sleep-time bridge-dreaming slice synthesizer: binds `src_doc`'s `#tag\nTitle: ...` cue directly
+/// to its tag-free forward-linked bridge episode `bridge1` (and optional 3-hop `bridge2`) inside an
+/// exact `L_rep`-byte window so `SlowMoE`'s source-world experts consolidate multi-hop facts (or unlearn
+/// stale multi-hop chains on belief revision). Returns the prompt length (end of `src_doc`'s header cue).
+fn fillBridgeSlice(src_doc: []const u8, bridge1: []const u8, bridge2: ?[]const u8, L_rep: usize, dst: []u8) usize {
+    @memset(dst[0..L_rep], ' ');
+    var pos: usize = 0;
+    // Copy `#tag\n` + first line (`Title: <A>\n`) of `src_doc`
+    const max_head: usize = @max(ws.tag_len, @min(src_doc.len, L_rep / 3));
+    var head_end: usize = @min(ws.tag_len, src_doc.len);
+    if (head_end < max_head) {
+        if (std.mem.indexOfScalarPos(u8, src_doc[0..max_head], head_end, '\n')) |nl| {
+            head_end = nl + 1;
+        } else {
+            head_end = max_head;
+        }
+    }
+    const hc = @min(head_end, L_rep -| 2);
+    @memcpy(dst[0..hc], src_doc[0..hc]);
+    pos = hc;
+    if (pos > 0 and dst[pos - 1] != '\n' and pos < L_rep) {
+        dst[pos] = '\n';
+        pos += 1;
+    }
+    const prompt_len = pos;
+
+    const b1_body = if (bridge1.len > ws.tag_len) bridge1[ws.tag_len..] else bridge1;
+    if (bridge2) |b2| {
+        // 3-hop bridge: append `bridge1` title line + `bridge2` body, then any remaining `bridge1` body
+        const b1_max: usize = @min(b1_body.len, (L_rep -| pos) / 3);
+        const b1_line_end: usize = if (std.mem.indexOfScalar(u8, b1_body[0..b1_max], '\n')) |nl| nl + 1 else b1_max;
+        const c1 = @min(b1_line_end, L_rep -| pos);
+        @memcpy(dst[pos .. pos + c1], b1_body[0..c1]);
+        pos += c1;
+        if (pos > prompt_len and dst[pos - 1] != '\n' and pos < L_rep) {
+            dst[pos] = '\n';
+            pos += 1;
+        }
+        const b2_body = if (b2.len > ws.tag_len) b2[ws.tag_len..] else b2;
+        const c2 = @min(b2_body.len, L_rep -| pos);
+        @memcpy(dst[pos .. pos + c2], b2_body[0..c2]);
+        pos += c2;
+        if (pos < L_rep and b1_line_end < b1_body.len) {
+            if (dst[pos - 1] != '\n') {
+                dst[pos] = '\n';
+                pos += 1;
+            }
+            const rem = @min(b1_body.len - b1_line_end, L_rep -| pos);
+            @memcpy(dst[pos .. pos + rem], b1_body[b1_line_end .. b1_line_end + rem]);
+        }
+    } else {
+        const c1 = @min(b1_body.len, L_rep -| pos);
+        @memcpy(dst[pos .. pos + c1], b1_body[0..c1]);
+    }
+    return prompt_len;
+}
+
 /// Compute per-bank FastMem retention scales for selective release from `n_slots` replay slots.
 /// For each bank `g`, `ratio_g = clamp(1 - after[g] / before[g], 0, 1)` and
 /// `scales_out[g] = 1 - (1 - release_decay) * ratio_g`. Untouched banks stay at `1.0`.
@@ -359,6 +416,24 @@ test "online fillCurSlices: tags preserved and non-overlapping evenly spaced sli
     }
     try std.testing.expectEqualSlices(u8, doc[8..16], rep2[12..20]);
     try std.testing.expectEqualSlices(u8, doc[56..64], rep2[40 + 12 .. 60]);
+}
+
+test "online fillBridgeSlice: stitches 2-hop and 3-hop bridge sequences under source tag and title" {
+    const src = "#100001\nTitle: Alderbrook Institute\nOfficial Record: directed by Dr. Marcus Thorne.";
+    const b1 = "#200002\nTitle: Dr. Marcus Thorne\nBiographical Record: doctorate at University of Coimbra.";
+    const b2 = "#300002\nTitle: University of Coimbra\nUniversity Archive: located in Portugal, Chancellor Mateo Ferreira.";
+
+    var buf2: [160]u8 = undefined;
+    const p2 = fillBridgeSlice(src, b1, null, 160, &buf2);
+    try std.testing.expectEqualStrings("#100001\nTitle: Alderbrook Institute\n", buf2[0..p2]);
+    try std.testing.expect(std.mem.indexOf(u8, buf2[p2..], "Dr. Marcus Thorne") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf2[p2..], "University of Coimbra") != null);
+
+    var buf3: [224]u8 = undefined;
+    const p3 = fillBridgeSlice(src, b1, b2, 224, &buf3);
+    try std.testing.expectEqualStrings("#100001\nTitle: Alderbrook Institute\n", buf3[0..p3]);
+    try std.testing.expect(std.mem.indexOf(u8, buf3[p3..], "Title: Dr. Marcus Thorne\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf3[p3..], "Mateo Ferreira") != null);
 }
 
 test "online computeSelectiveBankScales: decays only absorbed live-doc banks and preserves untouched banks" {
@@ -681,6 +756,10 @@ pub const Options = struct {
     /// N22 active parametric unlearning weight on belief revisions (`0` = off): when a seen world
     /// receives a revision intro, distill stale `v1` (`old_ep` or `0 B` contrastive self-dream) back to `θ_0`.
     revision_unlearn: f32 = 0.0,
+    /// N37 sleep-time parametric bridge-dreaming consolidation & ripple unlearning: during consolidation
+    /// with `EpisodicStore`, link `cur` (and superseded `old_ep` on revisions) to tag-free forward-bridged
+    /// episodes (`A -> B` and `A -> B -> C`) so `SlowMoE` consolidates & revises multi-hop facts parametrically.
+    bridge_consolidate: bool = false,
     /// N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`, `experts = 0` = off).
     addon: addonmod.AddonConfig = .{},
 };
@@ -1571,6 +1650,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         }
     }
     var con_rev_unlearn_cycles: u64 = 0;
+    var con_bridge_links: u64 = 0;
+    var con_bridge_hop3: u64 = 0;
+    var con_bridge_unlearns: u64 = 0;
     var addon_id_skips: u64 = 0;
     var moe_stiff_d: ?ops.Buf = null;
     defer if (moe_stiff_d) |sb| dev.free(sb);
@@ -1692,6 +1774,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}{s} moe={d:.2} da={d:.2}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", if (o.epi_copy_anchor) "+copyAnc" else "", o.epi_moe_scale, o.epi_delta_alpha, es.storedBytes() });
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
+    if (o.bridge_consolidate) try log.print(", BridgeConsolidate", .{});
     if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} sigp={d:.1} cbpb={d:.2} fbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.sig_power, o.addon.claim_bpb, o.addon.fork_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
@@ -2160,6 +2243,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         // 1. Build replay batch: current doc slices (slots 0..gen_start-1) + cue-prompted replay or zero-storage BOS dreaming.
                         const t_dr0 = Io.Clock.awake.now(io);
                         const gen_start: usize = if (has_cur) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
+                        var bridge_slot: ?usize = null;
                         if (has_cur) {
                             const cur_is_intro = hasHeader(stream_cls[i * N ..][0..N]);
                             const cur_cue: []const u8 = if (o.cur_title_cue) blk: {
@@ -2168,6 +2252,23 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 break :blk sw.cue[0..sw.cue_len];
                             } else cur_doc_bytes[0..ws.tag_len];
                             fillCurSlices(cur_doc_bytes, cur_is_intro, cur_cue, L_rep, gen_start, is_dream, rep_bytes, rep_prompt_lens);
+                            // N37 Sleep-Time Bridge-Dreaming Consolidation: if `cur` forward-bridges to a stored
+                            // episode `B` (and optionally `B -> C`), stitch `[#tag\nTitle(cur)\n + B (+ C)]` into
+                            // the final live `cur` slot so `SlowMoE` consolidates multi-hop facts parametrically.
+                            if (o.bridge_consolidate) {
+                                if (epi_store) |*es| {
+                                    if (es.queryForwardBridge(cur_doc_bytes, &.{tag})) |b1| {
+                                        const b2_opt = es.queryForwardBridge(b1.data, &.{ tag, b1.tag });
+                                        const target_bs: ?usize = if (gen_start >= 2) (gen_start - 1) else if (n_sel >= 2) @as(usize, 1) else null;
+                                        if (target_bs) |bs| {
+                                            rep_prompt_lens[bs] = fillBridgeSlice(cur_doc_bytes, b1.data, if (b2_opt) |b2| b2.data else null, L_rep, rep_bytes[bs * L_rep ..][0..L_rep]);
+                                            bridge_slot = bs;
+                                            con_bridge_links += 1;
+                                            if (b2_opt != null) con_bridge_hop3 += 1;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         // N34: in joint SlowMoE+AddonMoE consolidation (`has_cur` + `consolidate_scope != .addon_only`),
                         // keep AddonMoE OFF on self-generated dream sequences (generation, teacher, and student) so
@@ -2289,6 +2390,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         // and distill it back to immutable `θ_0 (M = 0)` via soft KL scaled by `o.revision_unlearn`.
                         const has_rev_unlearn = (is_revision and o.revision_unlearn > 0.0 and n_sel > gen_start and params_0 != null);
                         const u_slot: usize = if (n_sel > 0) n_sel - 1 else 0;
+                        var has_rev_unlearn2 = false;
+                        const u_slot2: usize = if (n_sel >= 2) n_sel - 2 else 0;
                         if (has_rev_unlearn) {
                             con_rev_unlearn_cycles += 1;
                             const dst_u = rep_bytes[u_slot * L_rep ..][0..L_rep];
@@ -2300,6 +2403,23 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 if (cp < L_rep) {
                                     try drv.generateReplay(1, cp, L_rep, o.replay_temp, true, null, 1.5, params_0, params_0_f16, kv_ptr_u, kv_ref_u, &rng, dst_u, step_logits_h, ref_logits_h);
                                 }
+                                // N37 Sleep-Time Ripple Unlearning: trace the stale bridge chain from superseded `old_ep`
+                                // (`Org_v1 -> Dir_v1 [-> Uni_v1]`) and distill it back to `θ_0 (M = 0)` as well!
+                                if (o.bridge_consolidate) {
+                                    if (epi_store) |*es| {
+                                        if (es.queryForwardBridge(stale_ep_buf[0..stale_ep_len], &.{tag})) |old_b1| {
+                                            const old_b2_opt = es.queryForwardBridge(old_b1.data, &.{ tag, old_b1.tag });
+                                            if (n_sel >= gen_start + 2 and (bridge_slot == null or u_slot2 != bridge_slot.?)) {
+                                                rep_prompt_lens[u_slot2] = fillBridgeSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, if (old_b2_opt) |b2| b2.data else null, L_rep, rep_bytes[u_slot2 * L_rep ..][0..L_rep]);
+                                                has_rev_unlearn2 = true;
+                                                con_bridge_unlearns += 1;
+                                            } else {
+                                                rep_prompt_lens[u_slot] = fillBridgeSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, if (old_b2_opt) |b2| b2.data else null, L_rep, dst_u);
+                                                con_bridge_unlearns += 1;
+                                            }
+                                        }
+                                    }
+                                }
                             } else if (old_cue_len > ws.tag_len) {
                                 // N23 title-cue prompted counterfactual unlearning (10 KB cue storage vs 66 KB EpisodicStore)
                                 const cp = @min(old_cue_len, L_rep - 1);
@@ -2309,7 +2429,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 @memcpy(dst_u[0..ws.tag_len], cur_doc_bytes[0..ws.tag_len]);
                                 try drv.generateReplay(1, ws.tag_len, L_rep, o.replay_temp, true, null, 1.5, params_0, params_0_f16, kv_ptr_u, kv_ref_u, &rng, dst_u, step_logits_h, ref_logits_h);
                             }
-                            rep_prompt_lens[u_slot] = ws.tag_len;
+                            if (rep_prompt_lens[u_slot] == 0 or rep_prompt_lens[u_slot] >= L_rep) rep_prompt_lens[u_slot] = ws.tag_len;
                         }
 
                         t_dream_s += secondsSince(io, t_dr0);
@@ -2374,8 +2494,14 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         }
 
                         if (has_epi_copy or has_rev_unlearn) {
-                            // Overwrite the episodic-copy or revision-unlearn slot's teacher logits with immutable θ_0 (M = 0)
-                            const target_slot: usize = if (has_rev_unlearn) u_slot else (n_sel - 1);
+                            // Overwrite the episodic-copy or revision-unlearn slot(s)' teacher logits with immutable θ_0 (M = 0)
+                            var t_slots: [2]usize = undefined;
+                            var n_ts: usize = 1;
+                            t_slots[0] = if (has_rev_unlearn) u_slot else (n_sel - 1);
+                            if (has_rev_unlearn2) {
+                                t_slots[1] = u_slot2;
+                                n_ts = 2;
+                            }
                             const saved_p = model.params;
                             const saved_p16 = model.opt.params_f16;
                             model.params = params_0.?;
@@ -2388,19 +2514,21 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
                                 if (comptime M == bdet.Model) model.setAddonActive(true);
                             }
-                            try model.resetMem();
-                            model.setShape(1, L_rep);
-                            model.setMemMode(1, L_rep, false);
-                            const seq_b = rep_bytes[target_slot * L_rep ..][0..L_rep];
-                            const p_len = rep_prompt_lens[target_slot];
-                            inputs[0] = @intCast(cfgmod.bos);
-                            for (0..L_rep) |t| {
-                                targets[t] = if (t < p_len) -1 else seq_b[t];
-                                if (t + 1 < L_rep) inputs[t + 1] = seq_b[t];
+                            for (t_slots[0..n_ts]) |target_slot| {
+                                try model.resetMem();
+                                model.setShape(1, L_rep);
+                                model.setMemMode(1, L_rep, false);
+                                const seq_b = rep_bytes[target_slot * L_rep ..][0..L_rep];
+                                const p_len = rep_prompt_lens[target_slot];
+                                inputs[0] = @intCast(cfgmod.bos);
+                                for (0..L_rep) |t| {
+                                    targets[t] = if (t < p_len) -1 else seq_b[t];
+                                    if (t + 1 < L_rep) inputs[t + 1] = seq_b[t];
+                                }
+                                try model.setBatch(inputs[0..L_rep], targets[0..L_rep]);
+                                try model.forward(false);
+                                try dev.copy(f32, tl_all.slice(target_slot * L_rep * 256, L_rep * 256), model.logits.slice(0, L_rep * 256));
                             }
-                            try model.setBatch(inputs[0..L_rep], targets[0..L_rep]);
-                            try model.forward(false);
-                            try dev.copy(f32, tl_all.slice(target_slot * L_rep * 256, L_rep * 256), model.logits.slice(0, L_rep * 256));
                         }
 
                         // Pre-consolidation KL diagnostic (M = 0) — skipped on non-logged cycles when kl_thresh == 0 and !sel_active (N25 exact speedup)
@@ -2491,9 +2619,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const mb = step % n_mbs;
                                 const s0 = mb * b_step_max;
                                 for (0..bn_rep) |b| {
-                                    slot_is_cur[b] = (has_cur and (s0 + b) < gen_start);
-                                    slot_is_unlearn[b] = (has_rev_unlearn and (s0 + b) == u_slot);
-                                    const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
+                                    const s_idx = s0 + b;
+                                    slot_is_cur[b] = (has_cur and (s_idx < gen_start or (bridge_slot != null and s_idx == bridge_slot.?)));
+                                    slot_is_unlearn[b] = (has_rev_unlearn and s_idx == u_slot) or (has_rev_unlearn2 and s_idx == u_slot2);
+                                    const seq_b = rep_bytes[s_idx * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[s0 + b];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
                                     const tg_b = targets[b * L_rep ..][0..L_rep];
@@ -2516,7 +2645,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         cur_cursor += 1;
                                         break :blk idx;
                                     } else if (has_rev_unlearn and pin_cur and b == 1)
-                                        u_slot
+                                        (if (has_rev_unlearn2 and (step % 2 == 1)) u_slot2 else u_slot)
                                     else if (pin_cur and n_sel > gen_start) blk: {
                                         const idx = gen_start + (rep_cursor % (n_sel - gen_start));
                                         rep_cursor += 1;
@@ -2526,8 +2655,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         rep_cursor += 1;
                                         break :blk idx;
                                     };
-                                    slot_is_cur[b] = (has_cur and r_idx < gen_start);
-                                    slot_is_unlearn[b] = (has_rev_unlearn and r_idx == u_slot);
+                                    slot_is_cur[b] = (has_cur and (r_idx < gen_start or (bridge_slot != null and r_idx == bridge_slot.?)));
+                                    slot_is_unlearn[b] = (has_rev_unlearn and r_idx == u_slot) or (has_rev_unlearn2 and r_idx == u_slot2);
                                     const seq_b = rep_bytes[r_idx * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[r_idx];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
@@ -3429,6 +3558,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("revision_unstiff", o.revision_unstiff);
             try j.fieldFloat("revision_unlearn", o.revision_unlearn);
             try j.fieldInt("revision_unlearn_cycles", con_rev_unlearn_cycles);
+            try j.fieldBool("bridge_consolidate", o.bridge_consolidate);
+            try j.fieldInt("bridge_links_consolidated", con_bridge_links);
+            try j.fieldInt("bridge_hop3_links", con_bridge_hop3);
+            try j.fieldInt("bridge_unlearns", con_bridge_unlearns);
             try j.fieldBool("epi_copy_anchor", o.epi_copy_anchor);
             try j.fieldInt("cue_bytes", cue_len_cfg);
             try j.fieldFloat("dream_cfg", o.dream_cfg);
@@ -3630,6 +3763,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         if (is_dream) {
             try log.print("dreaming ({d} dream seqs, cfg {d:.2}, ref {s}): valid_tag {d:.3}, seen_tag_hit {d:.3}, unique_seen_tags {d}\n", .{
                 con_dream_seqs, o.dream_cfg, @tagName(o.dream_ref), dream_tag_valid_frac, dream_tag_hit_frac, dream_unique_tags.count(),
+            });
+        }
+        if (o.bridge_consolidate) {
+            try log.print("bridge_consolidate: links={d} (hop3={d}), ripple_unlearns={d}\n", .{
+                con_bridge_links, con_bridge_hop3, con_bridge_unlearns,
             });
         }
         if (addon_moe) |*am| {

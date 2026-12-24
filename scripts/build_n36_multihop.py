@@ -194,6 +194,17 @@ _UNIVERSITIES = [
     "University of Utrecht", "University of Siena", "University of Pisa", "University of Genoa",
     "University of Bristol", "University of Exeter", "University of Leeds", "University of Glasgow",
     "University of Aberdeen", "Trinity College Dublin", "University of Galway", "University of Ljubljana",
+    "University of Salamanca", "University of Navarra", "University of Strasbourg", "University of Bordeaux",
+    "University of Rennes", "University of Toulouse", "University of Bergenheim", "University of Tampere",
+    "University of Turku", "University of Oulu", "University of Vilnius", "University of Latvia",
+    "University of Zagreb", "University of Belgrade", "University of Athens", "University of Patras",
+]
+
+_UNI_COUNTRIES = [
+    "Sweden", "Switzerland", "Portugal", "Netherlands", "Norway", "Italy", "Denmark", "Belgium",
+    "Austria", "Estonia", "Germany", "England", "New Zealand", "Canada", "Japan", "Finland",
+    "Czechia", "Poland", "Scotland", "Ireland", "Slovenia", "Spain", "France", "Lithuania",
+    "Latvia", "Croatia", "Serbia", "Greece", "Iceland", "Hungary", "Slovakia", "Australia",
 ]
 
 _INSTRUMENTS = [
@@ -523,6 +534,381 @@ def build_ripple_package(
             "val": {"docs": 8, "windows": 8, "paired": False, "bytes": len(stub_b), "true_bpb": 0.0},
         },
         "streams": {"blocked": {"docs": doc_idx, "probes": pi, "events": len(events)}},
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return doc_idx, pi, len(events)
+
+
+# ---------------------------------------------------------------------------
+# Mode 1b (N37): 3-Hop Compositional QA + Ripple-Effect Belief Revision
+#   Org (Hop 1) -> Director (Hop 2) -> University (Hop 3: country, chancellor, year)
+#   Phase 2 revises ONLY mutable Orgs (Org -> Director_v2); never touches Directors or Universities!
+# ---------------------------------------------------------------------------
+
+def _make_unique_universities(n_unis: int, rng: random.Random, exclude_names: set[str]) -> list[dict]:
+    if n_unis > len(_UNIVERSITIES):
+        raise RuntimeError(f"Requested {n_unis} unique universities, pool has {len(_UNIVERSITIES)}")
+    ch_names = [f"Chancellor {fn} {ln}" for fn in qa31._FIRST_NAMES for ln in qa31._LAST_NAMES if f"Dr. {fn} {ln}" not in exclude_names]
+    rng.shuffle(ch_names)
+    years = [str(1250 + i * 11) for i in range(n_unis + 8)]
+    rng.shuffle(years)
+    out = []
+    for i in range(n_unis):
+        out.append(
+            {
+                "name": _UNIVERSITIES[i],
+                "country": _UNI_COUNTRIES[i % len(_UNI_COUNTRIES)],
+                "chancellor": ch_names[i],
+                "founded": years[i],
+            }
+        )
+    return out
+
+
+def _uni_docs(u: dict) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Independent University archive docs (ZERO mention of any Director or Organization!)."""
+    d0 = (
+        f"Title: {u['name']}\n"
+        f"University Archive: {u['name']} is located in {u['country']}, led by {u['chancellor']}, "
+        f"and was founded in {u['founded']}.\n\n"
+        f"Charter Summary: Established in {u['founded']} in {u['country']}, {u['name']} currently "
+        f"operates under the academic leadership of {u['chancellor']}.\n"
+    )
+    d1_hdr = (
+        f"Title: {u['name']}\n"
+        f"Institutional Fact Sheet: Located in {u['country']} since {u['founded']}, "
+        f"{u['name']} is headed by {u['chancellor']}.\n"
+    )
+    d1_qas = [
+        (f"In which country is {u['name']} located?", u["country"]),
+        (f"Who serves as chancellor of {u['name']}?", u["chancellor"]),
+        (f"In what year was {u['name']} founded?", u["founded"]),
+    ]
+    return [(d0, []), (d1_hdr, d1_qas)]
+
+
+def _person_docs_3hop(p: dict) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Director biography linking ONLY to their University (ZERO mention of Org or University facts!)."""
+    d0 = (
+        f"Title: {p['name']}\n"
+        f"Biographical Record: {p['name']} earned a doctorate at {p['alma_mater']} and invented the "
+        f"{p['instrument']}. {p['name']} was born in {p['birthplace']}.\n\n"
+        f"Career Notes: Trained at {p['alma_mater']}, {p['name']} patented the {p['instrument']} "
+        f"and published calibration monographs.\n"
+    )
+    d1_hdr = (
+        f"Title: {p['name']}\n"
+        f"Profile Summary: {p['name']} completed doctoral studies at {p['alma_mater']} "
+        f"and designed the {p['instrument']}.\n"
+    )
+    d1_qas = [
+        (f"At which university did {p['name']} earn a doctorate?", p["alma_mater"]),
+        (f"Which scientific instrument did {p['name']} invent?", p["instrument"]),
+    ]
+    return [(d0, []), (d1_hdr, d1_qas)]
+
+
+def _ripple_3hop_qas(org_name: str, uni: dict) -> list[tuple[str, str]]:
+    """Strictly compositional 3-hop questions: ZERO mention of Director OR University!"""
+    return [
+        (f"In which country is the university where the current director of {org_name} earned a doctorate located?", uni["country"]),
+        (f"Who serves as chancellor of the university where the current director of {org_name} earned a doctorate?", uni["chancellor"]),
+        (f"In what year was the university where the current director of {org_name} earned a doctorate founded?", uni["founded"]),
+    ]
+
+
+def build_ripple3_package(
+    out_dir: Path,
+    n_mutable: int,
+    n_stable: int,
+    n_controls: int,
+    doc_len: int,
+    cp_every_worlds: int,
+    data_seed: int,
+):
+    """N37 3-hop compositional + ripple belief revision benchmark (`Org -> Director -> University`)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    N = doc_len
+    T = 2 * N
+    rng = random.Random(data_seed * 1009 + 3703)
+
+    w_orgs = n_mutable + n_stable
+    use_large = (w_orgs + n_controls) > 160
+    prefixes = (qa31._ENT_PREFIX + qa31._ENT_PREFIX_EXTRA) if use_large else qa31._ENT_PREFIX
+    suffixes = (qa31._ENT_SUFFIX + qa31._ENT_SUFFIX_EXTRA) if use_large else qa31._ENT_SUFFIX
+    org_names = [f"{prefixes[i % len(prefixes)]} {suffixes[(i // len(prefixes)) % len(suffixes)]}" for i in range(w_orgs + n_controls + 8)]
+    org_cities = [rng.choice(qa31._CITIES) for _ in org_names]
+
+    n_people = 2 * n_mutable + n_stable + n_controls + 8
+    people = _make_unique_people(n_people, rng)
+    n_unis = min(64, max(24, n_mutable))
+    person_name_set = {p["name"] for p in people}
+    unis = _make_unique_universities(n_unis, rng, person_name_set)
+
+    # Assign each Director to a University Archive, enforcing strictly disjoint
+    # (university, country, chancellor, founded) between v1 and v2 directors for every mutable org!
+    person_uni_idx: list[int] = [0] * n_people
+    for i in range(n_mutable):
+        u1 = i % n_unis
+        u2 = (u1 + 1 + rng.randrange(n_unis - 1)) % n_unis
+        tries = 0
+        while (unis[u2]["country"] == unis[u1]["country"] or unis[u2]["chancellor"] == unis[u1]["chancellor"] or unis[u2]["founded"] == unis[u1]["founded"]) and tries < n_unis * 2:
+            u2 = (u2 + 1) % n_unis
+            tries += 1
+        person_uni_idx[i] = u1
+        person_uni_idx[n_mutable + i] = u2
+        people[i]["alma_mater"] = unis[u1]["name"]
+        people[n_mutable + i]["alma_mater"] = unis[u2]["name"]
+    for i in range(2 * n_mutable, n_people):
+        ui = i % n_unis
+        person_uni_idx[i] = ui
+        people[i]["alma_mater"] = unis[ui]["name"]
+
+    # Stub train/val
+    stub_b = bytearray()
+    stub_c = bytearray()
+    for wi in range(8):
+        u = unis[wi % n_unis]
+        tg = bw.world_tag(bw.world_id(0, wi), data_seed)
+        pb, pc = qa31.make_passage_doc(tg, _uni_docs(u)[0][0], N, bw.ROLE_PREFIX)
+        tb, tc = qa31.make_qa_doc(tg, f"Title: {u['name']}", _uni_docs(u)[1][1], N, bw.ROLE_CTX, mark_answers=True)
+        stub_b.extend(pb)
+        stub_b.extend(tb)
+        stub_c.extend(pc)
+        stub_c.extend(tc)
+    for split in ("train", "val"):
+        (out_dir / f"{split}.bytes").write_bytes(stub_b)
+        (out_dir / f"{split}.cls").write_bytes(stub_c)
+        (out_dir / f"{split}.nll").write_bytes(b"\x00" * (4 * len(stub_b)))
+
+    s_bytes = bytearray()
+    s_cls = bytearray()
+    doc_csv = ["doc,world,world_kind,k,intro_doc,gap,tag,exact_bits\n"]
+    events: list[tuple[int, str]] = []
+    doc_idx = 0
+
+    def emit_world(wid: int, docs_list: list[tuple[str, list[tuple[str, str]]]]):
+        nonlocal doc_idx
+        tg = bw.world_tag(wid, data_seed)
+        intro_i = doc_idx
+        for k, (hdr, qas_k) in enumerate(docs_list):
+            if k == 0:
+                db, dc = qa31.make_passage_doc(tg, hdr, N, bw.ROLE_STREAM_INTRO)
+            else:
+                db, dc = qa31.make_qa_doc(tg, hdr, qas_k, N, bw.ROLE_STREAM_LATER, mark_answers=True)
+            s_bytes.extend(db)
+            s_cls.extend(dc)
+            gap = 0 if k == 0 else (doc_idx - intro_i)
+            doc_csv.append(f"{doc_idx},{wid},recurring,{k},{intro_i},{gap},{tg:06d},0.000000\n")
+            doc_idx += 1
+        return intro_i, tg
+
+    # Phase 1a: University Archives (`n_unis` independent worlds)
+    uni_tags: list[int] = []
+    for ui in range(n_unis):
+        uwid = bw.world_id(3, 2000 + ui)
+        _, utg = emit_world(uwid, _uni_docs(unis[ui]))
+        uni_tags.append(utg)
+    events.append((doc_idx - 1, "checkpoint"))
+
+    # Phase 1b: Director Biographies (`2*n_mutable + n_stable` independent worlds)
+    n_stream_people = 2 * n_mutable + n_stable
+    person_tags: list[int] = []
+    for pi_p in range(n_stream_people):
+        pwid = bw.world_id(3, 1000 + pi_p)
+        _, ptg = emit_world(pwid, _person_docs_3hop(people[pi_p]))
+        person_tags.append(ptg)
+    events.append((doc_idx - 1, "checkpoint"))
+
+    # Phase 1c: Organization Dossiers v1 (`n_mutable + n_stable` worlds)
+    org_intro_doc: dict[int, int] = {}
+    org_tags: list[int] = []
+    for wi in range(w_orgs):
+        owid = bw.world_id(3, wi)
+        dir_p = people[wi] if wi < n_mutable else people[2 * n_mutable + (wi - n_mutable)]
+        ii, otg = emit_world(owid, _org_docs(org_names[wi], org_cities[wi], dir_p["name"], "v1"))
+        org_intro_doc[wi] = ii
+        org_tags.append(otg)
+        if (wi + 1) % cp_every_worlds == 0 or (wi + 1) == w_orgs:
+            events.append((doc_idx - 1, "checkpoint"))
+    phase1_end_doc = doc_idx - 1
+
+    # Phase 2: Ripple Revision — revise ONLY mutable Orgs 0..n_mutable-1 in-place (`B1 -> B2`) under SAME `#tag`!
+    for wi in range(n_mutable):
+        owid = bw.world_id(3, wi)
+        dir_v2 = people[n_mutable + wi]
+        emit_world(owid, _org_docs(org_names[wi], org_cities[wi], dir_v2["name"], "v2"))
+        if (wi + 1) % cp_every_worlds == 0 or (wi + 1) == n_mutable:
+            events.append((doc_idx - 1, "checkpoint"))
+
+    (out_dir / "stream_blocked.bytes").write_bytes(s_bytes)
+    (out_dir / "stream_blocked.cls").write_bytes(s_cls)
+    (out_dir / "stream_blocked.nll").write_bytes(b"\x00" * (4 * len(s_bytes)))
+    (out_dir / "stream_blocked.docs.csv").write_text("".join(doc_csv), encoding="utf-8", newline="\n")
+
+    # Probes: compositional 3-hop Q&As with `multihop_map.json` (`hop_tags: [org, dir, uni]`) + `mutable_map.json`
+    p_bytes = bytearray()
+    p_cls = bytearray()
+    p_csv = ["probe,world,world_kind,variant,test_k,prefix_world,intro_doc,test_tag,prefix_tag,prefix_bits,test_bits\n"]
+    probe_roles: dict[str, str] = {}
+    hop_entries: list[dict] = []
+    pi = 0
+    filler_cur = 0
+
+    def add_3hop_probe(
+        wid: int,
+        kind: str,
+        var: str,
+        test_k: int,
+        intro_doc: int | None,
+        org_name: str,
+        pref_txt: str,
+        pwid: int,
+        qas_probe: list[tuple[str, str]],
+        role_label: str,
+        hop_tags: list[int] | None,
+    ):
+        nonlocal pi
+        tg = bw.world_tag(wid, data_seed)
+        ptg = bw.world_tag(pwid, data_seed)
+        role = bw.ROLE_CTX if var in ("ctx", "ctx_control") else (bw.ROLE_AFTER if var == "after" else bw.ROLE_NEVER)
+        pb, pc = qa31.make_passage_doc(ptg, pref_txt, N, bw.ROLE_PREFIX)
+        tb, tc = qa31.make_qa_doc(tg, f"Title: {org_name}", qas_probe, N, role, mark_answers=True)
+        p_bytes.extend(pb)
+        p_bytes.extend(tb)
+        p_cls.extend(pc)
+        p_cls.extend(tc)
+        intro_s = "" if intro_doc is None else str(intro_doc)
+        p_csv.append(f"{pi},{wid},{kind},{var},{test_k},{pwid},{intro_s},{tg:06d},{ptg:06d},0.000000,0.000000\n")
+        probe_roles[str(pi)] = role_label
+        if hop_tags is not None and len(hop_tags) == 3:
+            hop_entries.append(
+                {
+                    "probe": pi,
+                    "hop1_tag": hop_tags[0],
+                    "hop2_tag": hop_tags[1],
+                    "hop3_tag": hop_tags[2],
+                    "hop_tags": hop_tags,
+                    "role": role_label,
+                }
+            )
+        pi += 1
+
+    def next_filler():
+        nonlocal filler_cur
+        fp = people[-1 - (filler_cur % 4)]
+        fwid = bw.world_id(5, filler_cur)
+        filler_cur += 1
+        return fwid, _person_docs_3hop(fp)[0][0]
+
+    for wi in range(n_mutable):
+        owid = bw.world_id(3, wi)
+        oname = org_names[wi]
+        p_v1 = people[wi]
+        p_v2 = people[n_mutable + wi]
+        u_v1 = unis[person_uni_idx[wi]]
+        u_v2 = unis[person_uni_idx[n_mutable + wi]]
+        otg = org_tags[wi]
+        b2_tg = person_tags[n_mutable + wi]
+        u2_tg = uni_tags[person_uni_idx[n_mutable + wi]]
+        ctx_v1 = _org_docs(oname, org_cities[wi], p_v1["name"], "v1")[0][0] + "\n" + _person_docs_3hop(p_v1)[0][0] + "\n" + _uni_docs(u_v1)[0][0]
+        ctx_v2 = _org_docs(oname, org_cities[wi], p_v2["name"], "v2")[0][0] + "\n" + _person_docs_3hop(p_v2)[0][0] + "\n" + _uni_docs(u_v2)[0][0]
+        qas_v1 = _ripple_3hop_qas(oname, u_v1)
+        qas_v2 = _ripple_3hop_qas(oname, u_v2)
+
+        add_3hop_probe(owid, "recurring", "ctx", 2, org_intro_doc[wi], oname, ctx_v1, owid, qas_v1, "mutable_v1_ctx", None)
+        fwid, ftxt = next_filler()
+        add_3hop_probe(owid, "recurring", "after", 2, org_intro_doc[wi], oname, ftxt, fwid, qas_v1, "mutable_v1_stale", [otg, b2_tg, u2_tg])
+
+        add_3hop_probe(owid, "recurring", "ctx", 3, org_intro_doc[wi], oname, ctx_v2, owid, qas_v2, "mutable_v2_ctx", None)
+        fwid, ftxt = next_filler()
+        add_3hop_probe(owid, "recurring", "after", 3, org_intro_doc[wi], oname, ftxt, fwid, qas_v2, "mutable_v2_new", [otg, b2_tg, u2_tg])
+
+    for wi in range(n_mutable, w_orgs):
+        owid = bw.world_id(3, wi)
+        oname = org_names[wi]
+        p_idx = 2 * n_mutable + (wi - n_mutable)
+        p_st = people[p_idx]
+        u_st = unis[person_uni_idx[p_idx]]
+        otg = org_tags[wi]
+        bst_tg = person_tags[p_idx]
+        ust_tg = uni_tags[person_uni_idx[p_idx]]
+        ctx_st = _org_docs(oname, org_cities[wi], p_st["name"], "v1")[0][0] + "\n" + _person_docs_3hop(p_st)[0][0] + "\n" + _uni_docs(u_st)[0][0]
+        qas_st = _ripple_3hop_qas(oname, u_st)
+        add_3hop_probe(owid, "recurring", "ctx", 2, org_intro_doc[wi], oname, ctx_st, owid, qas_st, "stable_ctx", None)
+        fwid, ftxt = next_filler()
+        add_3hop_probe(owid, "recurring", "after", 2, org_intro_doc[wi], oname, ftxt, fwid, qas_st, "stable_after", [otg, bst_tg, ust_tg])
+
+    for ci in range(n_controls):
+        cwid = bw.world_id(4, ci)
+        oname = org_names[w_orgs + ci]
+        p_idx = n_stream_people + ci
+        p_c = people[p_idx]
+        u_c = unis[person_uni_idx[p_idx]]
+        ctx_c = _org_docs(oname, org_cities[w_orgs + ci], p_c["name"], "v1")[0][0] + "\n" + _person_docs_3hop(p_c)[0][0] + "\n" + _uni_docs(u_c)[0][0]
+        qas_c = _ripple_3hop_qas(oname, u_c)
+        add_3hop_probe(cwid, "control", "ctx_control", 1, None, oname, ctx_c, cwid, qas_c, "control_ctx", None)
+        fwid, ftxt = next_filler()
+        add_3hop_probe(cwid, "control", "never", 1, None, oname, ftxt, fwid, qas_c, "control_never", None)
+
+    (out_dir / "probe_blocked.bytes").write_bytes(p_bytes)
+    (out_dir / "probe_blocked.cls").write_bytes(p_cls)
+    (out_dir / "probe_blocked.nll").write_bytes(b"\x00" * (4 * len(p_bytes)))
+    (out_dir / "probe_blocked.csv").write_text("".join(p_csv), encoding="utf-8", newline="\n")
+
+    ev_csv = ["event,after_doc,kind,world,delay\n"]
+    for ei, (after_doc, kind) in enumerate(events):
+        ev_csv.append(f"{ei},{after_doc},{kind},,\n")
+    (out_dir / "events_blocked.csv").write_text("".join(ev_csv), encoding="utf-8", newline="\n")
+
+    mutable_map = {
+        "phase1_end_doc": phase1_end_doc,
+        "phase2_end_doc": doc_idx - 1,
+        "n_mutable": n_mutable,
+        "n_stable": n_stable,
+        "n_controls": n_controls,
+        "mutable_worlds": [str(bw.world_id(3, wi)) for wi in range(n_mutable)],
+        "stable_worlds": [str(bw.world_id(3, wi)) for wi in range(n_mutable, w_orgs)],
+        "probe_roles": probe_roles,
+    }
+    (out_dir / "mutable_map.json").write_text(json.dumps(mutable_map, indent=2) + "\n", encoding="utf-8", newline="\n")
+    (out_dir / "multihop_map.json").write_text(
+        json.dumps({"mode": "ripple3", "hops": 3, "n_unis": n_unis, "probes": hop_entries}, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    summary = {
+        "benchmark": "ahlm-worldstream-natural",
+        "format_version": 1,
+        "preset": "n37_multihop_ripple3_qa",
+        "model_seed": 1,
+        "data_seed": data_seed,
+        "doc_len": T,
+        "ws_doc_len": N,
+        "window_docs": 2,
+        "ctx_prob_train": 0.5,
+        "tag_len": bw.TAG_LEN,
+        "classes": ["tag", "header_known", "header_world", "body_shared", "body_first", "body_recur"],
+        "roles": ["prefix", "ctx", "never", "after", "stream_intro", "stream_later"],
+        "splits": {
+            "train": {"docs": 8, "windows": 8, "ctx_windows": 8, "paired": False, "bytes": len(stub_b), "true_bpb": 0.0},
+            "val": {"docs": 8, "windows": 8, "paired": False, "bytes": len(stub_b), "true_bpb": 0.0},
+        },
+        "streams": {
+            "blocked": {
+                "stream_docs": doc_idx,
+                "probes": pi,
+                "events": len(events),
+                "worlds": n_unis + n_stream_people + w_orgs,
+                "n_unis": n_unis,
+                "n_mutable": n_mutable,
+                "n_stable": n_stable,
+                "controls": n_controls,
+                "phase1_end_doc": phase1_end_doc,
+                "hops": 3,
+            }
+        },
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n")
     return doc_idx, pi, len(events)
@@ -876,6 +1262,17 @@ def run_synthetic_smoke(out_root: Path):
     (r_dir / "stream_blocked.bytes").read_bytes().decode("utf-8")
     (r_dir / "probe_blocked.bytes").read_bytes().decode("utf-8")
 
+    # 1b. Ripple-3 mode (N37 3-hop compositional + ripple belief revision)
+    r3_dir = out_root / "smoke_ripple3"
+    r3d, r3p, r3e = build_ripple3_package(r3_dir, n_mutable=12, n_stable=12, n_controls=4, doc_len=2048, cp_every_worlds=6, data_seed=1)
+    assert (r3_dir / "stream_blocked.bytes").stat().st_size == r3d * 2048
+    assert (r3_dir / "probe_blocked.bytes").stat().st_size == r3p * 4096
+    mhm3 = json.loads((r3_dir / "multihop_map.json").read_text(encoding="utf-8"))
+    assert len(mhm3["probes"]) == 2 * 12 + 12
+    assert all(len(e["hop_tags"]) == 3 for e in mhm3["probes"])
+    (r3_dir / "stream_blocked.bytes").read_bytes().decode("utf-8")
+    (r3_dir / "probe_blocked.bytes").read_bytes().decode("utf-8")
+
     # 2. Hotpot mode
     syn_hp = _make_synthetic_hotpot(80)
     h_dir = out_root / "smoke_hotpot"
@@ -894,16 +1291,17 @@ def run_synthetic_smoke(out_root: Path):
     assert (s_dir / "val.bytes").stat().st_size == nv * 4096
 
     print(
-        f"N36 multi-hop smoke test PASSED: "
+        f"N36/N37 multi-hop smoke test PASSED: "
         f"ripple({rd} docs, {rp} probes, {re} cps), "
+        f"ripple3({r3d} docs, {r3p} probes, {r3e} cps), "
         f"hotpot({hd} docs, {hp} probes, {he} cps), "
         f"sft({nt} tr, {nv} val)"
     )
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build N36 Multi-Hop Compositional Continual QA & Ripple Belief Revision packages.")
-    ap.add_argument("--mode", choices=["ripple", "hotpot", "sft"], default="ripple")
+    ap = argparse.ArgumentParser(description="Build N36/N37 Multi-Hop Compositional Continual QA & Ripple Belief Revision packages.")
+    ap.add_argument("--mode", choices=["ripple", "ripple3", "hotpot", "sft"], default="ripple")
     ap.add_argument("--out", default="", help="Output package directory")
     ap.add_argument("--hotpot-cache", default="/content/cache_hotpot", help="HotpotQA Parquet cache directory")
     ap.add_argument("--enwiki-cache", default="/content/cache_enwiki", help="Optional EnWiki Parquet cache dir (for sft fluency mix)")
@@ -932,6 +1330,11 @@ def main():
 
     if args.mode == "ripple":
         nd, np_, ne = build_ripple_package(
+            out_dir, args.mutable_worlds, args.stable_worlds, args.controls, args.doc_len, args.cp_every, args.data_seed
+        )
+        print(f"Wrote {out_dir} in {time.time() - t0:.1f}s: {nd} stream docs, {np_} probes, {ne} checkpoints")
+    elif args.mode == "ripple3":
+        nd, np_, ne = build_ripple3_package(
             out_dir, args.mutable_worlds, args.stable_worlds, args.controls, args.doc_len, args.cp_every, args.data_seed
         )
         print(f"Wrote {out_dir} in {time.time() - t0:.1f}s: {nd} stream docs, {np_} probes, {ne} checkpoints")
