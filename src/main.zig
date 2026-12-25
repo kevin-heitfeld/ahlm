@@ -418,6 +418,16 @@ const Args = struct {
     evict_batch: usize = 4,
     evict_min_hits: u32 = 0,
     evict_unstiff: f32 = 0.0,
+    sleep_synth: bool = false,
+    sleep_synth_seqs: usize = 2,
+    sleep_synth_weight: f32 = 2.5,
+    sleep_synth_gain: f32 = 0.25,
+    sleep_synth_alpha: f32 = 0.50,
+    sleep_pin_all: bool = false,
+    ctx_distill_bridge: bool = false,
+    self_recall_hops: usize = 0,
+    self_recall_bytes: usize = 128,
+    self_recall_blend: f32 = 0.5,
     epi_hops: usize = 1,
     epi_hops_adaptive: bool = false,
     bridge_consolidate: bool = false,
@@ -610,6 +620,18 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--evict-consolidate")) {
             a.evict_consolidate = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--sleep-synth")) {
+            a.sleep_synth = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--sleep-pin-all")) {
+            a.sleep_pin_all = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--ctx-distill-bridge")) {
+            a.ctx_distill_bridge = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--epi-hops-adaptive")) {
@@ -951,6 +973,20 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.evict_min_hits = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--evict-unstiff")) {
             a.evict_unstiff = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--sleep-synth-seqs")) {
+            a.sleep_synth_seqs = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--sleep-synth-weight")) {
+            a.sleep_synth_weight = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--sleep-synth-gain")) {
+            a.sleep_synth_gain = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--sleep-synth-alpha")) {
+            a.sleep_synth_alpha = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--self-recall-hops")) {
+            a.self_recall_hops = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--self-recall-bytes")) {
+            a.self_recall_bytes = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--self-recall-blend")) {
+            a.self_recall_blend = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-hops")) {
             a.epi_hops = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
@@ -1537,6 +1573,13 @@ pub fn main(init: std.process.Init) !u8 {
             .evict_batch = args.evict_batch,
             .evict_min_hits = args.evict_min_hits,
             .evict_unstiff = args.evict_unstiff,
+            .sleep_synth = args.sleep_synth,
+            .sleep_synth_seqs = args.sleep_synth_seqs,
+            .sleep_synth_weight = args.sleep_synth_weight,
+            .sleep_synth_gain = args.sleep_synth_gain,
+            .sleep_synth_alpha = args.sleep_synth_alpha,
+            .sleep_pin_all = args.sleep_pin_all,
+            .ctx_distill_bridge = args.ctx_distill_bridge,
             .addon = .{
                 .experts = args.addon_experts,
                 .rank = args.addon_rank,
@@ -1599,6 +1642,9 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_moe_scale = args.epi_moe_scale,
             .epi_delta_alpha = args.epi_delta_alpha,
             .task_d_only = args.task_d_only,
+            .self_recall_hops = args.self_recall_hops,
+            .self_recall_bytes = args.self_recall_bytes,
+            .self_recall_blend = args.self_recall_blend,
             .seed = args.seed,
             .tf32 = args.tf32,
             .fp16 = args.fp16,

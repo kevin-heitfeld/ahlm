@@ -105,6 +105,12 @@ pub const Options = struct {
     epi_delta_alpha: f32 = 1.0,
     /// N25 fast Task-D-only mode: run only the 5-way tag-free retrieval benchmark and skip 7-regime generation.
     task_d_only: bool = false,
+    /// N41 test-time closed-book multi-hop parametric self-recall hops (0 = off; 1..3 = associative recall inside SlowMoE, 0 B external store).
+    self_recall_hops: usize = 0,
+    /// N41 bytes autoregressively recalled per internal hop (default 128).
+    self_recall_bytes: usize = 128,
+    /// N41 causal Bayesian mixture weight for self-recall-conditioned probabilities vs plain closed-book SlowMoE (0..1, default 0.5).
+    self_recall_blend: f32 = 0.5,
     seed: u64 = 1,
     tf32: bool = true,
     fp16: bool = false,
@@ -447,6 +453,322 @@ fn formatReadable(buf: []u8, src: []const u8) []const u8 {
         }
     }
     return buf[0..k];
+}
+
+// ------------------------------------------------------------------ N41 Test-Time Parametric Self-Recall helpers
+
+fn isAsciiUpper(c: u8) bool {
+    return c >= 'A' and c <= 'Z';
+}
+
+fn isAsciiAlnum(c: u8) bool {
+    return isAsciiAlpha(c) or (c >= '0' and c <= '9');
+}
+
+fn containsCaseInsensitive(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    const end = haystack.len - needle.len + 1;
+    for (0..end) |i| {
+        var eq = true;
+        for (0..needle.len) |j| {
+            if (toLower(haystack[i + j]) != toLower(needle[j])) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) return true;
+    }
+    return false;
+}
+
+fn isConnectorWord(w: []const u8) bool {
+    const conns = [_][]const u8{ "of", "the", "de", "la", "del", "van", "von", "and", "in", "for", "at", "on", "to", "du", "le", "da" };
+    for (conns) |c| if (std.mem.eql(u8, w, c)) return true;
+    return false;
+}
+
+fn isQuestionStarterWord(w: []const u8) bool {
+    const starts = [_][]const u8{
+        "What", "Which", "Who", "Whom", "Whose", "Where", "When", "How", "Why", "In", "On", "At",
+        "Was", "Were", "Did", "Does", "Do", "Is", "Are", "Can", "Could", "Would", "Should",
+        "The", "A", "An", "Both", "Name", "Between", "From", "By", "For", "To", "With", "Of",
+        "Question", "Answer", "Title", "Passage",
+    };
+    for (starts) |s| if (std.mem.eql(u8, w, s)) return true;
+    return false;
+}
+
+fn isBoilerplateEntity(span: []const u8) bool {
+    const b = [_][]const u8{
+        "Official Record", "Biographical Record", "University Archive", "Career Notes",
+        "Charter Summary", "Profile Summary", "Institutional Fact Sheet", "Official Bulletin",
+        "Curriculum Record", "United States", "United Kingdom", "New York", "Question", "Answer",
+        "Title", "Passage", "The", "This", "That", "There", "These", "Those", "However",
+        "Although", "During", "After", "Before", "Between", "Since", "While", "According",
+        "Outside", "Inside", "Within", "Without", "Under", "About", "American", "English",
+        "British", "Chinese", "German", "French", "Swedish", "Italian", "Spanish", "Indian",
+        "January", "February", "March", "April", "May", "June", "July", "August", "September",
+        "October", "November", "December",
+    };
+    for (b) |x| {
+        if (span.len == x.len and containsCaseInsensitive(span, x)) return true;
+    }
+    return false;
+}
+
+/// Strictly causal entity/cue extractor for N41 test-time parametric self-recall (`pre_answer_slice` has `#tag\n` stripped
+/// and contains ONLY bytes strictly preceding the first `CLS_BODY_FIRST` answer byte).
+/// Extracts `Title: ...` if present, else up to 2 capitalized/quoted entity spans from `Question: ...`.
+fn extractProbeCues(pre_answer_slice: []const u8, out_cues: *[2][96]u8, out_lens: *[2]usize) usize {
+    out_lens.* = .{ 0, 0 };
+    if (std.mem.startsWith(u8, pre_answer_slice, "Title: ")) {
+        const rest = pre_answer_slice["Title: ".len..];
+        const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+        var end = nl;
+        while (end > 0 and (rest[end - 1] == ' ' or rest[end - 1] == '\r')) : (end -= 1) {}
+        if (end >= 3) {
+            const n = @min(end, out_cues[0].len);
+            @memcpy(out_cues[0][0..n], rest[0..n]);
+            out_lens[0] = n;
+            return 1;
+        }
+    }
+
+    var text = pre_answer_slice;
+    if (std.mem.indexOf(u8, text, "Question: ")) |qp| text = text[qp + "Question: ".len ..];
+    if (std.mem.indexOf(u8, text, "\nAnswer:")) |ap| text = text[0..ap];
+
+    const Cand = struct { start: usize, end: usize, score: usize };
+    var cands: [24]Cand = undefined;
+    var n_cands: usize = 0;
+
+    // 1. Collect quoted spans `"..."`
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '"') {
+            const s0 = i + 1;
+            if (std.mem.indexOfScalarPos(u8, text, s0, '"')) |s1| {
+                const sl = s1 - s0;
+                if (sl >= 4 and sl <= 80 and n_cands < cands.len) {
+                    cands[n_cands] = .{ .start = s0, .end = s1, .score = sl + 40 };
+                    n_cands += 1;
+                }
+                i = s1 + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Collect capitalized entity spans (supporting connectors like `of`, `the`, `de`, `for`, `Dr.`)
+    i = 0;
+    while (i < text.len) {
+        if (!isAsciiUpper(text[i])) {
+            i += 1;
+            continue;
+        }
+        if (i > 0 and isAsciiAlnum(text[i - 1])) {
+            i += 1;
+            continue;
+        }
+        const span_start = i;
+        var span_end = i;
+        var cap_words: usize = 0;
+        var first_word_end: usize = i;
+        var cur = i;
+        while (cur < text.len) {
+            // Read one word
+            const w0 = cur;
+            while (cur < text.len and (isAsciiAlnum(text[cur]) or text[cur] == '\'' or text[cur] == '-' or text[cur] == '.')) : (cur += 1) {}
+            const word = text[w0..cur];
+            if (word.len == 0) break;
+            if (cap_words == 0) first_word_end = cur;
+            if (isAsciiUpper(word[0])) {
+                cap_words += 1;
+                span_end = cur;
+            } else if (cap_words > 0 and isConnectorWord(word)) {
+                // Tentatively allow connector only if another capitalized word follows
+            } else {
+                break;
+            }
+            if (cur >= text.len or text[cur] != ' ') break;
+            cur += 1;
+        }
+        while (span_end > span_start and (text[span_end - 1] == '.' or text[span_end - 1] == ',' or text[span_end - 1] == '?' or text[span_end - 1] == ':' or text[span_end - 1] == ';')) {
+            if (span_end - span_start == 3 and std.mem.eql(u8, text[span_start..span_end], "Dr.")) break;
+            span_end -= 1;
+        }
+        var s0 = span_start;
+        // Strip leading question starter word when followed by another capitalized word (e.g., `Which Arthur's...` or `In University...`)
+        if (cap_words >= 2 and first_word_end < span_end and isQuestionStarterWord(text[s0..first_word_end])) {
+            s0 = first_word_end;
+            while (s0 < span_end and text[s0] == ' ') : (s0 += 1) {}
+            cap_words -= 1;
+        }
+        const span = text[s0..span_end];
+        if (span.len >= 4 and span.len <= 80 and !(cap_words == 1 and isQuestionStarterWord(span)) and !isBoilerplateEntity(span)) {
+            if (n_cands < cands.len) {
+                const bonus: usize = if (cap_words >= 2) 30 else 0;
+                cands[n_cands] = .{ .start = s0, .end = span_end, .score = span.len + bonus };
+                n_cands += 1;
+            }
+        }
+        i = @max(span_end, i + 1);
+    }
+
+    // Pick top up to 2 non-overlapping highest-scoring distinct entity cues
+    var picked: usize = 0;
+    var used: [24]bool = @splat(false);
+    while (picked < 2) {
+        var best_idx: ?usize = null;
+        var best_sc: usize = 0;
+        for (0..n_cands) |ci| {
+            if (used[ci]) continue;
+            const s_cand = text[cands[ci].start..cands[ci].end];
+            var dup = false;
+            for (0..picked) |pi| {
+                const prev = out_cues[pi][0..out_lens[pi]];
+                if (containsCaseInsensitive(prev, s_cand) or containsCaseInsensitive(s_cand, prev)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (cands[ci].score > best_sc) {
+                best_sc = cands[ci].score;
+                best_idx = ci;
+            }
+        }
+        const bi = best_idx orelse break;
+        used[bi] = true;
+        const s_best = text[cands[bi].start..cands[bi].end];
+        const n = @min(s_best.len, out_cues[picked].len);
+        @memcpy(out_cues[picked][0..n], s_best[0..n]);
+        out_lens[picked] = n;
+        picked += 1;
+    }
+    return picked;
+}
+
+/// Extract the best newly-mentioned capitalized multi-word entity from a self-recalled trace for associative Hop-2/Hop-3 chaining.
+fn extractNextHopEntity(recalled_text: []const u8, visited: []const []const u8, out: *[96]u8) ?usize {
+    var best_start: usize = 0;
+    var best_end: usize = 0;
+    var best_score: usize = 0;
+
+    var i: usize = 0;
+    while (i < recalled_text.len) {
+        if (!isAsciiUpper(recalled_text[i])) {
+            i += 1;
+            continue;
+        }
+        if (i > 0 and isAsciiAlnum(recalled_text[i - 1])) {
+            i += 1;
+            continue;
+        }
+        const span_start = i;
+        var span_end = i;
+        var cap_words: usize = 0;
+        var cur = i;
+        while (cur < recalled_text.len) {
+            const w0 = cur;
+            while (cur < recalled_text.len and (isAsciiAlnum(recalled_text[cur]) or recalled_text[cur] == '\'' or recalled_text[cur] == '-' or recalled_text[cur] == '.')) : (cur += 1) {}
+            const word = recalled_text[w0..cur];
+            if (word.len == 0) break;
+            if (isAsciiUpper(word[0])) {
+                cap_words += 1;
+                span_end = cur;
+            } else if (cap_words > 0 and isConnectorWord(word)) {
+                // connector inside proper name (e.g. `University of Coimbra`)
+            } else {
+                break;
+            }
+            if (cur >= recalled_text.len or recalled_text[cur] != ' ') break;
+            cur += 1;
+        }
+        while (span_end > span_start and (recalled_text[span_end - 1] == '.' or recalled_text[span_end - 1] == ',' or recalled_text[span_end - 1] == ':' or recalled_text[span_end - 1] == ';')) {
+            span_end -= 1;
+        }
+        const span = recalled_text[span_start..span_end];
+        if (cap_words >= 2 and span.len >= 6 and span.len <= 80 and !isBoilerplateEntity(span)) {
+            var seen = false;
+            for (visited) |v| {
+                if (v.len >= 3 and (containsCaseInsensitive(v, span) or containsCaseInsensitive(span, v))) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                const sc = span.len + cap_words * 16;
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_start = span_start;
+                    best_end = span_end;
+                }
+            }
+        }
+        i = @max(span_end, i + 1);
+    }
+    if (best_score == 0) return null;
+    const n = @min(best_end - best_start, out.len);
+    @memcpy(out[0..n], recalled_text[best_start .. best_start + n]);
+    return n;
+}
+
+/// Strictly causal repetition detector: returns true if any 12-byte phrase repeats >= 3 times (degenerate hallucination loop).
+fn isDegenerateRecall(text: []const u8) bool {
+    if (text.len < 36) return false;
+    var i: usize = 0;
+    while (i + 12 <= text.len) : (i += 6) {
+        const sub = text[i..][0..12];
+        var cnt: usize = 1;
+        var pos: usize = i + 12;
+        while (std.mem.indexOfPos(u8, text, pos, sub)) |hit| {
+            cnt += 1;
+            if (cnt >= 3) return true;
+            pos = hit + 12;
+        }
+    }
+    return false;
+}
+
+const MixScore = struct { bits: f64, is_top1: bool, is_top5: bool };
+
+/// Strictly normalized Bayesian mixture `p_mix(v) = (1 - w_sr) * p_plain(v) + w_sr * p_sr(v)` over V = 256 bytes.
+fn scoreMixtureBf1Row(logits_plain: []const f32, logits_sr: []const f32, w_sr: f64, tgt: usize) MixScore {
+    var mp: f64 = -std.math.inf(f64);
+    var ms: f64 = -std.math.inf(f64);
+    for (logits_plain, logits_sr) |lp, ls| {
+        mp = @max(mp, @as(f64, lp));
+        ms = @max(ms, @as(f64, ls));
+    }
+    var sp: f64 = 0;
+    var ss: f64 = 0;
+    var pp: [256]f64 = undefined;
+    var ps: [256]f64 = undefined;
+    for (logits_plain, logits_sr, 0..) |lp, ls, v| {
+        pp[v] = @exp(@as(f64, lp) - mp);
+        ps[v] = @exp(@as(f64, ls) - ms);
+        sp += pp[v];
+        ss += ps[v];
+    }
+    const inv_sp = 1.0 / @max(sp, 1e-30);
+    const inv_ss = 1.0 / @max(ss, 1e-30);
+    const w0 = 1.0 - w_sr;
+    var pmix: [256]f64 = undefined;
+    for (0..256) |v| {
+        pmix[v] = w0 * (pp[v] * inv_sp) + w_sr * (ps[v] * inv_ss);
+    }
+    const pt = @max(pmix[tgt], 1e-30);
+    var better: usize = 0;
+    for (pmix) |p| {
+        if (p > pt) better += 1;
+    }
+    return .{
+        .bits = -@log2(pt),
+        .is_top1 = (better == 0),
+        .is_top5 = (better < 5),
+    };
 }
 
 pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
@@ -1378,8 +1700,9 @@ fn runWithModel(
     }
 
     const max_b_model: usize = if (comptime M == bdet.Model) model.max_b else model.fm.max_streams;
-    const L_kv_max: usize = if (epi_store != null) @min(T, epi_prefix_len_a + L_tot) else L_tot;
-    const b_gen: usize = @max(@as(usize, 1), @min(@as(usize, 64), @min(max_b_model, model.max_n / L_tot)));
+    var L_kv_max: usize = if (epi_store != null) @min(T, epi_prefix_len_a + L_tot) else L_tot;
+    if (o.self_recall_hops > 0) L_kv_max = @max(L_kv_max, @min(T, @as(usize, 112) + o.self_recall_bytes));
+    const b_gen: usize = @max(@as(usize, 1), @min(@as(usize, 64), @min(max_b_model, model.max_n / @max(L_tot, L_kv_max))));
     const b_gen_epi: usize = @max(@as(usize, 1), @min(b_gen, model.max_n / L_kv_max));
     var kv = try model.initKvCache(b_gen, L_kv_max);
     defer kv.deinit();
@@ -1837,6 +2160,341 @@ fn runWithModel(
         }
     }
 
+    // ---- N41 Test-Time Closed-Book Multi-Hop Parametric Self-Recall (`--self-recall-hops`, 0 B external store!) ----
+    const SrResult = struct {
+        active: bool = false,
+        name: []const u8 = "",
+        bf1_mix: Bf1Agg = .{},
+        bf1_mix_q: [4]Bf1Agg = @splat(.{}),
+        bf1_raw: Bf1Agg = .{},
+        bf1_raw_q: [4]Bf1Agg = @splat(.{}),
+        probes_with_cue: u64 = 0,
+        probes_active: u64 = 0,
+        probes_degen: u64 = 0,
+        hops_sum: u64 = 0,
+    };
+    var sr_res: [2]SrResult = .{ .{ .name = "slow_sr" }, .{ .name = "full_sr" } };
+    var sr_sample_q: [6][]u8 = @splat(&.{});
+    var sr_sample_trace: [6][]u8 = @splat(&.{});
+    var n_sr_samples: usize = 0;
+
+    if (o.self_recall_hops > 0 and run_reg and params_changed and after_probe_ids.items.len > 0) {
+        const sr_hops: usize = @min(o.self_recall_hops, 3);
+        const sr_gen_len: usize = @min(o.self_recall_bytes, 192);
+        const sr_slot_len: usize = @min(@as(usize, 160), @min(sr_gen_len + 48, (T -| N) / sr_hops));
+        const L_sr_tot: usize = sr_hops * sr_slot_len;
+        if (sr_slot_len >= 48 and L_sr_tot + N <= T) {
+            const n_ap = after_probe_ids.items.len;
+            const sr_traces = try arena.alloc([]u8, n_ap);
+            const sr_valid = try arena.alloc(bool, n_ap);
+            const sr_degen = try arena.alloc(bool, n_ap);
+            const sr_hop_cnt = try arena.alloc(usize, n_ap);
+            const probe_cues = try arena.alloc([2][96]u8, n_ap);
+            const probe_cue_lens = try arena.alloc([2]usize, n_ap);
+            const probe_n_cues = try arena.alloc(usize, n_ap);
+
+            for (0..n_ap) |ai| {
+                sr_traces[ai] = try arena.alloc(u8, L_sr_tot);
+                const pi = after_probe_ids.items[ai];
+                const doc_b = probe[pi * T + N ..][0..N];
+                const cls_b = probe_cls[pi * T + N ..][0..N];
+                var first_bf1: usize = N;
+                for (cls_b, 0..) |cb, bi| {
+                    if ((cb & 0x0F) == @intFromEnum(ws.Class.body_first)) {
+                        first_bf1 = bi;
+                        break;
+                    }
+                }
+                const q_end: usize = @min(first_bf1, @min(N, @as(usize, 240)));
+                if (q_end > ws.tag_len + 8) {
+                    probe_n_cues[ai] = extractProbeCues(doc_b[ws.tag_len..q_end], &probe_cues[ai], &probe_cue_lens[ai]);
+                } else {
+                    probe_n_cues[ai] = 0;
+                }
+            }
+
+            const sr_plain_logits_h = try gpa.alloc(f32, b_probe * N * 256);
+            defer gpa.free(sr_plain_logits_h);
+
+            const n_sr_regimes: usize = if (m_end_dev != null) 2 else 1;
+            for (0..n_sr_regimes) |sri| {
+                const use_mem_sr = (sri == 1);
+                sr_res[sri].active = true;
+                try model.setParams(p_end);
+                if (comptime M == bdet.Model) model.setAddonActive(true);
+                if (use_mem_sr) {
+                    const mb = m_end_dev.?;
+                    const se = mb.len;
+                    for (0..@min(@max(b_gen, b_probe), model.fm.max_streams)) |s| {
+                        try dev.copy(f32, model.fm.m_init.slice(s * se, se), mb);
+                    }
+                } else if (c.mem.enabled()) {
+                    try model.resetMem();
+                }
+
+                // Multi-hop batched greedy parametric self-recall strictly from model weights (`0 B` external store!)
+                var cur_cues = try arena.alloc([96]u8, n_ap);
+                var cur_cue_lens = try arena.alloc(usize, n_ap);
+                var vis_cues = try arena.alloc([3][96]u8, n_ap);
+                var vis_lens = try arena.alloc([3]usize, n_ap);
+                var vis_cnt = try arena.alloc(usize, n_ap);
+                for (0..n_ap) |ai| {
+                    @memset(sr_traces[ai], ' ');
+                    sr_valid[ai] = false;
+                    sr_degen[ai] = false;
+                    sr_hop_cnt[ai] = 0;
+                    vis_cnt[ai] = 0;
+                    if (probe_n_cues[ai] > 0) {
+                        sr_res[sri].probes_with_cue += 1;
+                        cur_cue_lens[ai] = probe_cue_lens[ai][0];
+                        @memcpy(cur_cues[ai][0..cur_cue_lens[ai]], probe_cues[ai][0][0..cur_cue_lens[ai]]);
+                    } else {
+                        cur_cue_lens[ai] = 0;
+                    }
+                }
+
+                const hop_gen_buf = try gpa.alloc(u8, b_gen * sr_gen_len);
+                defer gpa.free(hop_gen_buf);
+                var active_ids = try arena.alloc(usize, n_ap);
+                var sr_rng = Rng.derive(o.seed, 0x5352_4543, sri);
+
+                for (0..sr_hops) |hop_i| {
+                    var n_act_sr: usize = 0;
+                    for (0..n_ap) |ai| {
+                        if (cur_cue_lens[ai] >= 3) {
+                            active_ids[n_act_sr] = ai;
+                            n_act_sr += 1;
+                        }
+                    }
+                    if (n_act_sr == 0) break;
+
+                    var a0: usize = 0;
+                    while (a0 < n_act_sr) {
+                        const bc = @min(b_gen, n_act_sr - a0);
+                        // Build aligned neutral tag-free prompts `#000000\nTitle: <Cue>\n`
+                        var max_p: usize = 0;
+                        var p_bufs: [64][112]u8 = undefined;
+                        var p_lens: [64]usize = undefined;
+                        for (0..bc) |b| {
+                            const ai = active_ids[a0 + b];
+                            const cl = @min(cur_cue_lens[ai], 88);
+                            const pfx = "#000000\nTitle: ";
+                            @memcpy(p_bufs[b][0..pfx.len], pfx);
+                            @memcpy(p_bufs[b][pfx.len .. pfx.len + cl], cur_cues[ai][0..cl]);
+                            p_bufs[b][pfx.len + cl] = '\n';
+                            p_lens[b] = pfx.len + cl + 1;
+                            if (p_lens[b] > max_p) max_p = p_lens[b];
+                        }
+                        const L_dec_sr = @min(L_kv_max, max_p + sr_gen_len);
+                        const eff_gen = L_dec_sr -| max_p;
+                        if (eff_gen < 16) break;
+                        for (0..L_dec_sr) |pos| {
+                            for (0..bc) |b| {
+                                const pad_left = max_p - p_lens[b];
+                                step_toks[b] = if (pos == 0)
+                                    @intCast(cfgmod.bos)
+                                else if (pos <= pad_left)
+                                    ' '
+                                else if (pos <= max_p)
+                                    p_bufs[b][pos - pad_left - 1]
+                                else
+                                    hop_gen_buf[b * sr_gen_len + (pos - max_p - 1)];
+                            }
+                            try model.forwardDecodeStep(&kv, bc, pos, step_toks[0..bc], use_mem_sr);
+                            if (pos >= max_p) {
+                                try dev.download(f32, step_logits_h[0 .. bc * 256], model.logits.slice(0, bc * 256));
+                                for (0..bc) |b| {
+                                    hop_gen_buf[b * sr_gen_len + (pos - max_p)] = sampleLogits(step_logits_h[b * 256 ..][0..256], 0.0, &sr_rng);
+                                }
+                            }
+                        }
+
+                        for (0..bc) |b| {
+                            const ai = active_ids[a0 + b];
+                            const gtxt = hop_gen_buf[b * sr_gen_len ..][0..eff_gen];
+                            const slot_dst = sr_traces[ai][hop_i * sr_slot_len ..][0..sr_slot_len];
+                            const hdr_src = p_bufs[b][ws.tag_len..p_lens[b]];
+                            const hc = @min(hdr_src.len, sr_slot_len -| 16);
+                            @memcpy(slot_dst[0..hc], hdr_src[0..hc]);
+                            const gc = @min(gtxt.len, sr_slot_len -| hc);
+                            @memcpy(slot_dst[hc .. hc + gc], gtxt[0..gc]);
+
+                            if (vis_cnt[ai] < 3) {
+                                vis_lens[ai][vis_cnt[ai]] = cur_cue_lens[ai];
+                                @memcpy(vis_cues[ai][vis_cnt[ai]][0..cur_cue_lens[ai]], cur_cues[ai][0..cur_cue_lens[ai]]);
+                                vis_cnt[ai] += 1;
+                            }
+                            sr_hop_cnt[ai] += 1;
+                            sr_res[sri].hops_sum += 1;
+                            if (isDegenerateRecall(gtxt)) sr_degen[ai] = true;
+                            sr_valid[ai] = true;
+
+                            // Prepare next hop cue: use Cue 1 from comparison question on hop 1 if available, else associative entity from gtxt!
+                            cur_cue_lens[ai] = 0;
+                            if (hop_i + 1 < sr_hops) {
+                                if (hop_i == 0 and probe_n_cues[ai] >= 2) {
+                                    cur_cue_lens[ai] = probe_cue_lens[ai][1];
+                                    @memcpy(cur_cues[ai][0..cur_cue_lens[ai]], probe_cues[ai][1][0..cur_cue_lens[ai]]);
+                                } else {
+                                    var vis_slices: [3][]const u8 = undefined;
+                                    for (0..vis_cnt[ai]) |vi| vis_slices[vi] = vis_cues[ai][vi][0..vis_lens[ai][vi]];
+                                    if (extractNextHopEntity(gtxt, vis_slices[0..vis_cnt[ai]], &cur_cues[ai])) |nlen| {
+                                        cur_cue_lens[ai] = nlen;
+                                    }
+                                }
+                            }
+                        }
+                        a0 += bc;
+                    }
+                }
+
+                // Save up to 6 showcase `slow_sr` self-recall traces for `_samples.txt`
+                if (sri == 0) {
+                    const stride_s = @max(@as(usize, 1), n_ap / 6);
+                    var si: usize = 0;
+                    while (si < n_ap and n_sr_samples < 6) : (si += stride_s) {
+                        if (!sr_valid[si]) continue;
+                        const pi = after_probe_ids.items[si];
+                        const doc_b = probe[pi * T + N ..][0..N];
+                        sr_sample_q[n_sr_samples] = try arena.dupe(u8, doc_b[0..@min(@as(usize, 160), N)]);
+                        sr_sample_trace[n_sr_samples] = try arena.dupe(u8, sr_traces[si]);
+                        n_sr_samples += 1;
+                    }
+                }
+
+                // Score Task B `after` probes: plain closed-book vs `[sr_trace, doc_b]` + Bayesian mixture
+                const L_tot_sr = L_sr_tot + N;
+                const b_sr_ev: usize = @max(@as(usize, 1), @min(b_probe, model.max_n / L_tot_sr));
+                const w_blend: f64 = std.math.clamp(@as(f64, o.self_recall_blend), 0.0, 1.0);
+                var p0_sr: usize = 0;
+                while (p0_sr < n_ap) {
+                    const bn = @min(b_sr_ev, n_ap - p0_sr);
+                    // Pass 1: plain closed-book `[doc_b (N)]`
+                    if (use_mem_sr) {
+                        const mb = m_end_dev.?;
+                        const se = mb.len;
+                        for (0..bn) |b| try dev.copy(f32, model.fm.m_init.slice(b * se, se), mb);
+                    } else if (c.mem.enabled()) {
+                        try model.resetMem();
+                    }
+                    model.setShape(bn, N);
+                    if (c.mem.enabled()) model.setMemMode(bn, N, false);
+                    for (0..bn) |b| {
+                        const pi = after_probe_ids.items[p0_sr + b];
+                        const doc_b = probe[pi * T + N ..][0..N];
+                        const in_b = inputs_h[b * N ..][0..N];
+                        const tg_b = targets_h[b * N ..][0..N];
+                        in_b[0] = @intCast(cfgmod.bos);
+                        for (0..N) |t| {
+                            tg_b[t] = doc_b[t];
+                            if (t + 1 < N) in_b[t + 1] = doc_b[t];
+                        }
+                    }
+                    try model.setBatch(inputs_h[0 .. bn * N], targets_h[0 .. bn * N]);
+                    try model.forward(false);
+                    try dev.download(f32, sr_plain_logits_h[0 .. bn * N * 256], model.logits.slice(0, bn * N * 256));
+
+                    // Pass 2: self-recall conditioned `[sr_trace (L_sr_tot), doc_b (N)]`
+                    if (use_mem_sr) {
+                        const mb = m_end_dev.?;
+                        const se = mb.len;
+                        for (0..bn) |b| try dev.copy(f32, model.fm.m_init.slice(b * se, se), mb);
+                    } else if (c.mem.enabled()) {
+                        try model.resetMem();
+                    }
+                    model.setShape(bn, L_tot_sr);
+                    if (c.mem.enabled()) model.setMemMode(bn, L_tot_sr, false);
+                    for (0..bn) |b| {
+                        const ai = p0_sr + b;
+                        const pi = after_probe_ids.items[ai];
+                        const doc_b = probe[pi * T + N ..][0..N];
+                        const tr_b = sr_traces[ai];
+                        const in_b = inputs_h[b * L_tot_sr ..][0..L_tot_sr];
+                        const tg_b = targets_h[b * L_tot_sr ..][0..L_tot_sr];
+                        in_b[0] = @intCast(cfgmod.bos);
+                        for (0..L_tot_sr) |t| {
+                            const x: u8 = if (t < L_sr_tot) tr_b[t] else doc_b[t - L_sr_tot];
+                            tg_b[t] = if (t < L_sr_tot) -1 else x;
+                            if (t + 1 < L_tot_sr) in_b[t + 1] = x;
+                        }
+                    }
+                    try model.setBatch(inputs_h[0 .. bn * L_tot_sr], targets_h[0 .. bn * L_tot_sr]);
+                    try model.forward(false);
+                    for (0..bn) |b| {
+                        try dev.download(f32, probe_logits_h[b * N * 256 ..][0 .. N * 256], model.logits.slice((b * L_tot_sr + L_sr_tot) * 256, N * 256));
+                    }
+
+                    for (0..bn) |b| {
+                        const ai = p0_sr + b;
+                        const pi = after_probe_ids.items[ai];
+                        const q = after_probe_q.items[ai];
+                        const cls_b = probe_cls[pi * T + N ..][0..N];
+                        const doc_b = probe[pi * T + N ..][0..N];
+                        const use_sr_row = sr_valid[ai] and !sr_degen[ai];
+                        if (sr_degen[ai]) sr_res[sri].probes_degen += 1;
+                        if (use_sr_row) sr_res[sri].probes_active += 1;
+                        const w_eff: f64 = if (use_sr_row) w_blend else 0.0;
+                        const w_raw: f64 = if (use_sr_row) 1.0 else 0.0;
+
+                        var t: usize = 1;
+                        while (t < N) {
+                            if ((cls_b[t] & 15) != @intFromEnum(ws.Class.body_first)) {
+                                t += 1;
+                                continue;
+                            }
+                            const w_start = t;
+                            while (t < N and (cls_b[t] & 15) == @intFromEnum(ws.Class.body_first)) : (t += 1) {}
+                            const w_end = t;
+                            var mix_exact = true;
+                            var raw_exact = true;
+                            for (w_start..w_end) |pos| {
+                                const tgt: usize = doc_b[pos];
+                                const lp = sr_plain_logits_h[(b * N + pos) * 256 ..][0..256];
+                                const ls = probe_logits_h[(b * N + pos) * 256 ..][0..256];
+                                const sm = scoreMixtureBf1Row(lp, ls, w_eff, tgt);
+                                const srw = scoreMixtureBf1Row(lp, ls, w_raw, tgt);
+                                sr_res[sri].bf1_mix.bytes += 1;
+                                sr_res[sri].bf1_mix.bits += sm.bits;
+                                if (sm.is_top1) sr_res[sri].bf1_mix.top1 += 1;
+                                if (sm.is_top5) sr_res[sri].bf1_mix.top5 += 1;
+                                sr_res[sri].bf1_mix_q[q].bytes += 1;
+                                sr_res[sri].bf1_mix_q[q].bits += sm.bits;
+                                if (sm.is_top1) sr_res[sri].bf1_mix_q[q].top1 += 1;
+                                if (sm.is_top5) sr_res[sri].bf1_mix_q[q].top5 += 1;
+                                if (pos > w_start and !sm.is_top1) mix_exact = false;
+
+                                sr_res[sri].bf1_raw.bytes += 1;
+                                sr_res[sri].bf1_raw.bits += srw.bits;
+                                if (srw.is_top1) sr_res[sri].bf1_raw.top1 += 1;
+                                if (srw.is_top5) sr_res[sri].bf1_raw.top5 += 1;
+                                sr_res[sri].bf1_raw_q[q].bytes += 1;
+                                sr_res[sri].bf1_raw_q[q].bits += srw.bits;
+                                if (srw.is_top1) sr_res[sri].bf1_raw_q[q].top1 += 1;
+                                if (srw.is_top5) sr_res[sri].bf1_raw_q[q].top5 += 1;
+                                if (pos > w_start and !srw.is_top1) raw_exact = false;
+                            }
+                            if (w_end - w_start >= 4) {
+                                sr_res[sri].bf1_mix.words_total += 1;
+                                sr_res[sri].bf1_mix_q[q].words_total += 1;
+                                if (mix_exact) {
+                                    sr_res[sri].bf1_mix.words_exact += 1;
+                                    sr_res[sri].bf1_mix_q[q].words_exact += 1;
+                                }
+                                sr_res[sri].bf1_raw.words_total += 1;
+                                sr_res[sri].bf1_raw_q[q].words_total += 1;
+                                if (raw_exact) {
+                                    sr_res[sri].bf1_raw.words_exact += 1;
+                                    sr_res[sri].bf1_raw_q[q].words_exact += 1;
+                                }
+                            }
+                        }
+                    }
+                    p0_sr += bn;
+                }
+            }
+        }
+    }
+
     // ---- Task C: Optional cross-domain forgetting check (`--eval-data DIR`) ----
     var ef: EvalForgetting = .{};
     if (o.eval_data) |ed| {
@@ -2088,6 +2746,37 @@ fn runWithModel(
             try j.fieldFloat("never_delta", ef.never_after - ef.never_before);
             try j.endObject();
         }
+        if (sr_res[0].active or sr_res[1].active) {
+            try j.key("self_recall");
+            try j.beginObject();
+            try j.fieldInt("hops", o.self_recall_hops);
+            try j.fieldInt("bytes_per_hop", o.self_recall_bytes);
+            try j.fieldFloat("blend", o.self_recall_blend);
+            try j.key("regimes");
+            try j.beginObject();
+            for (sr_res) |sr| {
+                if (!sr.active) continue;
+                try j.key(sr.name);
+                try j.beginObject();
+                try j.fieldInt("probes_with_cue", sr.probes_with_cue);
+                try j.fieldInt("probes_active", sr.probes_active);
+                try j.fieldInt("probes_degen", sr.probes_degen);
+                try j.fieldFloat("mean_hops", if (sr.probes_with_cue > 0) @as(f64, @floatFromInt(sr.hops_sum)) / @as(f64, @floatFromInt(sr.probes_with_cue)) else 0.0);
+                try writeBf1Json(&j, "bf1_mix_all", sr.bf1_mix);
+                try writeBf1Json(&j, "bf1_mix_q1", sr.bf1_mix_q[0]);
+                try writeBf1Json(&j, "bf1_mix_q2", sr.bf1_mix_q[1]);
+                try writeBf1Json(&j, "bf1_mix_q3", sr.bf1_mix_q[2]);
+                try writeBf1Json(&j, "bf1_mix_q4", sr.bf1_mix_q[3]);
+                try writeBf1Json(&j, "bf1_raw_all", sr.bf1_raw);
+                try writeBf1Json(&j, "bf1_raw_q1", sr.bf1_raw_q[0]);
+                try writeBf1Json(&j, "bf1_raw_q2", sr.bf1_raw_q[1]);
+                try writeBf1Json(&j, "bf1_raw_q3", sr.bf1_raw_q[2]);
+                try writeBf1Json(&j, "bf1_raw_q4", sr.bf1_raw_q[3]);
+                try j.endObject();
+            }
+            try j.endObject();
+            try j.endObject();
+        }
         try j.endObject();
         try fw.interface.flush();
     }
@@ -2125,6 +2814,14 @@ fn runWithModel(
                 }
             }
             try w.writeAll("\n");
+        }
+        if (n_sr_samples > 0) {
+            try w.print("# N41 Closed-Book Parametric Self-Recall Traces (M=0, 0 B external store, hops={d})\n\n", .{o.self_recall_hops});
+            for (0..n_sr_samples) |si| {
+                try w.print("=== Self-Recall Sample #{d} ===\n", .{si + 1});
+                try w.print("PROBE: {s}\n", .{formatReadable(&fmt_buf, sr_sample_q[si])});
+                try w.print("TRACE: {s}\n\n", .{formatReadable(&fmt_buf, sr_sample_trace[si])});
+            }
         }
         try w.flush();
     }
@@ -2219,6 +2916,29 @@ fn runWithModel(
             ef.data_dir, ef.windows, ef.bpb_before, ef.bpb_after, ef.bpb_after - ef.bpb_before, ef.ctx_before, ef.ctx_after, ef.ctx_after - ef.ctx_before, ef.never_before, ef.never_after, ef.never_after - ef.never_before,
         });
     }
+    if (sr_res[0].active or sr_res[1].active) {
+        try log.print("Test-time parametric self-recall (hops={d}, {d} B/hop, blend={d:.2}, 0 B external store):\n", .{ o.self_recall_hops, o.self_recall_bytes, o.self_recall_blend });
+        for (sr_res) |sr| {
+            if (!sr.active) continue;
+            const mh = if (sr.probes_with_cue > 0) @as(f64, @floatFromInt(sr.hops_sum)) / @as(f64, @floatFromInt(sr.probes_with_cue)) else 0.0;
+            try log.print("  {s:<7} (active={d}/{d}, degen={d}, hops={d:.2}): mix bf1={d:6.4} top1={d:5.2}% EM={d:6.2}% [{d:4.1}/{d:4.1}/{d:4.1}/{d:4.1}] | raw bf1={d:6.4} EM={d:6.2}%\n", .{
+                sr.name,
+                sr.probes_active,
+                sr.probes_with_cue,
+                sr.probes_degen,
+                mh,
+                sr.bf1_mix.bpb(),
+                sr.bf1_mix.top1Acc() * 100.0,
+                sr.bf1_mix.wordExact() * 100.0,
+                sr.bf1_mix_q[0].top1Acc() * 100.0,
+                sr.bf1_mix_q[1].top1Acc() * 100.0,
+                sr.bf1_mix_q[2].top1Acc() * 100.0,
+                sr.bf1_mix_q[3].top1Acc() * 100.0,
+                sr.bf1_raw.bpb(),
+                sr.bf1_raw.wordExact() * 100.0,
+            });
+        }
+    }
     try log.flush();
 }
 
@@ -2274,4 +2994,47 @@ test "recall word extraction, distinctive matching, LCS, and 4-gram scoring" {
     try std.testing.expect(lcs >= 30);
     const p4 = gram4Precision(gen, &g4);
     try std.testing.expect(p4 > 0.3);
+}
+
+test "recall N41: strictly causal cue extraction, multi-hop entity chaining, repetition filter, and Bayesian mixture" {
+    var cues: [2][96]u8 = undefined;
+    var lens: [2]usize = undefined;
+
+    // 1. Titled probe (SQuAD / Ripple-3)
+    const p_ttl = "Title: Alderbrook Institute\nQuestion: In which country is the university of the director?\nAnswer: ";
+    const n1 = extractProbeCues(p_ttl, &cues, &lens);
+    try std.testing.expectEqual(@as(usize, 1), n1);
+    try std.testing.expectEqualStrings("Alderbrook Institute", cues[0][0..lens[0]]);
+
+    // 2. Title-free comparison HotpotQA probe
+    const p_hp = "Question: Which magazine was started first Arthur's Magazine or First for Women?\nAnswer: ";
+    const n2 = extractProbeCues(p_hp, &cues, &lens);
+    try std.testing.expectEqual(@as(usize, 2), n2);
+    const c0 = cues[0][0..lens[0]];
+    const c1 = cues[1][0..lens[1]];
+    try std.testing.expect(std.mem.eql(u8, c0, "Arthur's Magazine") or std.mem.eql(u8, c1, "Arthur's Magazine"));
+    try std.testing.expect(std.mem.eql(u8, c0, "First for Women") or std.mem.eql(u8, c1, "First for Women"));
+
+    // 3. Hop-2 entity extraction skips boilerplate & visited cues
+    var next_e: [96]u8 = undefined;
+    const hop1_txt = "Official Record: Alderbrook Institute is directed by Dr. Marcus Thorne, a renowned scientist.";
+    const vis = [_][]const u8{"Alderbrook Institute"};
+    const nlen = extractNextHopEntity(hop1_txt, &vis, &next_e).?;
+    try std.testing.expectEqualStrings("Dr. Marcus Thorne", next_e[0..nlen]);
+
+    // 4. Degenerate repetition filter
+    try std.testing.expect(isDegenerateRecall("based in the city of La Plata, in the city of La Plata, in the city of La Plata."));
+    try std.testing.expect(!isDegenerateRecall("Dato Lee Chong Wei is a Malaysian professional badminton player ranked first worldwide."));
+
+    // 5. Bayesian mixture lifts recalled target sharply without catastrophic blowup on misses
+    var lp: [256]f32 = @splat(0.0);
+    var ls: [256]f32 = @splat(0.0);
+    lp['A'] = 2.0; // plain prefers wrong byte 'A'
+    lp['P'] = -2.0; // plain assigns tiny prob to true byte 'P'
+    ls['P'] = 8.0; // self-recall nails true byte 'P'!
+    const plain_only = scoreMixtureBf1Row(&lp, &ls, 0.0, 'P');
+    const mixed = scoreMixtureBf1Row(&lp, &ls, 0.5, 'P');
+    try std.testing.expect(!plain_only.is_top1);
+    try std.testing.expect(mixed.is_top1);
+    try std.testing.expect(mixed.bits < plain_only.bits - 4.0);
 }

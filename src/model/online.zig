@@ -792,6 +792,20 @@ pub const Options = struct {
     evict_min_hits: u32 = 0,
     /// N40b optional SlowMoE unstiffening in `[0, 1]` applied during dedicated eviction-flush passes (`0` = full stiffness).
     evict_unstiff: f32 = 0.0,
+    /// N41 Sleep-Time Grounded QA Synthesis & In-Context Distillation into closed-book SlowMoE (M = 0).
+    sleep_synth: bool = false,
+    /// N41 number of candidate QA views synthesized per consolidated intro/bridge/evicted episode (1..2, default 2).
+    sleep_synth_seqs: usize = 2,
+    /// N41 relative gradient weight on verified synthesized Answer tokens during Context Distillation (default 2.5).
+    sleep_synth_weight: f32 = 2.5,
+    /// N41 minimum Context Information Gain `bpb(Ans|Q,empty) - bpb(Ans|Q,Ctx)` to accept a synthesized QA (default 0.25).
+    sleep_synth_gain: f32 = 0.25,
+    /// N41 CE-vs-KL blend alpha on verified synthesized Answer tokens (0.50 = 50% CE + 50% in-context soft KL).
+    sleep_synth_alpha: f32 = 0.50,
+    /// N41 pin all real + bridge + synthesized slots (`n_pin = min(bn_rep, gen_start)`) across consolidation steps.
+    sleep_pin_all: bool = false,
+    /// N41 also context-distill declarative bridge slices (`fillBridgeSlice`) from in-context `θ_0([A, B, (C)])`.
+    ctx_distill_bridge: bool = false,
     /// N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`, `experts = 0` = off).
     addon: addonmod.AddonConfig = .{},
 };
@@ -861,6 +875,224 @@ test "online N40: eviction consolidation surprisal + hit gating and slice format
     const plen = fillEvictSlice(&item, 32, &dst);
     try std.testing.expectEqual(ws.tag_len, plen);
     try std.testing.expectEqualStrings("#123456\nTitle: AlphaDoc\n        ", &dst);
+}
+
+// ------------------------------------------------------------------ N41 Sleep-Time QA Synthesis helpers
+
+fn stripTagPrefix(doc: []const u8) []const u8 {
+    if (doc.len >= ws.tag_len and doc[0] == '#' and doc[ws.tag_len - 1] == '\n') {
+        return doc[ws.tag_len..];
+    }
+    return doc;
+}
+
+fn trimRightWs(s: []const u8) []const u8 {
+    var end = s.len;
+    while (end > 0 and (s[end - 1] == ' ' or s[end - 1] == '\r' or s[end - 1] == '\n' or s[end - 1] == '\t')) : (end -= 1) {}
+    return s[0..end];
+}
+
+fn extractDocTitleLine(doc: []const u8) ?[]const u8 {
+    const body = stripTagPrefix(doc);
+    if (!std.mem.startsWith(u8, body, "Title: ")) return null;
+    const nl = std.mem.indexOfScalar(u8, body, '\n') orelse body.len;
+    const line = trimRightWs(body[0..nl]);
+    if (line.len <= 8 or line.len > 96) return null;
+    return line;
+}
+
+/// Build compact tag-free in-context teacher prefix `[A]`, `[A\n\nB]`, or `[A\n\nB\n\nC]` into `out`.
+fn buildTeacherContext(a_doc: []const u8, b_doc: ?[]const u8, c_doc: ?[]const u8, out: []u8) usize {
+    if (out.len == 0) return 0;
+    const a_body = trimRightWs(stripTagPrefix(a_doc));
+    if (b_doc == null) {
+        const n = @min(a_body.len, out.len);
+        @memcpy(out[0..n], a_body[0..n]);
+        return n;
+    }
+    const b_body = trimRightWs(stripTagPrefix(b_doc.?));
+    var pos: usize = 0;
+    if (c_doc) |cd| {
+        const c_body = trimRightWs(stripTagPrefix(cd));
+        const cap_a = @min(a_body.len, out.len / 3);
+        const cap_b = @min(b_body.len, out.len / 3);
+        @memcpy(out[pos .. pos + cap_a], a_body[0..cap_a]);
+        pos += cap_a;
+        if (pos + 2 < out.len) {
+            out[pos] = '\n';
+            out[pos + 1] = '\n';
+            pos += 2;
+        }
+        const n_b = @min(cap_b, out.len -| pos);
+        @memcpy(out[pos .. pos + n_b], b_body[0..n_b]);
+        pos += n_b;
+        if (pos + 2 < out.len) {
+            out[pos] = '\n';
+            out[pos + 1] = '\n';
+            pos += 2;
+        }
+        const n_c = @min(c_body.len, out.len -| pos);
+        @memcpy(out[pos .. pos + n_c], c_body[0..n_c]);
+        pos += n_c;
+        return pos;
+    }
+    const cap_a = @min(a_body.len, (out.len -| 2) / 2);
+    @memcpy(out[pos .. pos + cap_a], a_body[0..cap_a]);
+    pos += cap_a;
+    if (pos + 2 < out.len) {
+        out[pos] = '\n';
+        out[pos + 1] = '\n';
+        pos += 2;
+    }
+    const n_b2 = @min(b_body.len, out.len -| pos);
+    @memcpy(out[pos .. pos + n_b2], b_body[0..n_b2]);
+    pos += n_b2;
+    return pos;
+}
+
+fn asciiLowerByte(c: u8) u8 {
+    return if (c >= 'A' and c <= 'Z') c + 32 else c;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    const end = haystack.len - needle.len + 1;
+    for (0..end) |i| {
+        var eq = true;
+        for (0..needle.len) |j| {
+            if (asciiLowerByte(haystack[i + j]) != asciiLowerByte(needle[j])) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) return true;
+    }
+    return false;
+}
+
+fn isSynthStopword(tok: []const u8) bool {
+    const stops = [_][]const u8{
+        "this", "that", "with", "from", "were", "been", "have", "they", "their", "them",
+        "which", "where", "when", "what", "into", "over", "under", "about", "after", "before",
+        "between", "during", "through", "first", "second", "third", "also", "more", "most",
+        "some", "such", "than", "then", "there", "these", "those", "very", "well", "will",
+        "would", "could", "should", "known", "called", "named", "both", "each", "other",
+        "only", "many", "much", "same", "none", "unknown", "answer", "question", "title",
+    };
+    var low: [24]u8 = undefined;
+    if (tok.len > low.len) return false;
+    for (tok, 0..) |c, i| low[i] = asciiLowerByte(c);
+    const s = low[0..tok.len];
+    for (stops) |w| {
+        if (std.mem.eql(u8, s, w)) return true;
+    }
+    return false;
+}
+
+const SynthReject = enum { none, fmt, echo, ground };
+
+const SynthQaVerdict = struct {
+    ok: bool = false,
+    ans_start: usize = 0,
+    ans_end: usize = 0,
+    target_hop_hit: bool = false,
+    reject: SynthReject = .none,
+};
+
+/// Parse and lexically self-verify a synthesized `Question: ...\nAnswer: ...\n` candidate against `ctx_text`.
+/// Rejects malformed QA pairs, trivial yes/no/echo tautologies, and answers ungrounded in `ctx_text`.
+fn parseAndVerifySynthQa(seq: []const u8, ctx_text: []const u8, target_hop_text: ?[]const u8) SynthQaVerdict {
+    const q_pos = std.mem.indexOf(u8, seq, "Question: ") orelse return .{ .reject = .fmt };
+    const q_body_start = q_pos + "Question: ".len;
+    const ans_marker = "\nAnswer: ";
+    const a_rel = std.mem.indexOfPos(u8, seq, q_body_start, ans_marker) orelse return .{ .reject = .fmt };
+    const q_text = trimRightWs(seq[q_body_start..a_rel]);
+    if (q_text.len < 12) return .{ .reject = .fmt };
+
+    const ans_start = a_rel + ans_marker.len;
+    if (ans_start >= seq.len) return .{ .reject = .fmt };
+    const nl_after = std.mem.indexOfScalarPos(u8, seq, ans_start, '\n') orelse seq.len;
+    const ans_trimmed = trimRightWs(seq[ans_start..nl_after]);
+    if (ans_trimmed.len < 3 or ans_trimmed.len > 64) return .{ .reject = .fmt };
+    const ans_end = ans_start + ans_trimmed.len;
+
+    // Reject trivial yes/no/none or verbatim question-echo tautologies
+    if (ans_trimmed.len <= 8) {
+        var low: [8]u8 = undefined;
+        for (ans_trimmed, 0..) |c, i| low[i] = asciiLowerByte(c);
+        const s = low[0..ans_trimmed.len];
+        if (std.mem.eql(u8, s, "yes") or std.mem.eql(u8, s, "no") or std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "unknown") or std.mem.eql(u8, s, "n/a")) {
+            return .{ .reject = .echo };
+        }
+    }
+    if (ans_trimmed.len >= 5 and containsIgnoreCase(q_text, ans_trimmed)) {
+        return .{ .reject = .echo };
+    }
+
+    // Require at least one salient alphabetic (>=4 chars, non-stopword) or numeric (>=2 digits) token in `ctx_text`
+    var grounded = false;
+    var hop_hit = false;
+    var i: usize = 0;
+    while (i < ans_trimmed.len) {
+        const c = ans_trimmed[i];
+        if ((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z')) {
+            const s0 = i;
+            while (i < ans_trimmed.len and ((ans_trimmed[i] >= 'A' and ans_trimmed[i] <= 'Z') or (ans_trimmed[i] >= 'a' and ans_trimmed[i] <= 'z'))) : (i += 1) {}
+            const tok = ans_trimmed[s0..i];
+            if (tok.len >= 4 and !isSynthStopword(tok)) {
+                if (containsIgnoreCase(ctx_text, tok)) grounded = true;
+                if (target_hop_text) |th| {
+                    if (containsIgnoreCase(th, tok)) hop_hit = true;
+                }
+            }
+        } else if (c >= '0' and c <= '9') {
+            const s0 = i;
+            while (i < ans_trimmed.len and (ans_trimmed[i] >= '0' and ans_trimmed[i] <= '9')) : (i += 1) {}
+            const tok = ans_trimmed[s0..i];
+            if (tok.len >= 2) {
+                if (std.mem.indexOf(u8, ctx_text, tok) != null) grounded = true;
+                if (target_hop_text) |th| {
+                    if (std.mem.indexOf(u8, th, tok) != null) hop_hit = true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if (!grounded) return .{ .reject = .ground };
+    return .{ .ok = true, .ans_start = ans_start, .ans_end = ans_end, .target_hop_hit = hop_hit, .reject = .none };
+}
+
+test "online N41: sleep-time QA context builder and lexical/echo self-verification" {
+    const a = "#100001\nTitle: Alderbrook Institute\nOfficial Record: directed by Dr. Marcus Thorne.   ";
+    const b = "#200002\nTitle: Dr. Marcus Thorne\nBiographical Record: doctorate at University of Coimbra.   ";
+    const c = "#300003\nTitle: University of Coimbra\nUniversity Archive: located in Portugal, founded in 1290.   ";
+    var ctx: [320]u8 = undefined;
+    const clen = buildTeacherContext(a, b, c, &ctx);
+    const ctx_s = ctx[0..clen];
+    try std.testing.expect(std.mem.indexOf(u8, ctx_s, "Alderbrook Institute") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx_s, "Dr. Marcus Thorne") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx_s, "Portugal") != null);
+    try std.testing.expectEqualStrings("Title: Alderbrook Institute", extractDocTitleLine(a).?);
+
+    // Valid grounded 3-hop QA passes and sets target_hop_hit
+    const good = "#100001\nTitle: Alderbrook Institute\nQuestion: In which country is the university of Alderbrook Institute's director located?\nAnswer: Portugal\n";
+    const v_good = parseAndVerifySynthQa(good, ctx_s, stripTagPrefix(c));
+    try std.testing.expect(v_good.ok);
+    try std.testing.expect(v_good.target_hop_hit);
+    try std.testing.expectEqualStrings("Portugal", good[v_good.ans_start..v_good.ans_end]);
+
+    // Tautological question-echo rejected
+    const echo = "#100001\nQuestion: What was the primary reason for the development of Roman religion?\nAnswer: the development of Roman religion\n";
+    try std.testing.expectEqual(SynthReject.echo, parseAndVerifySynthQa(echo, "Roman religion developed in Italy", null).reject);
+
+    // Hallucinated answer not in context rejected
+    const hall = "#100001\nQuestion: In which country is the university located?\nAnswer: Antarctica\n";
+    try std.testing.expectEqual(SynthReject.ground, parseAndVerifySynthQa(hall, ctx_s, null).reject);
+
+    // Malformed missing Answer marker rejected
+    const bad = "#100001\nQuestion: Who is the director of Alderbrook Institute?\n";
+    try std.testing.expectEqual(SynthReject.fmt, parseAndVerifySynthQa(bad, ctx_s, null).reject);
 }
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -1299,6 +1531,346 @@ fn Driver(comptime M: type) type {
             }
         }
 
+        const SynthOut = struct {
+            n_tried: usize = 0,
+            n_accepted: usize = 0,
+            n_rej_fmt: usize = 0,
+            n_rej_echo: usize = 0,
+            n_rej_ground: usize = 0,
+            n_rej_conf: usize = 0,
+            n_rej_gain: usize = 0,
+            n_bridge_grounded: usize = 0,
+            gain_sum: f64 = 0.0,
+            sample_len: usize = 0,
+            sample_buf: [160]u8 = @splat(0),
+        };
+
+        /// N41 Sleep-Time Grounded QA Synthesis & In-Context Teacher Distillation (`params_0`, `M = 0`).
+        /// Prompts immutable `θ_0` with `[A (, B (, C))]` to synthesize up to `max_out` (<= 2) grounded
+        /// `Question: ...\nAnswer: ...\n` sequences, filters via format + non-echo + lexical grounding +
+        /// in-context confidence (`bpb_ctx <= 1.8`) + Context Information Gain (`bpb_no_ctx - bpb_ctx >= min_gain_bpb`),
+        /// and writes accepted student sequences + exact teacher logits (`in-context` when `!is_unlearn`,
+        /// or `no-context θ_0` when `is_unlearn`) into `dst_*`.
+        fn synthesizeContextQa(
+            self: *Self,
+            src_a: []const u8,
+            opt_b1: ?[]const u8,
+            opt_b2: ?[]const u8,
+            tag_prefix: []const u8,
+            L_rep: usize,
+            max_out: usize,
+            min_gain_bpb: f32,
+            is_unlearn: bool,
+            p0: ops.Buf,
+            p0_f16: gpu.Buffer(u16),
+            kv: *KvCache,
+            rng: *Rng,
+            step_logits: []f32,
+            dst_bytes: []u8,
+            dst_plens: []usize,
+            dst_tends: []usize,
+            dst_tl: ops.Buf,
+        ) !SynthOut {
+            var res: SynthOut = .{};
+            if (max_out == 0 or L_rep < 96 or tag_prefix.len < ws.tag_len) return res;
+            const L_ctx_cap: usize = @min(@as(usize, 464), @min(self.N, self.T -| L_rep));
+            if (L_ctx_cap < 64) return res;
+
+            var ctx_raw: [512]u8 = undefined;
+            const ctx_len = buildTeacherContext(src_a, opt_b1, opt_b2, ctx_raw[0..L_ctx_cap]);
+            if (ctx_len < 24) return res;
+            const target_hop_text: ?[]const u8 = if (opt_b2) |b2| stripTagPrefix(b2) else if (opt_b1) |b1| stripTagPrefix(b1) else null;
+
+            const K_syn: usize = @min(max_out, @min(@as(usize, 2), @min(kv.B_max, step_logits.len / 256)));
+            if (K_syn == 0) return res;
+
+            var hdrs: [2][128]u8 = undefined;
+            var hdr_lens: [2]usize = .{ 0, 0 };
+            const ttl_opt = extractDocTitleLine(src_a);
+            // View 0: `#TAG\n[Title: ...\n]Question: ` (canonical titled view); View 1: `#TAG\nQuestion: ` (title-free view)
+            for (0..K_syn) |k| {
+                var hp: usize = 0;
+                @memcpy(hdrs[k][0..ws.tag_len], tag_prefix[0..ws.tag_len]);
+                hp += ws.tag_len;
+                if (k == 0) {
+                    if (ttl_opt) |ttl| {
+                        if (hp + ttl.len + 1 + "Question: ".len + 48 <= L_rep and hp + ttl.len + 1 + "Question: ".len <= hdrs[k].len) {
+                            @memcpy(hdrs[k][hp .. hp + ttl.len], ttl);
+                            hp += ttl.len;
+                            hdrs[k][hp] = '\n';
+                            hp += 1;
+                        }
+                    }
+                }
+                const q_lit = "Question: ";
+                @memcpy(hdrs[k][hp .. hp + q_lit.len], q_lit);
+                hp += q_lit.len;
+                hdr_lens[k] = hp;
+            }
+
+            const max_hdr: usize = if (K_syn == 2) @max(hdr_lens[0], hdr_lens[1]) else hdr_lens[0];
+            if (max_hdr + 48 > L_rep) return res;
+            const max_ctx_for_kv: usize = kv.T_max -| (max_hdr + 2 + 64);
+            const ctx_use: usize = @min(ctx_len, @min(L_ctx_cap, max_ctx_for_kv));
+            if (ctx_use < 24) return res;
+
+            const L_pfx: usize = ctx_use + 2 + max_hdr;
+            const L_gen: usize = @min(@as(usize, 144), @min(L_rep -| max_hdr, kv.T_max -| L_pfx));
+            if (L_gen < 48) return res;
+            const L_dec: usize = L_pfx + L_gen;
+            if (L_dec > 1024) return res;
+
+            var dec_buf: [2 * 1024]u8 = undefined;
+            for (0..K_syn) |k| {
+                const row = dec_buf[k * L_dec ..][0..L_dec];
+                const ctx_k_len = L_pfx - 2 - hdr_lens[k];
+                const cp_c = @min(ctx_use, ctx_k_len);
+                @memcpy(row[0..cp_c], ctx_raw[0..cp_c]);
+                if (ctx_k_len > cp_c) @memset(row[cp_c..ctx_k_len], ' ');
+                row[ctx_k_len] = '\n';
+                row[ctx_k_len + 1] = '\n';
+                @memcpy(row[ctx_k_len + 2 .. L_pfx], hdrs[k][0..hdr_lens[k]]);
+            }
+
+            // Temporarily switch to immutable θ_0 (M = 0, AddonMoE off)
+            const saved_p = self.model.params;
+            const saved_p16 = self.model.opt.params_f16;
+            const saved_ad = if (comptime M == bdet.Model) (if (self.model.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false) else false;
+            self.model.params = p0;
+            self.model.opt.params_f16 = p0_f16;
+            if (p0_f16.ptr != 0) self.model.dev.bindParamsShadow(p0, p0_f16);
+            if (comptime M == bdet.Model) self.model.setAddonActive(false);
+            defer {
+                self.model.params = saved_p;
+                self.model.opt.params_f16 = saved_p16;
+                if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
+                if (comptime M == bdet.Model) self.model.setAddonActive(saved_ad);
+            }
+
+            try self.model.resetMem();
+            var done: [2]bool = .{ false, false };
+            var gen_lens: [2]usize = .{ L_gen, L_gen };
+            var step_toks: [2]i32 = undefined;
+            for (0..L_dec) |pos| {
+                for (0..K_syn) |k| {
+                    step_toks[k] = if (pos == 0) @intCast(cfgmod.bos) else dec_buf[k * L_dec + pos - 1];
+                }
+                try self.model.forwardDecodeStep(kv, K_syn, pos, step_toks[0..K_syn], false);
+                if (pos >= L_pfx) {
+                    try self.model.dev.download(f32, step_logits[0 .. K_syn * 256], self.model.logits.slice(0, K_syn * 256));
+                    var all_done = true;
+                    for (0..K_syn) |k| {
+                        const t_k: f32 = if (k == 0) 0.0 else 0.55;
+                        const b_out = sampleLogits(step_logits[k * 256 ..][0..256], t_k, false, rng);
+                        dec_buf[k * L_dec + pos] = b_out;
+                        if (!done[k]) {
+                            const gl = pos - L_pfx + 1;
+                            const gslice = dec_buf[k * L_dec + L_pfx ..][0..gl];
+                            if (std.mem.indexOf(u8, gslice, "\nAnswer: ")) |am| {
+                                const a0 = am + "\nAnswer: ".len;
+                                if (gl > a0 + 3 and b_out == '\n') {
+                                    done[k] = true;
+                                    gen_lens[k] = gl;
+                                }
+                            }
+                        }
+                        if (!done[k]) all_done = false;
+                    }
+                    if (all_done) break;
+                }
+            }
+            self.gen_bytes += K_syn * L_dec;
+
+            var cand_seqs: [2][512]u8 = undefined;
+            var verdicts: [2]SynthQaVerdict = undefined;
+            var pass_idx: [2]usize = undefined;
+            var n_pass: usize = 0;
+            for (0..K_syn) |k| {
+                res.n_tried += 1;
+                const gl = @min(gen_lens[k], L_rep -| hdr_lens[k]);
+                const slen = hdr_lens[k] + gl;
+                @memset(cand_seqs[k][0..L_rep], ' ');
+                @memcpy(cand_seqs[k][0..hdr_lens[k]], hdrs[k][0..hdr_lens[k]]);
+                @memcpy(cand_seqs[k][hdr_lens[k]..slen], dec_buf[k * L_dec + L_pfx ..][0..gl]);
+                const v = parseAndVerifySynthQa(cand_seqs[k][0..slen], ctx_raw[0..ctx_len], target_hop_text);
+                verdicts[k] = v;
+                if (!v.ok or v.ans_end > L_rep) {
+                    switch (v.reject) {
+                        .fmt, .none => res.n_rej_fmt += 1,
+                        .echo => res.n_rej_echo += 1,
+                        .ground => res.n_rej_ground += 1,
+                    }
+                    continue;
+                }
+                pass_idx[n_pass] = k;
+                n_pass += 1;
+            }
+            if (n_pass == 0) return res;
+
+            // Step A: In-context teacher forward pass `[ctx_pad (L_ctx_pad), cand_seq (L_rep)]` under θ_0 (M = 0)
+            const L_ctx_pad: usize = ctx_use + 2;
+            const L_tot: usize = L_ctx_pad + L_rep;
+            if (n_pass * L_tot > self.inputs.len or n_pass * L_tot > self.model.max_n) return res;
+
+            try self.model.resetMem();
+            self.model.setShape(n_pass, L_tot);
+            self.model.setMemMode(n_pass, L_tot, false);
+            for (0..n_pass) |p| {
+                const k = pass_idx[p];
+                const v = verdicts[k];
+                const t_end = @min(L_rep, v.ans_end + 1);
+                const in_b = self.inputs[p * L_tot ..][0..L_tot];
+                const tg_b = self.targets[p * L_tot ..][0..L_tot];
+                in_b[0] = @intCast(cfgmod.bos);
+                for (0..L_tot) |t| {
+                    const ch: u8 = if (t < ctx_use)
+                        ctx_raw[t]
+                    else if (t < L_ctx_pad)
+                        '\n'
+                    else
+                        cand_seqs[k][t - L_ctx_pad];
+                    if (t >= L_ctx_pad) {
+                        const rt = t - L_ctx_pad;
+                        tg_b[t] = if (rt >= v.ans_start and rt < t_end) ch else -1;
+                    } else {
+                        tg_b[t] = -1;
+                    }
+                    if (t + 1 < L_tot) in_b[t + 1] = ch;
+                }
+            }
+            try self.model.setBatch(self.inputs[0 .. n_pass * L_tot], self.targets[0 .. n_pass * L_tot]);
+            try self.model.forward(false);
+            try self.model.getLosses(self.losses[0 .. n_pass * L_tot]);
+
+            const inv_ln2: f64 = 1.0 / @log(@as(f64, 2.0));
+            var bpb_ctx: [2]f64 = .{ 99.0, 99.0 };
+            for (0..n_pass) |p| {
+                const k = pass_idx[p];
+                const v = verdicts[k];
+                var s_nll: f64 = 0;
+                const an = v.ans_end - v.ans_start;
+                for (v.ans_start..v.ans_end) |rt| s_nll += @as(f64, self.losses[p * L_tot + L_ctx_pad + rt]);
+                bpb_ctx[p] = if (an > 0) (s_nll / @as(f64, @floatFromInt(an))) * inv_ln2 else 99.0;
+                if (!is_unlearn) {
+                    try self.model.dev.copy(f32, dst_tl.slice(p * L_rep * 256, L_rep * 256), self.model.logits.slice((p * L_tot + L_ctx_pad) * 256, L_rep * 256));
+                }
+            }
+
+            // Step B: No-context baseline forward pass `[cand_seq (L_rep)]` under θ_0 (M = 0) -> Context Information Gain
+            try self.model.resetMem();
+            self.model.setShape(n_pass, L_rep);
+            self.model.setMemMode(n_pass, L_rep, false);
+            for (0..n_pass) |p| {
+                const k = pass_idx[p];
+                const v = verdicts[k];
+                const t_end = @min(L_rep, v.ans_end + 1);
+                const in_b = self.inputs[p * L_rep ..][0..L_rep];
+                const tg_b = self.targets[p * L_rep ..][0..L_rep];
+                in_b[0] = @intCast(cfgmod.bos);
+                for (0..L_rep) |t| {
+                    const ch = cand_seqs[k][t];
+                    tg_b[t] = if (t >= v.ans_start and t < t_end) ch else -1;
+                    if (t + 1 < L_rep) in_b[t + 1] = ch;
+                }
+            }
+            try self.model.setBatch(self.inputs[0 .. n_pass * L_rep], self.targets[0 .. n_pass * L_rep]);
+            try self.model.forward(false);
+            try self.model.getLosses(self.losses[0 .. n_pass * L_rep]);
+
+            var acc: usize = 0;
+            for (0..n_pass) |p| {
+                const k = pass_idx[p];
+                const v = verdicts[k];
+                var s_nll: f64 = 0;
+                const an = v.ans_end - v.ans_start;
+                for (v.ans_start..v.ans_end) |rt| s_nll += @as(f64, self.losses[p * L_rep + rt]);
+                const bpb_no = if (an > 0) (s_nll / @as(f64, @floatFromInt(an))) * inv_ln2 else 0.0;
+                if (bpb_ctx[p] > 1.8) {
+                    res.n_rej_conf += 1;
+                    continue;
+                }
+                const gain = bpb_no - bpb_ctx[p];
+                if (gain < @as(f64, min_gain_bpb)) {
+                    res.n_rej_gain += 1;
+                    continue;
+                }
+                @memcpy(dst_bytes[acc * L_rep ..][0..L_rep], cand_seqs[k][0..L_rep]);
+                dst_plens[acc] = v.ans_start;
+                dst_tends[acc] = @min(L_rep, v.ans_end + 1);
+                if (is_unlearn) {
+                    try self.model.dev.copy(f32, dst_tl.slice(acc * L_rep * 256, L_rep * 256), self.model.logits.slice(p * L_rep * 256, L_rep * 256));
+                } else if (acc != p) {
+                    try self.model.dev.copy(f32, dst_tl.slice(acc * L_rep * 256, L_rep * 256), dst_tl.slice(p * L_rep * 256, L_rep * 256));
+                }
+                res.gain_sum += gain;
+                if (v.target_hop_hit) res.n_bridge_grounded += 1;
+                if (acc == 0) {
+                    const sl = @min(res.sample_buf.len, @min(L_rep, v.ans_end));
+                    @memcpy(res.sample_buf[0..sl], cand_seqs[k][0..sl]);
+                    res.sample_len = sl;
+                }
+                acc += 1;
+            }
+            res.n_accepted = acc;
+            return res;
+        }
+
+        /// N41 compute in-context teacher logits `f(student_seq | [A, B, (C)]; θ_0, M = 0)` for a declarative bridge slice.
+        fn computeCtxTeacherLogits(
+            self: *Self,
+            src_a: []const u8,
+            opt_b1: ?[]const u8,
+            opt_b2: ?[]const u8,
+            student_seq: []const u8,
+            p_len: usize,
+            p0: ops.Buf,
+            p0_f16: gpu.Buffer(u16),
+            dst_tl: ops.Buf,
+        ) !bool {
+            const L_rep = student_seq.len;
+            const L_ctx_cap: usize = @min(@as(usize, 464), @min(self.N, self.T -| L_rep));
+            if (L_ctx_cap < 64) return false;
+            var ctx_raw: [512]u8 = undefined;
+            const ctx_len = buildTeacherContext(src_a, opt_b1, opt_b2, ctx_raw[0..L_ctx_cap]);
+            if (ctx_len < 24) return false;
+            const L_ctx_pad = ctx_len + 2;
+            const L_tot = L_ctx_pad + L_rep;
+            if (L_tot > self.inputs.len or L_tot > self.model.max_n) return false;
+
+            const saved_p = self.model.params;
+            const saved_p16 = self.model.opt.params_f16;
+            const saved_ad = if (comptime M == bdet.Model) (if (self.model.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false) else false;
+            self.model.params = p0;
+            self.model.opt.params_f16 = p0_f16;
+            if (p0_f16.ptr != 0) self.model.dev.bindParamsShadow(p0, p0_f16);
+            if (comptime M == bdet.Model) self.model.setAddonActive(false);
+            defer {
+                self.model.params = saved_p;
+                self.model.opt.params_f16 = saved_p16;
+                if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
+                if (comptime M == bdet.Model) self.model.setAddonActive(saved_ad);
+            }
+
+            try self.model.resetMem();
+            self.model.setShape(1, L_tot);
+            self.model.setMemMode(1, L_tot, false);
+            self.inputs[0] = @intCast(cfgmod.bos);
+            for (0..L_tot) |t| {
+                const ch: u8 = if (t < ctx_len) ctx_raw[t] else if (t < L_ctx_pad) '\n' else student_seq[t - L_ctx_pad];
+                if (t >= L_ctx_pad) {
+                    const rt = t - L_ctx_pad;
+                    self.targets[t] = if (rt < p_len) -1 else ch;
+                } else {
+                    self.targets[t] = -1;
+                }
+                if (t + 1 < L_tot) self.inputs[t + 1] = ch;
+            }
+            try self.model.setBatch(self.inputs[0..L_tot], self.targets[0..L_tot]);
+            try self.model.forward(false);
+            try self.model.dev.copy(f32, dst_tl.slice(0, L_rep * 256), self.model.logits.slice(L_ctx_pad * 256, L_rep * 256));
+            return true;
+        }
+
         /// Score probes (forward only) in batches of B; results into `out`. `prefix[x]`, if given and
         /// not null, replaces the first half of probe ids[x] by that stream document (`retrieve`).
         fn scoreProbes(self: *Self, ids: []const usize, results: []Tally, prefix: ?[]const ?usize, fm_state: ?ops.Buf, probes_info: []const ProbeInfo, epi_store: ?*const episodic.Store, epi_gate_fm: bool, epi_moe_scale: f32) !void {
@@ -1702,13 +2274,14 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const n_init_anc: usize = P_anc;
     if (o.method == .consolidate) {
         const kv_b_max: usize = @max(@as(usize, 1), @min(@as(usize, 16), @min(b_gen_cap, @max(R_rep, P_anc))));
-        const kv_t_max: usize = if (comptime M == bdet.Model) (if (o.addon.enabled() and o.addon.center) @max(L_rep, @min(@as(usize, 512) + ws.tag_len, N)) else L_rep) else L_rep;
+        var kv_t_max: usize = if (comptime M == bdet.Model) (if (o.addon.enabled() and o.addon.center) @max(L_rep, @min(@as(usize, 512) + ws.tag_len, N)) else L_rep) else L_rep;
+        if (o.sleep_synth) kv_t_max = @max(kv_t_max, @min(T, @as(usize, 512) + L_rep));
         kv_cache = try model.initKvCache(kv_b_max, kv_t_max);
         if (o.dream_cfg > 0.0 or (n_self_anc > 0 and o.self_anchor_cfg > 0.0) or o.revision_unlearn > 0.0) {
             kv_ref_cache = try model.initKvCache(kv_b_max, L_rep);
         }
     }
-    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.router_clip > 0 or o.expert_stiff > 0 or o.epi_copy_anchor or (o.epi_cap > 0 and o.epi_delta_alpha < 1.0) or o.revision_unlearn > 0 or (o.bridge_consolidate and o.bridge_semantic) or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
+    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.router_clip > 0 or o.expert_stiff > 0 or o.epi_copy_anchor or (o.epi_cap > 0 and o.epi_delta_alpha < 1.0) or o.revision_unlearn > 0 or (o.bridge_consolidate and o.bridge_semantic) or o.sleep_synth or o.ctx_distill_bridge or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
     var params_0: ?ops.Buf = null;
     defer if (params_0) |p0| dev.free(p0);
     var params_0_f16: gpu.Buffer(u16) = .{};
@@ -1754,6 +2327,20 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     var con_bridge_rev_links: u64 = 0;
     var con_bridge_sem_links: u64 = 0;
     var con_bridge_unlearns: u64 = 0;
+    var con_bridge_ctx_distilled: u64 = 0;
+    // N41 sleep-time QA synthesis diagnostics
+    var synth_tried: u64 = 0;
+    var synth_accepted: u64 = 0;
+    var synth_rej_fmt: u64 = 0;
+    var synth_rej_echo: u64 = 0;
+    var synth_rej_ground: u64 = 0;
+    var synth_rej_conf: u64 = 0;
+    var synth_rej_gain: u64 = 0;
+    var synth_bridge_grounded: u64 = 0;
+    var synth_evict_accepted: u64 = 0;
+    var synth_rev_unlearns: u64 = 0;
+    var synth_gain_sum: f64 = 0;
+    var synth_logged_samples: u64 = 0;
     var addon_id_skips: u64 = 0;
     var moe_stiff_d: ?ops.Buf = null;
     defer if (moe_stiff_d) |sb| dev.free(sb);
@@ -1882,6 +2469,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const rep_scratch = try arena.alloc(usize, S + 1);
     const rep_bytes = try arena.alloc(u8, R_rep * L_rep);
     const rep_prompt_lens = try arena.alloc(usize, R_rep);
+    const rep_target_ends = try arena.alloc(usize, R_rep);
     const P_dream: usize = if (o.method == .consolidate and is_dream and o.dream_refresh > 1) @max(R_rep, @min(@as(usize, 8), b_gen_cap)) else 0;
     const dream_pool_bytes = try arena.alloc(u8, P_dream * L_rep);
     var dream_pool_valid: bool = false;
@@ -1951,6 +2539,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
     if (o.bridge_consolidate) try log.print(", BridgeConsolidate{s}", .{if (o.bridge_semantic) "+Semantic" else ""});
     if (o.evict_consolidate) try log.print(", EvictConsolidate(topQ_surp>={d:.2}, batch={d}, min_hits={d}, unstiff={d:.2})", .{ o.evict_surp_thresh, o.evict_batch, o.evict_min_hits, o.evict_unstiff });
+    if (o.sleep_synth or o.sleep_pin_all or o.ctx_distill_bridge) try log.print(", SleepSynth(qa={s} k={d} w={d:.1} a={d:.2} gain>={d:.2}{s}{s})", .{
+        if (o.sleep_synth) "on" else "off", o.sleep_synth_seqs, o.sleep_synth_weight, o.sleep_synth_alpha, o.sleep_synth_gain,
+        if (o.sleep_pin_all) "+pinAll" else "", if (o.ctx_distill_bridge) "+ctxBridge" else "",
+    });
     if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} sigp={d:.1} cbpb={d:.2} fbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.sig_power, o.addon.claim_bpb, o.addon.fork_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
@@ -2551,9 +3143,15 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         }
                         // 1. Build replay batch: current doc slices OR N40b dedicated evicted-episode flush slices + cue-prompted replay / BOS dreaming.
                         const t_dr0 = Io.Clock.awake.now(io);
+                        @memset(rep_target_ends, L_rep);
+                        var rep_is_synth: [32]bool = @splat(false);
+                        var rep_has_ctx_teacher: [32]bool = @splat(false);
+                        const tl_all = teacher_logits_all.?;
                         const cur_base: usize = if (has_cur and !is_evict_pass) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
                         var gen_start: usize = cur_base;
                         var bridge_slot: ?usize = null;
+                        var found_b1_data: ?[]const u8 = null;
+                        var found_b2_data: ?[]const u8 = null;
                         if (cur_base > 0) {
                             const cur_is_intro = hasHeader(stream_cls[i * N ..][0..N]);
                             const cur_cue: []const u8 = if (o.cur_title_cue) blk: {
@@ -2599,31 +3197,97 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     };
                                     if (b1_opt) |b1| {
                                         const b2_opt = if (!is_rev_bridge and !is_sem_bridge) es.queryForwardBridge(b1.data, &.{ tag, b1.tag }) else null;
+                                        found_b1_data = b1.data;
+                                        found_b2_data = if (b2_opt) |b2| b2.data else null;
                                         const target_bs: ?usize = if (cur_base >= 2) (cur_base - 1) else if (n_sel >= 2) @as(usize, 1) else null;
                                         if (target_bs) |bs| {
-                                            rep_prompt_lens[bs] = fillBridgeSlice(cur_doc_bytes, b1.data, if (b2_opt) |b2| b2.data else null, L_rep, rep_bytes[bs * L_rep ..][0..L_rep]);
+                                            rep_prompt_lens[bs] = fillBridgeSlice(cur_doc_bytes, b1.data, found_b2_data, L_rep, rep_bytes[bs * L_rep ..][0..L_rep]);
                                             bridge_slot = bs;
                                             if (bs >= gen_start) gen_start = bs + 1;
                                             con_bridge_links += 1;
                                             if (is_rev_bridge) con_bridge_rev_links += 1;
                                             if (is_sem_bridge) con_bridge_sem_links += 1;
                                             if (b2_opt != null) con_bridge_hop3 += 1;
+                                            if (o.ctx_distill_bridge and params_0 != null) {
+                                                if (try drv.computeCtxTeacherLogits(cur_doc_bytes, b1.data, found_b2_data, rep_bytes[bs * L_rep ..][0..L_rep], rep_prompt_lens[bs], params_0.?, params_0_f16, tl_all.slice(bs * L_rep * 256, L_rep * 256))) {
+                                                    rep_has_ctx_teacher[bs] = true;
+                                                    con_bridge_ctx_distilled += 1;
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
+                            // N41 Sleep-Time Grounded QA Synthesis & In-Context Distillation on new worlds, revisions, and bridged docs.
+                            // Reserve trailing slots if `is_rev_pass` needs revision-unlearn slots.
+                            const rev_reserve: usize = if (is_rev_pass and o.revision_unlearn > 0.0) 3 else 0;
+                            if (o.sleep_synth and o.sleep_synth_seqs > 0 and params_0 != null and kv_cache != null and (is_new_world or is_rev_pass or found_b1_data != null)) {
+                                const avail_syn = (n_sel -| rev_reserve) -| gen_start;
+                                const want_syn = @min(o.sleep_synth_seqs, avail_syn);
+                                if (want_syn > 0) {
+                                    const sres = try drv.synthesizeContextQa(
+                                        cur_doc_bytes,
+                                        found_b1_data,
+                                        found_b2_data,
+                                        cur_doc_bytes[0..ws.tag_len],
+                                        L_rep,
+                                        want_syn,
+                                        o.sleep_synth_gain,
+                                        false,
+                                        params_0.?,
+                                        params_0_f16,
+                                        &kv_cache.?,
+                                        &rng,
+                                        step_logits_h,
+                                        rep_bytes[gen_start * L_rep .. (gen_start + want_syn) * L_rep],
+                                        rep_prompt_lens[gen_start .. gen_start + want_syn],
+                                        rep_target_ends[gen_start .. gen_start + want_syn],
+                                        tl_all.slice(gen_start * L_rep * 256, want_syn * L_rep * 256),
+                                    );
+                                    synth_tried += sres.n_tried;
+                                    synth_accepted += sres.n_accepted;
+                                    synth_rej_fmt += sres.n_rej_fmt;
+                                    synth_rej_echo += sres.n_rej_echo;
+                                    synth_rej_ground += sres.n_rej_ground;
+                                    synth_rej_conf += sres.n_rej_conf;
+                                    synth_rej_gain += sres.n_rej_gain;
+                                    synth_bridge_grounded += sres.n_bridge_grounded;
+                                    synth_gain_sum += sres.gain_sum;
+                                    for (0..sres.n_accepted) |si| {
+                                        rep_is_synth[gen_start + si] = true;
+                                        rep_has_ctx_teacher[gen_start + si] = true;
+                                    }
+                                    gen_start += sres.n_accepted;
+                                    if (sres.n_accepted > 0 and sres.sample_len > 0 and (synth_logged_samples < 8 or synth_accepted % 64 == 0)) {
+                                        synth_logged_samples += 1;
+                                        var s_txt: [160]u8 = undefined;
+                                        const sl = @min(s_txt.len, sres.sample_len);
+                                        for (0..sl) |ci_s| {
+                                            const ch = sres.sample_buf[ci_s];
+                                            s_txt[ci_s] = if (ch >= 32 and ch < 127) ch else if (ch == '\n') '|' else '?';
+                                        }
+                                        try log.print("  sleep-synth #{d} (doc {d}, gain={d:.2} bpb{s}): \"{s}\"\n", .{
+                                            synth_accepted, i + 1, sres.gain_sum / @as(f64, @floatFromInt(sres.n_accepted)),
+                                            if (sres.n_bridge_grounded > 0) ", bridge-hit" else "", s_txt[0..sl],
+                                        });
+                                        try log.flush();
+                                    }
+                                }
+                            }
                         }
-                        // N40b dedicated eviction-flush pass: drain queued high-surprisal evicted episodes (+ their bridges)
-                        // into `rep_bytes[0..n_ev_slots]` with zero dream-rollout overhead, protected by `A_anc` functional anchors.
+                        // N40b dedicated eviction-flush pass: drain queued high-surprisal evicted episodes (+ their bridges
+                        // and optional N41 sleep-time grounded QAs) with zero dream-rollout overhead, protected by `A_anc` anchors.
                         const ev_slot_start: usize = gen_start;
                         var n_ev_slots: usize = 0;
                         if (is_evict_pass and evict_queue.items.len > 0) {
                             const max_ev_slots = n_sel -| gen_start;
+                            var ev_popped_items: [8]EvictItem = undefined;
                             var n_ev_popped: usize = 0;
                             for (evict_queue.items) |*item| {
                                 if (n_ev_slots >= max_ev_slots) break;
                                 const s_ev = gen_start + n_ev_slots;
                                 rep_prompt_lens[s_ev] = fillEvictSlice(item, L_rep, rep_bytes[s_ev * L_rep ..][0..L_rep]);
+                                if (n_ev_popped < ev_popped_items.len) ev_popped_items[n_ev_popped] = item.*;
                                 n_ev_slots += 1;
                                 n_ev_popped += 1;
                                 evict_consolidated += 1;
@@ -2631,6 +3295,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     const s_eb = gen_start + n_ev_slots;
                                     const b2_opt: ?[]const u8 = if (item.bridge2_len > ws.tag_len) item.bridge2[0..item.bridge2_len] else null;
                                     rep_prompt_lens[s_eb] = fillBridgeSlice(item.data[0..item.len], item.bridge[0..item.bridge_len], b2_opt, L_rep, rep_bytes[s_eb * L_rep ..][0..L_rep]);
+                                    if (o.ctx_distill_bridge and params_0 != null) {
+                                        if (try drv.computeCtxTeacherLogits(item.data[0..item.len], item.bridge[0..item.bridge_len], b2_opt, rep_bytes[s_eb * L_rep ..][0..L_rep], rep_prompt_lens[s_eb], params_0.?, params_0_f16, tl_all.slice(s_eb * L_rep * 256, L_rep * 256))) {
+                                            rep_has_ctx_teacher[s_eb] = true;
+                                            con_bridge_ctx_distilled += 1;
+                                        }
+                                    }
                                     n_ev_slots += 1;
                                     evict_bridges_consolidated += 1;
                                 }
@@ -2639,6 +3309,50 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 try evict_queue.replaceRange(gpa, 0, n_ev_popped, &.{});
                             }
                             gen_start += n_ev_slots;
+                            // N41 synthesize 1 grounded QA per evicted victim into remaining free flush slots before eviction!
+                            if (o.sleep_synth and o.sleep_synth_seqs > 0 and params_0 != null and kv_cache != null and gen_start < n_sel) {
+                                for (0..@min(n_ev_popped, ev_popped_items.len)) |ei| {
+                                    if (gen_start >= n_sel) break;
+                                    const it_e = &ev_popped_items[ei];
+                                    if (it_e.len <= ws.tag_len + 8) continue;
+                                    const eb1: ?[]const u8 = if (it_e.bridge_len > ws.tag_len) it_e.bridge[0..it_e.bridge_len] else null;
+                                    const eb2: ?[]const u8 = if (it_e.bridge2_len > ws.tag_len) it_e.bridge2[0..it_e.bridge2_len] else null;
+                                    const sres = try drv.synthesizeContextQa(
+                                        it_e.data[0..it_e.len],
+                                        eb1,
+                                        eb2,
+                                        it_e.data[0..ws.tag_len],
+                                        L_rep,
+                                        1,
+                                        o.sleep_synth_gain,
+                                        false,
+                                        params_0.?,
+                                        params_0_f16,
+                                        &kv_cache.?,
+                                        &rng,
+                                        step_logits_h,
+                                        rep_bytes[gen_start * L_rep .. (gen_start + 1) * L_rep],
+                                        rep_prompt_lens[gen_start .. gen_start + 1],
+                                        rep_target_ends[gen_start .. gen_start + 1],
+                                        tl_all.slice(gen_start * L_rep * 256, L_rep * 256),
+                                    );
+                                    synth_tried += sres.n_tried;
+                                    synth_accepted += sres.n_accepted;
+                                    synth_evict_accepted += sres.n_accepted;
+                                    synth_rej_fmt += sres.n_rej_fmt;
+                                    synth_rej_echo += sres.n_rej_echo;
+                                    synth_rej_ground += sres.n_rej_ground;
+                                    synth_rej_conf += sres.n_rej_conf;
+                                    synth_rej_gain += sres.n_rej_gain;
+                                    synth_bridge_grounded += sres.n_bridge_grounded;
+                                    synth_gain_sum += sres.gain_sum;
+                                    if (sres.n_accepted > 0) {
+                                        rep_is_synth[gen_start] = true;
+                                        rep_has_ctx_teacher[gen_start] = true;
+                                        gen_start += 1;
+                                    }
+                                }
+                            }
                             n_sel = gen_start;
                         }
                         if (n_sel == 0) continue;
@@ -2766,6 +3480,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         const u_slot: usize = if (n_sel > 0) n_sel - 1 else 0;
                         var has_rev_unlearn2 = false;
                         const u_slot2: usize = if (n_sel >= 2) n_sel - 2 else 0;
+                        var has_rev_unlearn3 = false;
+                        const u_slot3: usize = if (n_sel >= 3) n_sel - 3 else 0;
                         if (has_rev_unlearn) {
                             con_rev_unlearn_cycles += 1;
                             const dst_u = rep_bytes[u_slot * L_rep ..][0..L_rep];
@@ -2779,19 +3495,51 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 }
                                 // N37 Sleep-Time Ripple Unlearning: trace the stale bridge chain from superseded `old_ep`
                                 // (`Org_v1 -> Dir_v1 [-> Uni_v1]`) and distill it back to `θ_0 (M = 0)` as well!
+                                var stale_b1_data: ?[]const u8 = null;
+                                var stale_b2_data: ?[]const u8 = null;
                                 if (o.bridge_consolidate) {
                                     if (epi_store) |*es| {
                                         if (es.queryForwardBridge(stale_ep_buf[0..stale_ep_len], &.{tag})) |old_b1| {
                                             const old_b2_opt = es.queryForwardBridge(old_b1.data, &.{ tag, old_b1.tag });
+                                            stale_b1_data = old_b1.data;
+                                            stale_b2_data = if (old_b2_opt) |b2| b2.data else null;
                                             if (n_sel >= gen_start + 2 and (bridge_slot == null or u_slot2 != bridge_slot.?)) {
-                                                rep_prompt_lens[u_slot2] = fillBridgeSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, if (old_b2_opt) |b2| b2.data else null, L_rep, rep_bytes[u_slot2 * L_rep ..][0..L_rep]);
+                                                rep_prompt_lens[u_slot2] = fillBridgeSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, stale_b2_data, L_rep, rep_bytes[u_slot2 * L_rep ..][0..L_rep]);
                                                 has_rev_unlearn2 = true;
                                                 con_bridge_unlearns += 1;
                                             } else {
-                                                rep_prompt_lens[u_slot] = fillBridgeSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, if (old_b2_opt) |b2| b2.data else null, L_rep, dst_u);
+                                                rep_prompt_lens[u_slot] = fillBridgeSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, stale_b2_data, L_rep, dst_u);
                                                 con_bridge_unlearns += 1;
                                             }
                                         }
+                                    }
+                                }
+                                // N41 Counterfactual Revision QA Unlearning: synthesize a stale v1 QA from `[old_ep, old_b1, (old_b2)]`
+                                // and distill its Answer_v1 span back to no-context `θ_0 (M = 0)` to surgically erase stale QA mappings!
+                                if (o.sleep_synth and kv_cache != null and n_sel >= gen_start + 3 and u_slot3 >= gen_start) {
+                                    const ures = try drv.synthesizeContextQa(
+                                        stale_ep_buf[0..stale_ep_len],
+                                        stale_b1_data,
+                                        stale_b2_data,
+                                        stale_ep_buf[0..ws.tag_len],
+                                        L_rep,
+                                        1,
+                                        o.sleep_synth_gain,
+                                        true,
+                                        params_0.?,
+                                        params_0_f16,
+                                        &kv_cache.?,
+                                        &rng,
+                                        step_logits_h,
+                                        rep_bytes[u_slot3 * L_rep .. (u_slot3 + 1) * L_rep],
+                                        rep_prompt_lens[u_slot3 .. u_slot3 + 1],
+                                        rep_target_ends[u_slot3 .. u_slot3 + 1],
+                                        tl_all.slice(u_slot3 * L_rep * 256, L_rep * 256),
+                                    );
+                                    if (ures.n_accepted > 0) {
+                                        has_rev_unlearn3 = true;
+                                        rep_has_ctx_teacher[u_slot3] = true;
+                                        synth_rev_unlearns += 1;
                                     }
                                 }
                             } else if (old_cue_len > ws.tag_len) {
@@ -2810,22 +3558,27 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
 
                         // 2. Teacher forward pass (θ_snap, M active, do_write = false) -> teacher_logits_all
                         const t_tr0 = Io.Clock.awake.now(io);
-                        const tl_all = teacher_logits_all.?;
                         const n_mbs = (n_sel + b_step_max - 1) / b_step_max;
                         for (0..n_mbs) |mb| {
                             const s0 = mb * b_step_max;
                             const bn = @min(b_step_max, n_sel - s0);
+                            var need_fm_mb = sel_active;
+                            for (0..bn) |b| {
+                                if (!rep_has_ctx_teacher[s0 + b]) need_fm_mb = true;
+                            }
+                            if (!need_fm_mb) continue;
                             try drv.replicateMem(ms, bn);
                             model.setShape(bn, L_rep);
                             model.setMemMode(bn, L_rep, false);
                             for (0..bn) |b| {
                                 const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
                                 const p_len = rep_prompt_lens[s0 + b];
+                                const t_end = rep_target_ends[s0 + b];
                                 const in_b = inputs[b * L_rep ..][0..L_rep];
                                 const tg_b = targets[b * L_rep ..][0..L_rep];
                                 in_b[0] = @intCast(cfgmod.bos);
                                 for (0..L_rep) |t| {
-                                    tg_b[t] = if (t < p_len) -1 else seq_b[t];
+                                    tg_b[t] = if (t < p_len or t >= t_end) -1 else seq_b[t];
                                     if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
                                 }
                             }
@@ -2844,7 +3597,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             };
                             try model.forward(false);
                             con_teacher_bytes += bn * L_rep;
-                            try dev.copy(f32, tl_all.slice(s0 * L_rep * 256, bn * L_rep * 256), model.logits.slice(0, bn * L_rep * 256));
+                            for (0..bn) |b| {
+                                if (!rep_has_ctx_teacher[s0 + b]) {
+                                    try dev.copy(f32, tl_all.slice((s0 + b) * L_rep * 256, L_rep * 256), model.logits.slice(b * L_rep * 256, L_rep * 256));
+                                }
+                            }
                             if (sel_active) {
                                 if (comptime M == gpt.Model) {
                                     try dev.download(i32, tok_banks_h[s0 * L_rep * topk_u ..][0 .. bn * L_rep * topk_u], model.fm.topk_idx.slice(0, bn * L_rep * topk_u));
@@ -2919,11 +3676,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 for (0..bn) |b| {
                                     const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[s0 + b];
+                                    const t_end = rep_target_ends[s0 + b];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
                                     const tg_b = targets[b * L_rep ..][0..L_rep];
                                     in_b[0] = @intCast(cfgmod.bos);
                                     for (0..L_rep) |t| {
-                                        tg_b[t] = if (t < p_len) -1 else seq_b[t];
+                                        tg_b[t] = if (t < p_len or t >= t_end) -1 else seq_b[t];
                                         if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
                                     }
                                 }
@@ -2938,7 +3696,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 });
                                 try model.getLosses(kl_before_h[s0 * L_rep ..][0..n_tok]);
                             }
-                            for (0..n_sel) |r| for (rep_prompt_lens[r]..L_rep) |t| {
+                            for (0..n_sel) |r| for (rep_prompt_lens[r]..rep_target_ends[r]) |t| {
                                 const kl_v = kl_before_h[r * L_rep + t];
                                 con_kl_before_sum += kl_v;
                                 con_kl_tokens += 1;
@@ -2989,6 +3747,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             var tl_step_buf_cur: ops.Buf = undefined;
                             var slot_is_cur: [32]bool = @splat(false);
                             var slot_is_evict: [32]bool = @splat(false);
+                            var slot_is_synth: [32]bool = @splat(false);
+                            var slot_is_ctx_bridge: [32]bool = @splat(false);
                             var slot_is_unlearn: [32]bool = @splat(false);
                             if (A_anc == 0) {
                                 const mb = step % n_mbs;
@@ -2997,17 +3757,20 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     const s_idx = s0 + b;
                                     slot_is_cur[b] = (has_real_slots and (s_idx < gen_start or (bridge_slot != null and s_idx == bridge_slot.?)));
                                     slot_is_evict[b] = (n_ev_slots > 0 and s_idx >= ev_slot_start and s_idx < ev_slot_end);
-                                    slot_is_unlearn[b] = (has_rev_unlearn and s_idx == u_slot) or (has_rev_unlearn2 and s_idx == u_slot2);
+                                    slot_is_synth[b] = rep_is_synth[s_idx];
+                                    slot_is_ctx_bridge[b] = (!rep_is_synth[s_idx] and rep_has_ctx_teacher[s_idx]);
+                                    slot_is_unlearn[b] = (has_rev_unlearn and s_idx == u_slot) or (has_rev_unlearn2 and s_idx == u_slot2) or (has_rev_unlearn3 and s_idx == u_slot3);
                                     const seq_b = rep_bytes[s_idx * L_rep ..][0..L_rep];
-                                    const p_len = rep_prompt_lens[s0 + b];
+                                    const p_len = rep_prompt_lens[s_idx];
+                                    const t_end = rep_target_ends[s_idx];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
                                     const tg_b = targets[b * L_rep ..][0..L_rep];
                                     in_b[0] = @intCast(cfgmod.bos);
                                     for (0..L_rep) |t| {
-                                        tg_b[t] = if (t < p_len) -1 else seq_b[t];
+                                        tg_b[t] = if (t < p_len or t >= t_end) -1 else seq_b[t];
                                         if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
                                     }
-                                    n_act += L_rep - p_len;
+                                    n_act += t_end -| p_len;
                                 }
                                 tl_step_buf_cur = tl_all.slice(s0 * L_rep * 256, n_tok * 256);
                             } else {
@@ -3015,15 +3778,21 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const al_pool = anc_logits_pool.?;
                                 const seq_elems = L_rep * 256;
                                 const pin_cur = (((o.replay_mode == .gen_cur or o.replay_mode == .dream_cur) and o.cur_per_step) or is_evict_pass) and gen_start > 0;
-                                const n_pin: usize = if (is_evict_pass) @min(bn_rep, gen_start) else 1;
+                                const unl_res_b: usize = if (has_rev_unlearn and bn_rep > 1) 1 else 0;
+                                const n_pin: usize = if (is_evict_pass or o.sleep_pin_all) @min(bn_rep -| unl_res_b, gen_start) else 1;
+                                const n_unl_slots: usize = @as(usize, @intFromBool(has_rev_unlearn)) + @as(usize, @intFromBool(has_rev_unlearn2)) + @as(usize, @intFromBool(has_rev_unlearn3));
                                 for (0..bn_rep) |b| {
                                     const r_idx: usize = if (pin_cur and b < n_pin) blk: {
                                         const idx = cur_cursor % gen_start;
                                         cur_cursor += 1;
                                         break :blk idx;
-                                    } else if (has_rev_unlearn and pin_cur and b == n_pin)
-                                        (if (has_rev_unlearn2 and (step % 2 == 1)) u_slot2 else u_slot)
-                                    else if (pin_cur and n_sel > gen_start) blk: {
+                                    } else if (has_rev_unlearn and pin_cur and b == n_pin) blk_u: {
+                                        const ui = step % @max(@as(usize, 1), n_unl_slots);
+                                        if (ui == 2 and has_rev_unlearn3) break :blk_u u_slot3;
+                                        if (ui == 1 and has_rev_unlearn2) break :blk_u u_slot2;
+                                        if (ui == 1 and !has_rev_unlearn2 and has_rev_unlearn3) break :blk_u u_slot3;
+                                        break :blk_u u_slot;
+                                    } else if (pin_cur and n_sel > gen_start) blk: {
                                         const idx = gen_start + (rep_cursor % (n_sel - gen_start));
                                         rep_cursor += 1;
                                         break :blk idx;
@@ -3034,17 +3803,20 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     };
                                     slot_is_cur[b] = (has_real_slots and (r_idx < gen_start or (bridge_slot != null and r_idx == bridge_slot.?)));
                                     slot_is_evict[b] = (n_ev_slots > 0 and r_idx >= ev_slot_start and r_idx < ev_slot_end);
-                                    slot_is_unlearn[b] = (has_rev_unlearn and r_idx == u_slot) or (has_rev_unlearn2 and r_idx == u_slot2);
+                                    slot_is_synth[b] = rep_is_synth[r_idx];
+                                    slot_is_ctx_bridge[b] = (!rep_is_synth[r_idx] and rep_has_ctx_teacher[r_idx]);
+                                    slot_is_unlearn[b] = (has_rev_unlearn and r_idx == u_slot) or (has_rev_unlearn2 and r_idx == u_slot2) or (has_rev_unlearn3 and r_idx == u_slot3);
                                     const seq_b = rep_bytes[r_idx * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[r_idx];
+                                    const t_end = rep_target_ends[r_idx];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
                                     const tg_b = targets[b * L_rep ..][0..L_rep];
                                     in_b[0] = @intCast(cfgmod.bos);
                                     for (0..L_rep) |t| {
-                                        tg_b[t] = if (t < p_len) -1 else seq_b[t];
+                                        tg_b[t] = if (t < p_len or t >= t_end) -1 else seq_b[t];
                                         if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
                                     }
-                                    n_act += L_rep - p_len;
+                                    n_act += t_end -| p_len;
                                     try dev.copy(f32, st_buf.slice(b * seq_elems, seq_elems), tl_all.slice(r_idx * seq_elems, seq_elems));
                                 }
                                 const base_pool_len = if (anc_has_self_pool and n_self_anc > 0) n_base_anc else n_init_anc;
@@ -3120,8 +3892,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 if (addon_moe) |*am| am.active_batch_limit = 0;
                             };
                             try model.forward(false);
-                            const gscale: f32 = 1.0 / @as(f32, @floatFromInt(n_act));
-                            const mixed_cur_gen = (o.replay_mode == .gen_cur or o.replay_mode == .dream_cur or n_ev_slots > 0);
+                            const gscale: f32 = 1.0 / @as(f32, @floatFromInt(@max(@as(usize, 1), n_act)));
+                            const mixed_cur_gen = (o.replay_mode == .gen_cur or o.replay_mode == .dream_cur or n_ev_slots > 0 or o.sleep_synth or o.ctx_distill_bridge);
                             if (A_anc == 0 and !mixed_cur_gen and !has_rev_unlearn) {
                                 try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
                                     model.logits.ptr, tl_step_buf_cur.ptr, model.targets.ptr, model.loss_tok.ptr,
@@ -3131,15 +3903,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             } else {
                                 if (mixed_cur_gen or has_rev_unlearn) {
                                     // Apply distill_alpha & surp_thresh only to real current/evicted docs; pure soft KL on generated/dreamed replay;
-                                    // evicted slots always keep at least alpha >= 0.5 CE supervision since old episodes have decayed from FastMem;
+                                    // N41 sleep-synth slots use in-context soft KL + CE (`sleep_synth_alpha`) weighted by `sleep_synth_weight`;
+                                    // N41 ctx-distilled bridge slots blend in-context teacher KL + CE (`sleep_synth_alpha`);
                                     // revision-unlearn slots use pure soft KL to θ_0 weighted by `o.revision_unlearn` (never masked).
                                     for (0..bn_rep) |b| {
                                         const row0 = b * L_rep;
                                         const is_unl = slot_is_unlearn[b];
-                                        const a_b: f32 = if (is_unl) 0.0 else if (slot_is_evict[b]) @max(o.distill_alpha, 0.5) else if (slot_is_cur[b] or !mixed_cur_gen) o.distill_alpha else 0.0;
-                                        const s_b: f32 = if (is_unl) 0.0 else if (slot_is_cur[b] or !mixed_cur_gen) o.surp_thresh else 0.0;
-                                        const kl_b: f32 = if (is_unl) 0.0 else o.kl_thresh;
-                                        const gs_b: f32 = if (is_unl) gscale * o.revision_unlearn else gscale;
+                                        const is_syn = slot_is_synth[b];
+                                        const is_cb = slot_is_ctx_bridge[b];
+                                        const a_b: f32 = if (is_unl) 0.0 else if (is_syn or is_cb) o.sleep_synth_alpha else if (slot_is_evict[b]) @max(o.distill_alpha, 0.5) else if (slot_is_cur[b] or !mixed_cur_gen) o.distill_alpha else 0.0;
+                                        const s_b: f32 = if (is_unl or is_syn or is_cb) 0.0 else if (slot_is_cur[b] or !mixed_cur_gen) o.surp_thresh else 0.0;
+                                        const kl_b: f32 = if (is_unl or is_syn or is_cb) 0.0 else o.kl_thresh;
+                                        const gs_b: f32 = if (is_unl) gscale * o.revision_unlearn else if (is_syn) gscale * o.sleep_synth_weight else gscale;
                                         try dev.launch(model.k.kl_distill, ops.grid1(L_rep * 32, 256), .{ 256, 1, 1 }, 0, .{
                                             model.logits.slice(row0 * 256, L_rep * 256).ptr,
                                             tl_step_buf_cur.slice(row0 * 256, L_rep * 256).ptr,
@@ -3270,11 +4045,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 for (0..bn) |b| {
                                     const seq_b = rep_bytes[(s0 + b) * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[s0 + b];
+                                    const t_end = rep_target_ends[s0 + b];
                                     const in_b = inputs[b * L_rep ..][0..L_rep];
                                     const tg_b = targets[b * L_rep ..][0..L_rep];
                                     in_b[0] = @intCast(cfgmod.bos);
                                     for (0..L_rep) |t| {
-                                        tg_b[t] = if (t < p_len) -1 else seq_b[t];
+                                        tg_b[t] = if (t < p_len or t >= t_end) -1 else seq_b[t];
                                         if (t + 1 < L_rep) in_b[t + 1] = seq_b[t];
                                     }
                                 }
@@ -3292,7 +4068,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             var cyc_ka: f64 = 0;
                             var cyc_sep: usize = 0;
                             var cyc_ntok: usize = 0;
-                            for (0..n_sel) |r| for (rep_prompt_lens[r]..L_rep) |t| {
+                            for (0..n_sel) |r| for (rep_prompt_lens[r]..rep_target_ends[r]) |t| {
                                 cyc_kb += kl_before_h[r * L_rep + t];
                                 cyc_ka += kl_after_h[r * L_rep + t];
                                 con_kl_after_sum += kl_after_h[r * L_rep + t];
@@ -3958,6 +4734,25 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldInt("evict_skipped_low_hits", evict_skipped_low_hits);
             try j.fieldInt("evict_flushes", evict_flushes);
             try j.fieldFloat("evict_mean_surp_bpb", if (evict_surp_n > 0) evict_surp_sum / @as(f64, @floatFromInt(evict_surp_n)) else 0.0);
+            try j.fieldBool("sleep_synth", o.sleep_synth);
+            try j.fieldInt("sleep_synth_seqs", o.sleep_synth_seqs);
+            try j.fieldFloat("sleep_synth_weight", o.sleep_synth_weight);
+            try j.fieldFloat("sleep_synth_gain", o.sleep_synth_gain);
+            try j.fieldFloat("sleep_synth_alpha", o.sleep_synth_alpha);
+            try j.fieldBool("sleep_pin_all", o.sleep_pin_all);
+            try j.fieldBool("ctx_distill_bridge", o.ctx_distill_bridge);
+            try j.fieldInt("bridge_ctx_distilled", con_bridge_ctx_distilled);
+            try j.fieldInt("synth_tried", synth_tried);
+            try j.fieldInt("synth_accepted", synth_accepted);
+            try j.fieldInt("synth_rej_fmt", synth_rej_fmt);
+            try j.fieldInt("synth_rej_echo", synth_rej_echo);
+            try j.fieldInt("synth_rej_ground", synth_rej_ground);
+            try j.fieldInt("synth_rej_conf", synth_rej_conf);
+            try j.fieldInt("synth_rej_gain", synth_rej_gain);
+            try j.fieldInt("synth_bridge_grounded", synth_bridge_grounded);
+            try j.fieldInt("synth_evict_accepted", synth_evict_accepted);
+            try j.fieldInt("synth_rev_unlearns", synth_rev_unlearns);
+            try j.fieldFloat("synth_mean_gain_bpb", if (synth_accepted > 0) synth_gain_sum / @as(f64, @floatFromInt(synth_accepted)) else 0.0);
             try j.fieldBool("epi_copy_anchor", o.epi_copy_anchor);
             try j.fieldInt("cue_bytes", cue_len_cfg);
             try j.fieldFloat("dream_cfg", o.dream_cfg);
@@ -4170,6 +4965,13 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try log.print("evict_consolidate: total={d} queued={d} consolidated={d} (bridges={d}, flushes={d}) skipped_surp={d} skipped_hits={d} mean_surp={d:.3} bpb\n", .{
                 evict_total, evict_queued, evict_consolidated, evict_bridges_consolidated, evict_flushes, evict_skipped_low_surp, evict_skipped_low_hits,
                 if (evict_surp_n > 0) evict_surp_sum / @as(f64, @floatFromInt(evict_surp_n)) else 0.0,
+            });
+        }
+        if (o.sleep_synth or o.ctx_distill_bridge) {
+            try log.print("sleep_synth: tried={d} accepted={d} (bridge_hit={d}, evict={d}, rev_unlearn={d}, ctx_bridges={d}) rej(fmt={d}, echo={d}, ground={d}, conf={d}, gain={d}) mean_gain={d:.3} bpb\n", .{
+                synth_tried, synth_accepted, synth_bridge_grounded, synth_evict_accepted, synth_rev_unlearns, con_bridge_ctx_distilled,
+                synth_rej_fmt, synth_rej_echo, synth_rej_ground, synth_rej_conf, synth_rej_gain,
+                if (synth_accepted > 0) synth_gain_sum / @as(f64, @floatFromInt(synth_accepted)) else 0.0,
             });
         }
         if (addon_moe) |*am| {
