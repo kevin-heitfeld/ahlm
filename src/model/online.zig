@@ -806,6 +806,9 @@ pub const Options = struct {
     sleep_pin_all: bool = false,
     /// N41 also context-distill declarative bridge slices (`fillBridgeSlice`) from in-context `θ_0([A, B, (C)])`.
     ctx_distill_bridge: bool = false,
+    /// N41b compile tag-free (`#000000\nTitle: <A>\n`) full deductive multi-hop chains `<A_s1> <B_s1> <C_s1>`
+    /// (and tag-free single-episode views on unbridged intros) into `SlowMoE` so tag-free test-time self-recall hits consolidated experts.
+    sleep_tagfree_chain: bool = false,
     /// N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`, `experts = 0` = off).
     addon: addonmod.AddonConfig = .{},
 };
@@ -892,61 +895,181 @@ fn trimRightWs(s: []const u8) []const u8 {
     return s[0..end];
 }
 
+fn stripPartSuffix(line: []const u8) []const u8 {
+    // Strip SQuAD section suffixes like ` (Part 9)` or ` (Part 34)` so QA synthesis never leaks `Part N` as an answer.
+    if (std.mem.lastIndexOf(u8, line, " (Part ")) |idx| {
+        if (line.len > idx + 8 and line[line.len - 1] == ')') {
+            var all_digits = true;
+            for (line[idx + 7 .. line.len - 1]) |ch| {
+                if (ch < '0' or ch > '9') {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (all_digits) return trimRightWs(line[0..idx]);
+        }
+    }
+    return line;
+}
+
 fn extractDocTitleLine(doc: []const u8) ?[]const u8 {
     const body = stripTagPrefix(doc);
     if (!std.mem.startsWith(u8, body, "Title: ")) return null;
     const nl = std.mem.indexOfScalar(u8, body, '\n') orelse body.len;
-    const line = trimRightWs(body[0..nl]);
+    const line = stripPartSuffix(trimRightWs(body[0..nl]));
     if (line.len <= 8 or line.len > 96) return null;
     return line;
 }
 
-/// Build compact tag-free in-context teacher prefix `[A]`, `[A\n\nB]`, or `[A\n\nB\n\nC]` into `out`.
+/// Extract clean body text strictly after the leading `#tag\n` and optional `Title: ...\n` line.
+fn extractBodyAfterTitle(doc: []const u8) []const u8 {
+    const b = trimRightWs(stripTagPrefix(doc));
+    if (std.mem.startsWith(u8, b, "Title: ")) {
+        if (std.mem.indexOfScalar(u8, b, '\n')) |nl| {
+            return trimRightWs(b[nl + 1 ..]);
+        }
+    }
+    return b;
+}
+
+/// Extract the first complete sentence (up to `max_len` bytes) from `text`.
+fn extractFirstSentence(text: []const u8, max_len: usize) []const u8 {
+    const lim = @min(text.len, max_len);
+    if (lim == 0) return text[0..0];
+    var i: usize = 0;
+    while (i < lim) : (i += 1) {
+        if (text[i] == '\n') return trimRightWs(text[0..i]);
+        if (text[i] == '.' and i >= 16 and (i + 1 >= lim or text[i + 1] == ' ' or text[i + 1] == '\n')) {
+            // Do not break after honorific `Dr.` / `Prof.` / `Mr.` / `St.`
+            const is_dr = (i >= 2 and text[i - 2] == 'D' and text[i - 1] == 'r');
+            const is_prof = (i >= 4 and std.mem.eql(u8, text[i - 4 .. i], "Prof"));
+            if (!is_dr and !is_prof) return trimRightWs(text[0 .. i + 1]);
+        }
+    }
+    return trimRightWs(text[0..lim]);
+}
+
+/// Copy tag-free passage body into `out`, stripping SQuAD `(Part N)` from its `Title:` line if present.
+fn copyCleanPassage(doc: []const u8, out: []u8) usize {
+    if (out.len == 0) return 0;
+    const body = trimRightWs(stripTagPrefix(doc));
+    if (std.mem.startsWith(u8, body, "Title: ")) {
+        if (std.mem.indexOfScalar(u8, body, '\n')) |nl| {
+            const clean_hdr = stripPartSuffix(trimRightWs(body[0..nl]));
+            var pos: usize = 0;
+            const nh = @min(clean_hdr.len, out.len);
+            @memcpy(out[0..nh], clean_hdr[0..nh]);
+            pos += nh;
+            if (pos < out.len) {
+                out[pos] = '\n';
+                pos += 1;
+            }
+            const rest = body[nl + 1 ..];
+            const nr = @min(rest.len, out.len -| pos);
+            @memcpy(out[pos .. pos + nr], rest[0..nr]);
+            return pos + nr;
+        }
+    }
+    const n = @min(body.len, out.len);
+    @memcpy(out[0..n], body[0..n]);
+    return n;
+}
+
+/// N41b Tag-free deductive multi-hop chain synthesizer: writes `#000000\nTitle: <CleanTitle(A)>\n`
+/// followed by `<A_sent1> <B_sent1> <C_body>` (or clean `A_body` when unbridged) into `dst[0..L_rep]`.
+/// Returns `prompt_len` (end of `#000000\nTitle: <A>\n`).
+fn fillTagFreeDeductiveSlice(src_a: []const u8, opt_b1: ?[]const u8, opt_b2: ?[]const u8, L_rep: usize, dst: []u8) usize {
+    @memset(dst[0..L_rep], ' ');
+    var pos: usize = 0;
+    const tf_tag = "#000000\n";
+    const nt = @min(tf_tag.len, L_rep);
+    @memcpy(dst[0..nt], tf_tag[0..nt]);
+    pos = nt;
+    if (extractDocTitleLine(src_a)) |ttl| {
+        const c = @min(ttl.len, L_rep -| (pos + 1));
+        @memcpy(dst[pos .. pos + c], ttl[0..c]);
+        pos += c;
+        if (pos < L_rep) {
+            dst[pos] = '\n';
+            pos += 1;
+        }
+    }
+    const prompt_len = pos;
+    const a_body = extractBodyAfterTitle(src_a);
+    if (opt_b1 == null) {
+        const na = @min(a_body.len, L_rep -| pos);
+        @memcpy(dst[pos .. pos + na], a_body[0..na]);
+        return prompt_len;
+    }
+    const b1_body = extractBodyAfterTitle(opt_b1.?);
+    if (opt_b2) |b2| {
+        const b2_body = extractBodyAfterTitle(b2);
+        const s_a = extractFirstSentence(a_body, @min(@as(usize, 76), (L_rep -| pos) / 3));
+        const ca = @min(s_a.len, L_rep -| pos);
+        @memcpy(dst[pos .. pos + ca], s_a[0..ca]);
+        pos += ca;
+        if (pos < L_rep and ca > 0) {
+            dst[pos] = ' ';
+            pos += 1;
+        }
+        const s_b = extractFirstSentence(b1_body, @min(@as(usize, 76), (L_rep -| pos) / 2));
+        const cb = @min(s_b.len, L_rep -| pos);
+        @memcpy(dst[pos .. pos + cb], s_b[0..cb]);
+        pos += cb;
+        if (pos < L_rep and cb > 0) {
+            dst[pos] = ' ';
+            pos += 1;
+        }
+        const cc = @min(b2_body.len, L_rep -| pos);
+        @memcpy(dst[pos .. pos + cc], b2_body[0..cc]);
+        return prompt_len;
+    }
+    const s_a = extractFirstSentence(a_body, @min(@as(usize, 96), (L_rep -| pos) / 2));
+    const ca = @min(s_a.len, L_rep -| pos);
+    @memcpy(dst[pos .. pos + ca], s_a[0..ca]);
+    pos += ca;
+    if (pos < L_rep and ca > 0) {
+        dst[pos] = ' ';
+        pos += 1;
+    }
+    const cb = @min(b1_body.len, L_rep -| pos);
+    @memcpy(dst[pos .. pos + cb], b1_body[0..cb]);
+    return prompt_len;
+}
+
+/// Build compact tag-free in-context teacher prefix `[A]`, `[A\n\nB]`, or `[A\n\nB\n\nC]` into `out` (stripping `(Part N)`).
 fn buildTeacherContext(a_doc: []const u8, b_doc: ?[]const u8, c_doc: ?[]const u8, out: []u8) usize {
     if (out.len == 0) return 0;
-    const a_body = trimRightWs(stripTagPrefix(a_doc));
     if (b_doc == null) {
-        const n = @min(a_body.len, out.len);
-        @memcpy(out[0..n], a_body[0..n]);
-        return n;
+        return copyCleanPassage(a_doc, out);
     }
-    const b_body = trimRightWs(stripTagPrefix(b_doc.?));
     var pos: usize = 0;
     if (c_doc) |cd| {
-        const c_body = trimRightWs(stripTagPrefix(cd));
-        const cap_a = @min(a_body.len, out.len / 3);
-        const cap_b = @min(b_body.len, out.len / 3);
-        @memcpy(out[pos .. pos + cap_a], a_body[0..cap_a]);
-        pos += cap_a;
+        const cap_a = out.len / 3;
+        pos += copyCleanPassage(a_doc, out[pos .. pos + cap_a]);
         if (pos + 2 < out.len) {
             out[pos] = '\n';
             out[pos + 1] = '\n';
             pos += 2;
         }
-        const n_b = @min(cap_b, out.len -| pos);
-        @memcpy(out[pos .. pos + n_b], b_body[0..n_b]);
-        pos += n_b;
+        const cap_b = @min(out.len / 3, out.len -| pos);
+        pos += copyCleanPassage(b_doc.?, out[pos .. pos + cap_b]);
         if (pos + 2 < out.len) {
             out[pos] = '\n';
             out[pos + 1] = '\n';
             pos += 2;
         }
-        const n_c = @min(c_body.len, out.len -| pos);
-        @memcpy(out[pos .. pos + n_c], c_body[0..n_c]);
-        pos += n_c;
+        pos += copyCleanPassage(cd, out[pos..out.len]);
         return pos;
     }
-    const cap_a = @min(a_body.len, (out.len -| 2) / 2);
-    @memcpy(out[pos .. pos + cap_a], a_body[0..cap_a]);
-    pos += cap_a;
+    const cap_a = (out.len -| 2) / 2;
+    pos += copyCleanPassage(a_doc, out[pos .. pos + cap_a]);
     if (pos + 2 < out.len) {
         out[pos] = '\n';
         out[pos + 1] = '\n';
         pos += 2;
     }
-    const n_b2 = @min(b_body.len, out.len -| pos);
-    @memcpy(out[pos .. pos + n_b2], b_body[0..n_b2]);
-    pos += n_b2;
+    pos += copyCleanPassage(b_doc.?, out[pos..out.len]);
     return pos;
 }
 
@@ -1016,13 +1139,24 @@ fn parseAndVerifySynthQa(seq: []const u8, ctx_text: []const u8, target_hop_text:
     if (ans_trimmed.len < 3 or ans_trimmed.len > 64) return .{ .reject = .fmt };
     const ans_end = ans_start + ans_trimmed.len;
 
-    // Reject trivial yes/no/none or verbatim question-echo tautologies
+    // Reject trivial yes/no/none, SQuAD section-marker leaks (`Part 9`), repetitive degenerate questions, or verbatim question-echo tautologies
     if (ans_trimmed.len <= 8) {
         var low: [8]u8 = undefined;
         for (ans_trimmed, 0..) |c, i| low[i] = asciiLowerByte(c);
         const s = low[0..ans_trimmed.len];
         if (std.mem.eql(u8, s, "yes") or std.mem.eql(u8, s, "no") or std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "unknown") or std.mem.eql(u8, s, "n/a")) {
             return .{ .reject = .echo };
+        }
+    }
+    if (containsIgnoreCase(ans_trimmed, "part ") or containsIgnoreCase(ans_trimmed, "chapter ") or containsIgnoreCase(ans_trimmed, "section ")) {
+        return .{ .reject = .echo };
+    }
+    if (q_text.len >= 32) {
+        var qi: usize = 0;
+        while (qi + 16 <= q_text.len) : (qi += 4) {
+            if (std.mem.indexOfPos(u8, q_text, qi + 16, q_text[qi..][0..16]) != null) {
+                return .{ .reject = .echo };
+            }
         }
     }
     if (ans_trimmed.len >= 5 and containsIgnoreCase(q_text, ans_trimmed)) {
@@ -1093,6 +1227,22 @@ test "online N41: sleep-time QA context builder and lexical/echo self-verificati
     // Malformed missing Answer marker rejected
     const bad = "#100001\nQuestion: Who is the director of Alderbrook Institute?\n";
     try std.testing.expectEqual(SynthReject.fmt, parseAndVerifySynthQa(bad, ctx_s, null).reject);
+
+    // N41b: SQuAD `(Part N)` stripped from title & `Part N` answers + repetitive questions rejected
+    const sq = "#100001\nTitle: Protestantism (Part 9)\nMartin Luther published the Ninety-five Theses in 1517.";
+    try std.testing.expectEqualStrings("Title: Protestantism", extractDocTitleLine(sq).?);
+    const part_ans = "#100001\nQuestion: What was the first Protestant church?\nAnswer: Part 9\n";
+    try std.testing.expectEqual(SynthReject.echo, parseAndVerifySynthQa(part_ans, sq, null).reject);
+    const rep_q = "#100001\nQuestion: What is the film that was filmed in 1995 in which the film was filmed in 1995?\nAnswer: Portugal\n";
+    try std.testing.expectEqual(SynthReject.echo, parseAndVerifySynthQa(rep_q, ctx_s, null).reject);
+
+    // N41b: tag-free deductive chain packs A_s1 + B_s1 + C_body cleanly under `#000000\nTitle: <A>\n`
+    var chain: [256]u8 = undefined;
+    const p_ch = fillTagFreeDeductiveSlice(a, b, c, 256, &chain);
+    try std.testing.expectEqualStrings("#000000\nTitle: Alderbrook Institute\n", chain[0..p_ch]);
+    try std.testing.expect(std.mem.indexOf(u8, chain[p_ch..], "Dr. Marcus Thorne") != null);
+    try std.testing.expect(std.mem.indexOf(u8, chain[p_ch..], "University of Coimbra") != null);
+    try std.testing.expect(std.mem.indexOf(u8, chain[p_ch..], "Portugal") != null);
 }
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
@@ -2539,9 +2689,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
     if (o.bridge_consolidate) try log.print(", BridgeConsolidate{s}", .{if (o.bridge_semantic) "+Semantic" else ""});
     if (o.evict_consolidate) try log.print(", EvictConsolidate(topQ_surp>={d:.2}, batch={d}, min_hits={d}, unstiff={d:.2})", .{ o.evict_surp_thresh, o.evict_batch, o.evict_min_hits, o.evict_unstiff });
-    if (o.sleep_synth or o.sleep_pin_all or o.ctx_distill_bridge) try log.print(", SleepSynth(qa={s} k={d} w={d:.1} a={d:.2} gain>={d:.2}{s}{s})", .{
+    if (o.sleep_synth or o.sleep_pin_all or o.ctx_distill_bridge or o.sleep_tagfree_chain) try log.print(", SleepSynth(qa={s} k={d} w={d:.1} a={d:.2} gain>={d:.2}{s}{s}{s})", .{
         if (o.sleep_synth) "on" else "off", o.sleep_synth_seqs, o.sleep_synth_weight, o.sleep_synth_alpha, o.sleep_synth_gain,
-        if (o.sleep_pin_all) "+pinAll" else "", if (o.ctx_distill_bridge) "+ctxBridge" else "",
+        if (o.sleep_pin_all) "+pinAll" else "", if (o.ctx_distill_bridge) "+ctxBridge" else "", if (o.sleep_tagfree_chain) "+tfChain" else "",
     });
     if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} sigp={d:.1} cbpb={d:.2} fbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.sig_power, o.addon.claim_bpb, o.addon.fork_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
@@ -3201,7 +3351,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         found_b2_data = if (b2_opt) |b2| b2.data else null;
                                         const target_bs: ?usize = if (cur_base >= 2) (cur_base - 1) else if (n_sel >= 2) @as(usize, 1) else null;
                                         if (target_bs) |bs| {
-                                            rep_prompt_lens[bs] = fillBridgeSlice(cur_doc_bytes, b1.data, found_b2_data, L_rep, rep_bytes[bs * L_rep ..][0..L_rep]);
+                                            rep_prompt_lens[bs] = if (o.sleep_tagfree_chain)
+                                                fillTagFreeDeductiveSlice(cur_doc_bytes, b1.data, found_b2_data, L_rep, rep_bytes[bs * L_rep ..][0..L_rep])
+                                            else
+                                                fillBridgeSlice(cur_doc_bytes, b1.data, found_b2_data, L_rep, rep_bytes[bs * L_rep ..][0..L_rep]);
                                             bridge_slot = bs;
                                             if (bs >= gen_start) gen_start = bs + 1;
                                             con_bridge_links += 1;
@@ -3218,10 +3371,16 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     }
                                 }
                             }
-                            // N41 Sleep-Time Grounded QA Synthesis & In-Context Distillation on new worlds, revisions, and bridged docs.
-                            // Reserve trailing slots if `is_rev_pass` needs revision-unlearn slots.
+                            // N41b: on unbridged intros, replace the secondary `cur` slice with a tag-free `#000000\nTitle: <A>\n<A_body>`
+                            // view so single-episode entities are also directly accessible to tag-free test-time self-recall!
+                            if (o.sleep_tagfree_chain and bridge_slot == null and cur_base >= 2 and (is_new_world or is_rev_pass)) {
+                                const tf_s = cur_base - 1;
+                                rep_prompt_lens[tf_s] = fillTagFreeDeductiveSlice(cur_doc_bytes, null, null, L_rep, rep_bytes[tf_s * L_rep ..][0..L_rep]);
+                            }
+                            // N41/N41b Sleep-Time Grounded QA Synthesis & In-Context Distillation strictly on unique intros & revisions
+                            // (skips redundant `k=1` duplicate passage docs -> ~2x faster synthesis!).
                             const rev_reserve: usize = if (is_rev_pass and o.revision_unlearn > 0.0) 3 else 0;
-                            if (o.sleep_synth and o.sleep_synth_seqs > 0 and params_0 != null and kv_cache != null and (is_new_world or is_rev_pass or found_b1_data != null)) {
+                            if (o.sleep_synth and o.sleep_synth_seqs > 0 and params_0 != null and kv_cache != null and (is_new_world or is_rev_pass)) {
                                 const avail_syn = (n_sel -| rev_reserve) -| gen_start;
                                 const want_syn = @min(o.sleep_synth_seqs, avail_syn);
                                 if (want_syn > 0) {
@@ -3294,7 +3453,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 if (item.bridge_len > ws.tag_len and n_ev_slots < max_ev_slots) {
                                     const s_eb = gen_start + n_ev_slots;
                                     const b2_opt: ?[]const u8 = if (item.bridge2_len > ws.tag_len) item.bridge2[0..item.bridge2_len] else null;
-                                    rep_prompt_lens[s_eb] = fillBridgeSlice(item.data[0..item.len], item.bridge[0..item.bridge_len], b2_opt, L_rep, rep_bytes[s_eb * L_rep ..][0..L_rep]);
+                                    rep_prompt_lens[s_eb] = if (o.sleep_tagfree_chain)
+                                        fillTagFreeDeductiveSlice(item.data[0..item.len], item.bridge[0..item.bridge_len], b2_opt, L_rep, rep_bytes[s_eb * L_rep ..][0..L_rep])
+                                    else
+                                        fillBridgeSlice(item.data[0..item.len], item.bridge[0..item.bridge_len], b2_opt, L_rep, rep_bytes[s_eb * L_rep ..][0..L_rep]);
                                     if (o.ctx_distill_bridge and params_0 != null) {
                                         if (try drv.computeCtxTeacherLogits(item.data[0..item.len], item.bridge[0..item.bridge_len], b2_opt, rep_bytes[s_eb * L_rep ..][0..L_rep], rep_prompt_lens[s_eb], params_0.?, params_0_f16, tl_all.slice(s_eb * L_rep * 256, L_rep * 256))) {
                                             rep_has_ctx_teacher[s_eb] = true;
@@ -3504,11 +3666,17 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                             stale_b1_data = old_b1.data;
                                             stale_b2_data = if (old_b2_opt) |b2| b2.data else null;
                                             if (n_sel >= gen_start + 2 and (bridge_slot == null or u_slot2 != bridge_slot.?)) {
-                                                rep_prompt_lens[u_slot2] = fillBridgeSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, stale_b2_data, L_rep, rep_bytes[u_slot2 * L_rep ..][0..L_rep]);
+                                                rep_prompt_lens[u_slot2] = if (o.sleep_tagfree_chain)
+                                                    fillTagFreeDeductiveSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, stale_b2_data, L_rep, rep_bytes[u_slot2 * L_rep ..][0..L_rep])
+                                                else
+                                                    fillBridgeSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, stale_b2_data, L_rep, rep_bytes[u_slot2 * L_rep ..][0..L_rep]);
                                                 has_rev_unlearn2 = true;
                                                 con_bridge_unlearns += 1;
                                             } else {
-                                                rep_prompt_lens[u_slot] = fillBridgeSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, stale_b2_data, L_rep, dst_u);
+                                                rep_prompt_lens[u_slot] = if (o.sleep_tagfree_chain)
+                                                    fillTagFreeDeductiveSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, stale_b2_data, L_rep, dst_u)
+                                                else
+                                                    fillBridgeSlice(stale_ep_buf[0..stale_ep_len], old_b1.data, stale_b2_data, L_rep, dst_u);
                                                 con_bridge_unlearns += 1;
                                             }
                                         }
@@ -4741,6 +4909,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("sleep_synth_alpha", o.sleep_synth_alpha);
             try j.fieldBool("sleep_pin_all", o.sleep_pin_all);
             try j.fieldBool("ctx_distill_bridge", o.ctx_distill_bridge);
+            try j.fieldBool("sleep_tagfree_chain", o.sleep_tagfree_chain);
             try j.fieldInt("bridge_ctx_distilled", con_bridge_ctx_distilled);
             try j.fieldInt("synth_tried", synth_tried);
             try j.fieldInt("synth_accepted", synth_accepted);

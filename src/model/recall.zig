@@ -111,6 +111,8 @@ pub const Options = struct {
     self_recall_bytes: usize = 128,
     /// N41 causal Bayesian mixture weight for self-recall-conditioned probabilities vs plain closed-book SlowMoE (0..1, default 0.5).
     self_recall_blend: f32 = 0.5,
+    /// N41b strictly causal Parametric Familiarity Verification threshold (`bpb(trace; θ_0) - bpb(trace; θ_end) >= min_lift`, 0 = off).
+    self_recall_min_lift: f32 = 0.0,
     seed: u64 = 1,
     tf32: bool = true,
     fp16: bool = false,
@@ -516,9 +518,32 @@ fn isBoilerplateEntity(span: []const u8) bool {
     return false;
 }
 
+fn isTitleAbbrev(w: []const u8) bool {
+    if (w.len == 2 and isAsciiUpper(w[0]) and w[1] == '.') return true;
+    const abbrevs = [_][]const u8{ "Dr.", "Mr.", "Mrs.", "Ms.", "Prof.", "St.", "Rev.", "Gen.", "Sen.", "Hon.", "Jr.", "Sr." };
+    for (abbrevs) |a| if (std.mem.eql(u8, w, a)) return true;
+    return false;
+}
+
+fn stripPartSuffixCue(s: []const u8) []const u8 {
+    if (std.mem.lastIndexOf(u8, s, " (Part ")) |idx| {
+        if (s.len > idx + 8 and s[s.len - 1] == ')') {
+            var all_digits = true;
+            for (s[idx + 7 .. s.len - 1]) |ch| {
+                if (ch < '0' or ch > '9') {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (all_digits) return s[0..idx];
+        }
+    }
+    return s;
+}
+
 /// Strictly causal entity/cue extractor for N41 test-time parametric self-recall (`pre_answer_slice` has `#tag\n` stripped
 /// and contains ONLY bytes strictly preceding the first `CLS_BODY_FIRST` answer byte).
-/// Extracts `Title: ...` if present, else up to 2 capitalized/quoted entity spans from `Question: ...`.
+/// Extracts `Title: ...` if present (stripping SQuAD `(Part N)`), else up to 2 capitalized/quoted entity spans from `Question: ...`.
 fn extractProbeCues(pre_answer_slice: []const u8, out_cues: *[2][96]u8, out_lens: *[2]usize) usize {
     out_lens.* = .{ 0, 0 };
     if (std.mem.startsWith(u8, pre_answer_slice, "Title: ")) {
@@ -526,9 +551,10 @@ fn extractProbeCues(pre_answer_slice: []const u8, out_cues: *[2][96]u8, out_lens
         const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
         var end = nl;
         while (end > 0 and (rest[end - 1] == ' ' or rest[end - 1] == '\r')) : (end -= 1) {}
-        if (end >= 3) {
-            const n = @min(end, out_cues[0].len);
-            @memcpy(out_cues[0][0..n], rest[0..n]);
+        const clean = stripPartSuffixCue(rest[0..end]);
+        if (clean.len >= 3) {
+            const n = @min(clean.len, out_cues[0].len);
+            @memcpy(out_cues[0][0..n], clean[0..n]);
             out_lens[0] = n;
             return 1;
         }
@@ -675,14 +701,17 @@ fn extractNextHopEntity(recalled_text: []const u8, visited: []const []const u8, 
             while (cur < recalled_text.len and (isAsciiAlnum(recalled_text[cur]) or recalled_text[cur] == '\'' or recalled_text[cur] == '-' or recalled_text[cur] == '.')) : (cur += 1) {}
             const word = recalled_text[w0..cur];
             if (word.len == 0) break;
+            const ends_period = word[word.len - 1] == '.';
+            const stop_after_word = ends_period and !isTitleAbbrev(word);
             if (isAsciiUpper(word[0])) {
                 cap_words += 1;
-                span_end = cur;
+                span_end = if (stop_after_word) cur - 1 else cur;
             } else if (cap_words > 0 and isConnectorWord(word)) {
                 // connector inside proper name (e.g. `University of Coimbra`)
             } else {
                 break;
             }
+            if (stop_after_word) break;
             if (cur >= recalled_text.len or recalled_text[cur] != ' ') break;
             cur += 1;
         }
@@ -2171,6 +2200,9 @@ fn runWithModel(
         probes_with_cue: u64 = 0,
         probes_active: u64 = 0,
         probes_degen: u64 = 0,
+        probes_lift_rej: u64 = 0,
+        mem_lift_sum: f64 = 0.0,
+        mem_lift_n: u64 = 0,
         hops_sum: u64 = 0,
     };
     var sr_res: [2]SrResult = .{ .{ .name = "slow_sr" }, .{ .name = "full_sr" } };
@@ -2238,12 +2270,18 @@ fn runWithModel(
                 var vis_cues = try arena.alloc([3][96]u8, n_ap);
                 var vis_lens = try arena.alloc([3]usize, n_ap);
                 var vis_cnt = try arena.alloc(usize, n_ap);
+                var sr_gen_s = try arena.alloc([3]usize, n_ap);
+                var sr_gen_e = try arena.alloc([3]usize, n_ap);
+                var sr_mem_lift = try arena.alloc(f64, n_ap);
                 for (0..n_ap) |ai| {
                     @memset(sr_traces[ai], ' ');
                     sr_valid[ai] = false;
                     sr_degen[ai] = false;
                     sr_hop_cnt[ai] = 0;
                     vis_cnt[ai] = 0;
+                    sr_gen_s[ai] = .{ 0, 0, 0 };
+                    sr_gen_e[ai] = .{ 0, 0, 0 };
+                    sr_mem_lift[ai] = 0.0;
                     if (probe_n_cues[ai] > 0) {
                         sr_res[sri].probes_with_cue += 1;
                         cur_cue_lens[ai] = probe_cue_lens[ai][0];
@@ -2271,18 +2309,27 @@ fn runWithModel(
                     var a0: usize = 0;
                     while (a0 < n_act_sr) {
                         const bc = @min(b_gen, n_act_sr - a0);
-                        // Build aligned neutral tag-free prompts `#000000\nTitle: <Cue>\n`
+                        // N41b: build aligned tag-free factual-prose prompts `#000000\nTitle: <Cue>\n<Cue> `
+                        // Repeating `<Cue> ` on line 2 prevents QA-SFT checkpoints from flipping into `Question:` mode!
                         var max_p: usize = 0;
                         var p_bufs: [64][112]u8 = undefined;
                         var p_lens: [64]usize = undefined;
                         for (0..bc) |b| {
                             const ai = active_ids[a0 + b];
-                            const cl = @min(cur_cue_lens[ai], 88);
+                            const cl = @min(cur_cue_lens[ai], 44);
                             const pfx = "#000000\nTitle: ";
-                            @memcpy(p_bufs[b][0..pfx.len], pfx);
-                            @memcpy(p_bufs[b][pfx.len .. pfx.len + cl], cur_cues[ai][0..cl]);
-                            p_bufs[b][pfx.len + cl] = '\n';
-                            p_lens[b] = pfx.len + cl + 1;
+                            var pp: usize = 0;
+                            @memcpy(p_bufs[b][pp .. pp + pfx.len], pfx);
+                            pp += pfx.len;
+                            @memcpy(p_bufs[b][pp .. pp + cl], cur_cues[ai][0..cl]);
+                            pp += cl;
+                            p_bufs[b][pp] = '\n';
+                            pp += 1;
+                            @memcpy(p_bufs[b][pp .. pp + cl], cur_cues[ai][0..cl]);
+                            pp += cl;
+                            p_bufs[b][pp] = ' ';
+                            pp += 1;
+                            p_lens[b] = pp;
                             if (p_lens[b] > max_p) max_p = p_lens[b];
                         }
                         const L_dec_sr = @min(L_kv_max, max_p + sr_gen_len);
@@ -2311,13 +2358,18 @@ fn runWithModel(
 
                         for (0..bc) |b| {
                             const ai = active_ids[a0 + b];
-                            const gtxt = hop_gen_buf[b * sr_gen_len ..][0..eff_gen];
-                            const slot_dst = sr_traces[ai][hop_i * sr_slot_len ..][0..sr_slot_len];
+                            var gtxt = hop_gen_buf[b * sr_gen_len ..][0..eff_gen];
+                            if (std.mem.indexOf(u8, gtxt, "\nQuestion:")) |qp| gtxt = gtxt[0..qp];
+                            if (std.mem.indexOf(u8, gtxt, "\n\n")) |np| gtxt = gtxt[0..np];
+                            const slot_base = hop_i * sr_slot_len;
+                            const slot_dst = sr_traces[ai][slot_base..][0..sr_slot_len];
                             const hdr_src = p_bufs[b][ws.tag_len..p_lens[b]];
                             const hc = @min(hdr_src.len, sr_slot_len -| 16);
                             @memcpy(slot_dst[0..hc], hdr_src[0..hc]);
                             const gc = @min(gtxt.len, sr_slot_len -| hc);
                             @memcpy(slot_dst[hc .. hc + gc], gtxt[0..gc]);
+                            sr_gen_s[ai][hop_i] = slot_base + hc;
+                            sr_gen_e[ai][hop_i] = slot_base + hc + gc;
 
                             if (vis_cnt[ai] < 3) {
                                 vis_lens[ai][vis_cnt[ai]] = cur_cue_lens[ai];
@@ -2326,7 +2378,7 @@ fn runWithModel(
                             }
                             sr_hop_cnt[ai] += 1;
                             sr_res[sri].hops_sum += 1;
-                            if (isDegenerateRecall(gtxt)) sr_degen[ai] = true;
+                            if (gc < 12 or isDegenerateRecall(gtxt[0..gc])) sr_degen[ai] = true;
                             sr_valid[ai] = true;
 
                             // Prepare next hop cue: use Cue 1 from comparison question on hop 1 if available, else associative entity from gtxt!
@@ -2338,13 +2390,88 @@ fn runWithModel(
                                 } else {
                                     var vis_slices: [3][]const u8 = undefined;
                                     for (0..vis_cnt[ai]) |vi| vis_slices[vi] = vis_cues[ai][vi][0..vis_lens[ai][vi]];
-                                    if (extractNextHopEntity(gtxt, vis_slices[0..vis_cnt[ai]], &cur_cues[ai])) |nlen| {
+                                    if (extractNextHopEntity(gtxt[0..gc], vis_slices[0..vis_cnt[ai]], &cur_cues[ai])) |nlen| {
                                         cur_cue_lens[ai] = nlen;
                                     }
                                 }
                             }
                         }
                         a0 += bc;
+                    }
+                }
+
+                // N41b Strictly Causal Parametric Familiarity Gate (`Δ_mem = bpb(trace; θ_0) - bpb(trace; θ_end)`):
+                // Scores ONLY the model's self-recalled bytes strictly before the question (zero answer peeking!)
+                // to reject generic pretraining hallucinations (`Δ_mem < self_recall_min_lift`).
+                if (o.self_recall_min_lift > 0.0 and L_sr_tot >= 32) {
+                    const b_ver: usize = @max(@as(usize, 1), @min(b_probe, model.max_n / L_sr_tot));
+                    const bpb_end_arr = try arena.alloc(f64, n_ap);
+                    const bpb_base_arr = try arena.alloc(f64, n_ap);
+                    @memset(bpb_end_arr, 0.0);
+                    @memset(bpb_base_arr, 0.0);
+                    const inv_ln2_sr: f64 = 1.0 / @log(@as(f64, 2.0));
+                    for (0..2) |vp| {
+                        const is_base_vp = (vp == 1);
+                        try model.setParams(if (is_base_vp) p0 else p_end);
+                        if (comptime M == bdet.Model) model.setAddonActive(!is_base_vp);
+                        var v0: usize = 0;
+                        while (v0 < n_ap) {
+                            const bn = @min(b_ver, n_ap - v0);
+                            if (!is_base_vp and use_mem_sr) {
+                                const mb = m_end_dev.?;
+                                const se = mb.len;
+                                for (0..bn) |b| try dev.copy(f32, model.fm.m_init.slice(b * se, se), mb);
+                            } else if (c.mem.enabled()) {
+                                try model.resetMem();
+                            }
+                            model.setShape(bn, L_sr_tot);
+                            if (c.mem.enabled()) model.setMemMode(bn, L_sr_tot, false);
+                            for (0..bn) |b| {
+                                const ai = v0 + b;
+                                const tr = sr_traces[ai];
+                                const in_b = inputs_h[b * L_sr_tot ..][0..L_sr_tot];
+                                const tg_b = targets_h[b * L_sr_tot ..][0..L_sr_tot];
+                                in_b[0] = @intCast(cfgmod.bos);
+                                for (0..L_sr_tot) |t| {
+                                    var in_gen = false;
+                                    for (0..sr_hops) |hi| {
+                                        if (t >= sr_gen_s[ai][hi] and t < sr_gen_e[ai][hi]) {
+                                            in_gen = true;
+                                            break;
+                                        }
+                                    }
+                                    tg_b[t] = if (in_gen) tr[t] else -1;
+                                    if (t + 1 < L_sr_tot) in_b[t + 1] = tr[t];
+                                }
+                            }
+                            try model.setBatch(inputs_h[0 .. bn * L_sr_tot], targets_h[0 .. bn * L_sr_tot]);
+                            try model.forward(false);
+                            try model.getLosses(losses_h[0 .. bn * L_sr_tot]);
+                            for (0..bn) |b| {
+                                const ai = v0 + b;
+                                var sum_l: f64 = 0;
+                                var cnt_l: u64 = 0;
+                                for (0..sr_hops) |hi| {
+                                    for (sr_gen_s[ai][hi]..sr_gen_e[ai][hi]) |t| {
+                                        sum_l += @as(f64, losses_h[b * L_sr_tot + t]);
+                                        cnt_l += 1;
+                                    }
+                                }
+                                const bpb_v = if (cnt_l > 0) (sum_l / @as(f64, @floatFromInt(cnt_l))) * inv_ln2_sr else 0.0;
+                                if (is_base_vp) bpb_base_arr[ai] = bpb_v else bpb_end_arr[ai] = bpb_v;
+                            }
+                            v0 += bn;
+                        }
+                    }
+                    // Restore `p_end` for Task B scoring
+                    try model.setParams(p_end);
+                    if (comptime M == bdet.Model) model.setAddonActive(true);
+                    for (0..n_ap) |ai| {
+                        if (sr_valid[ai] and !sr_degen[ai]) {
+                            sr_mem_lift[ai] = bpb_base_arr[ai] - bpb_end_arr[ai];
+                            sr_res[sri].mem_lift_sum += sr_mem_lift[ai];
+                            sr_res[sri].mem_lift_n += 1;
+                        }
                     }
                 }
 
@@ -2430,8 +2557,9 @@ fn runWithModel(
                         const q = after_probe_q.items[ai];
                         const cls_b = probe_cls[pi * T + N ..][0..N];
                         const doc_b = probe[pi * T + N ..][0..N];
-                        const use_sr_row = sr_valid[ai] and !sr_degen[ai];
-                        if (sr_degen[ai]) sr_res[sri].probes_degen += 1;
+                        const lift_ok = (o.self_recall_min_lift <= 0.0 or sr_mem_lift[ai] >= @as(f64, o.self_recall_min_lift));
+                        const use_sr_row = sr_valid[ai] and !sr_degen[ai] and lift_ok;
+                        if (sr_degen[ai]) sr_res[sri].probes_degen += 1 else if (sr_valid[ai] and !lift_ok) sr_res[sri].probes_lift_rej += 1;
                         if (use_sr_row) sr_res[sri].probes_active += 1;
                         const w_eff: f64 = if (use_sr_row) w_blend else 0.0;
                         const w_raw: f64 = if (use_sr_row) 1.0 else 0.0;
@@ -2752,6 +2880,7 @@ fn runWithModel(
             try j.fieldInt("hops", o.self_recall_hops);
             try j.fieldInt("bytes_per_hop", o.self_recall_bytes);
             try j.fieldFloat("blend", o.self_recall_blend);
+            try j.fieldFloat("min_lift_bpb", o.self_recall_min_lift);
             try j.key("regimes");
             try j.beginObject();
             for (sr_res) |sr| {
@@ -2761,6 +2890,8 @@ fn runWithModel(
                 try j.fieldInt("probes_with_cue", sr.probes_with_cue);
                 try j.fieldInt("probes_active", sr.probes_active);
                 try j.fieldInt("probes_degen", sr.probes_degen);
+                try j.fieldInt("probes_lift_rej", sr.probes_lift_rej);
+                try j.fieldFloat("mean_mem_lift_bpb", if (sr.mem_lift_n > 0) sr.mem_lift_sum / @as(f64, @floatFromInt(sr.mem_lift_n)) else 0.0);
                 try j.fieldFloat("mean_hops", if (sr.probes_with_cue > 0) @as(f64, @floatFromInt(sr.hops_sum)) / @as(f64, @floatFromInt(sr.probes_with_cue)) else 0.0);
                 try writeBf1Json(&j, "bf1_mix_all", sr.bf1_mix);
                 try writeBf1Json(&j, "bf1_mix_q1", sr.bf1_mix_q[0]);
@@ -2917,15 +3048,18 @@ fn runWithModel(
         });
     }
     if (sr_res[0].active or sr_res[1].active) {
-        try log.print("Test-time parametric self-recall (hops={d}, {d} B/hop, blend={d:.2}, 0 B external store):\n", .{ o.self_recall_hops, o.self_recall_bytes, o.self_recall_blend });
+        try log.print("Test-time parametric self-recall (hops={d}, {d} B/hop, blend={d:.2}, min_lift={d:.2} bpb, 0 B external store):\n", .{ o.self_recall_hops, o.self_recall_bytes, o.self_recall_blend, o.self_recall_min_lift });
         for (sr_res) |sr| {
             if (!sr.active) continue;
             const mh = if (sr.probes_with_cue > 0) @as(f64, @floatFromInt(sr.hops_sum)) / @as(f64, @floatFromInt(sr.probes_with_cue)) else 0.0;
-            try log.print("  {s:<7} (active={d}/{d}, degen={d}, hops={d:.2}): mix bf1={d:6.4} top1={d:5.2}% EM={d:6.2}% [{d:4.1}/{d:4.1}/{d:4.1}/{d:4.1}] | raw bf1={d:6.4} EM={d:6.2}%\n", .{
+            const ml = if (sr.mem_lift_n > 0) sr.mem_lift_sum / @as(f64, @floatFromInt(sr.mem_lift_n)) else 0.0;
+            try log.print("  {s:<7} (active={d}/{d}, degen={d}, lift_rej={d}, lift={d:.2}bpb, hops={d:.2}): mix bf1={d:6.4} top1={d:5.2}% EM={d:6.2}% [{d:4.1}/{d:4.1}/{d:4.1}/{d:4.1}] | raw bf1={d:6.4} EM={d:6.2}%\n", .{
                 sr.name,
                 sr.probes_active,
                 sr.probes_with_cue,
                 sr.probes_degen,
+                sr.probes_lift_rej,
+                ml,
                 mh,
                 sr.bf1_mix.bpb(),
                 sr.bf1_mix.top1Acc() * 100.0,
@@ -3015,12 +3149,21 @@ test "recall N41: strictly causal cue extraction, multi-hop entity chaining, rep
     try std.testing.expect(std.mem.eql(u8, c0, "Arthur's Magazine") or std.mem.eql(u8, c1, "Arthur's Magazine"));
     try std.testing.expect(std.mem.eql(u8, c0, "First for Women") or std.mem.eql(u8, c1, "First for Women"));
 
-    // 3. Hop-2 entity extraction skips boilerplate & visited cues
+    // 3. Hop-2 entity extraction skips boilerplate, visited cues, AND never crosses sentence periods (`New York. It` bug)
     var next_e: [96]u8 = undefined;
     const hop1_txt = "Official Record: Alderbrook Institute is directed by Dr. Marcus Thorne, a renowned scientist.";
     const vis = [_][]const u8{"Alderbrook Institute"};
     const nlen = extractNextHopEntity(hop1_txt, &vis, &next_e).?;
     try std.testing.expectEqualStrings("Dr. Marcus Thorne", next_e[0..nlen]);
+
+    const period_txt = "It is a public institution in Alderbrook, New York. It is located in the valley.";
+    try std.testing.expectEqual(@as(?usize, null), extractNextHopEntity(period_txt, &vis, &next_e));
+
+    // SQuAD `(Part N)` stripped from titled cue
+    const sq_ttl = "Title: Protestantism (Part 9)\nQuestion: Who wrote the theses?\nAnswer: ";
+    const n_sq = extractProbeCues(sq_ttl, &cues, &lens);
+    try std.testing.expectEqual(@as(usize, 1), n_sq);
+    try std.testing.expectEqualStrings("Protestantism", cues[0][0..lens[0]]);
 
     // 4. Degenerate repetition filter
     try std.testing.expect(isDegenerateRecall("based in the city of La Plata, in the city of La Plata, in the city of La Plata."));

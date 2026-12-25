@@ -425,9 +425,11 @@ const Args = struct {
     sleep_synth_alpha: f32 = 0.50,
     sleep_pin_all: bool = false,
     ctx_distill_bridge: bool = false,
+    sleep_tagfree_chain: bool = false,
     self_recall_hops: usize = 0,
     self_recall_bytes: usize = 128,
     self_recall_blend: f32 = 0.5,
+    self_recall_min_lift: f32 = 0.0,
     epi_hops: usize = 1,
     epi_hops_adaptive: bool = false,
     bridge_consolidate: bool = false,
@@ -632,6 +634,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--ctx-distill-bridge")) {
             a.ctx_distill_bridge = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--sleep-tagfree-chain")) {
+            a.sleep_tagfree_chain = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--epi-hops-adaptive")) {
@@ -987,6 +993,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.self_recall_bytes = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--self-recall-blend")) {
             a.self_recall_blend = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--self-recall-min-lift")) {
+            a.self_recall_min_lift = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-hops")) {
             a.epi_hops = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
@@ -1580,6 +1588,7 @@ pub fn main(init: std.process.Init) !u8 {
             .sleep_synth_alpha = args.sleep_synth_alpha,
             .sleep_pin_all = args.sleep_pin_all,
             .ctx_distill_bridge = args.ctx_distill_bridge,
+            .sleep_tagfree_chain = args.sleep_tagfree_chain,
             .addon = .{
                 .experts = args.addon_experts,
                 .rank = args.addon_rank,
@@ -1645,6 +1654,7 @@ pub fn main(init: std.process.Init) !u8 {
             .self_recall_hops = args.self_recall_hops,
             .self_recall_bytes = args.self_recall_bytes,
             .self_recall_blend = args.self_recall_blend,
+            .self_recall_min_lift = args.self_recall_min_lift,
             .seed = args.seed,
             .tf32 = args.tf32,
             .fp16 = args.fp16,
