@@ -412,6 +412,9 @@ const Args = struct {
     epi_hops: usize = 1,
     epi_hops_adaptive: bool = false,
     bridge_consolidate: bool = false,
+    bridge_semantic: bool = false,
+    init_anchor_wd: f32 = 0.0,
+    init_anchor_clip: f32 = 0.0,
     task_d_only: bool = false,
     router_adapt: bool = false,
     router_free_reg: f32 = 0.0,
@@ -598,6 +601,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--bridge-consolidate")) {
             a.bridge_consolidate = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--bridge-semantic")) {
+            a.bridge_semantic = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--keyer-no-qa-views")) {
@@ -1002,6 +1009,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.params_file = val;
         } else if (std.mem.eql(u8, opt, "--init-from")) {
             a.init_from = val;
+        } else if (std.mem.eql(u8, opt, "--init-anchor-wd")) {
+            a.init_anchor_wd = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--init-anchor-clip")) {
+            a.init_anchor_clip = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--tau")) {
             a.tau = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--save-every")) {
@@ -1252,6 +1263,8 @@ pub fn main(init: std.process.Init) !u8 {
             .save_every = args.save_every,
             .resume_run = args.resume_run,
             .init_from = args.init_from,
+            .init_anchor_wd = args.init_anchor_wd,
+            .init_anchor_clip = args.init_anchor_clip,
             .ckpt_every = args.ckpt_every,
             .mem_reset_docs = args.mem_reset,
             .mem_reset_sched = mem_sched,
@@ -1479,6 +1492,11 @@ pub fn main(init: std.process.Init) !u8 {
             .revision_unstiff = args.revision_unstiff,
             .revision_unlearn = args.revision_unlearn,
             .bridge_consolidate = args.bridge_consolidate,
+            .bridge_semantic = args.bridge_semantic,
+            .epi_keyer = args.epi_keyer,
+            .epi_mv_keyer = args.epi_mv_keyer,
+            .epi_mv_k = args.epi_mv_k,
+            .epi_z_admit = args.epi_z_admit,
             .addon = .{
                 .experts = args.addon_experts,
                 .rank = args.addon_rank,

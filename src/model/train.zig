@@ -141,6 +141,10 @@ pub const Options = struct {
     /// Optional binary parameter file (`params.bin` / `best_params.bin`) to warm-start weights (N31 SFT).
     /// Ignored if `--resume` finds an existing `ckpt.bin`.
     init_from: ?[]const u8 = null,
+    /// N39 decoupled post-AdamW elastic decay toward `--init-from` weights `θ_init` (`p -= lr * w * (p - p_init)`).
+    init_anchor_wd: f32 = 0.0,
+    /// N39 hard L_inf trust-region clamp around `--init-from` weights `θ_init` (`|p - p_init| <= c`, `0` = off).
+    init_anchor_clip: f32 = 0.0,
     /// Write the resumable checkpoint runs/<name>/ckpt.bin every this many steps (0 = off). It
     /// is written to ckpt.tmp and renamed, and deleted once summary.json is written.
     ckpt_every: usize = 1000,
@@ -1180,6 +1184,8 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     const params = try gpa.alloc(f32, model.paramTotal());
     defer gpa.free(params);
     model.initParams(params, o.seed);
+    var params_init: ?@import("ops.zig").Buf = null;
+    defer if (params_init) |p0| dev.free(p0);
     if (o.init_from) |init_path| {
         const raw = try Io.Dir.cwd().readFileAlloc(io, init_path, gpa, .unlimited);
         defer gpa.free(raw);
@@ -1190,7 +1196,14 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             return error.ParamMismatch;
         }
         @memcpy(std.mem.sliceAsBytes(params), raw);
-        try log.print("initialized weights from {s} ({d} params, warm-start SFT)\n", .{ init_path, params.len });
+        if (o.init_anchor_wd > 0.0 or o.init_anchor_clip > 0.0) {
+            const p0 = try dev.alloc(f32, params.len);
+            try dev.upload(f32, p0, params);
+            params_init = p0;
+        }
+        try log.print("initialized weights from {s} ({d} params, warm-start SFT; init_anchor_wd={e:.2}, init_anchor_clip={e:.2})\n", .{
+            init_path, params.len, o.init_anchor_wd, o.init_anchor_clip,
+        });
     }
     try model.setParams(params);
 
@@ -1486,6 +1499,19 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         hp.lr = lrAt(o, step);
         hp.async_norm = true;
         _ = try model.optimizerStep(hp);
+        if (params_init) |p0| {
+            const n_tot = model.paramTotal();
+            if (o.init_anchor_wd > 0.0) {
+                try dev.launch(model.k.anchor_decay, @import("ops.zig").grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
+                    model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), hp.lr * o.init_anchor_wd,
+                });
+            }
+            if (o.init_anchor_clip > 0.0) {
+                try dev.launch(model.k.anchor_clip, @import("ops.zig").grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
+                    model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), o.init_anchor_clip,
+                });
+            }
+        }
         if (dev.prof != null) {
             try profiler.collect(&dev);
             if (step + 1 == prof_first + o.profile_steps) {

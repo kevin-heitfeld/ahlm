@@ -957,14 +957,14 @@ pub const Store = struct {
         return self.makeMatch(s, best_sc);
     }
 
-    /// N38 strict structural reverse bridge (`slotBody(s)` explicitly mentions `Title(frontier)` at a word
-    /// boundary, requiring `Title(frontier).len >= 6` and distinct canonical titles). Complements
-    /// `queryForwardBridge` during sleep-time consolidation on asymmetric Wikipedia links (`Actor A <- Film B`).
+    /// N38/N39 strict structural reverse bridge (`slotBody(s)` explicitly mentions `Title(frontier)` at a word
+    /// boundary, requiring `Title(frontier).len >= 8` and distinct canonical titles to block generic 6-letter
+    /// hub titles like "London"/"France"). Complements `queryForwardBridge` during sleep-time consolidation.
     pub fn queryReverseBridge(self: *const Store, frontier_data: []const u8, exclude_tags: []const u32) ?SlotMatch {
-        if (self.n < 2 or frontier_data.len <= ws.tag_len + 6) return null;
+        if (self.n < 2 or frontier_data.len <= ws.tag_len + 8) return null;
         const body = frontier_data[ws.tag_len..];
         const f_title = extractSlotTitle(body) orelse return null;
-        if (f_title.len < 6) return null;
+        if (f_title.len < 8) return null;
         var best_s: ?usize = null;
         var best_sc: f32 = -1e9;
         for (0..self.n) |s| {
@@ -982,6 +982,80 @@ pub const Store = struct {
         }
         const s = best_s orelse return null;
         return self.makeMatch(s, best_sc);
+    }
+
+    /// N39 look up the stored slot index for `tag` (if currently cached in the LRU store).
+    pub fn slotOfTag(self: *const Store, tag: u32) ?usize {
+        return self.tag_map.get(tag);
+    }
+
+    /// N39 dequantize slot `slot`'s int8 doc embedding into `out[0..emb_dim]`. Returns `false` if unavailable.
+    pub fn dequantSlotEmbed(self: *const Store, slot: usize, out: []f32) bool {
+        const d = self.emb_dim;
+        if (d == 0 or slot >= self.n or !self.emb_valid[slot] or out.len < d) return false;
+        const sc = self.emb_scale[slot];
+        const sq = self.emb_q[slot * d ..][0..d];
+        for (0..d) |j| out[j] = @as(f32, @floatFromInt(sq[j])) * sc;
+        return true;
+    }
+
+    /// N39 dequantize slot `slot`'s `mv_count[slot]` int8 chunk vectors into `out`. Returns count written.
+    pub fn dequantSlotMultiVec(self: *const Store, slot: usize, out: []f32) usize {
+        const d = self.mv_dim;
+        const K = self.mv_k;
+        if (d == 0 or K == 0 or slot >= self.n) return 0;
+        const ks: usize = self.mv_count[slot];
+        if (ks == 0 or out.len < ks * d) return 0;
+        for (0..ks) |ki| {
+            const sc = self.mv_scale[slot * K + ki];
+            const dq = self.mv_q[(slot * K + ki) * d ..][0..d];
+            const dst = out[ki * d ..][0..d];
+            for (0..d) |j| dst[j] = @as(f32, @floatFromInt(dq[j])) * sc;
+        }
+        return ks;
+    }
+
+    /// N39 strictly causal, 100% tag-free Tier-3 semantic bridge for sleep-time consolidation
+    /// when neither forward nor reverse literal title links exist (e.g., comparison pairs or
+    /// surname/alias links across separated Wikipedia articles). Distinct canonical titles are
+    /// always enforced.
+    ///   Tier 3a: High-salience rare multi-entity IDF bridge (`>= 2.25` rare corpus-specific words)
+    ///   Tier 3b: Strict Z-verified neural bridge (dual `mv_embed`+`embed` consensus, or sharp `z >= max(z_req, 5.0)` spike)
+    pub fn querySemanticBridge(
+        self: *const Store,
+        frontier_data: []const u8,
+        q_vec: ?[]const f32,
+        q_mv: ?[]const f32,
+        n_q_mv: usize,
+        exclude_tags: []const u32,
+        z_admit_req: f32,
+    ) ?SlotMatch {
+        if (self.n <= exclude_tags.len + 1) return null;
+        // Tier 3a: Strict salient multi-entity IDF overlap (requires >= 2.25 rare words + distinct canonical title)
+        if (self.queryEntityExcluding(frontier_data, "", exclude_tags, true)) |m| return m;
+
+        // Tier 3b: High-precision Z-verified neural semantic bridge
+        const dmv_opt: ?ScoreDetail = if (q_mv) |qm| self.scoreMultiVecDetailedExcluding(qm, n_q_mv, exclude_tags, true) else null;
+        const demb_opt: ?ScoreDetail = if (q_vec) |qv| self.scoreEmbedDetailedExcluding(qv, exclude_tags, true) else null;
+        const z_req: f32 = @max(z_admit_req, 5.0);
+        if (dmv_opt != null and demb_opt != null and self.n >= 8) {
+            const dmv = dmv_opt.?;
+            const demb = demb_opt.?;
+            if (dmv.slot == demb.slot and dmv.sim >= 0.45 and demb.sim >= 0.45 and dmv.z_score >= 4.0 and demb.z_score >= 4.0 and dmv.z_margin >= 1.25 and demb.z_margin >= 1.25) {
+                return self.makeMatch(dmv.slot, 0.5 * (dmv.sim + demb.sim));
+            }
+        }
+        if (dmv_opt) |dmv| {
+            if (self.n >= 16 and dmv.sim >= 0.50 and dmv.z_score >= z_req and dmv.z_margin >= 1.75) {
+                return self.makeMatch(dmv.slot, dmv.sim);
+            }
+        }
+        if (demb_opt) |demb| {
+            if (self.n >= 16 and demb.sim >= 0.50 and demb.z_score >= z_req and demb.z_margin >= 1.75) {
+                return self.makeMatch(demb.slot, demb.sim);
+            }
+        }
+        return null;
     }
 
     /// N36 strictly tag-free Hop-1 retrieval for multi-hop questions:
@@ -1380,8 +1454,9 @@ pub const Store = struct {
             .mv_sem => 32 + self.emb_dim + 4 + max_slot_words * @sizeOf(u32) + self.mv_k * (self.mv_dim + 4),
             .mv_embed => self.mv_k * (self.mv_dim + 4),
         };
+        const extra_emb: usize = if ((self.key_mode == .tag or self.key_mode == .content or self.key_mode == .tag_or_content) and self.emb_dim > 0) self.emb_dim + 4 else 0;
         const extra_mv: usize = if (self.key_mode != .mv_sem and self.key_mode != .mv_embed and self.mv_k > 0) self.mv_k * (self.mv_dim + 4) else 0;
-        return self.cap * (self.epi_bytes + meta + extra_mv);
+        return self.cap * (self.epi_bytes + meta + extra_emb + extra_mv);
     }
 
     fn slotHasWord(self: *const Store, slot: usize, h: u32) bool {
@@ -2539,12 +2614,86 @@ test "episodic Store N37: 3-hop ripple chaining and adaptive stopping (1-hop, 2-
     const s2 = st.queryHopNext(s1.data, q1, null, null, 0, null, null, 0, &.{s1.tag}, true);
     try std.testing.expectEqual(@as(?SlotMatch, null), s2);
 
-    // 4. N38 reverse structural bridge catches asymmetric Actor <- Film link without false-triggering on SQuAD parts
-    try st.add("#700001\nTitle: Midnight Horizon\nMidnight Horizon is a 2005 film starring Arthur Pendelton and shot in Iceland.", 700001, true);
+    // 4. N38/N39 reverse structural bridge catches asymmetric Actor <- Film link without false-triggering on SQuAD parts or 6-letter hubs
+    try st.add("#700001\nTitle: Midnight Horizon\nMidnight Horizon is a 2005 film starring Arthur Pendelton and shot in London.", 700001, true);
     try st.add("#700002\nTitle: Arthur Pendelton\nArthur Pendelton is a stage actor born in Bristol in 1972.", 700002, true);
+    try st.add("#700003\nTitle: London\nLondon is the capital city of the United Kingdom.", 700003, true);
     const arthur = st.queryTag(700002).?;
+    const london = st.queryTag(700003).?;
     try std.testing.expectEqual(@as(?SlotMatch, null), st.queryForwardBridge(arthur.data, &.{arthur.tag}));
     const rev_m = st.queryReverseBridge(arthur.data, &.{arthur.tag}).?;
     try std.testing.expectEqual(@as(u32, 700001), rev_m.tag);
+    // 6-letter generic hub "London" must be blocked by N39 len >= 8 guard!
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryReverseBridge(london.data, &.{london.tag}));
     try std.testing.expectEqual(@as(?SlotMatch, null), st.queryReverseBridge(s1.data, &.{s1.tag}));
+}
+
+test "episodic Store N39: Z-verified semantic bridge consolidation (entity + neural consensus, distractor rejection)" {
+    const gpa = std.testing.allocator;
+    var st = try Store.init(gpa, 32, 256, .intros, .tag);
+    defer st.deinit();
+    try st.initEmbeddings(8);
+    try st.initMultiVec(2, 8);
+    st.emb_precentered = true;
+
+    // 18 background Wikipedia articles with orthogonal/low-sim embeddings
+    var b_doc: [128]u8 = undefined;
+    for (0..18) |i| {
+        const tg: u32 = @intCast(800001 + i);
+        const txt = try std.fmt.bufPrint(&b_doc, "#{d:0>6}\nTitle: Background Article {d}\nOrdinary encyclopedia text about topic number {d}.", .{ tg, i, i });
+        try st.add(txt, tg, true);
+        const s_i = st.slotOfTag(tg).?;
+        var v: [8]f32 = @splat(0);
+        v[i % 4] = 1.0;
+        st.setSlotEmbed(s_i, &v);
+        const mv = [_]f32{ v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] };
+        st.setSlotMultiVec(s_i, &mv, 2);
+    }
+
+    // Two semantically linked articles with ZERO title overlap (comparison / implicit link on axis 5)
+    try st.add("#900001\nTitle: Krzysztof Kieslowski\nPolish art-house director known for the Three Colours trilogy and Dekalog.", 900001, true);
+    try st.add("#900002\nTitle: Zbigniew Preisner\nPolish film score composer famous for scoring the Three Colours trilogy and Dekalog.", 900002, true);
+    const s1 = st.slotOfTag(900001).?;
+    const s2 = st.slotOfTag(900002).?;
+    const v_link = [_]f32{ 0, 0, 0, 0, 0, 1.0, 0, 0 };
+    const mv_link = [_]f32{ 0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0, 0.9, 0.435, 0 };
+    st.setSlotEmbed(s1, &v_link);
+    st.setSlotMultiVec(s1, &mv_link, 2);
+    st.setSlotEmbed(s2, &v_link);
+    st.setSlotMultiVec(s2, &mv_link, 2);
+
+    // Unrelated article on orthogonal axis 6 -> must NOT falsely bridge
+    try st.add("#900003\nTitle: Deep Ocean Trenches\nBathymetric studies of abyssal plains and tectonic subduction zones.", 900003, true);
+    const s3 = st.slotOfTag(900003).?;
+    const v_orth = [_]f32{ 0, 0, 0, 0, 0, 0, 1.0, 0 };
+    const mv_orth = [_]f32{ 0, 0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0, 1.0, 0 };
+    st.setSlotEmbed(s3, &v_orth);
+    st.setSlotMultiVec(s3, &mv_orth, 2);
+
+    // Neither forward nor reverse literal title link exists between 900001 and 900002
+    const m2_data = st.queryTag(900002).?.data;
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryForwardBridge(m2_data, &.{900002}));
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryReverseBridge(m2_data, &.{900002}));
+
+    // Dequantize slot s2's cached embeddings and verify Tier-3 semantic bridge resolves cleanly to 900001!
+    var dq_e: [8]f32 = undefined;
+    var dq_mv: [16]f32 = undefined;
+    try std.testing.expect(st.dequantSlotEmbed(s2, &dq_e));
+    const n_dq = st.dequantSlotMultiVec(s2, &dq_mv);
+    try std.testing.expectEqual(@as(usize, 2), n_dq);
+    const sem_m = st.querySemanticBridge(m2_data, &dq_e, &dq_mv, n_dq, &.{900002}, 5.0).?;
+    try std.testing.expectEqual(@as(u32, 900001), sem_m.tag);
+
+    // Pure neural bridge (even with zero shared entities in text) still matches cleanly via Z-verified dual consensus
+    const neutral_text = "#900002\nTitle: Zbigniew Preisner\nShort neutral stub with no overlapping keywords.";
+    const sem_neural = st.querySemanticBridge(neutral_text, &dq_e, &dq_mv, n_dq, &.{900002}, 5.0).?;
+    try std.testing.expectEqual(@as(u32, 900001), sem_neural.tag);
+
+    // Unrelated orthogonal article 900003 returns null (zero false bridge!)
+    const m3_data = st.queryTag(900003).?.data;
+    var dq_e3: [8]f32 = undefined;
+    var dq_mv3: [16]f32 = undefined;
+    try std.testing.expect(st.dequantSlotEmbed(s3, &dq_e3));
+    const n_dq3 = st.dequantSlotMultiVec(s3, &dq_mv3);
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.querySemanticBridge(m3_data, &dq_e3, &dq_mv3, n_dq3, &.{900003}, 5.0));
 }

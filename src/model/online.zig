@@ -48,6 +48,7 @@ const fastmem = @import("fastmem.zig");
 const slowmoe = @import("slowmoe.zig");
 const addonmod = @import("addon.zig");
 const episodic = @import("episodic.zig");
+const keyer = @import("keyer.zig");
 const train = @import("train.zig");
 const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
@@ -760,6 +761,17 @@ pub const Options = struct {
     /// with `EpisodicStore`, link `cur` (and superseded `old_ep` on revisions) to tag-free forward-bridged
     /// episodes (`A -> B` and `A -> B -> C`) so `SlowMoE` consolidates & revises multi-hop facts parametrically.
     bridge_consolidate: bool = false,
+    /// N39 extend `--bridge-consolidate` with Tier-3 high-precision entity + Z-verified neural semantic bridges
+    /// (requires `--epi-keyer` and/or `--epi-mv-keyer` for neural embeddings; entity bridge works without keyers).
+    bridge_semantic: bool = false,
+    /// N39 optional doc-mean contrastive keyer (`keyer.bin`) for online semantic bridge consolidation.
+    epi_keyer: ?[]const u8 = null,
+    /// N39 optional multi-vector ColBERT MaxSim chunk keyer (`keyer.bin`) for online semantic bridge consolidation.
+    epi_mv_keyer: ?[]const u8 = null,
+    /// N39 optional chunk count `K` for online `mv_embed` extraction (`0` = keyer default / `6`).
+    epi_mv_k: usize = 0,
+    /// N39 Z-score admission threshold for Tier-3 semantic bridge consolidation (`0.0` = default `5.0`).
+    epi_z_admit: f32 = 0.0,
     /// N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`, `experts = 0` = off).
     addon: addonmod.AddonConfig = .{},
 };
@@ -1609,7 +1621,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             kv_ref_cache = try model.initKvCache(kv_b_max, L_rep);
         }
     }
-    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.router_clip > 0 or o.expert_stiff > 0 or o.epi_copy_anchor or (o.epi_cap > 0 and o.epi_delta_alpha < 1.0) or o.revision_unlearn > 0 or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
+    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.router_clip > 0 or o.expert_stiff > 0 or o.epi_copy_anchor or (o.epi_cap > 0 and o.epi_delta_alpha < 1.0) or o.revision_unlearn > 0 or (o.bridge_consolidate and o.bridge_semantic) or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
     var params_0: ?ops.Buf = null;
     defer if (params_0) |p0| dev.free(p0);
     var params_0_f16: gpu.Buffer(u16) = .{};
@@ -1653,6 +1665,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     var con_bridge_links: u64 = 0;
     var con_bridge_hop3: u64 = 0;
     var con_bridge_rev_links: u64 = 0;
+    var con_bridge_sem_links: u64 = 0;
     var con_bridge_unlearns: u64 = 0;
     var addon_id_skips: u64 = 0;
     var moe_stiff_d: ?ops.Buf = null;
@@ -1672,6 +1685,63 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (uses_mem and o.epi_cap > 0) {
         epi_store = try episodic.Store.init(gpa, o.epi_cap, o.epi_bytes, o.epi_policy, o.epi_key);
     }
+    // N39 optional frozen-θ_0 contrastive keyers for Z-verified semantic sleep-time bridge consolidation
+    var sem_keyer: ?keyer.Keyer = if (o.bridge_consolidate and o.bridge_semantic and epi_store != null and o.epi_keyer != null)
+        try keyer.Keyer.load(gpa, io, o.epi_keyer.?)
+    else
+        null;
+    defer if (sem_keyer) |*sk| sk.deinit();
+    var mv_keyer_opt: ?keyer.Keyer = if (o.bridge_consolidate and o.bridge_semantic and epi_store != null and o.epi_mv_keyer != null)
+        try keyer.Keyer.load(gpa, io, o.epi_mv_keyer.?)
+    else
+        null;
+    defer if (mv_keyer_opt) |*mk| mk.deinit();
+    const bridge_mv_sk: ?*const keyer.Keyer = if (mv_keyer_opt) |*mk| mk else if (sem_keyer) |*sk| sk else null;
+    const bridge_doc_strip: bool = if (sem_keyer) |*sk| sk.strip_templates else false;
+    const bridge_mv_strip: bool = if (bridge_mv_sk) |mk| mk.strip_templates else bridge_doc_strip;
+    const bridge_emode: u8 = if (sem_keyer) |*sk| sk.embed_mode else 0;
+    const bridge_raw_dim: usize = if (bridge_emode == 2 and (comptime M == bdet.Model) and c.mem.enabled()) 2 * @as(usize, c.d_model) else c.d_model;
+    const bridge_emb_dim: usize = if (sem_keyer) |*sk| blk: {
+        if (sk.d_in != bridge_raw_dim) return error.ParamMismatch;
+        break :blk sk.d_out;
+    } else 0;
+    const bridge_mv_emode: u8 = if (bridge_mv_sk) |mk| mk.embed_mode else bridge_emode;
+    const bridge_mv_raw_dim: usize = if (bridge_mv_emode == 2 and (comptime M == bdet.Model) and c.mem.enabled()) 2 * @as(usize, c.d_model) else c.d_model;
+    const bridge_mv_dim: usize = if (bridge_mv_sk) |mk| blk: {
+        if (mk.d_in != bridge_mv_raw_dim) return error.ParamMismatch;
+        break :blk mk.d_out;
+    } else 0;
+    const bridge_mv_k: usize = if ((comptime M == bdet.Model) and bridge_mv_dim > 0)
+        (if (o.epi_mv_k > 0) o.epi_mv_k else (if (bridge_mv_sk != null and bridge_mv_sk.?.mv_k > 0) @as(usize, bridge_mv_sk.?.mv_k) else 6))
+    else
+        0;
+    const bridge_raw_emb_h: []f32 = if (bridge_emb_dim > 0) try gpa.alloc(f32, bridge_raw_dim) else &.{};
+    defer if (bridge_emb_dim > 0) gpa.free(bridge_raw_emb_h);
+    const bridge_proj_emb_h: []f32 = if (bridge_emb_dim > 0) try gpa.alloc(f32, bridge_emb_dim) else &.{};
+    defer if (bridge_emb_dim > 0) gpa.free(bridge_proj_emb_h);
+    const bridge_mv_raw_h: []f32 = if (bridge_mv_k > 0) try gpa.alloc(f32, bridge_mv_k * bridge_mv_raw_dim) else &.{};
+    defer if (bridge_mv_k > 0) gpa.free(bridge_mv_raw_h);
+    const bridge_mv_proj_h: []f32 = if (bridge_mv_k > 0) try gpa.alloc(f32, bridge_mv_k * bridge_mv_dim) else &.{};
+    defer if (bridge_mv_k > 0) gpa.free(bridge_mv_proj_h);
+    if (epi_store) |*es| {
+        if (bridge_emb_dim > 0) {
+            try es.initEmbeddings(bridge_emb_dim);
+            es.emb_precentered = true;
+            if (sem_keyer) |*sk| es.min_embed_sim = sk.cal_thresh;
+        }
+        if (bridge_mv_k > 0) {
+            try es.initMultiVec(bridge_mv_k, bridge_mv_dim);
+            if (bridge_mv_sk) |mk| if (mk.mv_k > 0) {
+                es.min_mv_sim = mk.cal_thresh;
+            };
+        }
+        if (o.bridge_consolidate and o.bridge_semantic) {
+            es.z_fusion = true;
+            es.z_admit = if (o.epi_z_admit > 0.0) o.epi_z_admit else 5.0;
+        }
+    }
+    var bridge_st_buf1: [512]u8 = undefined;
+    var bridge_st_buf2: [512]u8 = undefined;
     var epi_preq_hits: u64 = 0;
     var epi_preq_later: u64 = 0;
     var epi_probe_hits: u64 = 0;
@@ -1775,7 +1845,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}{s} moe={d:.2} da={d:.2}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", if (o.epi_copy_anchor) "+copyAnc" else "", o.epi_moe_scale, o.epi_delta_alpha, es.storedBytes() });
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
-    if (o.bridge_consolidate) try log.print(", BridgeConsolidate", .{});
+    if (o.bridge_consolidate) try log.print(", BridgeConsolidate{s}", .{if (o.bridge_semantic) "+Semantic" else ""});
     if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} sigp={d:.1} cbpb={d:.2} fbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.sig_power, o.addon.claim_bpb, o.addon.fork_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
@@ -2055,6 +2125,38 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             }
             if (epi_store) |*es| {
                 try es.add(cur_doc_bytes_pre, cur_tag_pre, cur_is_intro_pre);
+                // N39 populate drift-free frozen θ_0 neural embeddings for newly stored intro episodes
+                if (cur_is_intro_pre and o.bridge_consolidate and o.bridge_semantic and (bridge_emb_dim > 0 or bridge_mv_k > 0) and params_0 != null) {
+                    if (es.slotOfTag(cur_tag_pre)) |slot_i| {
+                        const saved_p = model.params;
+                        const saved_p16 = model.opt.params_f16;
+                        model.params = params_0.?;
+                        model.opt.params_f16 = params_0_f16;
+                        if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
+                        if (comptime M == bdet.Model) model.setAddonActive(false);
+                        defer {
+                            model.params = saved_p;
+                            model.opt.params_f16 = saved_p16;
+                            if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
+                            if (comptime M == bdet.Model) model.setAddonActive(true);
+                        }
+                        const sb_full = es.slotBody(slot_i);
+                        const sb_emb = sb_full[0..@min(sb_full.len, 248)];
+                        if (bridge_emb_dim > 0) {
+                            const sb_doc = keyer.prepareEmbedText(sb_emb, bridge_doc_strip, &bridge_st_buf1);
+                            if (comptime M == bdet.Model) try model.extractEmbedMode(sb_doc, bridge_emode, bridge_raw_emb_h) else try model.extractEmbed(sb_doc, bridge_raw_emb_h);
+                            sem_keyer.?.project(bridge_raw_emb_h, bridge_proj_emb_h);
+                            es.setSlotEmbed(slot_i, bridge_proj_emb_h);
+                        }
+                        if (comptime M == bdet.Model) if (bridge_mv_k > 0) {
+                            const sb_mv = keyer.prepareEmbedText(sb_emb, bridge_mv_strip, &bridge_st_buf2);
+                            const n_ch = try model.extractTopChunkEmbeds(sb_mv, bridge_mv_emode, bridge_mv_k, bridge_mv_raw_h);
+                            const mk = bridge_mv_sk.?;
+                            for (0..n_ch) |ci_k| mk.project(bridge_mv_raw_h[ci_k * bridge_mv_raw_dim ..][0..bridge_mv_raw_dim], bridge_mv_proj_h[ci_k * bridge_mv_dim ..][0..bridge_mv_dim]);
+                            es.setSlotMultiVec(slot_i, bridge_mv_proj_h, n_ch);
+                        };
+                    }
+                }
             }
             drv.version += 1;
             t_preq_s += secondsSince(io, t_pq0);
@@ -2253,28 +2355,50 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 break :blk sw.cue[0..sw.cue_len];
                             } else cur_doc_bytes[0..ws.tag_len];
                             fillCurSlices(cur_doc_bytes, cur_is_intro, cur_cue, L_rep, gen_start, is_dream, rep_bytes, rep_prompt_lens);
-                            // N37/N38 Sleep-Time Bidirectional Bridge-Dreaming Consolidation: if `cur` forward-bridges
-                            // (or reverse-bridges on asymmetric links) to a stored episode `B` (and optionally `B -> C`),
-                            // stitch `[#tag\nTitle(cur)\n + B (+ C)]` into the final live `cur` slot so `SlowMoE`
-                            // consolidates multi-hop facts parametrically.
+                            // N37–N39 Sleep-Time Bidirectional + Z-Verified Semantic Bridge-Dreaming Consolidation:
+                            //   Tier 1: Strict Forward Title Bridge (`cur` mentions `Title(B)`, optionally 3-hop `B -> C`)
+                            //   Tier 2: Strict Reverse Title Bridge (`B` mentions `Title(cur)`, `len >= 8`)
+                            //   Tier 3 (`--bridge-semantic`): High-Salience Entity / Z-Verified Neural Bridge (`z >= 5.0`)
+                            // Stitches `[#tag\nTitle(cur)\n + B (+ C)]` into the final live `cur` slot so `SlowMoE`
+                            // consolidates multi-hop facts parametrically without losing single-doc coverage.
                             if (o.bridge_consolidate) {
                                 if (epi_store) |*es| {
                                     var is_rev_bridge = false;
-                                    const b1_opt: ?episodic.SlotMatch = es.queryForwardBridge(cur_doc_bytes, &.{tag}) orelse blk_rev: {
+                                    var is_sem_bridge = false;
+                                    const b1_opt: ?episodic.SlotMatch = es.queryForwardBridge(cur_doc_bytes, &.{tag}) orelse blk_fb: {
                                         if (es.queryReverseBridge(cur_doc_bytes, &.{tag})) |rb| {
                                             is_rev_bridge = true;
-                                            break :blk_rev rb;
+                                            break :blk_fb rb;
                                         }
-                                        break :blk_rev null;
+                                        if (o.bridge_semantic) {
+                                            const sem_frontier: []const u8 = if (es.queryTag(tag)) |qm| qm.data else cur_doc_bytes;
+                                            var q_vec_opt: ?[]const f32 = null;
+                                            var q_mv_opt: ?[]const f32 = null;
+                                            var q_mv_n: usize = 0;
+                                            if (es.slotOfTag(tag)) |cur_s| {
+                                                if (bridge_emb_dim > 0 and es.dequantSlotEmbed(cur_s, bridge_proj_emb_h)) q_vec_opt = bridge_proj_emb_h;
+                                                if (bridge_mv_k > 0) {
+                                                    q_mv_n = es.dequantSlotMultiVec(cur_s, bridge_mv_proj_h);
+                                                    if (q_mv_n > 0) q_mv_opt = bridge_mv_proj_h;
+                                                }
+                                            }
+                                            const z_req: f32 = if (o.epi_z_admit > 0.0) o.epi_z_admit else 5.0;
+                                            if (es.querySemanticBridge(sem_frontier, q_vec_opt, q_mv_opt, q_mv_n, &.{tag}, z_req)) |sb| {
+                                                is_sem_bridge = true;
+                                                break :blk_fb sb;
+                                            }
+                                        }
+                                        break :blk_fb null;
                                     };
                                     if (b1_opt) |b1| {
-                                        const b2_opt = if (!is_rev_bridge) es.queryForwardBridge(b1.data, &.{ tag, b1.tag }) else null;
+                                        const b2_opt = if (!is_rev_bridge and !is_sem_bridge) es.queryForwardBridge(b1.data, &.{ tag, b1.tag }) else null;
                                         const target_bs: ?usize = if (gen_start >= 2) (gen_start - 1) else if (n_sel >= 2) @as(usize, 1) else null;
                                         if (target_bs) |bs| {
                                             rep_prompt_lens[bs] = fillBridgeSlice(cur_doc_bytes, b1.data, if (b2_opt) |b2| b2.data else null, L_rep, rep_bytes[bs * L_rep ..][0..L_rep]);
                                             bridge_slot = bs;
                                             con_bridge_links += 1;
                                             if (is_rev_bridge) con_bridge_rev_links += 1;
+                                            if (is_sem_bridge) con_bridge_sem_links += 1;
                                             if (b2_opt != null) con_bridge_hop3 += 1;
                                         }
                                     }
@@ -3570,9 +3694,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("revision_unlearn", o.revision_unlearn);
             try j.fieldInt("revision_unlearn_cycles", con_rev_unlearn_cycles);
             try j.fieldBool("bridge_consolidate", o.bridge_consolidate);
+            try j.fieldBool("bridge_semantic", o.bridge_semantic);
             try j.fieldInt("bridge_links_consolidated", con_bridge_links);
             try j.fieldInt("bridge_hop3_links", con_bridge_hop3);
             try j.fieldInt("bridge_rev_links", con_bridge_rev_links);
+            try j.fieldInt("bridge_sem_links", con_bridge_sem_links);
             try j.fieldInt("bridge_unlearns", con_bridge_unlearns);
             try j.fieldBool("epi_copy_anchor", o.epi_copy_anchor);
             try j.fieldInt("cue_bytes", cue_len_cfg);
@@ -3778,8 +3904,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             });
         }
         if (o.bridge_consolidate) {
-            try log.print("bridge_consolidate: links={d} (hop3={d}, rev={d}), ripple_unlearns={d}\n", .{
-                con_bridge_links, con_bridge_hop3, con_bridge_rev_links, con_bridge_unlearns,
+            try log.print("bridge_consolidate: links={d} (hop3={d}, rev={d}, sem={d}), ripple_unlearns={d}\n", .{
+                con_bridge_links, con_bridge_hop3, con_bridge_rev_links, con_bridge_sem_links, con_bridge_unlearns,
             });
         }
         if (addon_moe) |*am| {
