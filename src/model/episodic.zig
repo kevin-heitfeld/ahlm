@@ -383,37 +383,42 @@ pub const IvfIndex = struct {
         self.inserts_since_rebuild += 1;
     }
 
-    /// Select top-`nprobe` nearest cluster indices into `out[0..k]` (returns `k <= nprobe`).
-    pub fn topProbes(self: *const IvfIndex, q_unit: []const f32, nprobe: usize, out: []usize) usize {
+    /// Select top-`nprobe` nearest cluster indices and their cosine similarities into `out_c[0..k]` / `out_sim[0..k]`.
+    pub fn topProbesWithSims(self: *const IvfIndex, q_unit: []const f32, nprobe: usize, out_c: []usize, out_sim: []f32) usize {
         if (!self.enabled() or self.n_active == 0 or nprobe == 0) return 0;
-        const k_want = @min(@min(nprobe, out.len), self.n_active);
+        const k_want = @min(@min(@min(nprobe, out_c.len), out_sim.len), self.n_active);
         const d = self.dim;
-        var top_sim: [64]f32 = @splat(-2.0);
-        const k_lim = @min(k_want, top_sim.len);
         var n_found: usize = 0;
         for (0..self.n_active) |c| {
             if (self.list_len[c] == 0) continue;
             const sim = dotF32F32(q_unit, self.centroids[c * d ..][0..d]);
-            if (n_found < k_lim) {
+            if (n_found < k_want) {
                 var pos = n_found;
-                while (pos > 0 and sim > top_sim[pos - 1]) : (pos -= 1) {
-                    top_sim[pos] = top_sim[pos - 1];
-                    out[pos] = out[pos - 1];
+                while (pos > 0 and sim > out_sim[pos - 1]) : (pos -= 1) {
+                    out_sim[pos] = out_sim[pos - 1];
+                    out_c[pos] = out_c[pos - 1];
                 }
-                top_sim[pos] = sim;
-                out[pos] = c;
+                out_sim[pos] = sim;
+                out_c[pos] = c;
                 n_found += 1;
-            } else if (sim > top_sim[k_lim - 1]) {
-                var pos = k_lim - 1;
-                while (pos > 0 and sim > top_sim[pos - 1]) : (pos -= 1) {
-                    top_sim[pos] = top_sim[pos - 1];
-                    out[pos] = out[pos - 1];
+            } else if (sim > out_sim[k_want - 1]) {
+                var pos = k_want - 1;
+                while (pos > 0 and sim > out_sim[pos - 1]) : (pos -= 1) {
+                    out_sim[pos] = out_sim[pos - 1];
+                    out_c[pos] = out_c[pos - 1];
                 }
-                top_sim[pos] = sim;
-                out[pos] = c;
+                out_sim[pos] = sim;
+                out_c[pos] = c;
             }
         }
         return n_found;
+    }
+
+    /// Select top-`nprobe` nearest cluster indices into `out[0..k]` (returns `k <= nprobe`).
+    pub fn topProbes(self: *const IvfIndex, q_unit: []const f32, nprobe: usize, out: []usize) usize {
+        var sims: [64]f32 = undefined;
+        const lim = @min(out.len, sims.len);
+        return self.topProbesWithSims(q_unit, nprobe, out[0..lim], sims[0..lim]);
     }
 };
 
@@ -477,7 +482,8 @@ pub const Store = struct {
     words: [][max_slot_words]u32,
     word_lens: []u8,
     word_df: std.AutoHashMap(u32, u32),
-    // N40 exact sublinear inverted indices (word -> slots, canonical title anchor -> slots) + access counter
+    // N40/N40b exact sublinear inverted indices (4-gram -> slots, word -> slots, canonical title anchor -> slots) + access counter
+    gram_postings: std.AutoHashMap(u32, std.ArrayList(u32)),
     word_postings: std.AutoHashMap(u32, std.ArrayList(u32)),
     title_word_postings: std.AutoHashMap(u32, std.ArrayList(u32)),
     title_fallback_slots: std.ArrayList(u32),
@@ -568,6 +574,7 @@ pub const Store = struct {
             .words = words,
             .word_lens = word_lens,
             .word_df = std.AutoHashMap(u32, u32).init(gpa),
+            .gram_postings = std.AutoHashMap(u32, std.ArrayList(u32)).init(gpa),
             .word_postings = std.AutoHashMap(u32, std.ArrayList(u32)).init(gpa),
             .title_word_postings = std.AutoHashMap(u32, std.ArrayList(u32)).init(gpa),
             .title_fallback_slots = .empty,
@@ -593,6 +600,11 @@ pub const Store = struct {
         }
         for (self.grams[0..self.n]) |g| {
             if (g.len > 0) self.gpa.free(g);
+        }
+        {
+            var git = self.gram_postings.valueIterator();
+            while (git.next()) |lst| lst.deinit(self.gpa);
+            self.gram_postings.deinit();
         }
         {
             var wit = self.word_postings.valueIterator();
@@ -1435,37 +1447,104 @@ pub const Store = struct {
         var top: [8]Cand = @splat(.{ .slot = 0, .sim = -2.0 });
         var top_n: usize = 0;
 
-        // Sublinear 2-level IVF path (bitset deduplication covers up to 65,536 episodes on stack)
+        // Sublinear 2-level PLAID/ColBERT centroid-MaxSim IVF path (bitset deduplication covers up to 65,536 episodes)
         if (self.mv_ivf.enabled() and self.ivf_nprobe > 0 and self.mv_ivf.n_active > self.ivf_nprobe and self.n >= 128 and self.n <= 65536) {
-            var visited: [1024]u64 = @splat(0);
-            const p_ch: usize = @max(@as(usize, 4), (self.ivf_nprobe + 1) / 2);
+            const p_ch: usize = @max(@as(usize, 2), (self.ivf_nprobe + q_valid - 1) / q_valid);
             var probes: [64]usize = undefined;
+            var probe_sims: [64]f32 = undefined;
+
+            // Stage 1: Accumulate zero-dot-product centroid-MaxSim approximate scores over probed chunk clusters
+            const HTCap: usize = 8192;
+            var ht_slot: [HTCap]u32 = @splat(0xFFFFFFFF);
+            var ht_sum: [HTCap]f32 = @splat(0);
+            var ht_qmax: [HTCap]f32 = @splat(0);
+            var ht_last_q: [HTCap]u8 = @splat(0xFF);
+            var touched: [6144]u16 = undefined;
+            var n_touched: usize = 0;
+
             for (0..q_valid) |qi| {
                 const qv = q_norm[qi * d ..][0..d];
-                const np = self.mv_ivf.topProbes(qv, p_ch, &probes);
-                for (probes[0..np]) |c| {
+                const np = self.mv_ivf.topProbesWithSims(qv, p_ch, &probes, &probe_sims);
+                const qi_u8: u8 = @intCast(qi);
+                for (0..np) |pi| {
+                    const c = probes[pi];
+                    const csim: f32 = @max(@as(f32, 0.0), probe_sims[pi]);
                     var cur = self.mv_ivf.head[c];
                     while (cur >= 0) {
                         const item_id: usize = @intCast(cur);
                         cur = self.mv_ivf.next_item[item_id];
                         const s = item_id / K;
                         if (s >= self.n or self.mv_count[s] == 0) continue;
-                        const w_idx = s >> 6;
-                        const bit = @as(u64, 1) << @intCast(s & 63);
-                        if ((visited[w_idx] & bit) != 0) continue;
-                        visited[w_idx] |= bit;
-                        if (exclude_tags.len > 0 and tagInSlice(self.tags[s], exclude_tags)) continue;
-                        if (skip_same_title and exclude_tags.len > 0) {
-                            if (extractSlotTitle(self.slotBody(s))) |st| {
-                                if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                        const s_u32: u32 = @intCast(s);
+                        var pos: usize = @intCast((s_u32 *% 2654435761) & (HTCap - 1));
+                        var pr: usize = 0;
+                        while (pr < 64) : (pr += 1) {
+                            const cur_s = ht_slot[pos];
+                            if (cur_s == s_u32) {
+                                if (ht_last_q[pos] == qi_u8) {
+                                    if (csim > ht_qmax[pos]) {
+                                        ht_sum[pos] += (csim - ht_qmax[pos]);
+                                        ht_qmax[pos] = csim;
+                                    }
+                                } else {
+                                    ht_last_q[pos] = qi_u8;
+                                    ht_qmax[pos] = csim;
+                                    ht_sum[pos] += csim;
+                                }
+                                break;
                             }
+                            if (cur_s == 0xFFFFFFFF) {
+                                if (n_touched < touched.len) {
+                                    ht_slot[pos] = s_u32;
+                                    ht_last_q[pos] = qi_u8;
+                                    ht_qmax[pos] = csim;
+                                    ht_sum[pos] = csim;
+                                    touched[n_touched] = @intCast(pos);
+                                    n_touched += 1;
+                                }
+                                break;
+                            }
+                            pos = (pos + 1) & (HTCap - 1);
                         }
-                        const sim = self.evalMultiVecNormSlot(q_norm[0 .. q_valid * d], q_valid, s);
-                        insertTopK(&top, &top_n, s, sim);
                     }
                 }
             }
-            // Cross-index recall boost: also evaluate slots in top doc-embed IVF clusters if available
+
+            // Stage 2: Exact SIMD MaxSim evaluation on the top-384 centroid-MaxSim shortlist
+            var approx_buf: [6144]Cand = undefined;
+            for (0..n_touched) |ti| {
+                const pos: usize = touched[ti];
+                approx_buf[ti] = .{ .slot = ht_slot[pos], .sim = ht_sum[pos] };
+            }
+            const shortlist_budget: usize = 384;
+            if (n_touched > shortlist_budget) {
+                const approx_slice = approx_buf[0..n_touched];
+                std.sort.pdq(Cand, approx_slice, {}, struct {
+                    fn gt(_: void, a: Cand, b: Cand) bool {
+                        return a.sim > b.sim or (a.sim == b.sim and a.slot < b.slot);
+                    }
+                }.gt);
+            }
+            var visited: [1024]u64 = @splat(0);
+            var n_eval: usize = 0;
+            for (approx_buf[0..n_touched]) |cand| {
+                if (n_eval >= shortlist_budget) break;
+                const s = cand.slot;
+                const w_idx = s >> 6;
+                const bit = @as(u64, 1) << @intCast(s & 63);
+                if ((visited[w_idx] & bit) != 0) continue;
+                visited[w_idx] |= bit;
+                if (exclude_tags.len > 0 and tagInSlice(self.tags[s], exclude_tags)) continue;
+                if (skip_same_title and exclude_tags.len > 0) {
+                    if (extractSlotTitle(self.slotBody(s))) |st| {
+                        if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                    }
+                }
+                const sim = self.evalMultiVecNormSlot(q_norm[0 .. q_valid * d], q_valid, s);
+                insertTopK(&top, &top_n, s, sim);
+                n_eval += 1;
+            }
+            // Cross-index recall boost: evaluate up to 128 unvisited slots from top doc-embed IVF clusters
             if (q_vec_opt) |qv_doc| {
                 if (self.emb_precentered and self.emb_ivf.enabled() and self.emb_dim == qv_doc.len and self.emb_ivf.n_active > 0) {
                     var q_u: [1024]f32 = undefined;
@@ -1474,10 +1553,13 @@ pub const Store = struct {
                     if (nsq > 1e-12) {
                         const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
                         for (0..qv_doc.len) |j| q_u[j] = qv_doc[j] * inv_n;
-                        const np = self.emb_ivf.topProbes(q_u[0..qv_doc.len], p_ch, &probes);
+                        const p_doc = @min(@as(usize, 4), p_ch);
+                        const np = self.emb_ivf.topProbes(q_u[0..qv_doc.len], p_doc, &probes);
+                        var n_doc_eval: usize = 0;
                         for (probes[0..np]) |c| {
+                            if (n_doc_eval >= 128) break;
                             var cur = self.emb_ivf.head[c];
-                            while (cur >= 0) {
+                            while (cur >= 0 and n_doc_eval < 128) {
                                 const s: usize = @intCast(cur);
                                 cur = self.emb_ivf.next_item[s];
                                 if (s >= self.n or self.mv_count[s] == 0) continue;
@@ -1493,6 +1575,7 @@ pub const Store = struct {
                                 }
                                 const sim = self.evalMultiVecNormSlot(q_norm[0 .. q_valid * d], q_valid, s);
                                 insertTopK(&top, &top_n, s, sim);
+                                n_doc_eval += 1;
                             }
                         }
                     }
@@ -1826,37 +1909,44 @@ pub const Store = struct {
 
         // Gate (A): Dual-retriever consensus (both embed & mv_embed corroborate the same slot above EVT floor)
         const dual_ok = (remb_opt != null and rmv_opt != null) and
-            best.z_emb >= (2.8 + 0.5 * evt_b) and
-            best.z_mv >= (2.8 + 0.5 * evt_b) and
-            (best.z_emb + best.z_mv) >= (7.0 + 1.2 * evt_b) and
-            best.sim_emb >= 0.35 and
-            best.sim_mv >= 0.35 and
-            joint_margin >= 1.25;
+            best.z_emb >= (2.9 + 0.55 * evt_b) and
+            best.z_mv >= (2.9 + 0.55 * evt_b) and
+            (best.z_emb + best.z_mv) >= (7.4 + 1.3 * evt_b) and
+            best.sim_emb >= 0.38 and
+            best.sim_mv >= 0.38 and
+            joint_margin >= 1.50;
 
-        // Gate (B): Rare entity corroboration + solid neural match
-        const ent_ok = (best.ent_norm >= 0.85) and
-            (@max(best.z_emb, best.z_mv) >= (2.5 + 0.5 * evt_b) or (remb_opt != null and best.sim_emb >= self.min_ent_cos)) and
-            @max(best.sim_emb, best.sim_mv) >= 0.35 and
-            joint_margin >= 1.0;
+        // Gate (B): Rare entity corroboration + solid neural match (respects `--epi-ent-cos > 1.0` single-entity guard!)
+        const ent_ok = if (self.min_ent_cos > 1.0)
+            (best.ent_norm >= 1.50 and
+                @max(best.z_emb, best.z_mv) >= (3.2 + 0.6 * evt_b) and
+                @max(best.sim_emb, best.sim_mv) >= 0.42 and
+                joint_margin >= 1.50)
+        else
+            (best.ent_norm >= 0.85 and
+                ((remb_opt != null and best.sim_emb >= self.min_ent_cos) or
+                    (@max(best.z_emb, best.z_mv) >= (3.0 + 0.6 * evt_b) and @min(best.z_emb, best.z_mv) >= 1.0)) and
+                @max(best.sim_emb, best.sim_mv) >= 0.38 and
+                joint_margin >= 1.25);
 
         // Gate (C): Solo extreme-spike admission with cross-check & multi-chunk consistency guard
         var solo_emb_ok = false;
         if (remb_opt) |re| {
             if (best.slot == re.detail.slot) {
                 const raw_hi = best.sim_emb >= self.min_embed_sim + 0.05 * evt_b;
-                const z_hi = best.z_emb >= z_req + 1.25 and re.detail.z_margin >= 1.60 and best.sim_emb >= 0.45;
+                const z_hi = best.z_emb >= z_req + 1.25 and re.detail.z_margin >= 1.60 and best.sim_emb >= 0.48;
                 const cross_ok = (rmv_opt == null) or best.z_mv >= 1.0 or best.z_emb >= z_req + 2.5;
-                solo_emb_ok = (z_hi or (raw_hi and best.z_emb >= 3.5 + evt_b and re.detail.z_margin >= 1.25)) and cross_ok and joint_margin >= 1.25;
+                solo_emb_ok = (z_hi or (raw_hi and best.z_emb >= 3.8 + evt_b and re.detail.z_margin >= 1.40)) and cross_ok and joint_margin >= 1.35;
             }
         }
         var solo_mv_ok = false;
         if (rmv_opt) |rm| {
             if (best.slot == rm.detail.slot) {
                 const raw_hi = best.sim_mv >= self.min_mv_sim + 0.05 * evt_b and (rm.detail.sim - rm.detail.second_sim) >= self.min_mv_margin;
-                const z_hi = best.z_mv >= z_req + 1.25 and rm.detail.z_margin >= 1.60 and best.sim_mv >= 0.45;
+                const z_hi = best.z_mv >= z_req + 1.25 and rm.detail.z_margin >= 1.60 and best.sim_mv >= 0.48;
                 const cross_ok = (remb_opt == null) or best.z_emb >= 1.0 or best.z_mv >= z_req + 2.5;
                 const cov_ok = (remb_opt != null and best.z_emb >= 1.5) or best.cov >= 0.50;
-                solo_mv_ok = (z_hi or (raw_hi and best.z_mv >= 3.5 + evt_b and rm.detail.z_margin >= 1.25)) and cross_ok and cov_ok and joint_margin >= 1.25;
+                solo_mv_ok = (z_hi or (raw_hi and best.z_mv >= 3.8 + evt_b and rm.detail.z_margin >= 1.40)) and cross_ok and cov_ok and joint_margin >= 1.35;
             }
         }
 
@@ -2795,6 +2885,13 @@ pub const Store = struct {
                 if (self.gram_df.getPtr(g)) |cnt| {
                     if (cnt.* <= 1) _ = self.gram_df.remove(g) else cnt.* -= 1;
                 }
+                if (self.gram_postings.getPtr(g)) |lst| {
+                    swapRemoveU32(lst, @intCast(slot));
+                    if (lst.items.len == 0) {
+                        lst.deinit(self.gpa);
+                        _ = self.gram_postings.remove(g);
+                    }
+                }
             }
             if (self.grams[slot].len > 0) self.gpa.free(self.grams[slot]);
             self.grams[slot] = &.{};
@@ -2862,6 +2959,9 @@ pub const Store = struct {
         for (gs) |g| {
             const gop = try self.gram_df.getOrPut(g);
             if (!gop.found_existing) gop.value_ptr.* = 1 else gop.value_ptr.* += 1;
+            const pgop = try self.gram_postings.getOrPut(g);
+            if (!pgop.found_existing) pgop.value_ptr.* = .empty;
+            try pgop.value_ptr.append(self.gpa, @intCast(slot));
         }
         try self.indexSlotWords(slot, body, true);
     }
@@ -2938,6 +3038,10 @@ pub const Store = struct {
         // N33: exclude high-DF template boilerplate 4-grams (> 25% of stored docs when n >= 20)
         // so shared headers ("Title: ", "Official Directory") cannot trigger false positives.
         const max_gram_df: u32 = if (self.n >= 20) @max(@as(u32, 4), @as(u32, @intCast(self.n / 4))) else @as(u32, @intCast(self.n + 1));
+        const ActGram = struct { g: u32, w: f32, df: u32 };
+        var act: [128]ActGram = undefined;
+        var act_n: usize = 0;
+        var avail_w: f32 = 0;
         var total_w: f32 = 0;
         for (0..u_n) |k| {
             const raw_df: u32 = self.gram_df.get(q_grams[k]) orelse 0;
@@ -2949,11 +3053,81 @@ pub const Store = struct {
             const w: f32 = @floatCast(@log(n_docs_f / df));
             q_w[k] = w;
             total_w += w;
+            if (raw_df > 0) {
+                act[act_n] = .{ .g = q_grams[k], .w = w, .df = raw_df };
+                act_n += 1;
+                avail_w += w;
+            }
         }
         if (total_w <= 1e-6) return null;
 
         var best_slot: ?usize = null;
         var best_w: f32 = self.min_sim * total_w;
+        // Exact early exit: even if a slot matched every in-corpus query 4-gram, it cannot reach `best_w`!
+        if (avail_w + 1e-5 < best_w) return null;
+
+        // N40b exact sublinear prefix-filtered 4-gram inverted-index path (100% mathematically equivalent to linear scan!)
+        if (self.n >= 64 and self.n <= 65536 and act_n > 0) {
+            std.sort.pdq(ActGram, act[0..act_n], {}, struct {
+                fn lt(_: void, a: ActGram, b: ActGram) bool {
+                    return a.df < b.df or (a.df == b.df and a.w > b.w);
+                }
+            }.lt);
+            var pref_n: usize = 0;
+            var pref_w: f32 = 0;
+            while (pref_n < act_n) {
+                pref_w += act[pref_n].w;
+                pref_n += 1;
+                if (avail_w - pref_w + 1e-5 < best_w) break;
+            }
+            var visited: [1024]u64 = @splat(0);
+            var cands: [2048]u32 = undefined;
+            var n_cands: usize = 0;
+            var overflow = false;
+            for (act[0..pref_n]) |ag| {
+                const lst = self.gram_postings.get(ag.g) orelse continue;
+                for (lst.items) |slot_u32| {
+                    const s: usize = @intCast(slot_u32);
+                    if (s >= self.n) continue;
+                    const w_idx = s >> 6;
+                    const bit = @as(u64, 1) << @intCast(s & 63);
+                    if ((visited[w_idx] & bit) != 0) continue;
+                    visited[w_idx] |= bit;
+                    if (n_cands >= cands.len) {
+                        overflow = true;
+                        break;
+                    }
+                    cands[n_cands] = slot_u32;
+                    n_cands += 1;
+                }
+                if (overflow) break;
+            }
+            if (!overflow) {
+                for (cands[0..n_cands]) |slot_u32| {
+                    const s: usize = @intCast(slot_u32);
+                    const bl = &self.blooms[s];
+                    var ub: f32 = 0;
+                    for (0..u_n) |k| {
+                        if (q_w[k] > 0.0 and bloomHas(bl, q_grams[k])) ub += q_w[k];
+                    }
+                    if (ub < best_w) continue;
+                    const sg = self.grams[s];
+                    var matched: f32 = 0;
+                    for (0..u_n) |k| {
+                        if (q_w[k] > 0.0 and bloomHas(bl, q_grams[k]) and containsSorted(sg, q_grams[k])) {
+                            matched += q_w[k];
+                        }
+                    }
+                    if (matched >= best_w and (best_slot == null or matched > best_w or (matched == best_w and s < best_slot.?))) {
+                        best_w = matched;
+                        best_slot = s;
+                    }
+                }
+                const s = best_slot orelse return null;
+                return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_w / total_w };
+            }
+        }
+
         for (0..self.n) |s| {
             const bl = &self.blooms[s];
             var ub: f32 = 0;
@@ -4190,4 +4364,49 @@ test "episodic Store N40: EVT cross-retriever reranker promotes dual-consensus r
     // Verify EVT bonus increases strictly with N > 256
     try std.testing.expectEqual(@as(f32, 0.0), evtZBonus(128, 0.85));
     try std.testing.expect(evtZBonus(10000, 0.85) > evtZBonus(512, 0.85));
+
+    // N40b Gate (B) single-entity guard: when min_ent_cos > 1.0 (e.g. 1.01 on SQuAD), a single rare word
+    // + moderate neural cosine (~0.40, z ~ 2.7) must NOT trigger Gate (B) false positives!
+    st.min_ent_cos = 1.01;
+    const single_ent_fp = "#999999\nUnrelated question mentioning gamma10x once.";
+    const q_e_mod = [_]f32{ 0.90, 0.20, 0, 0.39, 0, 0, 0, 0 }; // modest cos=0.39 with slot 10
+    const q_mv_mod = [_]f32{
+        0.92, 0.20, 0, 0.34, 0, 0, 0, 0,
+        0.92, 0.20, 0, 0.34, 0, 0, 0, 0,
+        0.92, 0.20, 0, 0.34, 0, 0, 0, 0,
+        0.92, 0.20, 0, 0.34, 0, 0, 0, 0,
+    };
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMvEntSem(single_ent_fp, &q_e_mod, &q_mv_mod, 4));
+}
+
+test "episodic Store N40b: prefix-filtered sublinear queryContent matches exact hits, rejects unseen, and survives evictions" {
+    const gpa = std.testing.allocator;
+    const N_ep: usize = 128;
+    var st = try Store.init(gpa, N_ep, 128, .intros, .content);
+    defer st.deinit();
+
+    var buf: [128]u8 = undefined;
+    for (0..N_ep) |i| {
+        const tg: u32 = @intCast(800000 + i);
+        const txt = try std.fmt.bufPrint(&buf, "#{d:0>6}\nTitle: Subject{d:0>3}k\nUnique chronicle alpha{d:0>3}m beta{d:0>3}n gamma{d:0>3}p.", .{ tg, i, i, i, i });
+        try st.add(txt, tg, true);
+    }
+
+    // Exact prefix-filtered queryContent hits every stored episode across N >= 64
+    for (0..16) |k| {
+        const idx = k * 7;
+        const cue = try std.fmt.bufPrint(&buf, "#999999\nUnique chronicle alpha{d:0>3}m beta{d:0>3}n", .{ idx, idx });
+        const m = st.queryContent(cue);
+        try std.testing.expect(m != null);
+        try std.testing.expectEqual(@as(u32, @intCast(800000 + idx)), m.?.tag);
+    }
+    // Completely unseen 4-grams exit early cleanly as null
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryContent("#999999\nXenomorphic quartz prism refracts ultraviolet."));
+
+    // Evict slot 0 via LRU overflow and verify old gram_postings are cleaned up and new doc is retrievable
+    try st.add("#950000\nTitle: ReplacementZero\nReplacement unique chronicle zzz999q yyy888r.", 950000, true);
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryContent("#999999\nUnique chronicle alpha000m beta000n"));
+    const m_new = st.queryContent("#999999\nReplacement unique chronicle zzz999q");
+    try std.testing.expect(m_new != null);
+    try std.testing.expectEqual(@as(u32, 950000), m_new.?.tag);
 }

@@ -417,6 +417,7 @@ const Args = struct {
     evict_surp_thresh: f32 = 1.5,
     evict_batch: usize = 4,
     evict_min_hits: u32 = 0,
+    evict_unstiff: f32 = 0.0,
     epi_hops: usize = 1,
     epi_hops_adaptive: bool = false,
     bridge_consolidate: bool = false,
@@ -948,6 +949,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.evict_batch = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--evict-min-hits")) {
             a.evict_min_hits = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--evict-unstiff")) {
+            a.evict_unstiff = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-hops")) {
             a.epi_hops = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
@@ -1533,6 +1536,7 @@ pub fn main(init: std.process.Init) !u8 {
             .evict_surp_thresh = args.evict_surp_thresh,
             .evict_batch = args.evict_batch,
             .evict_min_hits = args.evict_min_hits,
+            .evict_unstiff = args.evict_unstiff,
             .addon = .{
                 .experts = args.addon_experts,
                 .rank = args.addon_rank,

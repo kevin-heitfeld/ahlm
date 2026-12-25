@@ -784,12 +784,14 @@ pub const Options = struct {
     /// `SlowMoE (M = 0)`, skip already-absorbed (`< evict_surp_thresh`) or low-utility episodes,
     /// and consolidate high-surprisal evicted episodes (+ their bridges) before they leave the buffer.
     evict_consolidate: bool = false,
-    /// N40 minimum `SlowMoE (M = 0)` surprisal (bits/byte) required to consolidate an evicted episode (`0` = all).
+    /// N40 minimum `SlowMoE (M = 0)` top-quartile factual surprisal (bits/byte) required to consolidate an evicted episode (`0` = all).
     evict_surp_thresh: f32 = 1.5,
-    /// N40 eviction queue batch size triggering an eviction-flush consolidation cycle (default `4`).
+    /// N40 eviction queue batch size triggering a dedicated eviction-flush consolidation pass (default `4`).
     evict_batch: usize = 4,
     /// N40 optional minimum episodic access count required to consolidate an evicted episode (`0` = all).
     evict_min_hits: u32 = 0,
+    /// N40b optional SlowMoE unstiffening in `[0, 1]` applied during dedicated eviction-flush passes (`0` = full stiffness).
+    evict_unstiff: f32 = 0.0,
     /// N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`, `experts = 0` = off).
     addon: addonmod.AddonConfig = .{},
 };
@@ -822,11 +824,36 @@ fn fillEvictSlice(item: *const EvictItem, L_rep: usize, dst: []u8) usize {
     return @min(ws.tag_len, L_rep -| 1);
 }
 
+/// N40b compute top-quartile (hardest 25% of bytes) surprisal in bits/byte from per-byte NLL (nats).
+/// Isolates unmemorized factual tokens (entities, numbers, dates) inside otherwise low-BPB in-domain prose.
+fn computeTopQuartileBpb(nlls: []const f32) f32 {
+    if (nlls.len == 0) return 0.0;
+    var buf: [max_evict_bytes]f32 = undefined;
+    const n = @min(nlls.len, buf.len);
+    @memcpy(buf[0..n], nlls[0..n]);
+    std.sort.pdq(f32, buf[0..n], {}, std.sort.desc(f32));
+    const k_top = @max(@as(usize, 1), n / 4);
+    var sum: f64 = 0;
+    for (buf[0..k_top]) |v| sum += @as(f64, v);
+    return @floatCast((sum / @as(f64, @floatFromInt(k_top))) / @log(@as(f64, 2.0)));
+}
+
 test "online N40: eviction consolidation surprisal + hit gating and slice formatting" {
     try std.testing.expectEqual(EvictDecision.skip_low_hits, decideEvictConsolidation(0, 1, 3.2, 1.5));
     try std.testing.expectEqual(EvictDecision.skip_low_surp, decideEvictConsolidation(2, 1, 1.1, 1.5));
     try std.testing.expectEqual(EvictDecision.accept, decideEvictConsolidation(2, 1, 2.4, 1.5));
     try std.testing.expectEqual(EvictDecision.accept, decideEvictConsolidation(0, 0, 1.5, 1.5));
+
+    // Top-quartile factual BPB isolates unmemorized entities inside low-mean English prose
+    var prose_nll: [16]f32 = @splat(0.2); // easy syntax (~0.29 bpb)
+    prose_nll[2] = 2.8;
+    prose_nll[5] = 2.8;
+    prose_nll[9] = 2.8;
+    prose_nll[13] = 2.8; // 25% unmemorized factual bytes (~4.04 bpb), whole-doc mean is only ~1.23 bpb!
+    const topq_unmem = computeTopQuartileBpb(&prose_nll);
+    try std.testing.expect(topq_unmem > 3.9 and topq_unmem < 4.1);
+    const absorbed_nll: [16]f32 = @splat(0.35); // memorized everywhere (~0.50 bpb)
+    try std.testing.expect(computeTopQuartileBpb(&absorbed_nll) < 0.6);
 
     var item: EvictItem = .{ .tag = 123456, .len = 24, .surp_bpb = 2.5 };
     @memcpy(item.data[0..24], "#123456\nTitle: AlphaDoc\n");
@@ -1516,7 +1543,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         const min_rep_len = if (uses_world_store) cue_len_cfg else ws.tag_len;
         const moe_ok = if (comptime M == bdet.Model) c.moe.enabled() else false;
         const addon_ok = if (comptime M == bdet.Model) (o.addon.enabled() and c.moe.enabled() and c.moe.topic_ema > 0.0) else false;
-        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.dream_refresh == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or o.self_anchor_frac < 0 or o.self_anchor_frac > 1 or o.self_anchor_cfg < 0 or o.expert_stiff < 0 or o.expert_stiff_thresh < 0 or o.expert_stiff_power <= 0 or (o.expert_stiff > 0 and (o.consolidate_scope != .main_moe or !moe_ok)) or o.router_free_reg < 0 or o.router_lr_scale <= 0 or o.router_clip < 0 or o.epi_moe_scale < 0 or o.epi_delta_alpha < 0 or o.epi_delta_alpha > 1 or o.revision_unstiff < 0 or o.revision_unstiff > 1 or o.revision_unlearn < 0 or (o.router_adapt and (o.consolidate_scope != .main_moe or !moe_ok)) or (o.addon.enabled() and !addon_ok) or (o.consolidate_scope == .addon_only and !addon_ok) or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
+        if (o.replay_len <= min_rep_len or o.replay_len > N or o.replay_seqs == 0 or o.cur_slices == 0 or o.consolidate_every == 0 or o.dream_refresh == 0 or o.distill_temp <= 0 or o.distill_alpha < 0 or o.distill_alpha > 1 or o.release_decay < 0 or o.release_decay > 1 or o.kl_thresh < 0 or o.surp_thresh < 0 or o.dream_cfg < 0 or o.anchor_clip < 0 or o.self_anchor_frac < 0 or o.self_anchor_frac > 1 or o.self_anchor_cfg < 0 or o.expert_stiff < 0 or o.expert_stiff_thresh < 0 or o.expert_stiff_power <= 0 or (o.expert_stiff > 0 and (o.consolidate_scope != .main_moe or !moe_ok)) or o.router_free_reg < 0 or o.router_lr_scale <= 0 or o.router_clip < 0 or o.epi_moe_scale < 0 or o.epi_delta_alpha < 0 or o.epi_delta_alpha > 1 or o.revision_unstiff < 0 or o.revision_unstiff > 1 or o.evict_unstiff < 0 or o.evict_unstiff > 1 or o.revision_unlearn < 0 or (o.router_adapt and (o.consolidate_scope != .main_moe or !moe_ok)) or (o.addon.enabled() and !addon_ok) or (o.consolidate_scope == .addon_only and !addon_ok) or (uses_world_store and (o.cue_bytes < ws.tag_len or o.cue_bytes > max_cue_bytes))) {
             std.log.err("invalid consolidation parameters", .{});
             return error.InvalidConfig;
         }
@@ -1923,7 +1950,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
     if (o.bridge_consolidate) try log.print(", BridgeConsolidate{s}", .{if (o.bridge_semantic) "+Semantic" else ""});
-    if (o.evict_consolidate) try log.print(", EvictConsolidate(surp>={d:.2}, batch={d}, min_hits={d})", .{ o.evict_surp_thresh, o.evict_batch, o.evict_min_hits });
+    if (o.evict_consolidate) try log.print(", EvictConsolidate(topQ_surp>={d:.2}, batch={d}, min_hits={d}, unstiff={d:.2})", .{ o.evict_surp_thresh, o.evict_batch, o.evict_min_hits, o.evict_unstiff });
     if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} sigp={d:.1} cbpb={d:.2} fbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.sig_power, o.addon.claim_bpb, o.addon.fork_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
@@ -2227,13 +2254,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             try model.setBatch(inputs[0..L_ev], targets[0..L_ev]);
                             try model.forward(false);
                             try model.getLosses(losses[0..L_ev]);
-                            var nll_sum: f64 = 0;
-                            var nll_cnt: usize = 0;
-                            for (ws.tag_len..L_ev) |t| {
-                                nll_sum += losses[t];
-                                nll_cnt += 1;
-                            }
-                            const surp_bpb: f32 = if (nll_cnt > 0) @floatCast((nll_sum / @as(f64, @floatFromInt(nll_cnt))) / @log(@as(f64, 2.0))) else 0.0;
+                            const surp_bpb: f32 = if (L_ev > ws.tag_len) computeTopQuartileBpb(losses[ws.tag_len..L_ev]) else 0.0;
                             evict_surp_sum += surp_bpb;
                             evict_surp_n += 1;
                             switch (decideEvictConsolidation(v_hits, o.evict_min_hits, surp_bpb, o.evict_surp_thresh)) {
@@ -2359,9 +2380,17 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 const is_revision = cur_is_intro_pre and !is_new_world;
                 const reg_con = (i + 1) % o.consolidate_every == 0 or (o.consolidate_on_intro and (is_new_world or is_revision));
                 const evict_batch_sz: usize = @max(@as(usize, 1), o.evict_batch);
-                const evict_flush = o.evict_consolidate and (evict_queue.items.len >= evict_batch_sz or (i + 1 == S and evict_queue.items.len > 0));
-                if (reg_con or evict_flush) {
-                    const n_sel: usize = if (evict_flush and !reg_con)
+                // N40b 2-pass consolidation:
+                //   pass 0: regular live/dream consolidation cycle (leaves `evict_queue` untouched so it batches cleanly)
+                //   pass 1: dedicated anchor-protected eviction-flush pass once `evict_queue >= evict_batch` (or end-of-stream)
+                var con_pass: usize = 0;
+                while (con_pass < 2) : (con_pass += 1) {
+                    const is_evict_pass = (con_pass == 1);
+                    if (!is_evict_pass and !reg_con) continue;
+                    const evict_flush = o.evict_consolidate and (evict_queue.items.len >= evict_batch_sz or (i + 1 == S and evict_queue.items.len > 0));
+                    if (is_evict_pass and !evict_flush) continue;
+                    const is_rev_pass = (!is_evict_pass and is_revision);
+                    var n_sel: usize = if (is_evict_pass)
                         R_rep
                     else if (o.replay_mode == .cur)
                         (if (seen_worlds.items[seen_world_idx.get(tag).?].count >= o.consolidate_min_docs) R_rep else 0)
@@ -2371,11 +2400,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         selectReplayTags(seen_worlds.items, o.consolidate_min_docs, o.replay_recent, &rng, rep_tags, rep_scratch);
                     if (n_sel > 0) {
                         con_cycles += 1;
-                        if (evict_flush) evict_flushes += 1;
+                        if (is_evict_pass) evict_flushes += 1;
                         // N22–N31 observe centered/z-scored causal topic vector + UTF-8 byte-lead signature + base/addon surprisal,
                         // claim or fork a new AddonMoE domain slot if OOD & novel, and update slot stiffness
                         if (comptime M == bdet.Model) {
-                            if (reg_con) if (addon_moe) |*am| {
+                            if (!is_evict_pass) if (addon_moe) |*am| {
                                 const t_ad0 = Io.Clock.awake.now(io);
                                 const doc_body = cur_doc_bytes[ws.tag_len..];
                                 const doc_bpb = try model.extractTopicMeans(doc_body, addon_topics_h);
@@ -2520,9 +2549,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             }
                             t_anc_s += secondsSince(io, t_ar0);
                         }
-                        // 1. Build replay batch: current doc slices + N40 evicted-episode slices (slots 0..gen_start-1) + cue-prompted replay or zero-storage BOS dreaming.
+                        // 1. Build replay batch: current doc slices OR N40b dedicated evicted-episode flush slices + cue-prompted replay / BOS dreaming.
                         const t_dr0 = Io.Clock.awake.now(io);
-                        const cur_base: usize = if (has_cur and reg_con) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
+                        const cur_base: usize = if (has_cur and !is_evict_pass) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
                         var gen_start: usize = cur_base;
                         var bridge_slot: ?usize = null;
                         if (cur_base > 0) {
@@ -2584,13 +2613,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 }
                             }
                         }
-                        // N40 inject queued high-surprisal evicted episodes (+ their bridges) into replay slots
+                        // N40b dedicated eviction-flush pass: drain queued high-surprisal evicted episodes (+ their bridges)
+                        // into `rep_bytes[0..n_ev_slots]` with zero dream-rollout overhead, protected by `A_anc` functional anchors.
                         const ev_slot_start: usize = gen_start;
                         var n_ev_slots: usize = 0;
-                        if (o.evict_consolidate and evict_queue.items.len > 0) {
-                            const tail_res: usize = if (is_revision and o.revision_unlearn > 0.0) 2 else if (o.epi_copy_anchor and preq_epi_hit != null and !is_revision) 1 else 0;
-                            const avail_ev = (n_sel -| tail_res) -| gen_start;
-                            const max_ev_slots = if (evict_flush and !reg_con) avail_ev else @min(avail_ev, evict_batch_sz);
+                        if (is_evict_pass and evict_queue.items.len > 0) {
+                            const max_ev_slots = n_sel -| gen_start;
                             var n_ev_popped: usize = 0;
                             for (evict_queue.items) |*item| {
                                 if (n_ev_slots >= max_ev_slots) break;
@@ -2611,7 +2639,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 try evict_queue.replaceRange(gpa, 0, n_ev_popped, &.{});
                             }
                             gen_start += n_ev_slots;
+                            n_sel = gen_start;
                         }
+                        if (n_sel == 0) continue;
                         const ev_slot_end: usize = ev_slot_start + n_ev_slots;
                         const has_real_slots = (gen_start > 0);
                         // N34: in joint SlowMoE+AddonMoE consolidation (`has_cur` + `consolidate_scope != .addon_only`),
@@ -2714,7 +2744,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         // when an episodic hit exists for the current doc (and NOT a belief revision),
                         // overwrite the final dream slot with `[ep(half_l), cur_doc(L_rep - half_l)]`
                         // scored under immutable θ_0 (M = 0) so SlowMoE preserves θ_0's verbatim copy behavior.
-                        const has_epi_copy = (o.epi_copy_anchor and preq_epi_hit != null and !is_revision and n_sel > gen_start and params_0 != null);
+                        const has_epi_copy = (!is_evict_pass and o.epi_copy_anchor and preq_epi_hit != null and !is_rev_pass and n_sel > gen_start and params_0 != null);
                         if (has_epi_copy) {
                             const ep = preq_epi_hit.?.data;
                             const half_l: usize = @min(ep.len, L_rep / 2);
@@ -2732,7 +2762,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         // with stale v1 text (either the superseded `old_ep` snapshot + contrastive continuation,
                         // or a 0 B self-dreamed contrastive `f(θ, 0)` vs `f(θ_0, 0)` rollout prompted with `#tag\n`)
                         // and distill it back to immutable `θ_0 (M = 0)` via soft KL scaled by `o.revision_unlearn`.
-                        const has_rev_unlearn = (is_revision and o.revision_unlearn > 0.0 and n_sel > gen_start and params_0 != null);
+                        const has_rev_unlearn = (is_rev_pass and o.revision_unlearn > 0.0 and n_sel > gen_start and params_0 != null);
                         const u_slot: usize = if (n_sel > 0) n_sel - 1 else 0;
                         var has_rev_unlearn2 = false;
                         const u_slot2: usize = if (n_sel >= 2) n_sel - 2 else 0;
@@ -2922,7 +2952,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         if (comptime M == bdet.Model) {
                             if (moe_stiff_d) |sb| {
                                 const ref_sc: f32 = if (o.anchor_clip > 0) o.anchor_clip * 0.5 else 0.0025;
-                                const cur_unstiff: f32 = if (is_revision) o.revision_unstiff else 0.0;
+                                const cur_unstiff: f32 = if (is_rev_pass) o.revision_unstiff else if (is_evict_pass) o.evict_unstiff else 0.0;
                                 try model.computeMoeStiffnessEx(params_0.?, sb, o.expert_stiff, ref_sc, o.expert_stiff_thresh, o.expert_stiff_power, cur_unstiff);
                                 if (con_cycles <= 5 or con_cycles % 16 == 0) {
                                     try dev.download(f32, moe_stiff_h, sb);
@@ -2984,8 +3014,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const st_buf = step_tl_buf.?;
                                 const al_pool = anc_logits_pool.?;
                                 const seq_elems = L_rep * 256;
-                                const pin_cur = (((o.replay_mode == .gen_cur or o.replay_mode == .dream_cur) and o.cur_per_step) or (n_ev_slots > 0)) and gen_start > 0;
-                                const n_pin: usize = if (n_ev_slots > 0 and !reg_con) @min(bn_rep, gen_start) else if (n_ev_slots > 0) @min(bn_rep, @min(@as(usize, 2), gen_start)) else 1;
+                                const pin_cur = (((o.replay_mode == .gen_cur or o.replay_mode == .dream_cur) and o.cur_per_step) or is_evict_pass) and gen_start > 0;
+                                const n_pin: usize = if (is_evict_pass) @min(bn_rep, gen_start) else 1;
                                 for (0..bn_rep) |b| {
                                     const r_idx: usize = if (pin_cur and b < n_pin) blk: {
                                         const idx = cur_cursor % gen_start;
@@ -3284,8 +3314,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             }
                         }
 
-                        // 4. Release FastMem state M (none / uniform / per-bank selective)
-                        switch (o.release_mode) {
+                        // 4. Release FastMem state M (regular consolidation cycles only; eviction flushes consolidate old store slots)
+                        if (!is_evict_pass) {
+                            switch (o.release_mode) {
                             .none => {
                                 con_bank_keep_sum += 1.0;
                                 con_bank_keep_n += 1;
@@ -3355,6 +3386,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     con_bank_keep_n += 1;
                                 }
                             },
+                        }
                         }
                         t_train_s += secondsSince(io, t_tr0);
                     }
