@@ -772,9 +772,69 @@ pub const Options = struct {
     epi_mv_k: usize = 0,
     /// N39 Z-score admission threshold for Tier-3 semantic bridge consolidation (`0.0` = default `5.0`).
     epi_z_admit: f32 = 0.0,
+    /// N40 2-level spherical IVF cluster count for EpisodicStore (`0` = off; e.g. `128`).
+    epi_ivf_clusters: usize = 0,
+    /// N40 IVF clusters probed per query (`0` = auto `max(4, C/8)`).
+    epi_ivf_nprobe: usize = 0,
+    /// N40 enable EVT top-K cross-retriever reranker + negative-rejection gate.
+    epi_rerank: bool = false,
+    /// N40 EVT Z-threshold scale factor (default `0.85`).
+    epi_evt_scale: f32 = 0.85,
+    /// N40 Eviction-Triggered Sleep Consolidation: score about-to-be-evicted episodes under
+    /// `SlowMoE (M = 0)`, skip already-absorbed (`< evict_surp_thresh`) or low-utility episodes,
+    /// and consolidate high-surprisal evicted episodes (+ their bridges) before they leave the buffer.
+    evict_consolidate: bool = false,
+    /// N40 minimum `SlowMoE (M = 0)` surprisal (bits/byte) required to consolidate an evicted episode (`0` = all).
+    evict_surp_thresh: f32 = 1.5,
+    /// N40 eviction queue batch size triggering an eviction-flush consolidation cycle (default `4`).
+    evict_batch: usize = 4,
+    /// N40 optional minimum episodic access count required to consolidate an evicted episode (`0` = all).
+    evict_min_hits: u32 = 0,
     /// N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`, `experts = 0` = off).
     addon: addonmod.AddonConfig = .{},
 };
+
+const max_evict_bytes: usize = 512;
+
+const EvictItem = struct {
+    tag: u32 = 0,
+    len: u16 = 0,
+    bridge_len: u16 = 0,
+    bridge2_len: u16 = 0,
+    surp_bpb: f32 = 0.0,
+    data: [max_evict_bytes]u8 = @splat(0),
+    bridge: [max_evict_bytes]u8 = @splat(0),
+    bridge2: [max_evict_bytes]u8 = @splat(0),
+};
+
+const EvictDecision = enum { accept, skip_low_hits, skip_low_surp };
+
+fn decideEvictConsolidation(access_hits: u32, min_hits: u32, surp_bpb: f32, surp_thresh: f32) EvictDecision {
+    if (min_hits > 0 and access_hits < min_hits) return .skip_low_hits;
+    if (surp_thresh > 0.0 and surp_bpb < surp_thresh) return .skip_low_surp;
+    return .accept;
+}
+
+fn fillEvictSlice(item: *const EvictItem, L_rep: usize, dst: []u8) usize {
+    @memset(dst[0..L_rep], ' ');
+    const cp = @min(@as(usize, item.len), L_rep);
+    @memcpy(dst[0..cp], item.data[0..cp]);
+    return @min(ws.tag_len, L_rep -| 1);
+}
+
+test "online N40: eviction consolidation surprisal + hit gating and slice formatting" {
+    try std.testing.expectEqual(EvictDecision.skip_low_hits, decideEvictConsolidation(0, 1, 3.2, 1.5));
+    try std.testing.expectEqual(EvictDecision.skip_low_surp, decideEvictConsolidation(2, 1, 1.1, 1.5));
+    try std.testing.expectEqual(EvictDecision.accept, decideEvictConsolidation(2, 1, 2.4, 1.5));
+    try std.testing.expectEqual(EvictDecision.accept, decideEvictConsolidation(0, 0, 1.5, 1.5));
+
+    var item: EvictItem = .{ .tag = 123456, .len = 24, .surp_bpb = 2.5 };
+    @memcpy(item.data[0..24], "#123456\nTitle: AlphaDoc\n");
+    var dst: [32]u8 = undefined;
+    const plen = fillEvictSlice(&item, 32, &dst);
+    try std.testing.expectEqual(ws.tag_len, plen);
+    try std.testing.expectEqualStrings("#123456\nTitle: AlphaDoc\n        ", &dst);
+}
 
 /// Body classes in which Δ is measured (index into the per-probe arrays).
 const body_classes = [_]ws.Class{ .body_shared, .body_first, .body_recur };
@@ -1739,7 +1799,24 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             es.z_fusion = true;
             es.z_admit = if (o.epi_z_admit > 0.0) o.epi_z_admit else 5.0;
         }
+        es.rerank = o.epi_rerank;
+        es.evt_scale = o.epi_evt_scale;
+        if (o.epi_ivf_clusters > 0) {
+            try es.initIvf(o.epi_ivf_clusters, o.epi_ivf_nprobe);
+        }
     }
+    // N40 eviction-triggered sleep consolidation queue & diagnostics
+    var evict_queue: std.ArrayList(EvictItem) = .empty;
+    defer evict_queue.deinit(gpa);
+    var evict_total: u64 = 0;
+    var evict_queued: u64 = 0;
+    var evict_consolidated: u64 = 0;
+    var evict_bridges_consolidated: u64 = 0;
+    var evict_skipped_low_surp: u64 = 0;
+    var evict_skipped_low_hits: u64 = 0;
+    var evict_flushes: u64 = 0;
+    var evict_surp_sum: f64 = 0;
+    var evict_surp_n: u64 = 0;
     var bridge_st_buf1: [512]u8 = undefined;
     var bridge_st_buf2: [512]u8 = undefined;
     var epi_preq_hits: u64 = 0;
@@ -1846,6 +1923,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
     if (o.bridge_consolidate) try log.print(", BridgeConsolidate{s}", .{if (o.bridge_semantic) "+Semantic" else ""});
+    if (o.evict_consolidate) try log.print(", EvictConsolidate(surp>={d:.2}, batch={d}, min_hits={d})", .{ o.evict_surp_thresh, o.evict_batch, o.evict_min_hits });
     if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} sigp={d:.1} cbpb={d:.2} fbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.sig_power, o.addon.claim_bpb, o.addon.fork_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
@@ -2124,6 +2202,93 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 }
             }
             if (epi_store) |*es| {
+                if (preq_epi_hit != null) es.recordAccess(cur_tag_pre);
+                // N40 Eviction-Triggered Sleep Consolidation: before LRU/FIFO evicts an episode,
+                // score its parametric surprisal under SlowMoE (M = 0, do_write = false) and queue
+                // high-surprisal episodes (plus their structural/semantic bridges) for consolidation.
+                if (o.method == .consolidate and o.evict_consolidate) {
+                    if (es.peekEvictionVictim(cur_tag_pre, cur_is_intro_pre)) |vic| {
+                        evict_total += 1;
+                        const v_hits = es.slotAccessCount(vic);
+                        const v_data = es.slotData(vic);
+                        const v_tag = es.slotTag(vic);
+                        if (o.evict_min_hits > 0 and v_hits < o.evict_min_hits) {
+                            evict_skipped_low_hits += 1;
+                        } else if (v_data.len > ws.tag_len + 4) {
+                            const L_ev: usize = @min(v_data.len, L_rep);
+                            try model.resetMem();
+                            model.setShape(1, L_ev);
+                            model.setMemMode(1, L_ev, false);
+                            inputs[0] = @intCast(cfgmod.bos);
+                            for (0..L_ev) |t| {
+                                targets[t] = if (t < ws.tag_len) -1 else v_data[t];
+                                if (t + 1 < L_ev) inputs[t + 1] = v_data[t];
+                            }
+                            try model.setBatch(inputs[0..L_ev], targets[0..L_ev]);
+                            try model.forward(false);
+                            try model.getLosses(losses[0..L_ev]);
+                            var nll_sum: f64 = 0;
+                            var nll_cnt: usize = 0;
+                            for (ws.tag_len..L_ev) |t| {
+                                nll_sum += losses[t];
+                                nll_cnt += 1;
+                            }
+                            const surp_bpb: f32 = if (nll_cnt > 0) @floatCast((nll_sum / @as(f64, @floatFromInt(nll_cnt))) / @log(@as(f64, 2.0))) else 0.0;
+                            evict_surp_sum += surp_bpb;
+                            evict_surp_n += 1;
+                            switch (decideEvictConsolidation(v_hits, o.evict_min_hits, surp_bpb, o.evict_surp_thresh)) {
+                                .skip_low_hits => evict_skipped_low_hits += 1,
+                                .skip_low_surp => evict_skipped_low_surp += 1,
+                                .accept => {
+                                    var item: EvictItem = .{
+                                        .tag = v_tag,
+                                        .len = @intCast(@min(v_data.len, max_evict_bytes)),
+                                        .surp_bpb = surp_bpb,
+                                    };
+                                    @memcpy(item.data[0..item.len], v_data[0..item.len]);
+                                    if (o.bridge_consolidate) {
+                                        var is_rev_ev = false;
+                                        var is_sem_ev = false;
+                                        const eb1_opt: ?episodic.SlotMatch = es.queryForwardBridge(v_data, &.{v_tag}) orelse blk_efb: {
+                                            if (es.queryReverseBridge(v_data, &.{v_tag})) |rb| {
+                                                is_rev_ev = true;
+                                                break :blk_efb rb;
+                                            }
+                                            if (o.bridge_semantic) {
+                                                var q_vec_opt: ?[]const f32 = null;
+                                                var q_mv_opt: ?[]const f32 = null;
+                                                var q_mv_n: usize = 0;
+                                                if (bridge_emb_dim > 0 and es.dequantSlotEmbed(vic, bridge_proj_emb_h)) q_vec_opt = bridge_proj_emb_h;
+                                                if (bridge_mv_k > 0) {
+                                                    q_mv_n = es.dequantSlotMultiVec(vic, bridge_mv_proj_h);
+                                                    if (q_mv_n > 0) q_mv_opt = bridge_mv_proj_h;
+                                                }
+                                                const z_req: f32 = if (o.epi_z_admit > 0.0) o.epi_z_admit else 5.0;
+                                                if (es.querySemanticBridge(v_data, q_vec_opt, q_mv_opt, q_mv_n, &.{v_tag}, z_req)) |sb| {
+                                                    is_sem_ev = true;
+                                                    break :blk_efb sb;
+                                                }
+                                            }
+                                            break :blk_efb null;
+                                        };
+                                        if (eb1_opt) |eb1| {
+                                            item.bridge_len = @intCast(@min(eb1.data.len, max_evict_bytes));
+                                            @memcpy(item.bridge[0..item.bridge_len], eb1.data[0..item.bridge_len]);
+                                            if (!is_rev_ev and !is_sem_ev) {
+                                                if (es.queryForwardBridge(eb1.data, &.{ v_tag, eb1.tag })) |eb2| {
+                                                    item.bridge2_len = @intCast(@min(eb2.data.len, max_evict_bytes));
+                                                    @memcpy(item.bridge2[0..item.bridge2_len], eb2.data[0..item.bridge2_len]);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    try evict_queue.append(gpa, item);
+                                    evict_queued += 1;
+                                },
+                            }
+                        }
+                    }
+                }
                 try es.add(cur_doc_bytes_pre, cur_tag_pre, cur_is_intro_pre);
                 // N39 populate drift-free frozen θ_0 neural embeddings for newly stored intro episodes
                 if (cur_is_intro_pre and o.bridge_consolidate and o.bridge_semantic and (bridge_emb_dim > 0 or bridge_mv_k > 0) and params_0 != null) {
@@ -2155,6 +2320,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             for (0..n_ch) |ci_k| mk.project(bridge_mv_raw_h[ci_k * bridge_mv_raw_dim ..][0..bridge_mv_raw_dim], bridge_mv_proj_h[ci_k * bridge_mv_dim ..][0..bridge_mv_dim]);
                             es.setSlotMultiVec(slot_i, bridge_mv_proj_h, n_ch);
                         };
+                        if (o.epi_ivf_clusters > 0) {
+                            const reb_thr = @max(@as(usize, 512), es.n / 2);
+                            if (es.emb_ivf.inserts_since_rebuild >= reb_thr or es.mv_ivf.inserts_since_rebuild >= reb_thr) {
+                                try es.rebuildIvf(2, o.seed ^ i);
+                            }
+                        }
                     }
                 }
             }
@@ -2186,8 +2357,13 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 }
 
                 const is_revision = cur_is_intro_pre and !is_new_world;
-                if ((i + 1) % o.consolidate_every == 0 or (o.consolidate_on_intro and (is_new_world or is_revision))) {
-                    const n_sel: usize = if (o.replay_mode == .cur)
+                const reg_con = (i + 1) % o.consolidate_every == 0 or (o.consolidate_on_intro and (is_new_world or is_revision));
+                const evict_batch_sz: usize = @max(@as(usize, 1), o.evict_batch);
+                const evict_flush = o.evict_consolidate and (evict_queue.items.len >= evict_batch_sz or (i + 1 == S and evict_queue.items.len > 0));
+                if (reg_con or evict_flush) {
+                    const n_sel: usize = if (evict_flush and !reg_con)
+                        R_rep
+                    else if (o.replay_mode == .cur)
                         (if (seen_worlds.items[seen_world_idx.get(tag).?].count >= o.consolidate_min_docs) R_rep else 0)
                     else if (is_dream)
                         R_rep
@@ -2195,10 +2371,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         selectReplayTags(seen_worlds.items, o.consolidate_min_docs, o.replay_recent, &rng, rep_tags, rep_scratch);
                     if (n_sel > 0) {
                         con_cycles += 1;
+                        if (evict_flush) evict_flushes += 1;
                         // N22–N31 observe centered/z-scored causal topic vector + UTF-8 byte-lead signature + base/addon surprisal,
                         // claim or fork a new AddonMoE domain slot if OOD & novel, and update slot stiffness
                         if (comptime M == bdet.Model) {
-                            if (addon_moe) |*am| {
+                            if (reg_con) if (addon_moe) |*am| {
                                 const t_ad0 = Io.Clock.awake.now(io);
                                 const doc_body = cur_doc_bytes[ws.tag_len..];
                                 const doc_bpb = try model.extractTopicMeans(doc_body, addon_topics_h);
@@ -2232,7 +2409,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 }
                                 if (o.addon.slot_stiff > 0.0) try am.updateSlotStiffness(&model.k);
                                 t_train_s += secondsSince(io, t_ad0);
-                            }
+                            };
                         }
                         // N14/N19/N28 periodic single-batch refresh of functional anchor pool:
                         //   [0 .. n_base_anc)     : fresh θ_0 (M = 0) Wikipedia anchors (1 batched pass -> prevents anchor overfitting)
@@ -2343,18 +2520,19 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             }
                             t_anc_s += secondsSince(io, t_ar0);
                         }
-                        // 1. Build replay batch: current doc slices (slots 0..gen_start-1) + cue-prompted replay or zero-storage BOS dreaming.
+                        // 1. Build replay batch: current doc slices + N40 evicted-episode slices (slots 0..gen_start-1) + cue-prompted replay or zero-storage BOS dreaming.
                         const t_dr0 = Io.Clock.awake.now(io);
-                        const gen_start: usize = if (has_cur) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
+                        const cur_base: usize = if (has_cur and reg_con) @min(@max(@as(usize, 1), o.cur_slices), n_sel) else 0;
+                        var gen_start: usize = cur_base;
                         var bridge_slot: ?usize = null;
-                        if (has_cur) {
+                        if (cur_base > 0) {
                             const cur_is_intro = hasHeader(stream_cls[i * N ..][0..N]);
                             const cur_cue: []const u8 = if (o.cur_title_cue) blk: {
                                 const w_idx = seen_world_idx.get(tag).?;
                                 const sw = &seen_worlds.items[w_idx];
                                 break :blk sw.cue[0..sw.cue_len];
                             } else cur_doc_bytes[0..ws.tag_len];
-                            fillCurSlices(cur_doc_bytes, cur_is_intro, cur_cue, L_rep, gen_start, is_dream, rep_bytes, rep_prompt_lens);
+                            fillCurSlices(cur_doc_bytes, cur_is_intro, cur_cue, L_rep, cur_base, is_dream, rep_bytes, rep_prompt_lens);
                             // N37–N39 Sleep-Time Bidirectional + Z-Verified Semantic Bridge-Dreaming Consolidation:
                             //   Tier 1: Strict Forward Title Bridge (`cur` mentions `Title(B)`, optionally 3-hop `B -> C`)
                             //   Tier 2: Strict Reverse Title Bridge (`B` mentions `Title(cur)`, `len >= 8`)
@@ -2392,10 +2570,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     };
                                     if (b1_opt) |b1| {
                                         const b2_opt = if (!is_rev_bridge and !is_sem_bridge) es.queryForwardBridge(b1.data, &.{ tag, b1.tag }) else null;
-                                        const target_bs: ?usize = if (gen_start >= 2) (gen_start - 1) else if (n_sel >= 2) @as(usize, 1) else null;
+                                        const target_bs: ?usize = if (cur_base >= 2) (cur_base - 1) else if (n_sel >= 2) @as(usize, 1) else null;
                                         if (target_bs) |bs| {
                                             rep_prompt_lens[bs] = fillBridgeSlice(cur_doc_bytes, b1.data, if (b2_opt) |b2| b2.data else null, L_rep, rep_bytes[bs * L_rep ..][0..L_rep]);
                                             bridge_slot = bs;
+                                            if (bs >= gen_start) gen_start = bs + 1;
                                             con_bridge_links += 1;
                                             if (is_rev_bridge) con_bridge_rev_links += 1;
                                             if (is_sem_bridge) con_bridge_sem_links += 1;
@@ -2405,11 +2584,41 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 }
                             }
                         }
+                        // N40 inject queued high-surprisal evicted episodes (+ their bridges) into replay slots
+                        const ev_slot_start: usize = gen_start;
+                        var n_ev_slots: usize = 0;
+                        if (o.evict_consolidate and evict_queue.items.len > 0) {
+                            const tail_res: usize = if (is_revision and o.revision_unlearn > 0.0) 2 else if (o.epi_copy_anchor and preq_epi_hit != null and !is_revision) 1 else 0;
+                            const avail_ev = (n_sel -| tail_res) -| gen_start;
+                            const max_ev_slots = if (evict_flush and !reg_con) avail_ev else @min(avail_ev, evict_batch_sz);
+                            var n_ev_popped: usize = 0;
+                            for (evict_queue.items) |*item| {
+                                if (n_ev_slots >= max_ev_slots) break;
+                                const s_ev = gen_start + n_ev_slots;
+                                rep_prompt_lens[s_ev] = fillEvictSlice(item, L_rep, rep_bytes[s_ev * L_rep ..][0..L_rep]);
+                                n_ev_slots += 1;
+                                n_ev_popped += 1;
+                                evict_consolidated += 1;
+                                if (item.bridge_len > ws.tag_len and n_ev_slots < max_ev_slots) {
+                                    const s_eb = gen_start + n_ev_slots;
+                                    const b2_opt: ?[]const u8 = if (item.bridge2_len > ws.tag_len) item.bridge2[0..item.bridge2_len] else null;
+                                    rep_prompt_lens[s_eb] = fillBridgeSlice(item.data[0..item.len], item.bridge[0..item.bridge_len], b2_opt, L_rep, rep_bytes[s_eb * L_rep ..][0..L_rep]);
+                                    n_ev_slots += 1;
+                                    evict_bridges_consolidated += 1;
+                                }
+                            }
+                            if (n_ev_popped > 0) {
+                                try evict_queue.replaceRange(gpa, 0, n_ev_popped, &.{});
+                            }
+                            gen_start += n_ev_slots;
+                        }
+                        const ev_slot_end: usize = ev_slot_start + n_ev_slots;
+                        const has_real_slots = (gen_start > 0);
                         // N34: in joint SlowMoE+AddonMoE consolidation (`has_cur` + `consolidate_scope != .addon_only`),
                         // keep AddonMoE OFF on self-generated dream sequences (generation, teacher, and student) so
                         // Latin AddonMoE slots train strictly on real live `cur` docs (`b < n_lead_cur`), preventing
                         // dream-loop model collapse while matching `ru/el/ar/ja`'s 94-100% dream-free isolation.
-                        const mute_addon_dream = (comptime M == bdet.Model) and has_cur and o.consolidate_scope != .addon_only;
+                        const mute_addon_dream = (comptime M == bdet.Model) and has_real_slots and o.consolidate_scope != .addon_only;
                         if (gen_start < n_sel) {
                             if (mute_addon_dream) model.setAddonActive(false);
                             defer if (mute_addon_dream) model.setAddonActive(true);
@@ -2749,13 +2958,15 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             model.setMemMode(bn, L_rep, false);
                             var tl_step_buf_cur: ops.Buf = undefined;
                             var slot_is_cur: [32]bool = @splat(false);
+                            var slot_is_evict: [32]bool = @splat(false);
                             var slot_is_unlearn: [32]bool = @splat(false);
                             if (A_anc == 0) {
                                 const mb = step % n_mbs;
                                 const s0 = mb * b_step_max;
                                 for (0..bn_rep) |b| {
                                     const s_idx = s0 + b;
-                                    slot_is_cur[b] = (has_cur and (s_idx < gen_start or (bridge_slot != null and s_idx == bridge_slot.?)));
+                                    slot_is_cur[b] = (has_real_slots and (s_idx < gen_start or (bridge_slot != null and s_idx == bridge_slot.?)));
+                                    slot_is_evict[b] = (n_ev_slots > 0 and s_idx >= ev_slot_start and s_idx < ev_slot_end);
                                     slot_is_unlearn[b] = (has_rev_unlearn and s_idx == u_slot) or (has_rev_unlearn2 and s_idx == u_slot2);
                                     const seq_b = rep_bytes[s_idx * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[s0 + b];
@@ -2773,13 +2984,14 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 const st_buf = step_tl_buf.?;
                                 const al_pool = anc_logits_pool.?;
                                 const seq_elems = L_rep * 256;
-                                const pin_cur = ((o.replay_mode == .gen_cur or o.replay_mode == .dream_cur) and o.cur_per_step);
+                                const pin_cur = (((o.replay_mode == .gen_cur or o.replay_mode == .dream_cur) and o.cur_per_step) or (n_ev_slots > 0)) and gen_start > 0;
+                                const n_pin: usize = if (n_ev_slots > 0 and !reg_con) @min(bn_rep, gen_start) else if (n_ev_slots > 0) @min(bn_rep, @min(@as(usize, 2), gen_start)) else 1;
                                 for (0..bn_rep) |b| {
-                                    const r_idx: usize = if (pin_cur and b == 0) blk: {
+                                    const r_idx: usize = if (pin_cur and b < n_pin) blk: {
                                         const idx = cur_cursor % gen_start;
                                         cur_cursor += 1;
                                         break :blk idx;
-                                    } else if (has_rev_unlearn and pin_cur and b == 1)
+                                    } else if (has_rev_unlearn and pin_cur and b == n_pin)
                                         (if (has_rev_unlearn2 and (step % 2 == 1)) u_slot2 else u_slot)
                                     else if (pin_cur and n_sel > gen_start) blk: {
                                         const idx = gen_start + (rep_cursor % (n_sel - gen_start));
@@ -2790,7 +3002,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         rep_cursor += 1;
                                         break :blk idx;
                                     };
-                                    slot_is_cur[b] = (has_cur and (r_idx < gen_start or (bridge_slot != null and r_idx == bridge_slot.?)));
+                                    slot_is_cur[b] = (has_real_slots and (r_idx < gen_start or (bridge_slot != null and r_idx == bridge_slot.?)));
+                                    slot_is_evict[b] = (n_ev_slots > 0 and r_idx >= ev_slot_start and r_idx < ev_slot_end);
                                     slot_is_unlearn[b] = (has_rev_unlearn and r_idx == u_slot) or (has_rev_unlearn2 and r_idx == u_slot2);
                                     const seq_b = rep_bytes[r_idx * L_rep ..][0..L_rep];
                                     const p_len = rep_prompt_lens[r_idx];
@@ -2878,7 +3091,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             };
                             try model.forward(false);
                             const gscale: f32 = 1.0 / @as(f32, @floatFromInt(n_act));
-                            const mixed_cur_gen = (o.replay_mode == .gen_cur or o.replay_mode == .dream_cur);
+                            const mixed_cur_gen = (o.replay_mode == .gen_cur or o.replay_mode == .dream_cur or n_ev_slots > 0);
                             if (A_anc == 0 and !mixed_cur_gen and !has_rev_unlearn) {
                                 try dev.launch(model.k.kl_distill, ops.grid1(n_tok * 32, 256), .{ 256, 1, 1 }, 0, .{
                                     model.logits.ptr, tl_step_buf_cur.ptr, model.targets.ptr, model.loss_tok.ptr,
@@ -2887,12 +3100,13 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 });
                             } else {
                                 if (mixed_cur_gen or has_rev_unlearn) {
-                                    // Apply distill_alpha & surp_thresh only to real current doc; pure soft KL on generated/dreamed replay;
+                                    // Apply distill_alpha & surp_thresh only to real current/evicted docs; pure soft KL on generated/dreamed replay;
+                                    // evicted slots always keep at least alpha >= 0.5 CE supervision since old episodes have decayed from FastMem;
                                     // revision-unlearn slots use pure soft KL to θ_0 weighted by `o.revision_unlearn` (never masked).
                                     for (0..bn_rep) |b| {
                                         const row0 = b * L_rep;
                                         const is_unl = slot_is_unlearn[b];
-                                        const a_b: f32 = if (is_unl) 0.0 else if (slot_is_cur[b] or !mixed_cur_gen) o.distill_alpha else 0.0;
+                                        const a_b: f32 = if (is_unl) 0.0 else if (slot_is_evict[b]) @max(o.distill_alpha, 0.5) else if (slot_is_cur[b] or !mixed_cur_gen) o.distill_alpha else 0.0;
                                         const s_b: f32 = if (is_unl) 0.0 else if (slot_is_cur[b] or !mixed_cur_gen) o.surp_thresh else 0.0;
                                         const kl_b: f32 = if (is_unl) 0.0 else o.kl_thresh;
                                         const gs_b: f32 = if (is_unl) gscale * o.revision_unlearn else gscale;
@@ -3700,6 +3914,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldInt("bridge_rev_links", con_bridge_rev_links);
             try j.fieldInt("bridge_sem_links", con_bridge_sem_links);
             try j.fieldInt("bridge_unlearns", con_bridge_unlearns);
+            try j.fieldBool("evict_consolidate", o.evict_consolidate);
+            try j.fieldFloat("evict_surp_thresh", o.evict_surp_thresh);
+            try j.fieldInt("evict_batch", o.evict_batch);
+            try j.fieldInt("evict_min_hits", o.evict_min_hits);
+            try j.fieldInt("evict_total", evict_total);
+            try j.fieldInt("evict_queued", evict_queued);
+            try j.fieldInt("evict_consolidated", evict_consolidated);
+            try j.fieldInt("evict_bridges_consolidated", evict_bridges_consolidated);
+            try j.fieldInt("evict_skipped_low_surp", evict_skipped_low_surp);
+            try j.fieldInt("evict_skipped_low_hits", evict_skipped_low_hits);
+            try j.fieldInt("evict_flushes", evict_flushes);
+            try j.fieldFloat("evict_mean_surp_bpb", if (evict_surp_n > 0) evict_surp_sum / @as(f64, @floatFromInt(evict_surp_n)) else 0.0);
             try j.fieldBool("epi_copy_anchor", o.epi_copy_anchor);
             try j.fieldInt("cue_bytes", cue_len_cfg);
             try j.fieldFloat("dream_cfg", o.dream_cfg);
@@ -3906,6 +4132,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         if (o.bridge_consolidate) {
             try log.print("bridge_consolidate: links={d} (hop3={d}, rev={d}, sem={d}), ripple_unlearns={d}\n", .{
                 con_bridge_links, con_bridge_hop3, con_bridge_rev_links, con_bridge_sem_links, con_bridge_unlearns,
+            });
+        }
+        if (o.evict_consolidate) {
+            try log.print("evict_consolidate: total={d} queued={d} consolidated={d} (bridges={d}, flushes={d}) skipped_surp={d} skipped_hits={d} mean_surp={d:.3} bpb\n", .{
+                evict_total, evict_queued, evict_consolidated, evict_bridges_consolidated, evict_flushes, evict_skipped_low_surp, evict_skipped_low_hits,
+                if (evict_surp_n > 0) evict_surp_sum / @as(f64, @floatFromInt(evict_surp_n)) else 0.0,
             });
         }
         if (addon_moe) |*am| {

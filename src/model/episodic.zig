@@ -17,6 +17,7 @@
 const std = @import("std");
 const Io = std.Io;
 const ws = @import("../synth/worldstream.zig");
+const Rng = @import("../core/rng.zig").Rng;
 
 pub const Policy = enum(u8) {
     /// Keep introductions of the `cap` most recently used worlds (LRU eviction).
@@ -154,6 +155,294 @@ fn hashWordLower(w: []const u8) u32 {
     return if (h == 0) 1 else h;
 }
 
+/// N40 SIMD-accelerated dot product `dot(qv, dq) * sc` for unit-normalized float query & int8 slot vector.
+fn dotF32I8(qv: []const f32, dq: []const i8, sc: f32) f32 {
+    const d = qv.len;
+    const V = @Vector(8, f32);
+    const VI = @Vector(8, i8);
+    var vacc: V = @splat(0);
+    var j: usize = 0;
+    while (j + 8 <= d) : (j += 8) {
+        const q8: V = qv[j..][0..8].*;
+        const d8: VI = dq[j..][0..8].*;
+        vacc += q8 * @as(V, @floatFromInt(d8));
+    }
+    var sum: f32 = @reduce(.Add, vacc);
+    while (j < d) : (j += 1) sum += qv[j] * @as(f32, @floatFromInt(dq[j]));
+    return sum * sc;
+}
+
+/// N40 SIMD-accelerated float32 dot product (for IVF centroid probing).
+fn dotF32F32(a: []const f32, b: []const f32) f32 {
+    const d = a.len;
+    const V = @Vector(8, f32);
+    var vacc: V = @splat(0);
+    var j: usize = 0;
+    while (j + 8 <= d) : (j += 8) {
+        const va: V = a[j..][0..8].*;
+        const vb: V = b[j..][0..8].*;
+        vacc += va * vb;
+    }
+    var sum: f32 = @reduce(.Add, vacc);
+    while (j < d) : (j += 1) sum += a[j] * b[j];
+    return sum;
+}
+
+/// N40 SIMD-accelerated centered dot product and squared norm for int8 doc embeddings.
+fn dotAndNormSqI8(qc: []const f32, mu: []const f32, sq: []const i8, sc: f32, precentered: bool) struct { dot: f64, nsq: f64 } {
+    const d = qc.len;
+    const V = @Vector(8, f32);
+    const VI = @Vector(8, i8);
+    var vdot: V = @splat(0);
+    var vnsq: V = @splat(0);
+    const vsc: V = @splat(sc);
+    var j: usize = 0;
+    if (precentered) {
+        while (j + 8 <= d) : (j += 8) {
+            const qv: V = qc[j..][0..8].*;
+            const sv_i: VI = sq[j..][0..8].*;
+            const sv: V = @as(V, @floatFromInt(sv_i)) * vsc;
+            vdot += qv * sv;
+            vnsq += sv * sv;
+        }
+    } else {
+        while (j + 8 <= d) : (j += 8) {
+            const qv: V = qc[j..][0..8].*;
+            const mv: V = mu[j..][0..8].*;
+            const sv_i: VI = sq[j..][0..8].*;
+            const sv: V = @as(V, @floatFromInt(sv_i)) * vsc - mv;
+            vdot += qv * sv;
+            vnsq += sv * sv;
+        }
+    }
+    var dot: f64 = @reduce(.Add, vdot);
+    var nsq: f64 = @reduce(.Add, vnsq);
+    while (j < d) : (j += 1) {
+        const vc = @as(f32, @floatFromInt(sq[j])) * sc - (if (precentered) @as(f32, 0.0) else mu[j]);
+        dot += @as(f64, qc[j]) * @as(f64, vc);
+        nsq += @as(f64, vc) * @as(f64, vc);
+    }
+    return .{ .dot = dot, .nsq = nsq };
+}
+
+/// N40 scale-aware Extreme-Value-Theory Z-score bonus: accounts for `max_{i=1..N} Z_i ~ sqrt(2 ln N)`
+/// so large `10K+`-episode stores automatically suppress extreme-value noise spikes.
+pub fn evtZBonus(n: usize, evt_scale: f32) f32 {
+    if (n <= 256 or evt_scale <= 0.0) return 0.0;
+    const base = @sqrt(2.0 * @log(@as(f64, 256.0)));
+    const cur = @sqrt(2.0 * @log(@as(f64, @floatFromInt(n))));
+    return evt_scale * @as(f32, @floatCast(@max(0.0, cur - base)));
+}
+
+/// N40 Zero-Allocation Intrusive Doubly-Linked Spherical IVF Index (`O(1)` insert/evict, sublinear query).
+pub const IvfIndex = struct {
+    dim: usize = 0,
+    n_clusters: usize = 0,
+    n_active: usize = 0,
+    item_cap: usize = 0,
+    centroids: []f32 = &.{},
+    centroid_counts: []u32 = &.{},
+    head: []i32 = &.{},
+    list_len: []u32 = &.{},
+    item_cluster: []i32 = &.{},
+    prev_item: []i32 = &.{},
+    next_item: []i32 = &.{},
+    n_indexed: usize = 0,
+    inserts_since_rebuild: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator, n_clusters: usize, dim: usize, item_cap: usize) !IvfIndex {
+        if (n_clusters == 0 or dim == 0 or item_cap == 0) return .{};
+        const centroids = try gpa.alloc(f32, n_clusters * dim);
+        errdefer gpa.free(centroids);
+        const centroid_counts = try gpa.alloc(u32, n_clusters);
+        errdefer gpa.free(centroid_counts);
+        const head = try gpa.alloc(i32, n_clusters);
+        errdefer gpa.free(head);
+        const list_len = try gpa.alloc(u32, n_clusters);
+        errdefer gpa.free(list_len);
+        const item_cluster = try gpa.alloc(i32, item_cap);
+        errdefer gpa.free(item_cluster);
+        const prev_item = try gpa.alloc(i32, item_cap);
+        errdefer gpa.free(prev_item);
+        const next_item = try gpa.alloc(i32, item_cap);
+        errdefer gpa.free(next_item);
+        @memset(centroids, 0);
+        @memset(centroid_counts, 0);
+        @memset(head, -1);
+        @memset(list_len, 0);
+        @memset(item_cluster, -1);
+        @memset(prev_item, -1);
+        @memset(next_item, -1);
+        return .{
+            .dim = dim,
+            .n_clusters = n_clusters,
+            .item_cap = item_cap,
+            .centroids = centroids,
+            .centroid_counts = centroid_counts,
+            .head = head,
+            .list_len = list_len,
+            .item_cluster = item_cluster,
+            .prev_item = prev_item,
+            .next_item = next_item,
+        };
+    }
+
+    pub fn deinit(self: *IvfIndex, gpa: std.mem.Allocator) void {
+        if (self.n_clusters == 0) return;
+        gpa.free(self.next_item);
+        gpa.free(self.prev_item);
+        gpa.free(self.item_cluster);
+        gpa.free(self.list_len);
+        gpa.free(self.head);
+        gpa.free(self.centroid_counts);
+        gpa.free(self.centroids);
+        self.* = .{};
+    }
+
+    pub fn enabled(self: *const IvfIndex) bool {
+        return self.n_clusters > 0 and self.dim > 0 and self.item_cap > 0;
+    }
+
+    pub fn storedBytes(self: *const IvfIndex) usize {
+        if (!self.enabled()) return 0;
+        return self.n_clusters * self.dim * @sizeOf(f32) + self.n_clusters * 12 + self.item_cap * 12;
+    }
+
+    pub fn removeItem(self: *IvfIndex, item_id: usize) void {
+        if (!self.enabled() or item_id >= self.item_cap) return;
+        const c_raw = self.item_cluster[item_id];
+        if (c_raw < 0) return;
+        const c: usize = @intCast(c_raw);
+        const p = self.prev_item[item_id];
+        const nx = self.next_item[item_id];
+        if (p >= 0) {
+            self.next_item[@intCast(p)] = nx;
+        } else {
+            self.head[c] = nx;
+        }
+        if (nx >= 0) {
+            self.prev_item[@intCast(nx)] = p;
+        }
+        self.prev_item[item_id] = -1;
+        self.next_item[item_id] = -1;
+        self.item_cluster[item_id] = -1;
+        if (self.list_len[c] > 0) self.list_len[c] -= 1;
+        if (self.n_indexed > 0) self.n_indexed -= 1;
+    }
+
+    pub fn linkItem(self: *IvfIndex, item_id: usize, c: usize) void {
+        const old_h = self.head[c];
+        const id_i: i32 = @intCast(item_id);
+        self.prev_item[item_id] = -1;
+        self.next_item[item_id] = old_h;
+        if (old_h >= 0) self.prev_item[@intCast(old_h)] = id_i;
+        self.head[c] = id_i;
+        self.item_cluster[item_id] = @intCast(c);
+        self.list_len[c] += 1;
+        self.n_indexed += 1;
+    }
+
+    /// Online spherical leader-follower insert (zero heap allocations, `O(C * d)`).
+    pub fn insertUnitVec(self: *IvfIndex, item_id: usize, unit_vec: []const f32) void {
+        if (!self.enabled() or item_id >= self.item_cap or unit_vec.len != self.dim) return;
+        self.removeItem(item_id);
+        const d = self.dim;
+        var best_c: usize = 0;
+        var best_sim: f32 = -2.0;
+        for (0..self.n_active) |c| {
+            const sim = dotF32F32(unit_vec, self.centroids[c * d ..][0..d]);
+            if (sim > best_sim) {
+                best_sim = sim;
+                best_c = c;
+            }
+        }
+        const need_new = (self.n_active < self.n_clusters) and
+            (self.n_active == 0 or best_sim < 0.72 or self.n_active * 4 <= self.n_indexed);
+        if (need_new) {
+            const c = self.n_active;
+            @memcpy(self.centroids[c * d ..][0..d], unit_vec);
+            self.centroid_counts[c] = 1;
+            self.n_active += 1;
+            self.linkItem(item_id, c);
+        } else {
+            const c = best_c;
+            self.centroid_counts[c] +|= 1;
+            const alpha: f32 = 1.0 / @as(f32, @floatFromInt(@min(self.centroid_counts[c], 64)));
+            const cent = self.centroids[c * d ..][0..d];
+            var nsq: f64 = 0;
+            for (0..d) |j| {
+                cent[j] += alpha * (unit_vec[j] - cent[j]);
+                nsq += @as(f64, cent[j]) * @as(f64, cent[j]);
+            }
+            if (nsq > 1e-12) {
+                const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
+                for (0..d) |j| cent[j] *= inv_n;
+            }
+            self.linkItem(item_id, c);
+        }
+        self.inserts_since_rebuild += 1;
+    }
+
+    /// Select top-`nprobe` nearest cluster indices into `out[0..k]` (returns `k <= nprobe`).
+    pub fn topProbes(self: *const IvfIndex, q_unit: []const f32, nprobe: usize, out: []usize) usize {
+        if (!self.enabled() or self.n_active == 0 or nprobe == 0) return 0;
+        const k_want = @min(@min(nprobe, out.len), self.n_active);
+        const d = self.dim;
+        var top_sim: [64]f32 = @splat(-2.0);
+        const k_lim = @min(k_want, top_sim.len);
+        var n_found: usize = 0;
+        for (0..self.n_active) |c| {
+            if (self.list_len[c] == 0) continue;
+            const sim = dotF32F32(q_unit, self.centroids[c * d ..][0..d]);
+            if (n_found < k_lim) {
+                var pos = n_found;
+                while (pos > 0 and sim > top_sim[pos - 1]) : (pos -= 1) {
+                    top_sim[pos] = top_sim[pos - 1];
+                    out[pos] = out[pos - 1];
+                }
+                top_sim[pos] = sim;
+                out[pos] = c;
+                n_found += 1;
+            } else if (sim > top_sim[k_lim - 1]) {
+                var pos = k_lim - 1;
+                while (pos > 0 and sim > top_sim[pos - 1]) : (pos -= 1) {
+                    top_sim[pos] = top_sim[pos - 1];
+                    out[pos] = out[pos - 1];
+                }
+                top_sim[pos] = sim;
+                out[pos] = c;
+            }
+        }
+        return n_found;
+    }
+};
+
+fn extractTitleAnchorWord(title: []const u8) u32 {
+    var best_len: usize = 0;
+    var best_h: u32 = 0;
+    var i: usize = 0;
+    while (i < title.len) {
+        while (i < title.len and !isAsciiAlpha(title[i])) : (i += 1) {}
+        const st = i;
+        while (i < title.len and isAsciiAlpha(title[i])) : (i += 1) {}
+        const len = i - st;
+        if (len >= 4 and len <= 48 and len > best_len) {
+            best_len = len;
+            best_h = hashWordLower(title[st..i]);
+        }
+    }
+    return best_h;
+}
+
+fn swapRemoveU32(list: *std.ArrayList(u32), val: u32) void {
+    for (list.items, 0..) |x, idx| {
+        if (x == val) {
+            _ = list.swapRemove(idx);
+            return;
+        }
+    }
+}
+
 pub const max_slot_words: usize = 32;
 
 const file_magic_v1 = "AHLEPI01";
@@ -188,6 +477,13 @@ pub const Store = struct {
     words: [][max_slot_words]u32,
     word_lens: []u8,
     word_df: std.AutoHashMap(u32, u32),
+    // N40 exact sublinear inverted indices (word -> slots, canonical title anchor -> slots) + access counter
+    word_postings: std.AutoHashMap(u32, std.ArrayList(u32)),
+    title_word_postings: std.AutoHashMap(u32, std.ArrayList(u32)),
+    title_fallback_slots: std.ArrayList(u32),
+    slot_title_anchor: []u32,
+    slot_title_fallback: []bool,
+    access_counts: []u32,
     // N20/N21 optional int8-quantized neural embeddings + online corpus mean for anisotropy removal
     emb_dim: usize = 0,
     /// When true (N21 trained contrastive SemanticKeyer), vectors are already standardized & unit-norm;
@@ -211,6 +507,15 @@ pub const Store = struct {
     /// N35b optional query-time Z-score admission threshold (`0.0` = off; e.g. `4.5`): admits high-Z
     /// sharp matches (`z >= z_admit`, `z_margin >= 1.25`, `sim >= 0.35`) even below inflated raw `cal_thresh`.
     z_admit: f32 = 0.0,
+    // N40 2-level coarse-to-fine spherical IVF index + EVT cross-retriever reranker / negative-rejection gate
+    ivf_clusters: usize = 0,
+    ivf_nprobe: usize = 0,
+    emb_ivf: IvfIndex = .{},
+    mv_ivf: IvfIndex = .{},
+    /// N40 enable top-K cross-retriever reranking + EVT scale-aware negative-rejection gate in `queryMvEntSem`.
+    rerank: bool = false,
+    /// N40 EVT Z-threshold scale factor (`0.85` default; adds `evt_scale * (sqrt(2 ln N) - sqrt(2 ln 256))`).
+    evt_scale: f32 = 0.85,
 
     pub fn init(gpa: std.mem.Allocator, cap: usize, epi_bytes: usize, policy: Policy, key_mode: KeyMode) !Store {
         const data_buf = try gpa.alloc(u8, cap * epi_bytes);
@@ -231,9 +536,18 @@ pub const Store = struct {
         errdefer gpa.free(words);
         const word_lens = try gpa.alloc(u8, cap);
         errdefer gpa.free(word_lens);
+        const slot_title_anchor = try gpa.alloc(u32, cap);
+        errdefer gpa.free(slot_title_anchor);
+        const slot_title_fallback = try gpa.alloc(bool, cap);
+        errdefer gpa.free(slot_title_fallback);
+        const access_counts = try gpa.alloc(u32, cap);
+        errdefer gpa.free(access_counts);
         @memset(lens, 0);
         @memset(gens, 0);
         @memset(word_lens, 0);
+        @memset(slot_title_anchor, 0);
+        @memset(slot_title_fallback, false);
+        @memset(access_counts, 0);
         for (grams) |*g| g.* = &.{};
         for (words) |*w| w.* = @splat(0);
         return .{
@@ -254,10 +568,18 @@ pub const Store = struct {
             .words = words,
             .word_lens = word_lens,
             .word_df = std.AutoHashMap(u32, u32).init(gpa),
+            .word_postings = std.AutoHashMap(u32, std.ArrayList(u32)).init(gpa),
+            .title_word_postings = std.AutoHashMap(u32, std.ArrayList(u32)).init(gpa),
+            .title_fallback_slots = .empty,
+            .slot_title_anchor = slot_title_anchor,
+            .slot_title_fallback = slot_title_fallback,
+            .access_counts = access_counts,
         };
     }
 
     pub fn deinit(self: *Store) void {
+        self.emb_ivf.deinit(self.gpa);
+        self.mv_ivf.deinit(self.gpa);
         if (self.emb_dim > 0) {
             self.gpa.free(self.emb_q);
             self.gpa.free(self.emb_scale);
@@ -272,6 +594,20 @@ pub const Store = struct {
         for (self.grams[0..self.n]) |g| {
             if (g.len > 0) self.gpa.free(g);
         }
+        {
+            var wit = self.word_postings.valueIterator();
+            while (wit.next()) |lst| lst.deinit(self.gpa);
+            self.word_postings.deinit();
+        }
+        {
+            var tit = self.title_word_postings.valueIterator();
+            while (tit.next()) |lst| lst.deinit(self.gpa);
+            self.title_word_postings.deinit();
+        }
+        self.title_fallback_slots.deinit(self.gpa);
+        self.gpa.free(self.access_counts);
+        self.gpa.free(self.slot_title_fallback);
+        self.gpa.free(self.slot_title_anchor);
         self.word_df.deinit();
         self.gram_df.deinit();
         self.tag_map.deinit();
@@ -284,6 +620,337 @@ pub const Store = struct {
         self.gpa.free(self.lens);
         self.gpa.free(self.tags);
         self.gpa.free(self.data_buf);
+    }
+
+    /// N40 configure 2-level coarse-to-fine spherical IVF index (`n_clusters` centroids, `n_probe` probed per query).
+    pub fn initIvf(self: *Store, n_clusters: usize, n_probe: usize) !void {
+        self.emb_ivf.deinit(self.gpa);
+        self.mv_ivf.deinit(self.gpa);
+        self.ivf_clusters = n_clusters;
+        self.ivf_nprobe = if (n_clusters == 0) 0 else (if (n_probe > 0) @min(n_probe, n_clusters) else @max(@as(usize, 4), @min(n_clusters, (n_clusters + 7) / 8)));
+        if (n_clusters == 0) return;
+        if (self.emb_dim > 0) {
+            self.emb_ivf = try IvfIndex.init(self.gpa, n_clusters, self.emb_dim, self.cap);
+        }
+        if (self.mv_k > 0 and self.mv_dim > 0) {
+            self.mv_ivf = try IvfIndex.init(self.gpa, n_clusters, self.mv_dim, self.cap * self.mv_k);
+        }
+        try self.rebuildIvf(3, 40);
+    }
+
+    /// N40 fast deterministic spherical k-means++ rebuild of `emb_ivf` and `mv_ivf` over all valid int8 vectors.
+    pub fn rebuildIvf(self: *Store, iters: usize, seed: u64) !void {
+        if (self.ivf_clusters == 0) return;
+        var rng = Rng.init(seed);
+
+        // 1. Rebuild doc-mean embedding IVF
+        if (self.emb_ivf.enabled() and self.emb_dim > 0 and self.emb_count > 0) {
+            const d = self.emb_dim;
+            const C = @min(self.emb_ivf.n_clusters, self.emb_count);
+            var valid_slots: std.ArrayList(usize) = .empty;
+            defer valid_slots.deinit(self.gpa);
+            try valid_slots.ensureTotalCapacity(self.gpa, self.emb_count);
+            for (0..self.n) |s| {
+                if (self.emb_valid[s]) valid_slots.appendAssumeCapacity(s);
+            }
+            const nv = valid_slots.items.len;
+            if (nv > 0) {
+                // Reset links
+                @memset(self.emb_ivf.head, -1);
+                @memset(self.emb_ivf.list_len, 0);
+                @memset(self.emb_ivf.item_cluster, -1);
+                @memset(self.emb_ivf.prev_item, -1);
+                @memset(self.emb_ivf.next_item, -1);
+                self.emb_ivf.n_indexed = 0;
+                self.emb_ivf.n_active = C;
+
+                // Sample up to 2048 slots for fast k-means++ seeding
+                const n_seed = @min(nv, 2048);
+                const seed_slots = try self.gpa.alloc(usize, n_seed);
+                defer self.gpa.free(seed_slots);
+                const stride = @max(@as(usize, 1), nv / n_seed);
+                for (0..n_seed) |si| seed_slots[si] = valid_slots.items[(si * stride) % nv];
+
+                const min_dist = try self.gpa.alloc(f32, n_seed);
+                defer self.gpa.free(min_dist);
+                @memset(min_dist, 2.0);
+                var tmp_v: [1024]f32 = undefined;
+                const tv = tmp_v[0..d];
+
+                // First centroid uniformly from seed_slots
+                var pick_idx: usize = @intCast(rng.below(n_seed));
+                for (0..C) |ci| {
+                    const s_pick = seed_slots[pick_idx];
+                    self.dequantUnitEmbed(s_pick, tv);
+                    @memcpy(self.emb_ivf.centroids[ci * d ..][0..d], tv);
+                    self.emb_ivf.centroid_counts[ci] = 1;
+                    if (ci + 1 < C) {
+                        var sum_d: f64 = 0;
+                        const cent = self.emb_ivf.centroids[ci * d ..][0..d];
+                        for (seed_slots, 0..) |ss, si| {
+                            const sc = self.emb_scale[ss];
+                            const sq = self.emb_q[ss * d ..][0..d];
+                            const cos = dotF32I8(cent, sq, sc);
+                            const dist = @max(@as(f32, 0.0), 1.0 - cos);
+                            if (dist < min_dist[si]) min_dist[si] = dist;
+                            sum_d += @as(f64, min_dist[si]);
+                        }
+                        if (sum_d <= 1e-12) {
+                            pick_idx = (pick_idx + 1) % n_seed;
+                        } else {
+                            var u = rng.uniform() * sum_d;
+                            pick_idx = n_seed - 1;
+                            for (min_dist, 0..) |md, si| {
+                                u -= @as(f64, md);
+                                if (u <= 0.0) {
+                                    pick_idx = si;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Lloyd's refinement passes
+                const sums = try self.gpa.alloc(f32, C * d);
+                defer self.gpa.free(sums);
+                const cnts = try self.gpa.alloc(u32, C);
+                defer self.gpa.free(cnts);
+                const assign = try self.gpa.alloc(u32, nv);
+                defer self.gpa.free(assign);
+                const n_it = @max(@as(usize, 1), iters);
+                for (0..n_it) |it| {
+                    @memset(sums, 0);
+                    @memset(cnts, 0);
+                    for (valid_slots.items, 0..) |s, vi| {
+                        const sc = self.emb_scale[s];
+                        const sq = self.emb_q[s * d ..][0..d];
+                        var bc: usize = 0;
+                        var bsim: f32 = -2.0;
+                        for (0..C) |c| {
+                            const sim = dotF32I8(self.emb_ivf.centroids[c * d ..][0..d], sq, sc);
+                            if (sim > bsim) {
+                                bsim = sim;
+                                bc = c;
+                            }
+                        }
+                        assign[vi] = @intCast(bc);
+                        cnts[bc] += 1;
+                        if (it + 1 < n_it) {
+                            const acc = sums[bc * d ..][0..d];
+                            for (0..d) |j| acc[j] += @as(f32, @floatFromInt(sq[j])) * sc;
+                        }
+                    }
+                    if (it + 1 < n_it) {
+                        for (0..C) |c| {
+                            if (cnts[c] == 0) continue;
+                            const acc = sums[c * d ..][0..d];
+                            var nsq: f64 = 0;
+                            for (acc) |v| nsq += @as(f64, v) * @as(f64, v);
+                            if (nsq > 1e-12) {
+                                const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
+                                const dst = self.emb_ivf.centroids[c * d ..][0..d];
+                                for (0..d) |j| dst[j] = acc[j] * inv_n;
+                            }
+                            self.emb_ivf.centroid_counts[c] = cnts[c];
+                        }
+                    }
+                }
+                for (valid_slots.items, 0..) |s, vi| {
+                    self.emb_ivf.linkItem(s, assign[vi]);
+                }
+                for (0..C) |c| self.emb_ivf.centroid_counts[c] = cnts[c];
+                self.emb_ivf.inserts_since_rebuild = 0;
+            }
+        }
+
+        // 2. Rebuild multi-vector chunk IVF
+        if (self.mv_ivf.enabled() and self.mv_k > 0 and self.mv_dim > 0) {
+            const d = self.mv_dim;
+            const K = self.mv_k;
+            var valid_items: std.ArrayList(usize) = .empty;
+            defer valid_items.deinit(self.gpa);
+            for (0..self.n) |s| {
+                const ks: usize = self.mv_count[s];
+                for (0..ks) |ki| {
+                    if (self.mv_scale[s * K + ki] > 0.0) try valid_items.append(self.gpa, s * K + ki);
+                }
+            }
+            const nv = valid_items.items.len;
+            if (nv > 0) {
+                const C = @min(self.mv_ivf.n_clusters, nv);
+                @memset(self.mv_ivf.head, -1);
+                @memset(self.mv_ivf.list_len, 0);
+                @memset(self.mv_ivf.item_cluster, -1);
+                @memset(self.mv_ivf.prev_item, -1);
+                @memset(self.mv_ivf.next_item, -1);
+                self.mv_ivf.n_indexed = 0;
+                self.mv_ivf.n_active = C;
+
+                const n_seed = @min(nv, 2048);
+                const seed_items = try self.gpa.alloc(usize, n_seed);
+                defer self.gpa.free(seed_items);
+                const stride = @max(@as(usize, 1), nv / n_seed);
+                for (0..n_seed) |si| seed_items[si] = valid_items.items[(si * stride) % nv];
+
+                const min_dist = try self.gpa.alloc(f32, n_seed);
+                defer self.gpa.free(min_dist);
+                @memset(min_dist, 2.0);
+                var tmp_v: [1024]f32 = undefined;
+                const tv = tmp_v[0..d];
+
+                var pick_idx: usize = @intCast(rng.below(n_seed));
+                for (0..C) |ci| {
+                    const it_pick = seed_items[pick_idx];
+                    self.dequantUnitMv(it_pick, tv);
+                    @memcpy(self.mv_ivf.centroids[ci * d ..][0..d], tv);
+                    self.mv_ivf.centroid_counts[ci] = 1;
+                    if (ci + 1 < C) {
+                        var sum_d: f64 = 0;
+                        const cent = self.mv_ivf.centroids[ci * d ..][0..d];
+                        for (seed_items, 0..) |it_s, si| {
+                            const sc = self.mv_scale[it_s];
+                            const dq = self.mv_q[it_s * d ..][0..d];
+                            const cos = dotF32I8(cent, dq, sc);
+                            const dist = @max(@as(f32, 0.0), 1.0 - cos);
+                            if (dist < min_dist[si]) min_dist[si] = dist;
+                            sum_d += @as(f64, min_dist[si]);
+                        }
+                        if (sum_d <= 1e-12) {
+                            pick_idx = (pick_idx + 1) % n_seed;
+                        } else {
+                            var u = rng.uniform() * sum_d;
+                            pick_idx = n_seed - 1;
+                            for (min_dist, 0..) |md, si| {
+                                u -= @as(f64, md);
+                                if (u <= 0.0) {
+                                    pick_idx = si;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const sums = try self.gpa.alloc(f32, C * d);
+                defer self.gpa.free(sums);
+                const cnts = try self.gpa.alloc(u32, C);
+                defer self.gpa.free(cnts);
+                const assign = try self.gpa.alloc(u32, nv);
+                defer self.gpa.free(assign);
+                const n_it = @max(@as(usize, 1), iters);
+                for (0..n_it) |it| {
+                    @memset(sums, 0);
+                    @memset(cnts, 0);
+                    for (valid_items.items, 0..) |item_id, vi| {
+                        const sc = self.mv_scale[item_id];
+                        const dq = self.mv_q[item_id * d ..][0..d];
+                        var bc: usize = 0;
+                        var bsim: f32 = -2.0;
+                        for (0..C) |c| {
+                            const sim = dotF32I8(self.mv_ivf.centroids[c * d ..][0..d], dq, sc);
+                            if (sim > bsim) {
+                                bsim = sim;
+                                bc = c;
+                            }
+                        }
+                        assign[vi] = @intCast(bc);
+                        cnts[bc] += 1;
+                        if (it + 1 < n_it) {
+                            const acc = sums[bc * d ..][0..d];
+                            for (0..d) |j| acc[j] += @as(f32, @floatFromInt(dq[j])) * sc;
+                        }
+                    }
+                    if (it + 1 < n_it) {
+                        for (0..C) |c| {
+                            if (cnts[c] == 0) continue;
+                            const acc = sums[c * d ..][0..d];
+                            var nsq: f64 = 0;
+                            for (acc) |v| nsq += @as(f64, v) * @as(f64, v);
+                            if (nsq > 1e-12) {
+                                const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
+                                const dst = self.mv_ivf.centroids[c * d ..][0..d];
+                                for (0..d) |j| dst[j] = acc[j] * inv_n;
+                            }
+                            self.mv_ivf.centroid_counts[c] = cnts[c];
+                        }
+                    }
+                }
+                for (valid_items.items, 0..) |item_id, vi| {
+                    self.mv_ivf.linkItem(item_id, assign[vi]);
+                }
+                for (0..C) |c| self.mv_ivf.centroid_counts[c] = cnts[c];
+                self.mv_ivf.inserts_since_rebuild = 0;
+            }
+        }
+    }
+
+    fn dequantUnitEmbed(self: *const Store, slot: usize, out: []f32) void {
+        const d = self.emb_dim;
+        const sc = self.emb_scale[slot];
+        const sq = self.emb_q[slot * d ..][0..d];
+        var nsq: f64 = 0;
+        for (0..d) |j| {
+            const v = @as(f32, @floatFromInt(sq[j])) * sc;
+            out[j] = v;
+            nsq += @as(f64, v) * @as(f64, v);
+        }
+        if (nsq > 1e-12) {
+            const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
+            for (0..d) |j| out[j] *= inv_n;
+        }
+    }
+
+    fn dequantUnitMv(self: *const Store, item_id: usize, out: []f32) void {
+        const d = self.mv_dim;
+        const sc = self.mv_scale[item_id];
+        const dq = self.mv_q[item_id * d ..][0..d];
+        var nsq: f64 = 0;
+        for (0..d) |j| {
+            const v = @as(f32, @floatFromInt(dq[j])) * sc;
+            out[j] = v;
+            nsq += @as(f64, v) * @as(f64, v);
+        }
+        if (nsq > 1e-12) {
+            const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
+            for (0..d) |j| out[j] *= inv_n;
+        }
+    }
+
+    /// N40 inspect which slot (if any) will be evicted when calling `add(doc, tag, is_intro)`.
+    /// Returns `null` if no existing episode will be evicted (free capacity, same-world refresh, or non-intro).
+    pub fn peekEvictionVictim(self: *const Store, tag: u32, is_intro: bool) ?usize {
+        if (self.cap == 0) return null;
+        return switch (self.policy) {
+            .fifo => if (self.n == self.cap) self.next else null,
+            .intros => blk: {
+                if (self.tag_map.contains(tag) or !is_intro or self.n < self.cap) break :blk null;
+                var lru: usize = 0;
+                for (1..self.n) |s| {
+                    if (self.used[s] < self.used[lru]) lru = s;
+                }
+                break :blk lru;
+            },
+        };
+    }
+
+    /// N40 record a retrieval/reference hit on `tag` for utility-aware eviction tracking.
+    pub fn recordAccess(self: *Store, tag: u32) void {
+        if (self.tag_map.get(tag)) |s| {
+            self.access_counts[s] +|= 1;
+        }
+    }
+
+    pub fn slotAccessCount(self: *const Store, s: usize) u32 {
+        return if (s < self.n) self.access_counts[s] else 0;
+    }
+
+    pub fn slotData(self: *const Store, s: usize) []const u8 {
+        return self.slotSlice(s);
+    }
+
+    pub fn slotTag(self: *const Store, s: usize) u32 {
+        return self.tags[s];
     }
 
     /// Allocate optional int8-quantized neural embedding table (`cap * dim` int8 + `cap` f32 scales).
@@ -313,6 +980,10 @@ pub const Store = struct {
         self.emb_valid = ev;
         self.emb_sum = esum;
         self.emb_count = 0;
+        if (self.ivf_clusters > 0) {
+            self.emb_ivf.deinit(self.gpa);
+            self.emb_ivf = try IvfIndex.init(self.gpa, self.ivf_clusters, dim, self.cap);
+        }
     }
 
     /// Quantize `vec[0..emb_dim]` to int8 in slot `slot` and maintain exact online corpus mean `emb_sum`.
@@ -325,6 +996,7 @@ pub const Store = struct {
             for (0..d) |j| self.emb_sum[j] -= @as(f64, @floatFromInt(old_q[j])) * old_sc;
             self.emb_count -= 1;
             self.emb_valid[slot] = false;
+            if (self.emb_ivf.enabled()) self.emb_ivf.removeItem(slot);
         }
         var mx: f32 = 0;
         for (vec) |v| mx = @max(mx, @abs(v));
@@ -340,6 +1012,11 @@ pub const Store = struct {
         self.emb_scale[slot] = sc;
         self.emb_valid[slot] = true;
         self.emb_count += 1;
+        if (self.emb_ivf.enabled() and sc > 0.0) {
+            var u_buf: [1024]f32 = undefined;
+            self.dequantUnitEmbed(slot, u_buf[0..d]);
+            self.emb_ivf.insertUnitVec(slot, u_buf[0..d]);
+        }
     }
 
     /// N31 allocate compact int8 multi-vector chunk storage (`cap * k_max * dim` bytes).
@@ -364,6 +1041,10 @@ pub const Store = struct {
         self.mv_q = mq;
         self.mv_scale = ms;
         self.mv_count = mc;
+        if (self.ivf_clusters > 0) {
+            self.mv_ivf.deinit(self.gpa);
+            self.mv_ivf = try IvfIndex.init(self.gpa, self.ivf_clusters, dim, self.cap * k_max);
+        }
     }
 
     /// N31 store up to `mv_k` unit-normalized int8-quantized high-surprisal chunk vectors for `slot`.
@@ -371,8 +1052,13 @@ pub const Store = struct {
         const d = self.mv_dim;
         const K = self.mv_k;
         std.debug.assert(d > 0 and K > 0 and slot < self.cap);
+        if (self.mv_ivf.enabled()) {
+            const old_ks: usize = self.mv_count[slot];
+            for (0..old_ks) |ki| self.mv_ivf.removeItem(slot * K + ki);
+        }
         const n_use = @min(n_vecs, K);
         self.mv_count[slot] = @intCast(n_use);
+        var u_buf: [1024]f32 = undefined;
         for (0..n_use) |ki| {
             const src = vecs[ki * d ..][0..d];
             var nsq: f64 = 0;
@@ -388,6 +1074,10 @@ pub const Store = struct {
                 dst_q[j] = @intFromFloat(std.math.clamp(q, -127.0, 127.0));
             }
             self.mv_scale[slot * K + ki] = sc;
+            if (self.mv_ivf.enabled() and sc > 0.0) {
+                self.dequantUnitMv(slot * K + ki, u_buf[0..d]);
+                self.mv_ivf.insertUnitVec(slot * K + ki, u_buf[0..d]);
+            }
         }
     }
 
@@ -401,6 +1091,40 @@ pub const Store = struct {
         z_score: f32,
         z_margin: f32,
     };
+
+    /// N40 top-K candidate entry returned by sublinear IVF / SIMD scans for cross-retriever reranking.
+    pub const Cand = struct {
+        slot: usize,
+        sim: f32,
+    };
+
+    /// N40 top-8 candidates + unbiased corpus background statistics.
+    pub const TopKResult = struct {
+        detail: ScoreDetail,
+        top: [8]Cand,
+        top_n: usize,
+    };
+
+    fn insertTopK(top: *[8]Cand, top_n: *usize, slot: usize, sim: f32) void {
+        const n_cur = top_n.*;
+        for (top[0..n_cur]) |c| {
+            if (c.slot == slot) return;
+        }
+        if (n_cur < 8) {
+            var pos = n_cur;
+            while (pos > 0 and (sim > top[pos - 1].sim or (sim == top[pos - 1].sim and slot < top[pos - 1].slot))) : (pos -= 1) {
+                top[pos] = top[pos - 1];
+            }
+            top[pos] = .{ .slot = slot, .sim = sim };
+            top_n.* = n_cur + 1;
+        } else if (sim > top[7].sim or (sim == top[7].sim and slot < top[7].slot)) {
+            var pos: usize = 7;
+            while (pos > 0 and (sim > top[pos - 1].sim or (sim == top[pos - 1].sim and slot < top[pos - 1].slot))) : (pos -= 1) {
+                top[pos] = top[pos - 1];
+            }
+            top[pos] = .{ .slot = slot, .sim = sim };
+        }
+    }
 
     fn makeMatch(self: *const Store, s: usize, sim: f32) SlotMatch {
         return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = sim };
@@ -430,7 +1154,40 @@ pub const Store = struct {
         };
     }
 
-    /// N35 compute doc-mean centered cosine of `q_vec` against a single slot `s`.
+    fn finalizeScoreDetailBg(best_slot: usize, best_sim: f32, second_sim: f32, bg_samps: []const Cand) ScoreDetail {
+        var sum: f64 = 0;
+        var sumsq: f64 = 0;
+        var cnt: usize = 0;
+        for (bg_samps) |c| {
+            if (c.slot == best_slot) continue;
+            const v: f64 = c.sim;
+            sum += v;
+            sumsq += v * v;
+            cnt += 1;
+        }
+        var bg_mean: f32 = 0.0;
+        var bg_std: f32 = 0.25;
+        if (cnt >= 2) {
+            const nf: f64 = @floatFromInt(cnt);
+            const mu = sum / nf;
+            const var_raw = sumsq / nf - mu * mu;
+            bg_mean = @floatCast(mu);
+            bg_std = @max(@as(f32, @floatCast(@sqrt(@max(0.0, var_raw)))), 0.02);
+        }
+        const z_score: f32 = (best_sim - bg_mean) / bg_std;
+        const z_margin: f32 = if (second_sim > -1.5) (best_sim - second_sim) / bg_std else z_score;
+        return .{
+            .slot = best_slot,
+            .sim = best_sim,
+            .second_sim = second_sim,
+            .bg_mean = bg_mean,
+            .bg_std = bg_std,
+            .z_score = z_score,
+            .z_margin = z_margin,
+        };
+    }
+
+    /// N35/N40 compute doc-mean centered cosine of `q_vec` against a single slot `s` (SIMD-accelerated).
     fn evalEmbedAtSlot(self: *const Store, q_vec: []const f32, s: usize) ?f32 {
         const d = self.emb_dim;
         if (d == 0 or self.emb_count == 0 or q_vec.len != d or s >= self.n or !self.emb_valid[s]) return null;
@@ -450,21 +1207,13 @@ pub const Store = struct {
         }
         if (q_norm_sq <= 1e-12) return null;
         const inv_qn: f64 = 1.0 / @sqrt(q_norm_sq);
-        const sc: f32 = self.emb_scale[s];
-        const sq = self.emb_q[s * d ..][0..d];
-        var dot: f64 = 0;
-        var s_norm_sq: f64 = 0;
-        for (0..d) |j| {
-            const vc = @as(f32, @floatFromInt(sq[j])) * sc - mu[j];
-            dot += @as(f64, qc[j]) * @as(f64, vc);
-            s_norm_sq += @as(f64, vc) * @as(f64, vc);
-        }
-        if (s_norm_sq <= 1e-12) return null;
-        return @floatCast(dot * inv_qn / @sqrt(s_norm_sq));
+        const dn = dotAndNormSqI8(qc, mu, self.emb_q[s * d ..][0..d], self.emb_scale[s], self.emb_precentered);
+        if (dn.nsq <= 1e-12) return null;
+        return @floatCast(dn.dot * inv_qn / @sqrt(dn.nsq));
     }
 
-    /// N35 scan all valid doc-mean embeddings and return top-1, top-2, and background-excluded Z statistics.
-    pub fn scoreEmbedDetailed(self: *const Store, q_vec: []const f32) ?ScoreDetail {
+    /// N40 SIMD + optional 2-level IVF top-8 doc-mean embedding scorer with unbiased corpus background stats.
+    pub fn scoreEmbedTopKExcluding(self: *const Store, q_vec: []const f32, exclude_tags: []const u32, skip_same_title: bool) ?TopKResult {
         const d = self.emb_dim;
         if (d == 0 or self.emb_count == 0 or q_vec.len != d) return null;
         const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
@@ -484,48 +1233,159 @@ pub const Store = struct {
         if (q_norm_sq <= 1e-12) return null;
         const inv_qn: f64 = 1.0 / @sqrt(q_norm_sq);
 
-        var best_slot: ?usize = null;
-        var best_sim: f32 = -2.0;
-        var second_sim: f32 = -2.0;
+        var top: [8]Cand = @splat(.{ .slot = 0, .sim = -2.0 });
+        var top_n: usize = 0;
+
+        // Sublinear 2-level IVF path (only when precentered unit-sphere geometry matches IVF centroids)
+        if (self.emb_precentered and self.emb_ivf.enabled() and self.ivf_nprobe > 0 and self.emb_ivf.n_active > self.ivf_nprobe and self.n >= 128) {
+            var q_unit_buf: [1024]f32 = undefined;
+            const q_unit = q_unit_buf[0..d];
+            const inv_qn32: f32 = @floatCast(inv_qn);
+            for (0..d) |j| q_unit[j] = qc[j] * inv_qn32;
+            var probes: [64]usize = undefined;
+            const np = self.emb_ivf.topProbes(q_unit, self.ivf_nprobe, &probes);
+            for (probes[0..np]) |c| {
+                var cur = self.emb_ivf.head[c];
+                while (cur >= 0) {
+                    const s: usize = @intCast(cur);
+                    cur = self.emb_ivf.next_item[s];
+                    if (s >= self.n or !self.emb_valid[s]) continue;
+                    if (exclude_tags.len > 0 and tagInSlice(self.tags[s], exclude_tags)) continue;
+                    if (skip_same_title and exclude_tags.len > 0) {
+                        if (extractSlotTitle(self.slotBody(s))) |st| {
+                            if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                        }
+                    }
+                    const dn = dotAndNormSqI8(qc, mu, self.emb_q[s * d ..][0..d], self.emb_scale[s], true);
+                    if (dn.nsq <= 1e-12) continue;
+                    const cos: f32 = @floatCast(dn.dot * inv_qn / @sqrt(dn.nsq));
+                    insertTopK(&top, &top_n, s, cos);
+                }
+            }
+            // Unbiased corpus background sample (strided across 0..self.n so bg_mean/bg_std are never probe-biased)
+            var bg_samps: [128]Cand = undefined;
+            var n_bg: usize = 0;
+            const step = @max(@as(usize, 1), self.n / bg_samps.len);
+            var s_bg: usize = 0;
+            while (s_bg < self.n and n_bg < bg_samps.len) : (s_bg += step) {
+                if (!self.emb_valid[s_bg]) continue;
+                if (exclude_tags.len > 0 and tagInSlice(self.tags[s_bg], exclude_tags)) continue;
+                if (skip_same_title and exclude_tags.len > 0) {
+                    if (extractSlotTitle(self.slotBody(s_bg))) |st| {
+                        if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                    }
+                }
+                const dn = dotAndNormSqI8(qc, mu, self.emb_q[s_bg * d ..][0..d], self.emb_scale[s_bg], true);
+                if (dn.nsq <= 1e-12) continue;
+                const cos: f32 = @floatCast(dn.dot * inv_qn / @sqrt(dn.nsq));
+                bg_samps[n_bg] = .{ .slot = s_bg, .sim = cos };
+                n_bg += 1;
+                insertTopK(&top, &top_n, s_bg, cos);
+            }
+            if (top_n == 0) return null;
+            const second_sim: f32 = if (top_n >= 2) top[1].sim else -2.0;
+            return .{
+                .detail = finalizeScoreDetailBg(top[0].slot, top[0].sim, second_sim, bg_samps[0..n_bg]),
+                .top = top,
+                .top_n = top_n,
+            };
+        }
+
+        // Exact SIMD full scan
         var sum: f64 = 0;
         var sumsq: f64 = 0;
         var valid_n: usize = 0;
         for (0..self.n) |s| {
             if (!self.emb_valid[s]) continue;
-            const sc: f32 = self.emb_scale[s];
-            const sq = self.emb_q[s * d ..][0..d];
-            var dot: f64 = 0;
-            var s_norm_sq: f64 = 0;
-            for (0..d) |j| {
-                const vc = @as(f32, @floatFromInt(sq[j])) * sc - mu[j];
-                dot += @as(f64, qc[j]) * @as(f64, vc);
-                s_norm_sq += @as(f64, vc) * @as(f64, vc);
+            if (exclude_tags.len > 0 and tagInSlice(self.tags[s], exclude_tags)) continue;
+            if (skip_same_title and exclude_tags.len > 0) {
+                if (extractSlotTitle(self.slotBody(s))) |st| {
+                    if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                }
             }
-            if (s_norm_sq <= 1e-12) continue;
-            const cos: f32 = @floatCast(dot * inv_qn / @sqrt(s_norm_sq));
+            const dn = dotAndNormSqI8(qc, mu, self.emb_q[s * d ..][0..d], self.emb_scale[s], self.emb_precentered);
+            if (dn.nsq <= 1e-12) continue;
+            const cos: f32 = @floatCast(dn.dot * inv_qn / @sqrt(dn.nsq));
             const cf: f64 = cos;
             sum += cf;
             sumsq += cf * cf;
             valid_n += 1;
-            if (cos > best_sim) {
-                second_sim = best_sim;
-                best_sim = cos;
-                best_slot = s;
-            } else if (cos > second_sim) {
-                second_sim = cos;
-            }
+            insertTopK(&top, &top_n, s, cos);
         }
-        const s = best_slot orelse return null;
-        return finalizeScoreDetail(s, best_sim, second_sim, valid_n, sum, sumsq);
+        if (top_n == 0) return null;
+        const second_sim: f32 = if (top_n >= 2) top[1].sim else -2.0;
+        return .{
+            .detail = finalizeScoreDetail(top[0].slot, top[0].sim, second_sim, valid_n, sum, sumsq),
+            .top = top,
+            .top_n = top_n,
+        };
     }
 
-    /// N35 compute ColBERT MaxSim of `q_vecs` against a single slot `s`.
+    /// N35 scan valid doc-mean embeddings (SIMD + optional IVF) and return top-1, top-2, and background-excluded Z statistics.
+    pub fn scoreEmbedDetailed(self: *const Store, q_vec: []const f32) ?ScoreDetail {
+        const res = self.scoreEmbedTopKExcluding(q_vec, &.{}, false) orelse return null;
+        return res.detail;
+    }
+
+    fn evalMultiVecNormSlot(self: *const Store, q_norm: []const f32, q_valid: usize, s: usize) f32 {
+        const d = self.mv_dim;
+        const K = self.mv_k;
+        const ks: usize = self.mv_count[s];
+        if (ks == 0) return -2.0;
+        var sum_max: f32 = 0;
+        for (0..q_valid) |qi| {
+            const qv = q_norm[qi * d ..][0..d];
+            var mx: f32 = -2.0;
+            for (0..ks) |kj| {
+                const sc = self.mv_scale[s * K + kj];
+                if (sc <= 0.0) continue;
+                const dot = dotF32I8(qv, self.mv_q[(s * K + kj) * d ..][0..d], sc);
+                if (dot > mx) mx = dot;
+            }
+            if (mx > -1.5) sum_max += mx;
+        }
+        return sum_max / @as(f32, @floatFromInt(q_valid));
+    }
+
+    /// N40 fraction of query chunks matching slot `s` above `thresh` (multi-chunk consistency guard).
+    fn evalMultiVecChunkCov(self: *const Store, q_vecs: []const f32, n_q: usize, s: usize, thresh: f32) f32 {
+        const d = self.mv_dim;
+        const K = self.mv_k;
+        if (s >= self.n or d == 0 or K == 0 or n_q == 0) return 0.0;
+        const ks: usize = self.mv_count[s];
+        if (ks == 0) return 0.0;
+        const nq = @min(n_q, 16);
+        var q_buf: [1024]f32 = undefined;
+        std.debug.assert(d <= q_buf.len);
+        var q_valid: usize = 0;
+        var hits: usize = 0;
+        for (0..nq) |i| {
+            const src = q_vecs[i * d ..][0..d];
+            var nsq: f64 = 0;
+            for (src) |v| nsq += @as(f64, v) * @as(f64, v);
+            if (nsq <= 1e-12) continue;
+            const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
+            const qv = q_buf[0..d];
+            for (0..d) |j| qv[j] = src[j] * inv_n;
+            q_valid += 1;
+            var mx: f32 = -2.0;
+            for (0..ks) |kj| {
+                const sc = self.mv_scale[s * K + kj];
+                if (sc <= 0.0) continue;
+                const dot = dotF32I8(qv, self.mv_q[(s * K + kj) * d ..][0..d], sc);
+                if (dot > mx) mx = dot;
+            }
+            if (mx >= thresh) hits += 1;
+        }
+        return if (q_valid > 0) @as(f32, @floatFromInt(hits)) / @as(f32, @floatFromInt(q_valid)) else 0.0;
+    }
+
+    /// N35/N40 compute ColBERT MaxSim of `q_vecs` against a single slot `s` (SIMD-accelerated).
     fn evalMultiVecAtSlot(self: *const Store, q_vecs: []const f32, n_q: usize, s: usize) ?f32 {
         const d = self.mv_dim;
         const K = self.mv_k;
         if (s >= self.n or d == 0 or K == 0 or n_q == 0) return null;
-        const ks: usize = self.mv_count[s];
-        if (ks == 0) return null;
+        if (self.mv_count[s] == 0) return null;
         const nq = @min(n_q, 16);
         var q_norm: [16 * 1024]f32 = undefined;
         std.debug.assert(d <= 1024);
@@ -541,26 +1401,18 @@ pub const Store = struct {
             q_valid += 1;
         }
         if (q_valid == 0) return null;
-        var sum_max: f32 = 0;
-        for (0..q_valid) |qi| {
-            const qv = q_norm[qi * d ..][0..d];
-            var mx: f32 = -2.0;
-            for (0..ks) |kj| {
-                const sc = self.mv_scale[s * K + kj];
-                if (sc <= 0.0) continue;
-                const dq = self.mv_q[(s * K + kj) * d ..][0..d];
-                var dot: f32 = 0;
-                for (0..d) |j| dot += qv[j] * @as(f32, @floatFromInt(dq[j]));
-                dot *= sc;
-                if (dot > mx) mx = dot;
-            }
-            if (mx > -1.5) sum_max += mx;
-        }
-        return sum_max / @as(f32, @floatFromInt(q_valid));
+        return self.evalMultiVecNormSlot(q_norm[0 .. q_valid * d], q_valid, s);
     }
 
-    /// N35 scan all valid multi-vector slots and return top-1, top-2, and background-excluded Z statistics.
-    pub fn scoreMultiVecDetailed(self: *const Store, q_vecs: []const f32, n_q: usize) ?ScoreDetail {
+    /// N40 SIMD + optional 2-level IVF top-8 multi-vector MaxSim scorer with unbiased corpus background stats.
+    pub fn scoreMultiVecTopKExcluding(
+        self: *const Store,
+        q_vecs: []const f32,
+        n_q: usize,
+        q_vec_opt: ?[]const f32,
+        exclude_tags: []const u32,
+        skip_same_title: bool,
+    ) ?TopKResult {
         const d = self.mv_dim;
         const K = self.mv_k;
         if (self.n == 0 or d == 0 or K == 0 or n_q == 0) return null;
@@ -580,46 +1432,131 @@ pub const Store = struct {
         }
         if (q_valid == 0) return null;
 
-        var best_slot: ?usize = null;
-        var best_sim: f32 = -2.0;
-        var second_sim: f32 = -2.0;
+        var top: [8]Cand = @splat(.{ .slot = 0, .sim = -2.0 });
+        var top_n: usize = 0;
+
+        // Sublinear 2-level IVF path (bitset deduplication covers up to 65,536 episodes on stack)
+        if (self.mv_ivf.enabled() and self.ivf_nprobe > 0 and self.mv_ivf.n_active > self.ivf_nprobe and self.n >= 128 and self.n <= 65536) {
+            var visited: [1024]u64 = @splat(0);
+            const p_ch: usize = @max(@as(usize, 4), (self.ivf_nprobe + 1) / 2);
+            var probes: [64]usize = undefined;
+            for (0..q_valid) |qi| {
+                const qv = q_norm[qi * d ..][0..d];
+                const np = self.mv_ivf.topProbes(qv, p_ch, &probes);
+                for (probes[0..np]) |c| {
+                    var cur = self.mv_ivf.head[c];
+                    while (cur >= 0) {
+                        const item_id: usize = @intCast(cur);
+                        cur = self.mv_ivf.next_item[item_id];
+                        const s = item_id / K;
+                        if (s >= self.n or self.mv_count[s] == 0) continue;
+                        const w_idx = s >> 6;
+                        const bit = @as(u64, 1) << @intCast(s & 63);
+                        if ((visited[w_idx] & bit) != 0) continue;
+                        visited[w_idx] |= bit;
+                        if (exclude_tags.len > 0 and tagInSlice(self.tags[s], exclude_tags)) continue;
+                        if (skip_same_title and exclude_tags.len > 0) {
+                            if (extractSlotTitle(self.slotBody(s))) |st| {
+                                if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                            }
+                        }
+                        const sim = self.evalMultiVecNormSlot(q_norm[0 .. q_valid * d], q_valid, s);
+                        insertTopK(&top, &top_n, s, sim);
+                    }
+                }
+            }
+            // Cross-index recall boost: also evaluate slots in top doc-embed IVF clusters if available
+            if (q_vec_opt) |qv_doc| {
+                if (self.emb_precentered and self.emb_ivf.enabled() and self.emb_dim == qv_doc.len and self.emb_ivf.n_active > 0) {
+                    var q_u: [1024]f32 = undefined;
+                    var nsq: f64 = 0;
+                    for (qv_doc) |v| nsq += @as(f64, v) * @as(f64, v);
+                    if (nsq > 1e-12) {
+                        const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
+                        for (0..qv_doc.len) |j| q_u[j] = qv_doc[j] * inv_n;
+                        const np = self.emb_ivf.topProbes(q_u[0..qv_doc.len], p_ch, &probes);
+                        for (probes[0..np]) |c| {
+                            var cur = self.emb_ivf.head[c];
+                            while (cur >= 0) {
+                                const s: usize = @intCast(cur);
+                                cur = self.emb_ivf.next_item[s];
+                                if (s >= self.n or self.mv_count[s] == 0) continue;
+                                const w_idx = s >> 6;
+                                const bit = @as(u64, 1) << @intCast(s & 63);
+                                if ((visited[w_idx] & bit) != 0) continue;
+                                visited[w_idx] |= bit;
+                                if (exclude_tags.len > 0 and tagInSlice(self.tags[s], exclude_tags)) continue;
+                                if (skip_same_title and exclude_tags.len > 0) {
+                                    if (extractSlotTitle(self.slotBody(s))) |st| {
+                                        if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                                    }
+                                }
+                                const sim = self.evalMultiVecNormSlot(q_norm[0 .. q_valid * d], q_valid, s);
+                                insertTopK(&top, &top_n, s, sim);
+                            }
+                        }
+                    }
+                }
+            }
+            // Unbiased corpus background sample (strided across 0..self.n)
+            var bg_samps: [96]Cand = undefined;
+            var n_bg: usize = 0;
+            const step = @max(@as(usize, 1), self.n / bg_samps.len);
+            var s_bg: usize = 0;
+            while (s_bg < self.n and n_bg < bg_samps.len) : (s_bg += step) {
+                if (self.mv_count[s_bg] == 0) continue;
+                if (exclude_tags.len > 0 and tagInSlice(self.tags[s_bg], exclude_tags)) continue;
+                if (skip_same_title and exclude_tags.len > 0) {
+                    if (extractSlotTitle(self.slotBody(s_bg))) |st| {
+                        if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                    }
+                }
+                const sim = self.evalMultiVecNormSlot(q_norm[0 .. q_valid * d], q_valid, s_bg);
+                bg_samps[n_bg] = .{ .slot = s_bg, .sim = sim };
+                n_bg += 1;
+                insertTopK(&top, &top_n, s_bg, sim);
+            }
+            if (top_n == 0) return null;
+            const second_sim: f32 = if (top_n >= 2) top[1].sim else -2.0;
+            return .{
+                .detail = finalizeScoreDetailBg(top[0].slot, top[0].sim, second_sim, bg_samps[0..n_bg]),
+                .top = top,
+                .top_n = top_n,
+            };
+        }
+
+        // Exact SIMD full scan
         var sum: f64 = 0;
         var sumsq: f64 = 0;
         var valid_n: usize = 0;
-        const inv_q: f32 = 1.0 / @as(f32, @floatFromInt(q_valid));
         for (0..self.n) |s| {
-            const ks: usize = self.mv_count[s];
-            if (ks == 0) continue;
-            var sum_max: f32 = 0;
-            for (0..q_valid) |qi| {
-                const qv = q_norm[qi * d ..][0..d];
-                var mx: f32 = -2.0;
-                for (0..ks) |kj| {
-                    const sc = self.mv_scale[s * K + kj];
-                    if (sc <= 0.0) continue;
-                    const dq = self.mv_q[(s * K + kj) * d ..][0..d];
-                    var dot: f32 = 0;
-                    for (0..d) |j| dot += qv[j] * @as(f32, @floatFromInt(dq[j]));
-                    dot *= sc;
-                    if (dot > mx) mx = dot;
+            if (self.mv_count[s] == 0) continue;
+            if (exclude_tags.len > 0 and tagInSlice(self.tags[s], exclude_tags)) continue;
+            if (skip_same_title and exclude_tags.len > 0) {
+                if (extractSlotTitle(self.slotBody(s))) |st| {
+                    if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
                 }
-                if (mx > -1.5) sum_max += mx;
             }
-            const sim = sum_max * inv_q;
+            const sim = self.evalMultiVecNormSlot(q_norm[0 .. q_valid * d], q_valid, s);
             const sf: f64 = sim;
             sum += sf;
             sumsq += sf * sf;
             valid_n += 1;
-            if (sim > best_sim) {
-                second_sim = best_sim;
-                best_sim = sim;
-                best_slot = s;
-            } else if (sim > second_sim) {
-                second_sim = sim;
-            }
+            insertTopK(&top, &top_n, s, sim);
         }
-        const s = best_slot orelse return null;
-        return finalizeScoreDetail(s, best_sim, second_sim, valid_n, sum, sumsq);
+        if (top_n == 0) return null;
+        const second_sim: f32 = if (top_n >= 2) top[1].sim else -2.0;
+        return .{
+            .detail = finalizeScoreDetail(top[0].slot, top[0].sim, second_sim, valid_n, sum, sumsq),
+            .top = top,
+            .top_n = top_n,
+        };
+    }
+
+    /// N35 scan valid multi-vector slots (SIMD + optional IVF) and return top-1, top-2, and background-excluded Z statistics.
+    pub fn scoreMultiVecDetailed(self: *const Store, q_vecs: []const f32, n_q: usize) ?ScoreDetail {
+        const res = self.scoreMultiVecTopKExcluding(q_vecs, n_q, null, &.{}, false) orelse return null;
+        return res.detail;
     }
 
     /// N31 ColBERT-style MaxSim late interaction over high-surprisal chunk vectors with top-2 margin gating.
@@ -751,8 +1688,191 @@ pub const Store = struct {
         return self.queryEntSem(cue, q_vec);
     }
 
-    /// N31/N34/N35 fused literal + calibrated salient entity + multi-vector MaxSim / doc-mean neural lookup.
+    /// N40 EVT-calibrated top-K cross-retriever reranker + negative-rejection gate:
+    ///   1. Literal 4-gram (`queryContent`) & strong multi-entity IDF (`queryEntity`)
+    ///   2. Merge top-8 `mv_embed` + top-8 `embed` candidates into a compact `<= 16` pool
+    ///   3. Re-score every candidate jointly with `z_emb + z_mv + 1.5 * chunk_cov + 2.5 * min(ent_norm, 2.5)`
+    ///   4. Admit only via EVT scale-aware (`sqrt(2 ln N)`) dual-consensus, entity-corroborated,
+    ///      or cross-checked / chunk-covered extreme-spike gates -> cuts FP dramatically at 512..10K+ episodes!
+    pub fn queryMvEntSemRerank(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
+        if (self.n == 0) return null;
+        if (self.queryContent(cue)) |m| return m;
+        if (self.queryEntity(cue)) |m| return m;
+        if (self.n < 8) return self.queryMvEntSemZ(cue, q_vec, q_mv, n_q_mv);
+
+        const rmv_opt: ?TopKResult = if (q_mv) |qm| self.scoreMultiVecTopKExcluding(qm, n_q_mv, q_vec, &.{}, false) else null;
+        const remb_opt: ?TopKResult = if (q_vec) |qv| self.scoreEmbedTopKExcluding(qv, &.{}, false) else null;
+        if (rmv_opt == null and remb_opt == null) return self.queryEntSem(cue, q_vec);
+
+        var pool: [16]usize = undefined;
+        var pool_n: usize = 0;
+        if (rmv_opt) |rmv| {
+            for (rmv.top[0..rmv.top_n]) |c| {
+                if (pool_n < pool.len) {
+                    pool[pool_n] = c.slot;
+                    pool_n += 1;
+                }
+            }
+        }
+        if (remb_opt) |remb| {
+            for (remb.top[0..remb.top_n]) |c| {
+                var dup = false;
+                for (pool[0..pool_n]) |ps| {
+                    if (ps == c.slot) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup and pool_n < pool.len) {
+                    pool[pool_n] = c.slot;
+                    pool_n += 1;
+                }
+            }
+        }
+        if (pool_n == 0) return null;
+
+        // Extract rare query words once for cheap candidate-level entity corroboration
+        var qw_h: [48]u32 = undefined;
+        var qw_w: [48]f32 = undefined;
+        var q_n: usize = 0;
+        const max_df: u32 = if (self.n >= 20) @max(@as(u32, 3), @as(u32, @intCast(self.n / 20))) else @as(u32, @intCast(self.n));
+        const n_docs_f: f64 = @floatFromInt(self.n + 2);
+        const single_rare: f32 = @floatCast(@log(n_docs_f / 2.0));
+        const inv_sr: f32 = 1.0 / @max(@as(f32, 1e-4), single_rare);
+        if (cue.len >= ws.tag_len + 5) {
+            const body = cue[ws.tag_len..];
+            var i: usize = 0;
+            while (i < body.len and q_n < qw_h.len) {
+                while (i < body.len and !isAsciiAlpha(body[i])) : (i += 1) {}
+                const st = i;
+                while (i < body.len and isAsciiAlpha(body[i])) : (i += 1) {}
+                const len = i - st;
+                if (len < 5 or len > 48) continue;
+                const h = hashWordLower(body[st..i]);
+                const df = self.word_df.get(h) orelse continue;
+                if (df == 0 or df > max_df) continue;
+                var dup = false;
+                for (qw_h[0..q_n]) |prev| {
+                    if (prev == h) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                const idf: f32 = @floatCast(@log(n_docs_f / @as(f64, @floatFromInt(df + 1))));
+                const lbonus: f32 = 1.0 + 0.02 * @as(f32, @floatFromInt(@min(len - 5, 7)));
+                qw_h[q_n] = h;
+                qw_w[q_n] = idf * lbonus;
+                q_n += 1;
+            }
+        }
+
+        const RerankRow = struct {
+            slot: usize,
+            sim_emb: f32,
+            sim_mv: f32,
+            z_emb: f32,
+            z_mv: f32,
+            cov: f32,
+            ent_norm: f32,
+            joint: f32,
+        };
+        var best: RerankRow = .{ .slot = 0, .sim_emb = 0, .sim_mv = 0, .z_emb = -10, .z_mv = -10, .cov = 0, .ent_norm = 0, .joint = -1e9 };
+        var second_joint: f32 = -1e9;
+
+        for (pool[0..pool_n]) |s| {
+            const sim_emb: f32 = if (remb_opt) |re| (self.evalEmbedAtSlot(q_vec.?, s) orelse re.detail.bg_mean) else 0.0;
+            const sim_mv: f32 = if (rmv_opt) |rm| (self.evalMultiVecAtSlot(q_mv.?, n_q_mv, s) orelse rm.detail.bg_mean) else 0.0;
+            const z_emb: f32 = if (remb_opt) |re| (sim_emb - re.detail.bg_mean) / re.detail.bg_std else 0.0;
+            const z_mv: f32 = if (rmv_opt) |rm| (sim_mv - rm.detail.bg_mean) / rm.detail.bg_std else 0.0;
+            const cov: f32 = if (rmv_opt) |rm| self.evalMultiVecChunkCov(q_mv.?, n_q_mv, s, rm.detail.bg_mean + 2.0 * rm.detail.bg_std) else 0.0;
+            var ent_idf: f32 = 0;
+            if (q_n > 0) {
+                const sw = self.words[s][0..self.word_lens[s]];
+                for (0..q_n) |k| {
+                    for (sw) |wh| {
+                        if (wh == qw_h[k]) {
+                            ent_idf += qw_w[k];
+                            break;
+                        }
+                    }
+                }
+            }
+            const ent_norm = ent_idf * inv_sr;
+            const joint: f32 = std.math.clamp(z_emb, -2.0, 16.0) +
+                std.math.clamp(z_mv, -2.0, 16.0) +
+                1.5 * cov +
+                2.5 * @min(ent_norm, 2.5);
+            if (joint > best.joint) {
+                second_joint = best.joint;
+                best = .{
+                    .slot = s,
+                    .sim_emb = sim_emb,
+                    .sim_mv = sim_mv,
+                    .z_emb = z_emb,
+                    .z_mv = z_mv,
+                    .cov = cov,
+                    .ent_norm = ent_norm,
+                    .joint = joint,
+                };
+            } else if (joint > second_joint) {
+                second_joint = joint;
+            }
+        }
+        const joint_margin: f32 = if (pool_n >= 2) (best.joint - second_joint) else best.joint;
+        const evt_b: f32 = evtZBonus(self.n, self.evt_scale);
+        const z_base: f32 = if (self.z_admit > 0.0) self.z_admit else 4.5;
+        const z_req: f32 = z_base + evt_b;
+
+        // Gate (A): Dual-retriever consensus (both embed & mv_embed corroborate the same slot above EVT floor)
+        const dual_ok = (remb_opt != null and rmv_opt != null) and
+            best.z_emb >= (2.8 + 0.5 * evt_b) and
+            best.z_mv >= (2.8 + 0.5 * evt_b) and
+            (best.z_emb + best.z_mv) >= (7.0 + 1.2 * evt_b) and
+            best.sim_emb >= 0.35 and
+            best.sim_mv >= 0.35 and
+            joint_margin >= 1.25;
+
+        // Gate (B): Rare entity corroboration + solid neural match
+        const ent_ok = (best.ent_norm >= 0.85) and
+            (@max(best.z_emb, best.z_mv) >= (2.5 + 0.5 * evt_b) or (remb_opt != null and best.sim_emb >= self.min_ent_cos)) and
+            @max(best.sim_emb, best.sim_mv) >= 0.35 and
+            joint_margin >= 1.0;
+
+        // Gate (C): Solo extreme-spike admission with cross-check & multi-chunk consistency guard
+        var solo_emb_ok = false;
+        if (remb_opt) |re| {
+            if (best.slot == re.detail.slot) {
+                const raw_hi = best.sim_emb >= self.min_embed_sim + 0.05 * evt_b;
+                const z_hi = best.z_emb >= z_req + 1.25 and re.detail.z_margin >= 1.60 and best.sim_emb >= 0.45;
+                const cross_ok = (rmv_opt == null) or best.z_mv >= 1.0 or best.z_emb >= z_req + 2.5;
+                solo_emb_ok = (z_hi or (raw_hi and best.z_emb >= 3.5 + evt_b and re.detail.z_margin >= 1.25)) and cross_ok and joint_margin >= 1.25;
+            }
+        }
+        var solo_mv_ok = false;
+        if (rmv_opt) |rm| {
+            if (best.slot == rm.detail.slot) {
+                const raw_hi = best.sim_mv >= self.min_mv_sim + 0.05 * evt_b and (rm.detail.sim - rm.detail.second_sim) >= self.min_mv_margin;
+                const z_hi = best.z_mv >= z_req + 1.25 and rm.detail.z_margin >= 1.60 and best.sim_mv >= 0.45;
+                const cross_ok = (remb_opt == null) or best.z_emb >= 1.0 or best.z_mv >= z_req + 2.5;
+                const cov_ok = (remb_opt != null and best.z_emb >= 1.5) or best.cov >= 0.50;
+                solo_mv_ok = (z_hi or (raw_hi and best.z_mv >= 3.5 + evt_b and rm.detail.z_margin >= 1.25)) and cross_ok and cov_ok and joint_margin >= 1.25;
+            }
+        }
+
+        if (dual_ok or ent_ok or solo_emb_ok or solo_mv_ok) {
+            const rep_sim: f32 = if (remb_opt != null and rmv_opt != null)
+                0.5 * (best.sim_emb + best.sim_mv)
+            else
+                @max(best.sim_emb, best.sim_mv);
+            return self.makeMatch(best.slot, rep_sim);
+        }
+        return null;
+    }
+
+    /// N31/N34/N35/N40 fused literal + calibrated salient entity + multi-vector MaxSim / doc-mean neural lookup.
     pub fn queryMvEntSem(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
+        if (self.rerank) return self.queryMvEntSemRerank(cue, q_vec, q_mv, n_q_mv);
         if (self.z_fusion) return self.queryMvEntSemZ(cue, q_vec, q_mv, n_q_mv);
         return self.queryMvEntSemRaw(cue, q_vec, q_mv, n_q_mv);
     }
@@ -890,13 +2010,115 @@ pub const Store = struct {
         return false;
     }
 
-    /// N36/N37 match stored episodes whose canonical `Title:` appears at a word boundary inside `cue`,
-    /// excluding any tag in `exclude_tags` and any slot sharing a canonical title with an excluded tag.
+    /// N40 collect exact candidate slots whose canonical `Title:` anchor word appears in `text` (plus fallback titles).
+    /// Returns `null` if candidate set overflows `out`, signaling caller to fall back cleanly to linear scan.
+    fn collectTitleCandidates(self: *const Store, text: []const u8, out: []u32) ?usize {
+        var seen_w: [128]u32 = undefined;
+        var n_sw: usize = 0;
+        const STCap: usize = 1024;
+        var seen_s: [STCap]u32 = @splat(0xFFFFFFFF);
+        var n_out: usize = 0;
+
+        var i: usize = 0;
+        while (i < text.len) {
+            while (i < text.len and !isAsciiAlpha(text[i])) : (i += 1) {}
+            const st = i;
+            while (i < text.len and isAsciiAlpha(text[i])) : (i += 1) {}
+            const len = i - st;
+            if (len < 4 or len > 48) continue;
+            const h = hashWordLower(text[st..i]);
+            var wdup = false;
+            for (seen_w[0..n_sw]) |pw| {
+                if (pw == h) {
+                    wdup = true;
+                    break;
+                }
+            }
+            if (wdup) continue;
+            if (n_sw < seen_w.len) {
+                seen_w[n_sw] = h;
+                n_sw += 1;
+            }
+            if (self.title_word_postings.get(h)) |lst| {
+                for (lst.items) |slot_u32| {
+                    var pos: usize = @intCast((slot_u32 *% 2654435761) & (STCap - 1));
+                    var inserted = false;
+                    var probes: usize = 0;
+                    while (probes < STCap) : (probes += 1) {
+                        const cur = seen_s[pos];
+                        if (cur == slot_u32) {
+                            inserted = true;
+                            break;
+                        }
+                        if (cur == 0xFFFFFFFF) {
+                            seen_s[pos] = slot_u32;
+                            if (n_out >= out.len) return null;
+                            out[n_out] = slot_u32;
+                            n_out += 1;
+                            inserted = true;
+                            break;
+                        }
+                        pos = (pos + 1) & (STCap - 1);
+                    }
+                    if (!inserted) return null;
+                }
+            }
+        }
+        for (self.title_fallback_slots.items) |slot_u32| {
+            var pos: usize = @intCast((slot_u32 *% 2654435761) & (STCap - 1));
+            var inserted = false;
+            var probes: usize = 0;
+            while (probes < STCap) : (probes += 1) {
+                const cur = seen_s[pos];
+                if (cur == slot_u32) {
+                    inserted = true;
+                    break;
+                }
+                if (cur == 0xFFFFFFFF) {
+                    seen_s[pos] = slot_u32;
+                    if (n_out >= out.len) return null;
+                    out[n_out] = slot_u32;
+                    n_out += 1;
+                    inserted = true;
+                    break;
+                }
+                pos = (pos + 1) & (STCap - 1);
+            }
+            if (!inserted) return null;
+        }
+        return n_out;
+    }
+
+    /// N36/N37/N40 match stored episodes whose canonical `Title:` appears at a word boundary inside `cue`,
+    /// accelerated by exact `title_word_postings` inverted index.
     pub fn queryTitleMentionEx(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize, exclude_tags: []const u32) ?SlotMatch {
         if (self.n == 0 or cue.len <= ws.tag_len + 4) return null;
         const body = cue[ws.tag_len..];
         var best_slot: ?usize = null;
         var best_sc: f32 = -1e9;
+        var cand_buf: [512]u32 = undefined;
+        if (self.collectTitleCandidates(body, &cand_buf)) |nc| {
+            for (cand_buf[0..nc]) |s_u32| {
+                const s: usize = @intCast(s_u32);
+                if (s >= self.n or tagInSlice(self.tags[s], exclude_tags)) continue;
+                const sb = self.slotBody(s);
+                const st = extractSlotTitle(sb) orelse continue;
+                if (st.len < 5) continue;
+                if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                if (!containsTitleBoundary(body, st)) continue;
+                const len_b: f32 = @min(@as(f32, @floatFromInt(st.len)), 40.0) * 0.03;
+                const q_lex: f32 = questionWordOverlap(body, sb) * 0.25;
+                const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
+                const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
+                const sc: f32 = 1.0 + len_b + q_lex + 1.25 * q_emb + 1.25 * q_mvs;
+                if (best_slot == null or sc > best_sc or (sc == best_sc and s < best_slot.?)) {
+                    best_sc = sc;
+                    best_slot = s;
+                }
+            }
+            const s = best_slot orelse return null;
+            return self.makeMatch(s, best_sc);
+        }
         for (0..self.n) |s| {
             if (tagInSlice(self.tags[s], exclude_tags)) continue;
             const sb = self.slotBody(s);
@@ -928,15 +2150,36 @@ pub const Store = struct {
         return self.queryTitleMentionEx(cue, q_vec, q_mv, n_q_mv, &.{});
     }
 
-    /// N37 strict structural forward bridge (`frontier_data` explicitly mentions `Title(s)` at a word
-    /// boundary, excluding `exclude_tags` and same-title slots). Used by sleep-time bridge consolidation
-    /// and ripple unlearning with zero false positives.
+    /// N37/N40 strict structural forward bridge (`frontier_data` explicitly mentions `Title(s)` at a word
+    /// boundary, accelerated by exact `title_word_postings` inverted index).
     pub fn queryForwardBridge(self: *const Store, frontier_data: []const u8, exclude_tags: []const u32) ?SlotMatch {
         if (self.n < 2 or frontier_data.len <= ws.tag_len + 4) return null;
         const body = frontier_data[ws.tag_len..];
         const f_title = extractSlotTitle(body);
         var best_s: ?usize = null;
         var best_sc: f32 = -1e9;
+        var cand_buf: [512]u32 = undefined;
+        if (self.collectTitleCandidates(body, &cand_buf)) |nc| {
+            for (cand_buf[0..nc]) |s_u32| {
+                const s: usize = @intCast(s_u32);
+                if (s >= self.n or tagInSlice(self.tags[s], exclude_tags)) continue;
+                const sb = self.slotBody(s);
+                const st = extractSlotTitle(sb) orelse continue;
+                if (st.len < 5) continue;
+                if (f_title) |ft| {
+                    if (asciiEqIgnoreCase(ft, st)) continue;
+                }
+                if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                if (!containsTitleBoundary(body, st)) continue;
+                const sc: f32 = @floatFromInt(st.len);
+                if (best_s == null or sc > best_sc or (sc == best_sc and s < best_s.?)) {
+                    best_sc = sc;
+                    best_s = s;
+                }
+            }
+            const s = best_s orelse return null;
+            return self.makeMatch(s, best_sc);
+        }
         for (0..self.n) |s| {
             if (tagInSlice(self.tags[s], exclude_tags)) continue;
             const sb = self.slotBody(s);
@@ -1068,131 +2311,13 @@ pub const Store = struct {
     }
 
     fn scoreEmbedDetailedExcluding(self: *const Store, q_vec: []const f32, exclude_tags: []const u32, skip_same_title: bool) ?ScoreDetail {
-        const d = self.emb_dim;
-        if (d == 0 or self.emb_count == 0 or q_vec.len != d) return null;
-        const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
-        var mu_buf: [1024]f32 = undefined;
-        var qc_buf: [1024]f32 = undefined;
-        std.debug.assert(d <= mu_buf.len);
-        const mu = mu_buf[0..d];
-        const qc = qc_buf[0..d];
-        var q_norm_sq: f64 = 0;
-        for (0..d) |j| {
-            const mj: f32 = if (self.emb_precentered) 0.0 else @floatCast(self.emb_sum[j] * inv_n);
-            mu[j] = mj;
-            const c = q_vec[j] - mj;
-            qc[j] = c;
-            q_norm_sq += @as(f64, c) * @as(f64, c);
-        }
-        if (q_norm_sq <= 1e-12) return null;
-        const inv_qn: f64 = 1.0 / @sqrt(q_norm_sq);
-
-        var best_slot: ?usize = null;
-        var best_sim: f32 = -2.0;
-        var second_sim: f32 = -2.0;
-        var sum: f64 = 0;
-        var sumsq: f64 = 0;
-        var valid_n: usize = 0;
-        for (0..self.n) |s| {
-            if (tagInSlice(self.tags[s], exclude_tags) or !self.emb_valid[s]) continue;
-            if (skip_same_title and exclude_tags.len > 0) {
-                if (extractSlotTitle(self.slotBody(s))) |st| {
-                    if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
-                }
-            }
-            const sc: f32 = self.emb_scale[s];
-            const sq = self.emb_q[s * d ..][0..d];
-            var dot: f64 = 0;
-            var s_norm_sq: f64 = 0;
-            for (0..d) |j| {
-                const vc = @as(f32, @floatFromInt(sq[j])) * sc - mu[j];
-                dot += @as(f64, qc[j]) * @as(f64, vc);
-                s_norm_sq += @as(f64, vc) * @as(f64, vc);
-            }
-            if (s_norm_sq <= 1e-12) continue;
-            const cos: f32 = @floatCast(dot * inv_qn / @sqrt(s_norm_sq));
-            const cf: f64 = cos;
-            sum += cf;
-            sumsq += cf * cf;
-            valid_n += 1;
-            if (cos > best_sim) {
-                second_sim = best_sim;
-                best_sim = cos;
-                best_slot = s;
-            } else if (cos > second_sim) {
-                second_sim = cos;
-            }
-        }
-        const s = best_slot orelse return null;
-        return finalizeScoreDetail(s, best_sim, second_sim, valid_n, sum, sumsq);
+        const res = self.scoreEmbedTopKExcluding(q_vec, exclude_tags, skip_same_title) orelse return null;
+        return res.detail;
     }
 
     fn scoreMultiVecDetailedExcluding(self: *const Store, q_vecs: []const f32, n_q: usize, exclude_tags: []const u32, skip_same_title: bool) ?ScoreDetail {
-        const d = self.mv_dim;
-        const K = self.mv_k;
-        if (self.n == 0 or d == 0 or K == 0 or n_q == 0) return null;
-        const nq = @min(n_q, 16);
-        var q_norm: [16 * 1024]f32 = undefined;
-        std.debug.assert(d <= 1024);
-        var q_valid: usize = 0;
-        for (0..nq) |i| {
-            const src = q_vecs[i * d ..][0..d];
-            var nsq: f64 = 0;
-            for (src) |v| nsq += @as(f64, v) * @as(f64, v);
-            if (nsq <= 1e-12) continue;
-            const inv_n: f32 = @floatCast(1.0 / @sqrt(nsq));
-            const dst = q_norm[q_valid * d ..][0..d];
-            for (0..d) |j| dst[j] = src[j] * inv_n;
-            q_valid += 1;
-        }
-        if (q_valid == 0) return null;
-
-        var best_slot: ?usize = null;
-        var best_sim: f32 = -2.0;
-        var second_sim: f32 = -2.0;
-        var sum: f64 = 0;
-        var sumsq: f64 = 0;
-        var valid_n: usize = 0;
-        const inv_q: f32 = 1.0 / @as(f32, @floatFromInt(q_valid));
-        for (0..self.n) |s| {
-            if (tagInSlice(self.tags[s], exclude_tags)) continue;
-            if (skip_same_title and exclude_tags.len > 0) {
-                if (extractSlotTitle(self.slotBody(s))) |st| {
-                    if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
-                }
-            }
-            const ks: usize = self.mv_count[s];
-            if (ks == 0) continue;
-            var sum_max: f32 = 0;
-            for (0..q_valid) |qi| {
-                const qv = q_norm[qi * d ..][0..d];
-                var mx: f32 = -2.0;
-                for (0..ks) |kj| {
-                    const sc = self.mv_scale[s * K + kj];
-                    if (sc <= 0.0) continue;
-                    const dq = self.mv_q[(s * K + kj) * d ..][0..d];
-                    var dot: f32 = 0;
-                    for (0..d) |j| dot += qv[j] * @as(f32, @floatFromInt(dq[j]));
-                    dot *= sc;
-                    if (dot > mx) mx = dot;
-                }
-                if (mx > -1.5) sum_max += mx;
-            }
-            const sim = sum_max * inv_q;
-            const sf: f64 = sim;
-            sum += sf;
-            sumsq += sf * sf;
-            valid_n += 1;
-            if (sim > best_sim) {
-                second_sim = best_sim;
-                best_sim = sim;
-                best_slot = s;
-            } else if (sim > second_sim) {
-                second_sim = sim;
-            }
-        }
-        const s = best_slot orelse return null;
-        return finalizeScoreDetail(s, best_sim, second_sim, valid_n, sum, sumsq);
+        const res = self.scoreMultiVecTopKExcluding(q_vecs, n_q, null, exclude_tags, skip_same_title) orelse return null;
+        return res.detail;
     }
 
     fn queryEntityExcluding(self: *const Store, cue: []const u8, q_body: []const u8, exclude_tags: []const u32, adaptive_strict: bool) ?SlotMatch {
@@ -1234,6 +2359,68 @@ pub const Store = struct {
         const strict_thresh: f32 = @max(base_thresh, 2.25 * single_rare);
         var best_slot: ?usize = null;
         var best_sc: f32 = base_thresh;
+
+        // N40 exact sublinear postings-list accumulation
+        const TCap: usize = 4096;
+        var t_slot: [TCap]u32 = @splat(0xFFFFFFFF);
+        var t_sc: [TCap]f32 = @splat(0);
+        var touched: [3072]u32 = undefined;
+        var n_touched: usize = 0;
+        var overflow = false;
+        for (0..q_n) |k| {
+            const lst = self.word_postings.get(qw_h[k]) orelse continue;
+            const w = qw_w[k];
+            for (lst.items) |slot_u32| {
+                var pos: usize = @intCast((slot_u32 *% 2654435761) & (TCap - 1));
+                var probes: usize = 0;
+                while (probes < TCap) : (probes += 1) {
+                    const cur = t_slot[pos];
+                    if (cur == slot_u32) {
+                        t_sc[pos] += w;
+                        break;
+                    }
+                    if (cur == 0xFFFFFFFF) {
+                        if (n_touched >= touched.len) {
+                            overflow = true;
+                            break;
+                        }
+                        t_slot[pos] = slot_u32;
+                        t_sc[pos] = w;
+                        touched[n_touched] = @intCast(pos);
+                        n_touched += 1;
+                        break;
+                    }
+                    pos = (pos + 1) & (TCap - 1);
+                }
+                if (overflow) break;
+            }
+            if (overflow) break;
+        }
+        if (!overflow) {
+            for (touched[0..n_touched]) |pos_u32| {
+                const pos: usize = @intCast(pos_u32);
+                const s: usize = @intCast(t_slot[pos]);
+                const sc = t_sc[pos];
+                if (s >= self.n or sc < base_thresh) continue;
+                if (tagInSlice(self.tags[s], exclude_tags)) continue;
+                const sb = self.slotBody(s);
+                if (adaptive_strict and exclude_tags.len > 0) {
+                    if (extractSlotTitle(sb)) |st| {
+                        if (self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                    }
+                }
+                const q_ov = questionWordOverlap(q_body, sb);
+                if (adaptive_strict and sc < strict_thresh and q_ov < 1.0) continue;
+                const sc_aug = sc + 0.15 * single_rare * q_ov;
+                if (best_slot == null or sc_aug > best_sc or (sc_aug == best_sc and s < best_slot.?)) {
+                    best_sc = sc_aug;
+                    best_slot = s;
+                }
+            }
+            const s = best_slot orelse return null;
+            return self.makeMatch(s, best_sc / @max(@as(f32, 1e-4), single_rare));
+        }
+
         for (0..self.n) |s| {
             if (tagInSlice(self.tags[s], exclude_tags)) continue;
             const sb = self.slotBody(s);
@@ -1294,28 +2481,53 @@ pub const Store = struct {
         const e1_title = extractSlotTitle(e1_body);
         const min_fwd_len: usize = if (adaptive_strict) 5 else 4;
 
-        // Tier 1a: Strict Forward Bridge (`e1_body` contains `Title(s)`, `s` not visited)
+        // Tier 1a: Strict Forward Bridge (`e1_body` contains `Title(s)`, `s` not visited; N40 inverted-index accelerated)
         {
             var best_s: ?usize = null;
             var best_sc: f32 = -1e9;
-            for (0..self.n) |s| {
-                if (tagInSlice(self.tags[s], exclude_tags)) continue;
-                const sb = self.slotBody(s);
-                const st = extractSlotTitle(sb) orelse continue;
-                if (st.len < min_fwd_len) continue;
-                if (e1_title) |et| {
-                    if (asciiEqIgnoreCase(et, st)) continue;
+            var cand_buf: [512]u32 = undefined;
+            if (self.collectTitleCandidates(e1_body, &cand_buf)) |nc| {
+                for (cand_buf[0..nc]) |s_u32| {
+                    const s: usize = @intCast(s_u32);
+                    if (s >= self.n or tagInSlice(self.tags[s], exclude_tags)) continue;
+                    const sb = self.slotBody(s);
+                    const st = extractSlotTitle(sb) orelse continue;
+                    if (st.len < min_fwd_len) continue;
+                    if (e1_title) |et| {
+                        if (asciiEqIgnoreCase(et, st)) continue;
+                    }
+                    if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                    if (!containsTitleBoundary(e1_body, st)) continue;
+                    const len_b: f32 = @min(@as(f32, @floatFromInt(st.len)), 40.0) * 0.02;
+                    const q_lex: f32 = questionWordOverlap(q_body, sb) * 0.35;
+                    const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
+                    const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
+                    const sc: f32 = 1.0 + len_b + q_lex + 1.5 * q_emb + 1.5 * q_mvs;
+                    if (best_s == null or sc > best_sc or (sc == best_sc and s < best_s.?)) {
+                        best_sc = sc;
+                        best_s = s;
+                    }
                 }
-                if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
-                if (!containsTitleBoundary(e1_body, st)) continue;
-                const len_b: f32 = @min(@as(f32, @floatFromInt(st.len)), 40.0) * 0.02;
-                const q_lex: f32 = questionWordOverlap(q_body, sb) * 0.35;
-                const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
-                const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
-                const sc: f32 = 1.0 + len_b + q_lex + 1.5 * q_emb + 1.5 * q_mvs;
-                if (best_s == null or sc > best_sc) {
-                    best_sc = sc;
-                    best_s = s;
+            } else {
+                for (0..self.n) |s| {
+                    if (tagInSlice(self.tags[s], exclude_tags)) continue;
+                    const sb = self.slotBody(s);
+                    const st = extractSlotTitle(sb) orelse continue;
+                    if (st.len < min_fwd_len) continue;
+                    if (e1_title) |et| {
+                        if (asciiEqIgnoreCase(et, st)) continue;
+                    }
+                    if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                    if (!containsTitleBoundary(e1_body, st)) continue;
+                    const len_b: f32 = @min(@as(f32, @floatFromInt(st.len)), 40.0) * 0.02;
+                    const q_lex: f32 = questionWordOverlap(q_body, sb) * 0.35;
+                    const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
+                    const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
+                    const sc: f32 = 1.0 + len_b + q_lex + 1.5 * q_emb + 1.5 * q_mvs;
+                    if (best_s == null or sc > best_sc) {
+                        best_sc = sc;
+                        best_s = s;
+                    }
                 }
             }
             if (best_s) |s| return self.makeMatch(s, best_sc);
@@ -1441,7 +2653,7 @@ pub const Store = struct {
         return if (sl.len > ws.tag_len) sl[ws.tag_len..] else sl[0..0];
     }
 
-    /// Conservative persistent storage cost (bytes): raw episode payload + index metadata + int8 embeddings.
+    /// Conservative persistent storage cost (bytes): raw episode payload + index metadata + int8 embeddings + IVF.
     pub fn storedBytes(self: *const Store) usize {
         if (self.cap == 0) return 0;
         const meta: usize = switch (self.key_mode) {
@@ -1456,7 +2668,7 @@ pub const Store = struct {
         };
         const extra_emb: usize = if ((self.key_mode == .tag or self.key_mode == .content or self.key_mode == .tag_or_content) and self.emb_dim > 0) self.emb_dim + 4 else 0;
         const extra_mv: usize = if (self.key_mode != .mv_sem and self.key_mode != .mv_embed and self.mv_k > 0) self.mv_k * (self.mv_dim + 4) else 0;
-        return self.cap * (self.epi_bytes + meta + extra_emb + extra_mv);
+        return self.cap * (self.epi_bytes + meta + extra_emb + extra_mv) + self.emb_ivf.storedBytes() + self.mv_ivf.storedBytes();
     }
 
     fn slotHasWord(self: *const Store, slot: usize, h: u32) bool {
@@ -1474,6 +2686,9 @@ pub const Store = struct {
         self.word_lens[slot] = @intCast(wl + 1);
         const gop = try self.word_df.getOrPut(h);
         if (!gop.found_existing) gop.value_ptr.* = 1 else gop.value_ptr.* += 1;
+        const pgop = try self.word_postings.getOrPut(h);
+        if (!pgop.found_existing) pgop.value_ptr.* = .empty;
+        try pgop.value_ptr.append(self.gpa, @intCast(slot));
     }
 
     /// Extract salient words from a document body into `slot` (intro: first 16 words len >= 5;
@@ -1498,8 +2713,8 @@ pub const Store = struct {
         // N33: ALSO track true document frequency of already-indexed words seen across later docs so
         // shared template boilerplate ("Question", "Answer", "Summary") does NOT freeze at df == 2 on
         // the first two worlds and hijack queryEntity across the entire stream!
-        const Cand = struct { h: u32, count: u16, bonus: u8 };
-        var cands: [64]Cand = undefined;
+        const WordCand = struct { h: u32, count: u16, bonus: u8 };
+        var cands: [64]WordCand = undefined;
         var n_c: usize = 0;
         var seen_df: [96]u32 = undefined;
         var n_seen_df: usize = 0;
@@ -1566,8 +2781,16 @@ pub const Store = struct {
                 for (0..d) |j| self.emb_sum[j] -= @as(f64, @floatFromInt(old_q[j])) * old_sc;
                 self.emb_count -= 1;
                 self.emb_valid[slot] = false;
+                if (self.emb_ivf.enabled()) self.emb_ivf.removeItem(slot);
             }
-            // Decrement DF of evicted slot's 4-grams and salient words, and remove stale tag_map entry.
+            if (self.mv_k > 0 and self.mv_dim > 0) {
+                const old_ks: usize = self.mv_count[slot];
+                if (self.mv_ivf.enabled()) {
+                    for (0..old_ks) |ki| self.mv_ivf.removeItem(slot * self.mv_k + ki);
+                }
+                self.mv_count[slot] = 0;
+            }
+            // Decrement DF of evicted slot's 4-grams and salient words, remove from inverted indices & tag_map.
             for (self.grams[slot]) |g| {
                 if (self.gram_df.getPtr(g)) |cnt| {
                     if (cnt.* <= 1) _ = self.gram_df.remove(g) else cnt.* -= 1;
@@ -1580,12 +2803,37 @@ pub const Store = struct {
                 if (self.word_df.getPtr(wh)) |cnt| {
                     if (cnt.* <= 1) _ = self.word_df.remove(wh) else cnt.* -= 1;
                 }
+                if (self.word_postings.getPtr(wh)) |lst| {
+                    swapRemoveU32(lst, @intCast(slot));
+                    if (lst.items.len == 0) {
+                        lst.deinit(self.gpa);
+                        _ = self.word_postings.remove(wh);
+                    }
+                }
             }
             self.word_lens[slot] = 0;
+            const old_ah = self.slot_title_anchor[slot];
+            if (old_ah != 0) {
+                if (self.title_word_postings.getPtr(old_ah)) |lst| {
+                    swapRemoveU32(lst, @intCast(slot));
+                    if (lst.items.len == 0) {
+                        lst.deinit(self.gpa);
+                        _ = self.title_word_postings.remove(old_ah);
+                    }
+                }
+                self.slot_title_anchor[slot] = 0;
+            }
+            if (self.slot_title_fallback[slot]) {
+                swapRemoveU32(&self.title_fallback_slots, @intCast(slot));
+                self.slot_title_fallback[slot] = false;
+            }
             if (self.tag_map.get(self.tags[slot])) |cur_s| {
                 if (cur_s == slot) _ = self.tag_map.remove(self.tags[slot]);
             }
         }
+        self.access_counts[slot] = 0;
+        self.slot_title_anchor[slot] = 0;
+        self.slot_title_fallback[slot] = false;
         const copy_len = @min(doc.len, self.epi_bytes);
         const dst = self.data_buf[slot * self.epi_bytes ..][0..copy_len];
         @memcpy(dst, doc[0..copy_len]);
@@ -1597,6 +2845,18 @@ pub const Store = struct {
         try self.tag_map.put(tag, slot);
 
         const body = if (copy_len > ws.tag_len) dst[ws.tag_len..copy_len] else dst[0..0];
+        if (extractSlotTitle(body)) |st| {
+            const ah = extractTitleAnchorWord(st);
+            if (ah != 0) {
+                self.slot_title_anchor[slot] = ah;
+                const gop = try self.title_word_postings.getOrPut(ah);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(self.gpa, @intCast(slot));
+            } else {
+                self.slot_title_fallback[slot] = true;
+                try self.title_fallback_slots.append(self.gpa, @intCast(slot));
+            }
+        }
         const gs = try extractSortedGrams(self.gpa, body, &self.blooms[slot]);
         self.grams[slot] = gs;
         for (gs) |g| {
@@ -1622,6 +2882,7 @@ pub const Store = struct {
                 if (self.tag_map.get(tag)) |existing| {
                     self.used[existing] = self.clock;
                     if (!is_intro) {
+                        self.access_counts[existing] +|= 1;
                         if (doc.len > ws.tag_len) try self.indexSlotWords(existing, doc[ws.tag_len..], false);
                         return;
                     }
@@ -1716,50 +2977,12 @@ pub const Store = struct {
         return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_w / total_w };
     }
 
-    /// Strictly tag-free neural chunk-embedding lookup using online mean-centered cosine similarity.
+    /// Strictly tag-free neural chunk-embedding lookup using online mean-centered cosine similarity (SIMD + IVF).
     pub fn queryEmbed(self: *const Store, q_vec: []const f32, thresh_override: ?f32) ?SlotMatch {
-        const d = self.emb_dim;
-        if (d == 0 or self.emb_count == 0 or q_vec.len != d) return null;
-        const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
-        var mu_buf: [1024]f32 = undefined;
-        var qc_buf: [1024]f32 = undefined;
-        std.debug.assert(d <= mu_buf.len);
-        const mu = mu_buf[0..d];
-        const qc = qc_buf[0..d];
-        var q_norm_sq: f64 = 0;
-        for (0..d) |j| {
-            const mj: f32 = if (self.emb_precentered) 0.0 else @floatCast(self.emb_sum[j] * inv_n);
-            mu[j] = mj;
-            const c = q_vec[j] - mj;
-            qc[j] = c;
-            q_norm_sq += @as(f64, c) * @as(f64, c);
-        }
-        if (q_norm_sq <= 1e-12) return null;
-        const inv_qn: f64 = 1.0 / @sqrt(q_norm_sq);
-
+        const det = self.scoreEmbedDetailed(q_vec) orelse return null;
         const thresh: f32 = thresh_override orelse self.min_embed_sim;
-        var best_slot: ?usize = null;
-        var best_sim: f32 = thresh;
-        for (0..self.n) |s| {
-            if (!self.emb_valid[s]) continue;
-            const sc: f32 = self.emb_scale[s];
-            const sq = self.emb_q[s * d ..][0..d];
-            var dot: f64 = 0;
-            var s_norm_sq: f64 = 0;
-            for (0..d) |j| {
-                const vc = @as(f32, @floatFromInt(sq[j])) * sc - mu[j];
-                dot += @as(f64, qc[j]) * @as(f64, vc);
-                s_norm_sq += @as(f64, vc) * @as(f64, vc);
-            }
-            if (s_norm_sq <= 1e-12) continue;
-            const cos: f32 = @floatCast(dot * inv_qn / @sqrt(s_norm_sq));
-            if (cos >= best_sim and (best_slot == null or cos > best_sim)) {
-                best_sim = cos;
-                best_slot = s;
-            }
-        }
-        const s = best_slot orelse return null;
-        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_sim };
+        if (det.sim < thresh) return null;
+        return self.makeMatch(det.slot, det.sim);
     }
 
     /// Strictly tag-free fused lexical 4-gram + centered-cosine neural embedding lookup.
@@ -1865,7 +3088,7 @@ pub const Store = struct {
         return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_score };
     }
 
-    /// N23 strictly tag-free salient-entity inverted-index lookup over rare words (`len >= 5`, `df <= max(3, N/20)`).
+    /// N23/N40 strictly tag-free salient-entity inverted-index lookup over rare words (`len >= 5`, `df <= max(3, N/20)`).
     pub fn queryEntity(self: *const Store, cue: []const u8) ?SlotMatch {
         if (self.n == 0 or cue.len < ws.tag_len + 5) return null;
         const body = cue[ws.tag_len..];
@@ -1904,6 +3127,57 @@ pub const Store = struct {
         const thresh: f32 = self.min_ent_strong * single_rare;
         var best_slot: ?usize = null;
         var best_sc: f32 = thresh;
+
+        const TCap: usize = 4096;
+        var t_slot: [TCap]u32 = @splat(0xFFFFFFFF);
+        var t_sc: [TCap]f32 = @splat(0);
+        var touched: [3072]u32 = undefined;
+        var n_touched: usize = 0;
+        var overflow = false;
+        for (0..q_n) |k| {
+            const lst = self.word_postings.get(qw_h[k]) orelse continue;
+            const w = qw_w[k];
+            for (lst.items) |slot_u32| {
+                var pos: usize = @intCast((slot_u32 *% 2654435761) & (TCap - 1));
+                var probes: usize = 0;
+                while (probes < TCap) : (probes += 1) {
+                    const cur = t_slot[pos];
+                    if (cur == slot_u32) {
+                        t_sc[pos] += w;
+                        break;
+                    }
+                    if (cur == 0xFFFFFFFF) {
+                        if (n_touched >= touched.len) {
+                            overflow = true;
+                            break;
+                        }
+                        t_slot[pos] = slot_u32;
+                        t_sc[pos] = w;
+                        touched[n_touched] = @intCast(pos);
+                        n_touched += 1;
+                        break;
+                    }
+                    pos = (pos + 1) & (TCap - 1);
+                }
+                if (overflow) break;
+            }
+            if (overflow) break;
+        }
+        if (!overflow) {
+            for (touched[0..n_touched]) |pos_u32| {
+                const pos: usize = @intCast(pos_u32);
+                const s: usize = @intCast(t_slot[pos]);
+                const sc = t_sc[pos];
+                if (s >= self.n or sc < thresh) continue;
+                if (best_slot == null or sc > best_sc or (sc == best_sc and s < best_slot.?)) {
+                    best_sc = sc;
+                    best_slot = s;
+                }
+            }
+            const s = best_slot orelse return null;
+            return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = best_sc / @max(@as(f32, 1e-4), single_rare) };
+        }
+
         for (0..self.n) |s| {
             const wl: usize = self.word_lens[s];
             if (wl == 0) continue;
@@ -2696,4 +3970,224 @@ test "episodic Store N39: Z-verified semantic bridge consolidation (entity + neu
     try std.testing.expect(st.dequantSlotEmbed(s3, &dq_e3));
     const n_dq3 = st.dequantSlotMultiVec(s3, &dq_mv3);
     try std.testing.expectEqual(@as(?SlotMatch, null), st.querySemanticBridge(m3_data, &dq_e3, &dq_mv3, n_dq3, &.{900003}, 5.0));
+}
+
+test "episodic Store N40: inverted indices (entity + title + fallback) and peekEvictionVictim" {
+    const gpa = std.testing.allocator;
+    var st = try Store.init(gpa, 3, 256, .intros, .mv_sem);
+    defer st.deinit();
+
+    // No eviction while buffer has free capacity
+    try std.testing.expectEqual(@as(?usize, null), st.peekEvictionVictim(100001, true));
+    try st.add("#100001\nTitle: 1984\nDystopian novel set in Oceania under surveillance.", 100001, true);
+    try st.add("#100002\nTitle: Christopher Nolan\nDirector of Inception and Interstellar.", 100002, true);
+    try st.add("#100003\nTitle: Aldous Huxley\nAuthor of Brave New World in 1932.", 100003, true);
+
+    // Numeric-only title ("1984") must be indexed via title_fallback_slots; queryTitleMention still requires len >= 5,
+    // so test a 5-digit numeric fallback title as well after eviction!
+    try std.testing.expectEqual(@as(usize, 1), st.title_fallback_slots.items.len);
+
+    // Access count tracking + LRU refresh
+    st.recordAccess(100001);
+    st.recordAccess(100001);
+    const s1 = st.slotOfTag(100001).?;
+    try std.testing.expectEqual(@as(u32, 2), st.slotAccessCount(s1));
+    // Refresh 100001 via non-intro doc -> 100002 becomes LRU victim!
+    try st.add("#100001\nLater commentary discussing Winston and Oceania.", 100001, false);
+    try std.testing.expectEqual(@as(u32, 3), st.slotAccessCount(s1));
+    try std.testing.expectEqual(@as(?usize, null), st.peekEvictionVictim(100001, true)); // same-world update, not eviction
+    try std.testing.expectEqual(@as(?usize, null), st.peekEvictionVictim(100004, false)); // non-intro ignored
+    const vic = st.peekEvictionVictim(100004, true).?;
+    try std.testing.expectEqual(@as(u32, 100002), st.slotTag(vic));
+
+    // Insert 100004 (evicts Christopher Nolan = slot vic); stale title & word postings must be cleanly removed!
+    try st.add("#100004\nTitle: 20010\nNumeric fallback title episode referencing Aldous Huxley.", 100004, true);
+    try std.testing.expectEqual(@as(u32, 0), st.slotAccessCount(vic));
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryTitleMention("#999999\nWho is Christopher Nolan?", null, null, 0, null));
+    const fb = st.queryForwardBridge(st.queryTag(100004).?.data, &.{100004}).?;
+    try std.testing.expectEqual(@as(u32, 100003), fb.tag);
+    // Numeric fallback title "20010" (len 5, no 4-letter alpha word) must match via title_fallback_slots!
+    const num_m = st.queryTitleMention("#999999\nTell me about 20010 right now.", null, null, 0, null).?;
+    try std.testing.expectEqual(@as(u32, 100004), num_m.tag);
+}
+
+test "episodic Store N40: 2-level spherical IVF sublinear recall, unbiased Z-score, and eviction safety" {
+    const gpa = std.testing.allocator;
+    const N_ep: usize = 512;
+    const D: usize = 32;
+    const K: usize = 2;
+    var st = try Store.init(gpa, N_ep, 96, .intros, .mv_sem);
+    defer st.deinit();
+    try st.initEmbeddings(D);
+    try st.initMultiVec(K, D);
+    st.emb_precentered = true;
+
+    var rng = Rng.init(4040);
+    // 16 cluster centers on the unit sphere in R^32
+    var centers: [16][D]f32 = undefined;
+    for (0..16) |c| {
+        var nsq: f64 = 0;
+        for (0..D) |j| {
+            const v: f32 = @floatCast(rng.uniform() * 2.0 - 1.0);
+            centers[c][j] = v;
+            nsq += @as(f64, v) * @as(f64, v);
+        }
+        const inv: f32 = @floatCast(1.0 / @sqrt(nsq));
+        for (0..D) |j| centers[c][j] *= inv;
+    }
+
+    var doc_buf: [96]u8 = undefined;
+    var stored_e: [N_ep][D]f32 = undefined;
+    var stored_mv: [N_ep][K * D]f32 = undefined;
+    for (0..N_ep) |i| {
+        const tg: u32 = @intCast(500000 + i);
+        const txt = try std.fmt.bufPrint(&doc_buf, "#{d:0>6}\nTitle: Topic{d:0>4}x\nEpisode content {d}.", .{ tg, i, i });
+        try st.add(txt, tg, true);
+        const c = i % 16;
+        var nsq: f64 = 0;
+        for (0..D) |j| {
+            const noise: f32 = @floatCast((rng.uniform() * 2.0 - 1.0) * 0.28);
+            const v = centers[c][j] + noise;
+            stored_e[i][j] = v;
+            nsq += @as(f64, v) * @as(f64, v);
+        }
+        const inv: f32 = @floatCast(1.0 / @sqrt(nsq));
+        for (0..D) |j| stored_e[i][j] *= inv;
+        st.setSlotEmbed(i, &stored_e[i]);
+
+        for (0..K) |ki| {
+            var mnsq: f64 = 0;
+            for (0..D) |j| {
+                const noise: f32 = @floatCast((rng.uniform() * 2.0 - 1.0) * 0.15);
+                const v = stored_e[i][j] + noise;
+                stored_mv[i][ki * D + j] = v;
+                mnsq += @as(f64, v) * @as(f64, v);
+            }
+            const minv: f32 = @floatCast(1.0 / @sqrt(mnsq));
+            for (0..D) |j| stored_mv[i][ki * D + j] *= minv;
+        }
+        st.setSlotMultiVec(i, &stored_mv[i], K);
+    }
+
+    const bytes_no_ivf = st.storedBytes();
+    try st.initIvf(32, 8);
+    try std.testing.expect(st.storedBytes() > bytes_no_ivf);
+
+    // Check top-1 recall parity and unbiased Z-score over 32 perturbed queries
+    var emb_hits: usize = 0;
+    var mv_hits: usize = 0;
+    for (0..32) |qi| {
+        const target = qi * 15;
+        var qv: [D]f32 = undefined;
+        var qmv: [K * D]f32 = undefined;
+        for (0..D) |j| {
+            const eps: f32 = @floatCast((rng.uniform() * 2.0 - 1.0) * 0.05);
+            qv[j] = stored_e[target][j] + eps;
+            qmv[j] = stored_mv[target][j] + eps;
+            qmv[D + j] = stored_mv[target][D + j] + eps;
+        }
+        const de = st.scoreEmbedDetailed(&qv).?;
+        const dm = st.scoreMultiVecDetailed(&qmv, K).?;
+        if (de.slot == target) emb_hits += 1;
+        if (dm.slot == target) mv_hits += 1;
+        try std.testing.expect(de.z_score > 2.0);
+        try std.testing.expect(dm.z_score > 2.0);
+    }
+    try std.testing.expect(emb_hits >= 30);
+    try std.testing.expect(mv_hits >= 30);
+
+    // Evict 16 episodes after IVF is active and verify linked-list integrity + clean removal
+    for (0..16) |k| {
+        const tg: u32 = @intCast(600000 + k);
+        const txt = try std.fmt.bufPrint(&doc_buf, "#{d:0>6}\nTitle: Fresh{d:0>4}x\nEvicting older slot {d}.", .{ tg, k, k });
+        try st.add(txt, tg, true);
+        const slot = st.slotOfTag(tg).?;
+        st.setSlotEmbed(slot, &centers[k % 16]);
+        var mv2: [K * D]f32 = undefined;
+        @memcpy(mv2[0..D], &centers[k % 16]);
+        @memcpy(mv2[D .. 2 * D], &centers[(k + 1) % 16]);
+        st.setSlotMultiVec(slot, &mv2, K);
+    }
+    try std.testing.expectEqual(N_ep, st.emb_ivf.n_indexed);
+    try std.testing.expectEqual(N_ep * K, st.mv_ivf.n_indexed);
+}
+
+test "episodic Store N40: EVT cross-retriever reranker promotes dual-consensus rank-2 and rejects solo noise spike" {
+    const gpa = std.testing.allocator;
+    var st = try Store.init(gpa, 32, 128, .intros, .mv_sem);
+    defer st.deinit();
+    var buf: [128]u8 = undefined;
+    for (0..28) |w| {
+        const tg: u32 = @intCast(700000 + w);
+        const txt = try std.fmt.bufPrint(&buf, "#{d:0>6}\nBackground episode gamma{d:0>2}x delta{d:0>2}y.", .{ tg, w, w });
+        try st.add(txt, tg, true);
+    }
+    try st.initEmbeddings(8);
+    try st.initMultiVec(4, 8);
+    st.emb_precentered = true;
+    st.min_embed_sim = 0.65;
+    st.min_mv_sim = 0.72;
+    st.min_mv_margin = 0.03;
+    st.z_fusion = true;
+    st.z_admit = 4.5;
+    st.rerank = true;
+
+    // Background slots cluster near axis 0 with tiny variance
+    for (0..28) |s| {
+        const p: f32 = @as(f32, @floatFromInt(s % 7)) * 0.02;
+        const ev = [_]f32{ 0.96 - p, 0.20 + p, 0, 0, 0, 0, 0, 0 };
+        const mv = [_]f32{
+            0.96 - p, 0.20 + p, 0, 0, 0, 0, 0, 0,
+            0.95 - p, 0.22 + p, 0, 0, 0, 0, 0, 0,
+            0.94 - p, 0.24 + p, 0, 0, 0, 0, 0, 0,
+            0.93 - p, 0.26 + p, 0, 0, 0, 0, 0, 0,
+        };
+        st.setSlotEmbed(s, &ev);
+        st.setSlotMultiVec(s, &mv, 4);
+    }
+
+    // Slot 10: True target — strong dual consensus across embed + all 4 chunks on axis 3
+    st.setSlotEmbed(10, &.{ 0, 0, 0, 1, 0, 0, 0, 0 });
+    st.setSlotMultiVec(10, &.{
+        0, 0, 0, 1, 0, 0, 0, 0,
+        0, 0, 0, 1, 0, 0, 0, 0,
+        0, 0, 0, 1, 0, 0, 0, 0,
+        0, 0, 0, 1, 0, 0, 0, 0,
+    }, 4);
+
+    // Slot 11: Noisy single-chunk false-positive trap (1 chunk on axis 4, doc-mean orthogonal on axis 0)
+    st.setSlotEmbed(11, &.{ 0.95, 0.22, 0, 0, 0, 0, 0, 0 });
+    st.setSlotMultiVec(11, &.{
+        0, 0, 0, 0, 1, 0, 0, 0,
+        0.95, 0.22, 0, 0, 0, 0, 0, 0,
+        0.95, 0.22, 0, 0, 0, 0, 0, 0,
+        0.95, 0.22, 0, 0, 0, 0, 0, 0,
+    }, 4);
+
+    const no_lex = "#999999\nZero literal overlap query text here.";
+
+    // Case 1: Dual consensus on slot 10 beats noisy single-chunk spike on slot 11 even when mv_embed prefers slot 11!
+    const q_e1 = [_]f32{ 0, 0, 0, 0.62, 0, 0.78, 0, 0 };
+    const q_mv1 = [_]f32{
+        0, 0, 0, 0.65, 0.76, 0, 0, 0,
+        0, 0, 0, 0.65, 0.76, 0, 0, 0,
+        0, 0, 0, 0.65, 0.76, 0, 0, 0,
+        0, 0, 0, 0.65, 0.76, 0, 0, 0,
+    };
+    const m_rr = st.queryMvEntSem(no_lex, &q_e1, &q_mv1, 4);
+    try std.testing.expect(m_rr != null);
+    try std.testing.expectEqual(@as(u32, 700010), m_rr.?.tag);
+
+    // Case 2: Unseen control hitting ONLY 1 of 4 chunks on slot 11 (cov = 0.25 < 0.50, z_emb ~ 0) -> rejected cleanly!
+    const q_e_fp = [_]f32{ 0, 0, 0, 0, 0, 0, 1, 0 };
+    const q_mv_fp = [_]f32{
+        0, 0, 0, 0, 0.90, 0, 0.43, 0,
+        0, 0, 0, 0, 0,    0, 1,    0,
+        0, 0, 0, 0, 0,    0, 1,    0,
+        0, 0, 0, 0, 0,    0, 1,    0,
+    };
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMvEntSem(no_lex, &q_e_fp, &q_mv_fp, 4));
+    // Verify EVT bonus increases strictly with N > 256
+    try std.testing.expectEqual(@as(f32, 0.0), evtZBonus(128, 0.85));
+    try std.testing.expect(evtZBonus(10000, 0.85) > evtZBonus(512, 0.85));
 }

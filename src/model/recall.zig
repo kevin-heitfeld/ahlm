@@ -87,6 +87,14 @@ pub const Options = struct {
     epi_z_fusion: bool = false,
     /// N35b optional query-time Z-score admission threshold (`0.0` = off, e.g. `4.5`).
     epi_z_admit: f32 = 0.0,
+    /// N40 2-level spherical IVF cluster count (`0` = exact linear scan; e.g. `128`).
+    epi_ivf_clusters: usize = 0,
+    /// N40 IVF clusters probed per query (`0` = auto `max(4, C/8)`).
+    epi_ivf_nprobe: usize = 0,
+    /// N40 enable EVT top-K cross-retriever reranker + negative-rejection gate in `mv_sem`.
+    epi_rerank: bool = false,
+    /// N40 EVT Z-threshold scale factor (default `0.85`).
+    epi_evt_scale: f32 = 0.85,
     /// N36/N37 iterative episodic retrieval hops for Task B (`1` = single-hop default; `2..4` = multi-hop chaining).
     epi_hops: usize = 1,
     /// N37 confidence-gated adaptive hop stopping: stop chaining once no high-confidence bridge exists.
@@ -861,8 +869,11 @@ fn runWithModel(
         }
     };
     var sem_bench_active = false;
-    var sem_lit: [8]SemRetStat = @splat(.{}); // [0]=content, [1]=embed, [2]=sem_lex, [3]=entity, [4]=ent_sem, [5]=mv_embed, [6]=mv_ent_sem, [7]=z_mv_sem
-    var sem_xpara: [8]SemRetStat = @splat(.{});
+    var sem_lit: [9]SemRetStat = @splat(.{}); // [0]=content, [1]=embed, [2]=sem_lex, [3]=entity, [4]=ent_sem, [5]=mv_embed, [6]=mv_ent_sem, [7]=z_mv_sem, [8]=rerank
+    var sem_xpara: [9]SemRetStat = @splat(.{});
+    var sem_q_ns: [9]u64 = @splat(0);
+    var sem_q_n: [9]u64 = @splat(0);
+    var ivf_build_s: f64 = 0.0;
 
     var sem_keyer: ?keyer.Keyer = if (o.epi_keyer) |kp| try keyer.Keyer.load(gpa, io, kp) else null;
     defer if (sem_keyer) |*sk| sk.deinit();
@@ -934,6 +945,8 @@ fn runWithModel(
         if (o.epi_mv_margin) |mm| es.min_mv_margin = mm;
         es.z_fusion = o.epi_z_fusion;
         es.z_admit = o.epi_z_admit;
+        es.rerank = o.epi_rerank;
+        es.evt_scale = o.epi_evt_scale;
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
         const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem or es.key_mode == .mv_sem or es.key_mode == .mv_embed);
         const doc_strip: bool = if (sem_keyer) |*sk| sk.strip_templates else false;
@@ -996,6 +1009,11 @@ fn runWithModel(
                     }
                 };
             }
+            if (o.epi_ivf_clusters > 0) {
+                const t_ivf0 = Io.Clock.awake.now(io);
+                try es.initIvf(o.epi_ivf_clusters, o.epi_ivf_nprobe);
+                ivf_build_s = @as(f64, @floatFromInt(t_ivf0.durationTo(Io.Clock.awake.now(io)).toNanoseconds())) * 1e-9;
+            }
             sem_bench_active = true;
         }
         for (world_refs, 0..) |wr, wi| {
@@ -1033,7 +1051,8 @@ fn runWithModel(
                 const m_mv = if (q_mv_opt) |qm| es.queryMultiVec(qm, q_mv_n) else null;
                 const m_mves = es.queryMvEntSemRaw(wr.cue, q_vec_opt, q_mv_opt, q_mv_n);
                 const m_zmves = es.queryMvEntSemZ(wr.cue, q_vec_opt, q_mv_opt, q_mv_n);
-                const ms = [8]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves, m_zmves };
+                const m_rerank = es.queryMvEntSemRerank(wr.cue, q_vec_opt, q_mv_opt, q_mv_n);
+                const ms = [9]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves, m_zmves, m_rerank };
                 for (ms, 0..) |hm, k_i| {
                     if (wr.is_control) {
                         sem_lit[k_i].ctrl_n += 1;
@@ -1098,16 +1117,45 @@ fn runWithModel(
                         q_mv_xp = mv_raw_h;
                     }
                 };
+                var tq = Io.Clock.awake.now(io);
                 const m_lex = es.queryContent(doc_b);
+                var tq1 = Io.Clock.awake.now(io);
+                sem_q_ns[0] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
+                tq = tq1;
                 const m_emb = es.queryEmbed(q_xp, null);
+                tq1 = Io.Clock.awake.now(io);
+                sem_q_ns[1] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
+                tq = tq1;
                 const m_fus = es.querySemLex(doc_b, q_xp);
+                tq1 = Io.Clock.awake.now(io);
+                sem_q_ns[2] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
+                tq = tq1;
                 const m_ent = es.queryEntity(doc_b);
+                tq1 = Io.Clock.awake.now(io);
+                sem_q_ns[3] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
+                tq = tq1;
                 const m_es = es.queryEntSem(doc_b, q_xp);
+                tq1 = Io.Clock.awake.now(io);
+                sem_q_ns[4] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
+                tq = tq1;
                 const m_mv = if (q_mv_xp) |qm| es.queryMultiVec(qm, q_mv_xp_n) else null;
+                tq1 = Io.Clock.awake.now(io);
+                sem_q_ns[5] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
+                tq = tq1;
                 const m_mves = es.queryMvEntSemRaw(doc_b, q_xp, q_mv_xp, q_mv_xp_n);
+                tq1 = Io.Clock.awake.now(io);
+                sem_q_ns[6] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
+                tq = tq1;
                 const m_zmves = es.queryMvEntSemZ(doc_b, q_xp, q_mv_xp, q_mv_xp_n);
-                const ms = [8]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves, m_zmves };
+                tq1 = Io.Clock.awake.now(io);
+                sem_q_ns[7] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
+                tq = tq1;
+                const m_rerank = es.queryMvEntSemRerank(doc_b, q_xp, q_mv_xp, q_mv_xp_n);
+                tq1 = Io.Clock.awake.now(io);
+                sem_q_ns[8] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
+                const ms = [9]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves, m_zmves, m_rerank };
                 for (ms, 0..) |hm, k_i| {
+                    sem_q_n[k_i] += 1;
                     if (is_ctrl_never) {
                         sem_xpara[k_i].ctrl_n += 1;
                         if (hm != null) sem_xpara[k_i].ctrl_fp += 1;
@@ -1941,6 +1989,11 @@ fn runWithModel(
             try j.fieldFloat("min_mv_margin", es.min_mv_margin);
             try j.fieldBool("z_fusion", es.z_fusion);
             try j.fieldFloat("z_admit", es.z_admit);
+            try j.fieldBool("rerank", es.rerank);
+            try j.fieldFloat("evt_scale", es.evt_scale);
+            try j.fieldInt("ivf_clusters", es.ivf_clusters);
+            try j.fieldInt("ivf_nprobe", es.ivf_nprobe);
+            try j.fieldFloat("ivf_build_s", ivf_build_s);
             try j.fieldInt("epi_hops", epi_hops);
             try j.fieldBool("epi_hops_adaptive", o.epi_hops_adaptive);
             try j.fieldFloat("task_b_mean_hops", if (ap_hit_idx.items.len > 0) @as(f64, @floatFromInt(task_b_hops_sum)) / @as(f64, @floatFromInt(ap_hit_idx.items.len)) else 0.0);
@@ -1993,8 +2046,8 @@ fn runWithModel(
             try j.endObject();
         }
         if (sem_bench_active) {
-            const mnames = [8][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem", "z_mv_sem" };
-            const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) 8 else 5;
+            const mnames = [9][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem", "z_mv_sem", "rerank" };
+            const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) 9 else 5;
             try j.key("sem_bench");
             try j.beginObject();
             inline for (.{ .{ "literal_cue", sem_lit }, .{ "cross_para", sem_xpara } }) |pair| {
@@ -2009,6 +2062,10 @@ fn runWithModel(
                     try j.fieldFloat("precision", st.prec());
                     try j.fieldFloat("exact_recall", st.recallExact());
                     try j.fieldFloat("ctrl_fp_rate", st.fpRate());
+                    if (std.mem.eql(u8, pair[0], "cross_para")) {
+                        const ms_q: f64 = if (sem_q_n[k_i] > 0) (@as(f64, @floatFromInt(sem_q_ns[k_i])) * 1e-6) / @as(f64, @floatFromInt(sem_q_n[k_i])) else 0.0;
+                        try j.fieldFloat("ms_per_query", ms_q);
+                    }
                     try j.endObject();
                 }
                 try j.endObject();
@@ -2109,13 +2166,20 @@ fn runWithModel(
         }
     }
     if (sem_bench_active) {
-        const mnames = [8][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem", "z_mv_sem" };
-        const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) 8 else 5;
-        try log.writeAll("Task D tag-free retrieval benchmark (literal 48B cue | cross-paragraph unseen 96B probe):\n");
+        const mnames = [9][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem", "z_mv_sem", "rerank" };
+        const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) 9 else 5;
+        if (epi_store) |*es| {
+            if (es.ivf_clusters > 0) {
+                try log.print("Task D tag-free retrieval benchmark (IVF C={d} P={d}, build={d:.2}s; lit 48B | xpara 96B):\n", .{ es.ivf_clusters, es.ivf_nprobe, ivf_build_s });
+            } else {
+                try log.writeAll("Task D tag-free retrieval benchmark (literal 48B cue | cross-paragraph unseen 96B probe):\n");
+            }
+        }
         for (mnames[0..n_m], 0..) |mn, k_i| {
             const sl = sem_lit[k_i];
             const sx = sem_xpara[k_i];
-            try log.print("  {s:<10}: lit hit={d:5.1}% exact={d:5.1}% prec={d:5.1}% fp={d:4.1}%  |  xpara hit={d:5.1}% exact={d:5.1}% prec={d:5.1}% fp={d:4.1}%\n", .{
+            const ms_q: f64 = if (sem_q_n[k_i] > 0) (@as(f64, @floatFromInt(sem_q_ns[k_i])) * 1e-6) / @as(f64, @floatFromInt(sem_q_n[k_i])) else 0.0;
+            try log.print("  {s:<10}: lit hit={d:5.1}% exact={d:5.1}% prec={d:5.1}% fp={d:4.1}%  |  xpara hit={d:5.1}% exact={d:5.1}% prec={d:5.1}% fp={d:4.1}%  ({d:.2} ms/q)\n", .{
                 mn,
                 sl.hitRate() * 100.0,
                 sl.recallExact() * 100.0,
@@ -2125,6 +2189,7 @@ fn runWithModel(
                 sx.recallExact() * 100.0,
                 sx.prec() * 100.0,
                 sx.fpRate() * 100.0,
+                ms_q,
             });
         }
     }

@@ -409,6 +409,14 @@ const Args = struct {
     epi_mv_margin: ?f32 = null,
     epi_z_fusion: bool = false,
     epi_z_admit: f32 = 0.0,
+    epi_ivf_clusters: usize = 0,
+    epi_ivf_nprobe: usize = 0,
+    epi_rerank: bool = false,
+    epi_evt_scale: f32 = 0.85,
+    evict_consolidate: bool = false,
+    evict_surp_thresh: f32 = 1.5,
+    evict_batch: usize = 4,
+    evict_min_hits: u32 = 0,
     epi_hops: usize = 1,
     epi_hops_adaptive: bool = false,
     bridge_consolidate: bool = false,
@@ -593,6 +601,14 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--epi-z-fusion")) {
             a.epi_z_fusion = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--epi-rerank")) {
+            a.epi_rerank = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--evict-consolidate")) {
+            a.evict_consolidate = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--epi-hops-adaptive")) {
@@ -920,6 +936,18 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.epi_mv_margin = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-z-admit")) {
             a.epi_z_admit = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-ivf-clusters")) {
+            a.epi_ivf_clusters = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-ivf-nprobe")) {
+            a.epi_ivf_nprobe = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--epi-evt-scale")) {
+            a.epi_evt_scale = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--evict-surp-thresh")) {
+            a.evict_surp_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--evict-batch")) {
+            a.evict_batch = try parseInt(usize, opt, val);
+        } else if (std.mem.eql(u8, opt, "--evict-min-hits")) {
+            a.evict_min_hits = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-hops")) {
             a.epi_hops = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
@@ -1497,6 +1525,14 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_mv_keyer = args.epi_mv_keyer,
             .epi_mv_k = args.epi_mv_k,
             .epi_z_admit = args.epi_z_admit,
+            .epi_ivf_clusters = args.epi_ivf_clusters,
+            .epi_ivf_nprobe = args.epi_ivf_nprobe,
+            .epi_rerank = args.epi_rerank,
+            .epi_evt_scale = args.epi_evt_scale,
+            .evict_consolidate = args.evict_consolidate,
+            .evict_surp_thresh = args.evict_surp_thresh,
+            .evict_batch = args.evict_batch,
+            .evict_min_hits = args.evict_min_hits,
             .addon = .{
                 .experts = args.addon_experts,
                 .rank = args.addon_rank,
@@ -1550,6 +1586,10 @@ pub fn main(init: std.process.Init) !u8 {
             .epi_mv_margin = args.epi_mv_margin,
             .epi_z_fusion = args.epi_z_fusion,
             .epi_z_admit = args.epi_z_admit,
+            .epi_ivf_clusters = args.epi_ivf_clusters,
+            .epi_ivf_nprobe = args.epi_ivf_nprobe,
+            .epi_rerank = args.epi_rerank,
+            .epi_evt_scale = args.epi_evt_scale,
             .epi_hops = args.epi_hops,
             .epi_hops_adaptive = args.epi_hops_adaptive,
             .epi_moe_scale = args.epi_moe_scale,
