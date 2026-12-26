@@ -962,11 +962,12 @@ pub fn trainFromTraces(
                 adam_a.step(&ctrl.admit_mlp, &grad_a, cosLr(lr, st, a_steps), wd, 1.0 / @as(f32, @floatFromInt(bs)));
             }
 
-            // Calibrate `cal_admit_thresh` on validation split: maximize F1 subject to ctrl_fp <= target_fp
+            // N43b: Calibrate `cal_admit_thresh` on validation split maximizing F_1.2 subject to ctrl_fp <= target_fp
             var best_th: f32 = 0.50;
-            var best_f1_ok: f64 = -1.0;
-            var best_f1_any: f64 = -1.0;
+            var best_fb_ok: f64 = -1.0;
+            var best_fb_any: f64 = -1.0;
             var best_th_any: f32 = 0.50;
+            const beta2_adm: f64 = 1.44; // beta = 1.2
             for (15..91) |ti| {
                 const th: f32 = @as(f32, @floatFromInt(ti)) * 0.01;
                 var tp: usize = 0;
@@ -988,18 +989,18 @@ pub fn trainFromTraces(
                 }
                 const prec = if (tp + fp > 0) @as(f64, @floatFromInt(tp)) / @as(f64, @floatFromInt(tp + fp)) else 0.0;
                 const rec_v = if (tp + fn_c > 0) @as(f64, @floatFromInt(tp)) / @as(f64, @floatFromInt(tp + fn_c)) else 0.0;
-                const f1 = if (prec + rec_v > 0.0) 2.0 * prec * rec_v / (prec + rec_v) else 0.0;
+                const fb = if (prec + rec_v > 0.0) (1.0 + beta2_adm) * prec * rec_v / (beta2_adm * prec + rec_v) else 0.0;
                 const cfp = if (c_n > 0) @as(f64, @floatFromInt(c_fp)) / @as(f64, @floatFromInt(c_n)) else 0.0;
-                if (f1 > best_f1_any) {
-                    best_f1_any = f1;
+                if (fb > best_fb_any) {
+                    best_fb_any = fb;
                     best_th_any = th;
                 }
-                if (cfp <= @as(f64, target_fp) + 1e-6 and f1 > best_f1_ok) {
-                    best_f1_ok = f1;
+                if (cfp <= @as(f64, target_fp) + 1e-6 and fb > best_fb_ok) {
+                    best_fb_ok = fb;
                     best_th = th;
                 }
             }
-            ctrl.cal_admit_thresh = if (best_f1_ok >= 0.0) best_th else best_th_any;
+            ctrl.cal_admit_thresh = if (best_fb_ok >= 0.0) best_th else best_th_any;
             // Final val stats at calibrated threshold
             var tp: usize = 0;
             var fp: usize = 0;
@@ -1026,10 +1027,14 @@ pub fn trainFromTraces(
         }
     }
 
-    // ---- 2. Head 2 (Adaptive Multi-Hop Chaining Policy) ----
+    // ---- 2. Head 2 (N43b Balanced Hard-Negative + Listwise Multi-Hop Chaining Policy) ----
     if (ds.hop.items.len >= 4) {
         var tr_h: std.ArrayList(usize) = .empty;
         defer tr_h.deinit(gpa);
+        var tr_h_pos: std.ArrayList(usize) = .empty;
+        defer tr_h_pos.deinit(gpa);
+        var tr_h_neg: std.ArrayList(usize) = .empty;
+        defer tr_h_neg.deinit(gpa);
         var va_h: std.ArrayList(usize) = .empty;
         defer va_h.deinit(gpa);
         var norm_h: std.ArrayList([d_hop]f32) = .empty;
@@ -1041,6 +1046,7 @@ pub fn trainFromTraces(
                 try va_h.append(gpa, idx);
             } else {
                 try tr_h.append(gpa, idx);
+                if (rec.gold_idx >= 0) try tr_h_pos.append(gpa, idx) else try tr_h_neg.append(gpa, idx);
                 for (0..rec.n_cands) |ci| try norm_h.append(gpa, rec.cands[ci]);
             }
         }
@@ -1049,23 +1055,84 @@ pub fn trainFromTraces(
             var adam_h: Mlp(d_hop, d_hid, 1).Adam = .{};
             var grad_h: Mlp(d_hop, d_hid, 1).Grad = .{};
             const bs: usize = @min(@as(usize, 64), tr_h.items.len);
-            const h_steps = @max(@as(usize, 300), steps);
+            const h_steps = @max(@as(usize, 400), steps);
             for (0..h_steps) |st| {
                 grad_h.zero();
                 var n_terms: usize = 0;
-                for (0..bs) |_| {
-                    const rec = &ds.hop.items[tr_h.items[rng.below(tr_h.items.len)]];
+                for (0..bs) |bi| {
+                    // 50/50 balanced sampling between CONTINUE (gold_idx >= 0) and STOP (gold_idx < 0) records
+                    const rec_idx: usize = if (tr_h_pos.items.len > 0 and tr_h_neg.items.len > 0)
+                        (if ((bi & 1) == 0) tr_h_pos.items[rng.below(tr_h_pos.items.len)] else tr_h_neg.items[rng.below(tr_h_neg.items.len)])
+                    else
+                        tr_h.items[rng.below(tr_h.items.len)];
+                    const rec = &ds.hop.items[rec_idx];
+                    if (rec.n_cands == 0) continue;
+
+                    var caches: [max_hop_cands]Mlp(d_hop, d_hid, 1).Cache = undefined;
+                    var zs: [max_hop_cands]f32 = undefined;
                     for (0..rec.n_cands) |ci| {
-                        var cache: Mlp(d_hop, d_hid, 1).Cache = undefined;
-                        const z = ctrl.hop_mlp.forwardCache(&rec.cands[ci], &cache)[0];
-                        const p = sigmoid(z);
-                        const is_gold = (rec.gold_idx >= 0 and @as(usize, @intCast(rec.gold_idx)) == ci);
-                        const y: f32 = if (is_gold) 1.0 else 0.0;
-                        // Upweight positive gold hops so multi-hop candidates aren't drowned by many negative candidates
-                        const w_ex: f32 = if (is_gold) 3.0 else 1.0;
-                        var d1 = [1]f32{w_ex * (p - y)};
-                        ctrl.hop_mlp.backwardAccum(&cache, &d1, &grad_h);
+                        zs[ci] = ctrl.hop_mlp.forwardCache(&rec.cands[ci], &caches[ci])[0];
+                    }
+
+                    if (rec.gold_idx >= 0 and @as(usize, @intCast(rec.gold_idx)) < rec.n_cands) {
+                        const g_i: usize = @intCast(rec.gold_idx);
+                        // 1. Positive BCE on gold candidate (weight 1.5)
+                        var d_pos = [1]f32{1.5 * (sigmoid(zs[g_i]) - 1.0)};
+                        ctrl.hop_mlp.backwardAccum(&caches[g_i], &d_pos, &grad_h);
                         n_terms += 1;
+
+                        // 2. Hard-negative BCE on highest-scoring non-gold candidate + listwise softmax ranking
+                        if (rec.n_cands >= 2) {
+                            var hard_ni: ?usize = null;
+                            var hard_nz: f32 = -1e30;
+                            var mx_z: f32 = zs[0];
+                            for (0..rec.n_cands) |ci| {
+                                if (zs[ci] > mx_z) mx_z = zs[ci];
+                                if (ci != g_i and zs[ci] > hard_nz) {
+                                    hard_nz = zs[ci];
+                                    hard_ni = ci;
+                                }
+                            }
+                            if (hard_ni) |hni| {
+                                var d_hn = [1]f32{1.0 * sigmoid(zs[hni])};
+                                ctrl.hop_mlp.backwardAccum(&caches[hni], &d_hn, &grad_h);
+                                n_terms += 1;
+                            }
+                            var sum_e: f32 = 0.0;
+                            var probs_h: [max_hop_cands]f32 = undefined;
+                            for (0..rec.n_cands) |ci| {
+                                probs_h[ci] = @exp(std.math.clamp(zs[ci] - mx_z, -30.0, 0.0));
+                                sum_e += probs_h[ci];
+                            }
+                            const inv_s = 1.0 / @max(sum_e, 1e-12);
+                            for (0..rec.n_cands) |ci| {
+                                const y_r: f32 = if (ci == g_i) 1.0 else 0.0;
+                                var d_r = [1]f32{0.5 * (probs_h[ci] * inv_s - y_r)};
+                                ctrl.hop_mlp.backwardAccum(&caches[ci], &d_r, &grad_h);
+                            }
+                            n_terms += 1;
+                        }
+                    } else {
+                        // STOP record: directly align with max-candidate inference by penalizing the hardest candidate!
+                        var hard_i: usize = 0;
+                        var hard_z: f32 = zs[0];
+                        for (1..rec.n_cands) |ci| {
+                            if (zs[ci] > hard_z) {
+                                hard_z = zs[ci];
+                                hard_i = ci;
+                            }
+                        }
+                        var d_stop = [1]f32{1.2 * sigmoid(zs[hard_i])};
+                        ctrl.hop_mlp.backwardAccum(&caches[hard_i], &d_stop, &grad_h);
+                        n_terms += 1;
+                        if (rec.n_cands >= 2) {
+                            const r_ci = rng.below(rec.n_cands);
+                            if (r_ci != hard_i) {
+                                var d_rn = [1]f32{0.3 * sigmoid(zs[r_ci])};
+                                ctrl.hop_mlp.backwardAccum(&caches[r_ci], &d_rn, &grad_h);
+                                n_terms += 1;
+                            }
+                        }
                     }
                 }
                 if (n_terms > 0) {
@@ -1073,10 +1140,11 @@ pub fn trainFromTraces(
                 }
             }
 
-            // Calibrate `cal_hop_thresh` on validation split
+            // N43b: Calibrate `cal_hop_thresh` maximizing recall-weighted F_1.5 (missing Hop 2/3 breaks multi-hop!)
             const eval_idxs = if (va_h.items.len > 0) va_h.items else tr_h.items;
             var best_th: f32 = 0.50;
-            var best_f1: f64 = -1.0;
+            var best_fb: f64 = -1.0;
+            const beta2_hop: f64 = 2.25; // beta = 1.5
             for (15..91) |ti| {
                 const th: f32 = @as(f32, @floatFromInt(ti)) * 0.01;
                 var tp: usize = 0;
@@ -1109,9 +1177,9 @@ pub fn trainFromTraces(
                 }
                 const prec = if (tp + fp > 0) @as(f64, @floatFromInt(tp)) / @as(f64, @floatFromInt(tp + fp)) else 0.0;
                 const rec_v = if (tp + fn_c > 0) @as(f64, @floatFromInt(tp)) / @as(f64, @floatFromInt(tp + fn_c)) else 0.0;
-                const f1 = if (prec + rec_v > 0.0) 2.0 * prec * rec_v / (prec + rec_v) else 0.0;
-                if (f1 > best_f1) {
-                    best_f1 = f1;
+                const fb = if (prec + rec_v > 0.0) (1.0 + beta2_hop) * prec * rec_v / (beta2_hop * prec + rec_v) else 0.0;
+                if (fb > best_fb) {
+                    best_fb = fb;
                     best_th = th;
                 }
             }
@@ -1181,12 +1249,12 @@ pub fn trainFromTraces(
                 for (0..bs) |_| {
                     const rec = &ds.blend.items[tr_b.items[rng.below(tr_b.items.len)]];
                     const avail_full = maskToAvail(rec.avail_mask);
-                    // Pass A: native open-book / actual availability
-                    _ = blendStepAccum(&ctrl.blend_mlp, &rec.feat, avail_full, rec.probs, 1e-3, &grad_b);
+                    // Pass A: native open-book / actual availability (N43b tighter 2e-4 entropy reg for sharper routing)
+                    _ = blendStepAccum(&ctrl.blend_mlp, &rec.feat, avail_full, rec.probs, 2e-4, &grad_b);
                     used += 1;
-                    // Pass B (35% closed-book dropout augmentation): mask epi/slow_epi and zero episodic features
+                    // Pass B (25% closed-book dropout augmentation): mask epi/slow_epi and zero episodic features
                     // so ONE blend_mlp masters both open-book 3-timescale AND closed-book (SlowMoE + FastMem + Self-Recall)!
-                    if ((avail_full[0] or avail_full[1]) and avail_full[2] and rng.uniform() < 0.35) {
+                    if ((avail_full[0] or avail_full[1]) and avail_full[2] and rng.uniform() < 0.25) {
                         var f_cb = rec.feat;
                         f_cb[0] = 0.0; // has_epi
                         f_cb[1] = 0.0; // p_admit
@@ -1198,7 +1266,7 @@ pub fn trainFromTraces(
                         var av_cb = avail_full;
                         av_cb[0] = false;
                         av_cb[1] = false;
-                        _ = blendStepAccum(&ctrl.blend_mlp, &f_cb, av_cb, rec.probs, 1e-3, &grad_b);
+                        _ = blendStepAccum(&ctrl.blend_mlp, &f_cb, av_cb, rec.probs, 2e-4, &grad_b);
                         used += 1;
                     }
                 }
