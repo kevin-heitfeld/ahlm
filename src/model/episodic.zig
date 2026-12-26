@@ -2326,14 +2326,18 @@ pub const Store = struct {
         via_title: bool,
     };
 
-    /// N42 100% tag-free subject overlap lookup: finds an existing episode describing the same subject
+    /// N42/N42b 100% tag-free subject overlap lookup: finds an existing episode describing the same subject
     /// WITHOUT consulting `doc`'s world tag (`tag_map`).
-    ///   Tier 1: O(1) exact canonical `Title:` match via `title_word_postings` + `title_fallback_slots`.
-    ///   Tier 2: High-salience entity overlap (`queryEntity >= min_ent_score`) for title-less subjects.
+    ///   - Skips QA probe/follow-up documents (`\nQuestion:`) so follow-up QAs never supersede declarative intros.
+    ///   - Tier 1: O(1) exact canonical `Title:` match via `title_word_postings` + `title_fallback_slots`.
+    ///   - Tier 2: High-salience entity overlap (`queryEntity >= min_ent_score`), strictly blocked from
+    ///     matching two documents with distinct explicit `Title:` headers (eliminating boilerplate FPs).
     pub fn querySameSubject(self: *const Store, doc: []const u8, min_ent_score: f32) ?SubjectMatch {
         if (self.n == 0 or doc.len <= ws.tag_len + 4) return null;
         const body = doc[ws.tag_len..];
-        if (extractSlotTitle(body)) |f_title| {
+        if (std.mem.indexOf(u8, body[0..@min(body.len, 512)], "\nQuestion:") != null) return null;
+        const f_title_opt = extractSlotTitle(body);
+        if (f_title_opt) |f_title| {
             if (f_title.len >= 4) {
                 const ah = extractTitleAnchorWord(f_title);
                 if (ah != 0) {
@@ -2362,6 +2366,8 @@ pub const Store = struct {
             if (self.queryEntity(doc)) |em| {
                 if (em.sim >= min_ent_score) {
                     if (self.tag_map.get(em.tag)) |s| {
+                        // Two documents with explicit non-matching titles are distinct subjects (never conflate boilerplate).
+                        if (f_title_opt != null and extractSlotTitle(self.slotBody(s)) != null) return null;
                         return .{ .slot = s, .tag = em.tag, .data = em.data, .score = em.sim, .via_title = false };
                     }
                 }
@@ -4572,13 +4578,19 @@ test "episodic Store N42: tag-free querySameSubject, factual divergence, and sup
     var st = try Store.init(gpa, 16, 256, .intros, .content);
     defer st.deinit();
 
-    const old_doc = "#000101\nTitle: Alderbrook Observatory\nAlderbrook Observatory is directed by Dr. Helena Vance in Bern since 1998.";
-    const dup_doc = "#000901\nTitle: Alderbrook Observatory\nAlderbrook Observatory is directed by Dr. Helena Vance in Bern since 1998.";
-    const rev_doc = "#000902\nTitle: Alderbrook Observatory\nAlderbrook Observatory is now led by Prof. Kenji Sato in Kyoto after 2024.";
+    const old_doc = "#000101\nTitle: Alderbrook Observatory\nOfficial Directory Record: Alderbrook Observatory is directed by Dr. Helena Vance in Bern since 1998.";
+    const dup_doc = "#000901\nTitle: Alderbrook Observatory\nOfficial Directory Record: Alderbrook Observatory is directed by Dr. Helena Vance in Bern since 1998.";
+    const rev_doc = "#000902\nTitle: Alderbrook Observatory\nUpdated Official Record: Alderbrook Observatory is now led by Prof. Kenji Sato in Kyoto after 2024.";
+    const qa_doc = "#000903\nTitle: Alderbrook Observatory\nQuestion: Who directs Alderbrook Observatory?\nAnswer: Dr. Helena Vance\n";
+    const diff_title_boilerplate = "#000904\nTitle: Quarryhill Observatory\nOfficial Directory Record: Quarryhill Observatory is directed by Dr. Maria Chen in Oslo since 2005.";
     const oth_doc = "#000102\nTitle: Zephyr Harbor\nZephyr Harbor handles freight vessels along the northern coastline.";
 
     try st.add(old_doc, 101, true);
     try st.add(oth_doc, 102, true);
+
+    // N42b: QA follow-ups and distinct-title boilerplate docs MUST NOT trigger false-positive contradictions!
+    try std.testing.expectEqual(@as(?Store.SubjectMatch, null), st.querySameSubject(qa_doc, 1.5));
+    try std.testing.expectEqual(@as(?Store.SubjectMatch, null), st.querySameSubject(diff_title_boilerplate, 1.5));
 
     // Tier-1 title match finds slot 0 regardless of different world tag (#000902 vs #000101)
     const sm = st.querySameSubject(rev_doc, 1.5).?;

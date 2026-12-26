@@ -572,16 +572,20 @@ pub const Model = struct {
         const dmain = self.dx.slice(0, B * Tc * d);
         try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ main_out.ptr, self.zs.ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.dzs.ptr, dmain.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         if (self.chunk_utf8) |ca| if (ca.active) {
-            const nf_u: f64 = @floatFromInt(N);
-            const R_u: f64 = c.target_ratio;
-            const F_u = @as(f64, @floatFromInt(self.chunks)) / nf_u;
-            const dp_extra_u: f32 = if (ca.ratio_weight > 0.0)
-                @floatCast(ca.ratio_weight * R_u / (R_u - 1.0) * ((R_u - 1.0) * F_u - (1.0 - F_u)) / nf_u)
-            else
-                0.0;
-            try dev.launch(k.route_utf8_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
-                self.inputs.ptr, self.prob.ptr, self.dprob.ptr, dp_extra_u, ca.gbias_d.ptr, ci(B), ci(T),
-            });
+            const eff_b: usize = if (ca.active_batch_limit > 0) @min(B, ca.active_batch_limit) else B;
+            if (eff_b > 0) {
+                const eff_n = eff_b * T;
+                const nf_u: f64 = @floatFromInt(N);
+                const R_u: f64 = c.target_ratio;
+                const F_u = @as(f64, @floatFromInt(self.chunks)) / nf_u;
+                const dp_extra_u: f32 = if (ca.ratio_weight > 0.0)
+                    @floatCast(ca.ratio_weight * R_u / (R_u - 1.0) * ((R_u - 1.0) * F_u - (1.0 - F_u)) / nf_u)
+                else
+                    0.0;
+                try dev.launch(k.route_utf8_bwd, grid1(eff_n, 256), .{ 256, 1, 1 }, 0, .{
+                    self.inputs.ptr, self.prob.ptr, self.dprob.ptr, dp_extra_u, ca.gbias_d.ptr, ci(eff_b), ci(T),
+                });
+            }
         };
         if (c.hasLevel2()) {
             const N1 = B * Tc;
@@ -1217,10 +1221,12 @@ pub const Model = struct {
     }
 };
 
-/// N42 Script-Adaptive Online Byte Chunking Adapter (`16 x 16 = 256` floats, 1 KB):
+/// N42/N42b Script-Adaptive Online Byte Chunking Adapter (`16 x 16 = 256` floats, 1 KB):
 /// learns causal UTF-8 byte-class transition logit shifts `bias[cls(b_{t-2}), cls(b_{t-1})]`
-/// online using the exact `dprob` gradient already computed before `main_hi`, with the pure-ASCII
-/// quadrant `(c0 <= 1 && c1 <= 1)` permanently locked at `0.0` (100% zero-drift on English!).
+/// online using the exact `dprob` gradient already computed before `main_hi`, with both ASCII
+/// AND shared continuation-only cells `(c0 <= 2 && c1 <= 2)` permanently locked at `0.0`
+/// (100% zero-drift on English AND zero cross-script continuation interference between RU/EL/AR/JA!)
+/// plus per-entry EWC stiffness so settled scripts freeze smoothly.
 pub const ChunkUtf8Adapter = struct {
     dev: *Device,
     bias_d: Buf,
@@ -1228,11 +1234,13 @@ pub const ChunkUtf8Adapter = struct {
     bias_h: [256]f32 = @splat(0.0),
     m_h: [256]f32 = @splat(0.0),
     v_h: [256]f32 = @splat(0.0),
+    entry_steps: [256]u32 = @splat(0),
     step: u64 = 0,
-    lr: f32 = 0.02,
-    clip: f32 = 2.5,
+    lr: f32 = 0.004,
+    clip: f32 = 0.6,
     ratio_weight: f32 = 0.03,
     active: bool = true,
+    active_batch_limit: usize = 0,
 
     const file_magic = "AHLMUTF8";
 
@@ -1270,7 +1278,7 @@ pub const ChunkUtf8Adapter = struct {
         for (0..16) |c0| {
             for (0..16) |c1| {
                 const idx = c0 * 16 + c1;
-                if (c0 <= 1 and c1 <= 1) {
+                if (c0 <= 2 and c1 <= 2) {
                     g_h[idx] = 0.0;
                     self.bias_h[idx] = 0.0;
                     continue;
@@ -1288,7 +1296,7 @@ pub const ChunkUtf8Adapter = struct {
         const bc2 = 1.0 - std.math.pow(f32, b2, s);
         for (0..16) |c0| {
             for (0..16) |c1| {
-                if (c0 <= 1 and c1 <= 1) continue;
+                if (c0 <= 2 and c1 <= 2) continue;
                 const idx = c0 * 16 + c1;
                 const g = g_h[idx];
                 if (g == 0.0) continue;
@@ -1296,7 +1304,9 @@ pub const ChunkUtf8Adapter = struct {
                 self.v_h[idx] = b2 * self.v_h[idx] + (1.0 - b2) * g * g;
                 const mh = self.m_h[idx] / bc1;
                 const vh = self.v_h[idx] / bc2;
-                const upd = self.bias_h[idx] - self.lr * mh / (@sqrt(vh) + eps);
+                const stiff_lr = self.lr / (1.0 + 0.005 * @as(f32, @floatFromInt(self.entry_steps[idx])));
+                self.entry_steps[idx] +|= 1;
+                const upd = self.bias_h[idx] - stiff_lr * mh / (@sqrt(vh) + eps);
                 self.bias_h[idx] = std.math.clamp(upd, -self.clip, self.clip);
             }
         }
@@ -1322,10 +1332,10 @@ pub const ChunkUtf8Adapter = struct {
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .limited(1 << 20));
         defer std.heap.page_allocator.free(raw);
         if (raw.len < 16 + 256 * 4 or !std.mem.eql(u8, raw[0..8], file_magic)) return error.BadDataFile;
-        var ca = try ChunkUtf8Adapter.init(dev, 0.02, 2.5, 0.03);
+        var ca = try ChunkUtf8Adapter.init(dev, 0.004, 0.6, 0.03);
         errdefer ca.deinit();
         @memcpy(std.mem.sliceAsBytes(&ca.bias_h), raw[16 .. 16 + 256 * 4]);
-        for (0..2) |c0| for (0..2) |c1| {
+        for (0..3) |c0| for (0..3) |c1| {
             ca.bias_h[c0 * 16 + c1] = 0.0;
         };
         try dev.upload(f32, ca.bias_d, &ca.bias_h);
@@ -2432,11 +2442,11 @@ test "B-det N42: ChunkUtf8Adapter locks ASCII at zero drift, matches KV decode, 
     model.initParams(p, 91);
     try model.setParams(p);
 
-    var ca = try ChunkUtf8Adapter.init(&dev, 0.05, 2.5, 0.03);
+    var ca = try ChunkUtf8Adapter.init(&dev, 0.05, 0.6, 0.03);
     defer ca.deinit();
-    // Seed non-ASCII transition bias (e.g. Cyrillic lead 0xD0..0xD1 = class 7 -> continuation 0x80..0x8F = class 2)
-    ca.bias_h[7 * 16 + 2] = -1.2;
-    ca.bias_h[2 * 16 + 7] = 1.4;
+    // Seed non-ASCII script-specific transition biases (Cyrillic lead class 5 <-> continuation class 2)
+    ca.bias_h[5 * 16 + 2] = -0.4;
+    ca.bias_h[2 * 16 + 5] = 0.5;
     try dev.upload(f32, ca.bias_d, &ca.bias_h);
 
     // 1. Pure ASCII text: enabling ChunkUtf8Adapter produces IDENTICALLY ZERO drift
@@ -2490,7 +2500,7 @@ test "B-det N42: ChunkUtf8Adapter locks ASCII at zero drift, matches KV decode, 
         }
     }
 
-    // 3. Scoped `.main_moe` backward populates non-ASCII gradients only, and optimizerStep leaves ASCII locked at 0.0
+    // 3. Scoped `.main_moe` backward populates script-specific lead transitions only; ASCII + shared continuation cells stay 0.0
     try model.resetMem();
     try model.setBatch(&in_r, &tg_r);
     try model.forward(true);
@@ -2498,12 +2508,12 @@ test "B-det N42: ChunkUtf8Adapter locks ASCII at zero drift, matches KV decode, 
     try model.backwardEx(.main_moe, false);
     var g_h: [256]f32 = undefined;
     try dev.download(f32, &g_h, ca.gbias_d);
-    for (0..2) |c0| for (0..2) |c1| try testing.expectEqual(@as(f32, 0.0), g_h[c0 * 16 + c1]);
+    for (0..3) |c0| for (0..3) |c1| try testing.expectEqual(@as(f32, 0.0), g_h[c0 * 16 + c1]);
     var non_ascii_g: f32 = 0;
     for (g_h) |v| non_ascii_g += @abs(v);
     try testing.expect(non_ascii_g > 1e-6);
 
     try ca.optimizerStep();
     try testing.expectEqual(@as(u64, 1), ca.step);
-    for (0..2) |c0| for (0..2) |c1| try testing.expectEqual(@as(f32, 0.0), ca.bias_h[c0 * 16 + c1]);
+    for (0..3) |c0| for (0..3) |c1| try testing.expectEqual(@as(f32, 0.0), ca.bias_h[c0 * 16 + c1]);
 }

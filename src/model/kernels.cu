@@ -1024,7 +1024,7 @@ extern "C" __global__ void route_utf8_fwd(const int* inputs, const float* bias, 
     if (t == 0) return;
     int c0 = utf8_route_class(inputs[n - 1]);
     int c1 = utf8_route_class(inputs[n]);
-    if (c0 <= 1 && c1 <= 1) return;
+    if (c0 <= 2 && c1 <= 2) return;
     float db = bias[c0 * 16 + c1];
     if (db == 0.f) return;
     float pb = fminf(fmaxf(p[n], 1e-4f), 1.f - 1e-4f);
@@ -1039,7 +1039,7 @@ extern "C" __global__ void route_utf8_bwd(const int* inputs, const float* p, con
     if (t == 0) return;
     int c0 = utf8_route_class(inputs[n - 1]);
     int c1 = utf8_route_class(inputs[n]);
-    if (c0 <= 1 && c1 <= 1) return;
+    if (c0 <= 2 && c1 <= 2) return;
     float pn = p[n];
     float g = (dp[n] + dp_extra) * pn * (1.f - pn);
     atomicAdd(&g_bias[c0 * 16 + c1], g);
@@ -4481,7 +4481,7 @@ extern "C" __global__ void bdet_route_step(const float* qr, const float* kr, flo
         if (lane == 0 && utf8_bias && tok_cur && tok_prev) {
             int c0 = utf8_route_class(tok_prev[b]);
             int c1 = utf8_route_class(tok_cur[b]);
-            if (c0 > 1 || c1 > 1) {
+            if (c0 > 2 || c1 > 2) {
                 float db = utf8_bias[c0 * 16 + c1];
                 if (db != 0.f) {
                     float pb = fminf(fmaxf(p, 1e-4f), 1.f - 1e-4f);

@@ -79,9 +79,9 @@ const usage =
     \\           --epi-moe-scale X (1.0)  --epi-delta-alpha X (1.0)  --epi-copy-anchor
     \\           --revision-unstiff X (0.0)  --revision-unlearn X (0.0)  --bridge-consolidate  --sleep-rationale
     \\           --auto-contradict  --auto-contradict-ignore-tag  --auto-contradict-div X (0.20)  --auto-contradict-surp X (1.5)
-    \\           --auto-plasticity  --auto-kl-target X (0.015)  --auto-lr-min X (0.25)  --auto-lr-max X (1.5)
+    \\           --auto-plasticity  --auto-kl-target X (0.004)  --auto-lr-min X (0.25)  --auto-lr-max X (1.5)
     \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.45)  --addon-dynamic  --addon-merge-sim S (0.55)  --addon-recycle-max N (2)
-    \\           --chunk-utf8-adapt  --chunk-utf8-lr X (0.02)  --chunk-utf8-ratio-weight X (0.03)
+    \\           --chunk-utf8-adapt  --chunk-utf8-lr X (0.004)  --chunk-utf8-ratio-weight X (0.03)
     \\           --addon-gate-lo L (0.35)  --addon-gate-hi H (0.60)  --addon-clip C (0.05)  --addon-lr-scale S (4.0)
     \\           --addon-no-center  --addon-zscore  --addon-id-norm X (0.0)  --addon-route-id-norm X (-1: inherit)
     \\           --addon-sig-power P (0.0)  --addon-claim-bpb B (0.0)  --addon-fork-bpb B (0.0)  --addon-slot-stiff X (0.0)
@@ -443,11 +443,11 @@ const Args = struct {
     auto_contradict_div: f32 = 0.18,
     auto_contradict_surp: f32 = 0.65,
     auto_plasticity: bool = false,
-    auto_kl_target: f32 = 0.018,
+    auto_kl_target: f32 = 0.004,
     auto_lr_min: f32 = 0.45,
     auto_lr_max: f32 = 1.50,
     chunk_utf8_adapt: bool = false,
-    chunk_utf8_lr: f32 = 0.02,
+    chunk_utf8_lr: f32 = 0.004,
     chunk_utf8_ratio_weight: f32 = 0.03,
     epi_hops: usize = 1,
     epi_hops_adaptive: bool = false,

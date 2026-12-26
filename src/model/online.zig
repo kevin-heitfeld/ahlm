@@ -829,7 +829,7 @@ pub const Options = struct {
     /// consolidation LR (`[auto_lr_min, auto_lr_max]`) and step count across short & long streams.
     auto_plasticity: bool = false,
     /// N42 target live anchor KL (nats/byte) governing meta-plasticity damping vs boost (default `0.018`).
-    auto_kl_target: f32 = 0.018,
+    auto_kl_target: f32 = 0.004,
     /// N42 minimum adaptive LR multiplier when anchor KL exceeds target (default `0.45`).
     auto_lr_min: f32 = 0.45,
     /// N42 maximum adaptive LR multiplier when anchor KL has headroom (default `1.50`).
@@ -838,7 +838,7 @@ pub const Options = struct {
     /// pure-ASCII quadrant permanently locked at `0.0` -> zero English drift).
     chunk_utf8_adapt: bool = false,
     /// N42 learning rate for `ChunkUtf8Adapter` AdamW updates (default `0.02`).
-    chunk_utf8_lr: f32 = 0.02,
+    chunk_utf8_lr: f32 = 0.004,
     /// N42 ratio-loss regularization weight toward `target_ratio` on non-Latin UTF-8 bytes (default `0.03`).
     chunk_utf8_ratio_weight: f32 = 0.03,
     /// N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`, `experts = 0` = off).
@@ -1597,6 +1597,7 @@ fn Driver(comptime M: type) type {
         params_epi_f16: gpu.Buffer(u16) = .{},
         params_epi_ver: u64 = std.math.maxInt(u64),
         epi_delta_alpha: f32 = 1.0,
+        rat_toggle: bool = true,
 
         fn syncEpiParams(self: *Self) !bool {
             if (self.epi_delta_alpha >= 1.0) return false;
@@ -2181,12 +2182,14 @@ fn Driver(comptime M: type) type {
                 } else if (acc != p) {
                     try self.model.dev.copy(f32, dst_tl.slice(acc * L_rep * 256, L_rep * 256), dst_tl.slice(p * L_rep * 256, L_rep * 256));
                 }
-                // N42 Sleep-Time Rationale Distillation: convert the primary accepted view (`acc == 0`)
-                // into a tag-free `#000000\nQuestion: <Q>\nRecall: <Grounded Facts>\nAnswer: <A>\n` trace
-                // and compute exact in-context (or no-context unlearn) teacher logits over Recall + Answer!
+                // N42/N42b Sleep-Time Rationale Distillation (exact 50/50 direct + rationale mix):
+                // Strictly alternate accepted QA pairs between `#000000\nQuestion: <Q>\nRecall: <Facts>\nAnswer: <A>\n`
+                // and direct `#000000\nQuestion: <Q>\nAnswer: <A>\n` so SlowMoE stays fluent in BOTH!
                 var sample_src: []const u8 = cand_seqs[k][0..@min(L_rep, v.ans_end)];
-                if (use_rationale and acc == 0) {
-                    var rat_buf: [128]u8 = undefined;
+                const make_rat: bool = use_rationale and self.rat_toggle;
+                if (use_rationale) self.rat_toggle = !self.rat_toggle;
+                if (make_rat) {
+                    var rat_buf: [192]u8 = undefined;
                     const rat_len = buildGroundedRationale(src_a, opt_b1, opt_b2, &rat_buf);
                     var rat_seq: [512]u8 = undefined;
                     if (buildRationaleSeq(cand_seqs[k][0..L_rep], v.ans_start, v.ans_end, rat_buf[0..rat_len], L_rep, &rat_seq)) |rsp| {
@@ -2749,7 +2752,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     defer if (chunk_utf8) |*ca| ca.deinit();
     if (comptime M == bdet.Model) {
         if (o.method == .consolidate and o.chunk_utf8_adapt) {
-            chunk_utf8 = try bdet.ChunkUtf8Adapter.init(&dev, o.chunk_utf8_lr, 2.5, o.chunk_utf8_ratio_weight);
+            chunk_utf8 = try bdet.ChunkUtf8Adapter.init(&dev, o.chunk_utf8_lr, 0.6, o.chunk_utf8_ratio_weight);
             model.setChunkUtf8Adapter(&chunk_utf8.?);
         }
     }
@@ -4475,24 +4478,38 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             // during joint SlowMoE+AddonMoE consolidation so dream & anchor rows train SlowMoE
                             // cleanly without exposing Latin AddonMoE slots to dream-loop model collapse.
                             var n_lead_cur: usize = 0;
+                            while (n_lead_cur < bn_rep and slot_is_cur[n_lead_cur]) : (n_lead_cur += 1) {}
                             if (mute_addon_dream) {
-                                while (n_lead_cur < bn_rep and slot_is_cur[n_lead_cur]) : (n_lead_cur += 1) {}
                                 if (n_lead_cur == 0) {
                                     model.setAddonActive(false);
                                 } else if (n_lead_cur < bn) {
                                     if (addon_moe) |*am| am.active_batch_limit = n_lead_cur;
                                 }
                             } else if (comptime M == bdet.Model) {
-                                if (comptime M == bdet.Model) if (chunk_utf8) |*ca| {
-            try log.print("chunk_utf8_adapt: steps={d} max_abs_bias={d:.3}\n", .{ ca.step, ca.maxAbsBias() });
-        };
-        if (addon_moe) |*am| {
+                                if (addon_moe) |*am| {
                                     if (A_anc > 0 and o.consolidate_scope != .addon_only) am.active_batch_limit = bn_rep;
                                 }
                             }
+                            if (comptime M == bdet.Model) if (chunk_utf8) |*ca| {
+                                // N42b: isolate ChunkUtf8Adapter backward strictly to leading live `cur` rows
+                                // so self-generated dream & anchor rows never corrupt script chunking transitions.
+                                if (has_real_slots) {
+                                    if (n_lead_cur == 0) {
+                                        ca.active = false;
+                                    } else {
+                                        ca.active_batch_limit = n_lead_cur;
+                                    }
+                                } else if (A_anc > 0) {
+                                    ca.active_batch_limit = bn_rep;
+                                }
+                            };
                             defer if (comptime M == bdet.Model) {
                                 if (mute_addon_dream) model.setAddonActive(true);
                                 if (addon_moe) |*am| am.active_batch_limit = 0;
+                                if (chunk_utf8) |*ca| {
+                                    ca.active = true;
+                                    ca.active_batch_limit = 0;
+                                }
                             };
                             try model.forward(false);
                             const gscale: f32 = 1.0 / @as(f32, @floatFromInt(@max(@as(usize, 1), n_act)));

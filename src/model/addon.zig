@@ -601,55 +601,64 @@ pub const AddonMoE = struct {
             return .{ .slot = m_new, .cos = best_cos, .rel_norm = rel_norm, .claimed_new = true, .forked = fork_new and best_cos >= self.c.nov_thresh, .in_dist_skip = false };
         }
 
-        // N42 dynamic slot lifecycle when all M slots are occupied and a novel OOD domain arrives:
-        // 1) Merge closest compatible pair (>= merge_sim, same UTF-8 script) -> reclaim freed slot.
-        // 2) Fallback: recycle lowest-usage stale outlier slot (uses <= recycle_max_uses).
+        // N42/N42b dynamic slot lifecycle when all M slots are occupied and a novel OOD domain arrives:
+        // 1) Recycle stale low-usage outlier slot first (uses <= recycle_max_uses, last_seen >= 2 obs ago)
+        //    so dead 1-use outlier slots are reclaimed BEFORE merging active multi-hundred-use domains.
+        // 2) Fallback: merge closest compatible active pair (>= merge_sim, same UTF-8 script).
         if (self.c.dynamic_slots and self.n_claimed == M and M >= 2 and best_cos < self.c.nov_thresh) {
-            var best_pair_sim: f32 = -2.0;
-            var pair_a: usize = 0;
-            var pair_b: usize = 0;
-            var found_pair = false;
-            for (0..M) |a| {
-                const pa = self.protos_h[0][a * d ..][0..d];
-                for (a + 1..M) |b| {
-                    if (self.c.sig_power > 0.0) {
-                        const sa = self.sig_protos_h[a * sig_dim ..][0..sig_dim];
-                        const sb = self.sig_protos_h[b * sig_dim ..][0..sig_dim];
-                        var sdot: f32 = 0;
-                        for (0..sig_dim) |bi| sdot += sa[bi] * sb[bi];
-                        if (sdot < 0.85) continue;
-                    }
-                    const pb = self.protos_h[0][b * d ..][0..d];
-                    var dot: f32 = 0;
-                    for (0..d) |c_i| dot += pa[c_i] * pb[c_i];
-                    if (dot > best_pair_sim) {
-                        best_pair_sim = dot;
-                        pair_a = a;
-                        pair_b = b;
-                        found_pair = true;
-                    }
-                }
-            }
             var reclaim_slot: ?usize = null;
             var merged_into: ?usize = null;
             var recycled = false;
-            if (found_pair and best_pair_sim >= self.c.merge_sim) {
-                const dst_s = if (self.slot_uses[pair_a] >= self.slot_uses[pair_b]) pair_a else pair_b;
-                const src_s = if (dst_s == pair_a) pair_b else pair_a;
-                try self.mergeAndResetSlot(dst_s, src_s);
-                reclaim_slot = src_s;
-                merged_into = dst_s;
-            } else if (self.c.recycle_max_uses > 0) {
-                var min_s: usize = 0;
-                for (1..M) |s| {
-                    if (self.slot_uses[s] < self.slot_uses[min_s] or (self.slot_uses[s] == self.slot_uses[min_s] and self.slot_last_seen[s] < self.slot_last_seen[min_s])) {
-                        min_s = s;
+            if (self.c.recycle_max_uses > 0) {
+                var best_rec: ?usize = null;
+                for (0..M) |s| {
+                    if (self.slot_uses[s] > self.c.recycle_max_uses) continue;
+                    if (self.obs_clock < self.slot_last_seen[s] + 2) continue;
+                    if (best_rec == null or
+                        self.slot_uses[s] < self.slot_uses[best_rec.?] or
+                        (self.slot_uses[s] == self.slot_uses[best_rec.?] and self.slot_last_seen[s] < self.slot_last_seen[best_rec.?]))
+                    {
+                        best_rec = s;
                     }
                 }
-                if (self.slot_uses[min_s] <= self.c.recycle_max_uses) {
-                    try self.resetSlotOnly(min_s);
-                    reclaim_slot = min_s;
+                if (best_rec) |ms| {
+                    try self.resetSlotOnly(ms);
+                    reclaim_slot = ms;
                     recycled = true;
+                }
+            }
+            if (reclaim_slot == null) {
+                var best_pair_sim: f32 = -2.0;
+                var pair_a: usize = 0;
+                var pair_b: usize = 0;
+                var found_pair = false;
+                for (0..M) |a| {
+                    const pa = self.protos_h[0][a * d ..][0..d];
+                    for (a + 1..M) |b| {
+                        if (self.c.sig_power > 0.0) {
+                            const sa = self.sig_protos_h[a * sig_dim ..][0..sig_dim];
+                            const sb = self.sig_protos_h[b * sig_dim ..][0..sig_dim];
+                            var sdot: f32 = 0;
+                            for (0..sig_dim) |bi| sdot += sa[bi] * sb[bi];
+                            if (sdot < 0.85) continue;
+                        }
+                        const pb = self.protos_h[0][b * d ..][0..d];
+                        var dot: f32 = 0;
+                        for (0..d) |c_i| dot += pa[c_i] * pb[c_i];
+                        if (dot > best_pair_sim) {
+                            best_pair_sim = dot;
+                            pair_a = a;
+                            pair_b = b;
+                            found_pair = true;
+                        }
+                    }
+                }
+                if (found_pair and best_pair_sim >= self.c.merge_sim) {
+                    const dst_s = if (self.slot_uses[pair_a] >= self.slot_uses[pair_b]) pair_a else pair_b;
+                    const src_s = if (dst_s == pair_a) pair_b else pair_a;
+                    try self.mergeAndResetSlot(dst_s, src_s);
+                    reclaim_slot = src_s;
+                    merged_into = dst_s;
                 }
             }
             if (reclaim_slot) |m_new| {
@@ -1539,40 +1548,43 @@ test "AddonMoE N42: dynamic slot merge and low-usage outlier recycle lifecycle" 
     var t3: [d]f32 = .{ 0, 0, 0, 1, 0, 0, 0, 0 };
     var t4: [d]f32 = .{ 0, 0, 0, 0, 1, 0, 0, 0 };
 
+    // Fill all 3 slots: slot 0 active (uses=3), slot 1 active & similar to 0 (uses=3), slot 2 stale outlier (uses=1)
     const c0 = try am.observeAndMaybeClaim(&.{&t0}, 2.0);
     try std.testing.expect(c0.claimed_new and c0.slot == 0);
-    // Boost slot 0 usage so slot 1 merges INTO slot 0
-    _ = try am.observeAndMaybeClaim(&.{&t0}, 2.0);
-    _ = try am.observeAndMaybeClaim(&.{&t0}, 2.0);
-    const c1 = try am.observeAndMaybeClaim(&.{&t1}, 2.0);
-    try std.testing.expect(c1.claimed_new and c1.slot == 1);
     const c2 = try am.observeAndMaybeClaim(&.{&t2}, 2.0);
-    try std.testing.expect(c2.claimed_new and c2.slot == 2);
+    try std.testing.expect(c2.claimed_new and c2.slot == 1); // stale outlier slot 1 (uses=1)
+    const c1 = try am.observeAndMaybeClaim(&.{&t1}, 2.0);
+    try std.testing.expect(c1.claimed_new and c1.slot == 2);
+    // Boost slots 0 and 2 above recycle_max_uses (2), advancing obs_clock so slot 1 is stale
+    for (0..2) |_| _ = try am.observeAndMaybeClaim(&.{&t0}, 2.0);
+    for (0..2) |_| _ = try am.observeAndMaybeClaim(&.{&t1}, 2.0);
     try std.testing.expectEqual(@as(usize, 3), am.n_claimed);
 
-    // Put distinct weights in slot 0 and slot 1 B matrices to verify weighted blend + zeroed recycled slot
+    // 4th novel orthogonal domain -> N42b recycles stale 1-use outlier slot 1 BEFORE merging active slots 0 & 2!
+    const c3 = try am.observeAndMaybeClaim(&.{&t3}, 2.0);
+    try std.testing.expect(c3.claimed_new and c3.recycled and c3.slot == 1);
+    try std.testing.expectEqual(@as(u64, 1), am.n_recycles);
+    try std.testing.expectEqual(@as(u64, 0), am.n_merges);
+
+    // Now make slot 1 active too (uses=3) so ALL 3 slots are active (> recycle_max_uses)
+    for (0..2) |_| _ = try am.observeAndMaybeClaim(&.{&t3}, 2.0);
     const mdr = 3 * d * r;
     const b_h = try gpa.alloc(f32, mdr);
     defer gpa.free(b_h);
     @memset(b_h[0 .. d * r], 0.2);
-    @memset(b_h[d * r .. 2 * d * r], 0.6);
-    @memset(b_h[2 * d * r .. 3 * d * r], 0.4);
+    @memset(b_h[d * r .. 2 * d * r], 0.4);
+    @memset(b_h[2 * d * r .. 3 * d * r], 0.6);
     try dev.upload(f32, am.layers[0].B, b_h);
 
-    // 4th novel orthogonal domain -> merges compatible pair (slot 1 into slot 0) and claims slot 1!
-    const c3 = try am.observeAndMaybeClaim(&.{&t3}, 2.0);
-    try std.testing.expect(c3.claimed_new);
-    try std.testing.expectEqual(@as(?usize, 0), c3.merged_into);
-    try std.testing.expectEqual(@as(usize, 1), c3.slot);
+    // 5th novel orthogonal domain -> no stale outliers left, so merges compatible active pair (slot 2 -> slot 0)!
+    const c4 = try am.observeAndMaybeClaim(&.{&t4}, 2.0);
+    try std.testing.expect(c4.claimed_new and !c4.recycled);
+    try std.testing.expectEqual(@as(?usize, 0), c4.merged_into);
+    try std.testing.expectEqual(@as(usize, 2), c4.slot);
     try std.testing.expectEqual(@as(u64, 1), am.n_merges);
 
     try dev.download(f32, b_h, am.layers[0].B);
-    // Slot 0 blended (3 * 0.2 + 1 * 0.6) / 4 = 0.3; reclaimed slot 1 zero-initialized!
-    try std.testing.expectApproxEqAbs(@as(f32, 0.3), b_h[0], 1e-4);
-    try std.testing.expectEqual(@as(f32, 0.0), b_h[d * r]);
-
-    // 5th novel orthogonal domain -> remaining slots are orthogonal (cos < 0.60), so low-usage slot is recycled!
-    const c4 = try am.observeAndMaybeClaim(&.{&t4}, 2.0);
-    try std.testing.expect(c4.claimed_new and c4.recycled);
-    try std.testing.expectEqual(@as(u64, 1), am.n_recycles);
+    // Slot 0 blended (3 * 0.2 + 3 * 0.6) / 6 = 0.4; reclaimed slot 2 zero-initialized!
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), b_h[0], 1e-4);
+    try std.testing.expectEqual(@as(f32, 0.0), b_h[2 * d * r]);
 }
