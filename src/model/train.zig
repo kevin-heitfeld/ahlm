@@ -80,6 +80,8 @@ pub const HpgmTraining = struct {
     /// Boundary gradient: 0 = straight-through; H > 0 = score function, reward = code length
     /// of the next H bytes.
     sf_horizon: u32 = 0,
+    /// N42 exclude free-bits floor slack from score-function boundary reward (keeps free_bits on q(z)/p(z)).
+    sf_no_fb_tax: bool = false,
     /// Fraction of the steps during which the posterior boundaries are frozen at their initial
     /// rate (warm start, v0.2 Section 3.4); boundary_warmup counts from its end.
     boundary_freeze: f32 = 0,
@@ -99,6 +101,7 @@ pub const HpgmTraining = struct {
             .beta_z = h.beta_z * (if (in_warmup) (s + 1) / warm else 1),
             .free_bits = if (in_warmup) h.free_bits else h.free_bits_end,
             .tau = h.tau_start * std.math.pow(f32, h.tau_end / h.tau_start, prog),
+            .sf_no_fb_tax = h.sf_no_fb_tax,
         };
     }
 };
@@ -1557,7 +1560,9 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     try dev.copy(f32, mem_saved.?, model.fm.m_init);
                     try model.resetMem();
                     model.setShape(B, T);
-                    model.setMemMode(B, T, false);
+                    // N42: for single-document benchmarks (e.g. L2 B-det + L1 FastMem on doclex32 where
+                    // mem_stream == null), enable causal within-document writes during eval (reset per batch).
+                    model.setMemMode(B, T, mem_stream == null);
                 }
             }
             const ev = try evaluate(gpa, &model, val, T, near, cls_ptr, if (step + 1 == o.steps) val_nll else null);
@@ -1663,7 +1668,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             if (mem_on) {
                 try model.resetMem();
                 model.setShape(B, T);
-                model.setMemMode(B, T, false);
+                model.setMemMode(B, T, mem_stream == null);
             }
         }
         break :blk_fev try evaluate(gpa, &model, val, T, near, cls_ptr, val_nll);
@@ -1777,6 +1782,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldInt("seq_len", c.seq_len);
         try j.fieldInt("enc_window", c.enc_window);
         if (c.hasLevel2()) try j.fieldInt("mid_window", c.mid_window);
+        if (c.hasLevel2() and c.dec2_window > 0) try j.fieldInt("dec2_window", c.dec2_window);
         try j.fieldInt("dec_window", c.dec_window);
         try j.fieldInt("n_max", c.n_max);
         if (c.hasLevel2()) try j.fieldInt("n_max2", c.n_max2);
@@ -1877,6 +1883,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         if (o.hpgm.ends_from) |r| try j.fieldStr("ends_from", r);
         try j.fieldFloat("release_over", o.hpgm.release_over);
         try j.fieldInt("sf_horizon", o.hpgm.sf_horizon);
+        if (o.hpgm.sf_no_fb_tax) try j.fieldBool("sf_no_fb_tax", true);
     }
     try j.fieldFloat("seconds", train_secs);
     try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * ga * T)) / train_secs);

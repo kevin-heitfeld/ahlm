@@ -366,9 +366,10 @@ pub const Model = struct {
     /// Per-position weighted training objective (nats) under the current schedule.
     pub fn getTrainLosses(self: *Model, host: []f32) !void {
         const s = self.sched;
+        const sf_fb: f32 = if (s.sf_no_fb_tax) 0.0 else s.free_bits;
         try self.dev.launch(self.k.hpgm_train_cost, grid1(self.N, 256), .{ 256, 1, 1 }, 0, .{
             self.loss_tok.ptr, self.klb.ptr, self.kl.ptr,    self.lq.ptr,      self.start.ptr, self.valid.ptr,
-            s.beta_m,          s.beta_z,     s.free_bits,    s.rate_mu,        self.sf_cost.ptr, ci(self.N),
+            s.beta_m,          s.beta_z,     sf_fb,          s.rate_mu,        self.sf_cost.ptr, ci(self.N),
         });
         try self.dev.download(f32, host, self.sf_cost);
     }
@@ -616,9 +617,10 @@ pub const Model = struct {
             // score function: dlq keeps the direct (analytic KL + rate) part and gets the reward term
             // computed from the exact weighted training objective under the current schedule.
             const s = self.sched;
+            const sf_fb: f32 = if (s.sf_no_fb_tax) 0.0 else s.free_bits;
             try dev.launch(k.hpgm_train_cost, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
                 self.loss_tok.ptr, self.klb.ptr, self.kl.ptr, self.lq.ptr, self.start.ptr, self.valid.ptr,
-                s.beta_m,          s.beta_z,     s.free_bits, s.rate_mu,   self.sf_cost.ptr, ci(N),
+                s.beta_m,          s.beta_z,     sf_fb,       s.rate_mu,   self.sf_cost.ptr, ci(N),
             });
             try dev.launch(k.hpgm_sf_reward, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
                 self.sf_cost.ptr, self.lq.ptr,  self.mend.ptr, self.valid.ptr, self.cstart.ptr, self.kid.ptr,
@@ -1190,5 +1192,85 @@ fn sfUnbiasedCheck(pool_z: bool) !void {
             std.debug.print("SF b_q[{d}]: gpu mean {e} +- {e}, exact {e}\n", .{ ci_, mean, se, exact_g[ci_] });
             return error.TestUnexpectedResult;
         }
+    }
+}
+
+test "HPGM N42: sf_no_fb_tax removes free-bits floor tax from SF cost while preserving KL free-bits grads" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const B: usize = 1;
+    const T: usize = 8;
+    const N = B * T;
+    var c = ref_hpgm.test_config;
+    c.seq_len = T;
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+
+    const p = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p);
+    model.initParams(p, 37);
+    try model.setParams(p);
+
+    var in_h: [N]i32 = undefined;
+    var tg_h: [N]i32 = undefined;
+    in_h[0] = 256;
+    for (0..N) |i| {
+        const b: i32 = @intCast((i * 19 + 7) % 256);
+        tg_h[i] = b;
+        if (i + 1 < N) in_h[i + 1] = b;
+    }
+    try model.setBatch(&in_h, &tg_h);
+
+    const logi = try gpa.alloc(f32, N);
+    defer gpa.free(logi);
+    const eps = try gpa.alloc(f32, N * c.d_z);
+    defer gpa.free(eps);
+    @memset(logi, 0.5);
+    @memset(eps, 0.0);
+
+    var cost_tax: [N]f32 = undefined;
+    var cost_notax: [N]f32 = undefined;
+    const g_tax = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g_tax);
+    const g_notax = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g_notax);
+
+    const base_sched: hc.Schedule = .{
+        .beta_m = 1.0,
+        .beta_z = 1.0,
+        .free_bits = 2.0, // large floor so max(kl_z, free_bits) > kl_z
+        .sf_horizon = 4,
+        .sf_no_fb_tax = false,
+    };
+    model.setSchedule(base_sched);
+    try model.setNoise(logi, eps);
+    try model.forward(true);
+    try model.getTrainLosses(&cost_tax);
+    try model.backward();
+    try model.getGrads(g_tax);
+
+    var notax_sched = base_sched;
+    notax_sched.sf_no_fb_tax = true;
+    model.setSchedule(notax_sched);
+    try model.setNoise(logi, eps);
+    try model.forward(true);
+    try model.getTrainLosses(&cost_notax);
+    try model.backward();
+    try model.getGrads(g_notax);
+
+    var sum_tax: f64 = 0;
+    var sum_notax: f64 = 0;
+    for (cost_tax, cost_notax) |a, b| {
+        sum_tax += a;
+        sum_notax += b;
+    }
+    // Removing free_bits floor tax strictly lowers total SF boundary cost at segment ends
+    try testing.expect(sum_notax < sum_tax - 0.1);
+    // Latent KL free-bits gradients on w_qz / w_pz are unaffected by sf_no_fb_tax
+    for (0..model.lay.w_qz.len()) |i| {
+        try testing.expectApproxEqAbs(g_tax[model.lay.w_qz.off + i], g_notax[model.lay.w_qz.off + i], 1e-5);
     }
 }

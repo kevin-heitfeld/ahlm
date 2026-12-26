@@ -998,6 +998,53 @@ extern "C" __global__ void route_bwd(const float* q, const float* k, const float
     }
 }
 
+// N42 causal UTF-8 byte-class transition adapter for script-adaptive byte chunking.
+// Pure ASCII transitions (c0 <= 1 && c1 <= 1) are permanently locked at 0.0 -> 100% bitwise-identical English!
+__device__ __forceinline__ int utf8_route_class(int b) {
+    if (b < 0 || b >= 256) return 0;
+    if (b < 0x80) return ((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')) ? 1 : 0;
+    if (b < 0xC0) return 2;  // UTF-8 continuation bytes 0x80..0xBF
+    if (b <= 0xC5) return 3; // Latin extended (DE/FR diacritics)
+    if (b <= 0xCD) return 10;
+    if (b <= 0xCF) return 4; // Greek
+    if (b <= 0xD3) return 5; // Cyrillic
+    if (b <= 0xD5) return 11;
+    if (b <= 0xDF) return 6; // Arabic / Hebrew
+    if (b <= 0xE2) return 8; // 3-byte punctuation/symbols
+    if (b <= 0xE9) return 7; // CJK / Hiragana / Katakana / Han
+    if (b <= 0xEF) return 12;
+    if (b <= 0xF4) return 9; // 4-byte UTF-8
+    return 13;
+}
+
+extern "C" __global__ void route_utf8_fwd(const int* inputs, const float* bias, float* p, int B, int T) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= B * T) return;
+    int t = n % T;
+    if (t == 0) return;
+    int c0 = utf8_route_class(inputs[n - 1]);
+    int c1 = utf8_route_class(inputs[n]);
+    if (c0 <= 1 && c1 <= 1) return;
+    float db = bias[c0 * 16 + c1];
+    if (db == 0.f) return;
+    float pb = fminf(fmaxf(p[n], 1e-4f), 1.f - 1e-4f);
+    p[n] = 1.f / (1.f + __expf(-(logf(pb / (1.f - pb)) + db)));
+}
+
+extern "C" __global__ void route_utf8_bwd(const int* inputs, const float* p, const float* dp, float dp_extra,
+                                          float* g_bias, int B, int T) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= B * T) return;
+    int t = n % T;
+    if (t == 0) return;
+    int c0 = utf8_route_class(inputs[n - 1]);
+    int c1 = utf8_route_class(inputs[n]);
+    if (c0 <= 1 && c1 <= 1) return;
+    float pn = p[n];
+    float g = (dp[n] + dp_extra) * pn * (1.f - pn);
+    atomicAdd(&g_bias[c0 * 16 + c1], g);
+}
+
 // One thread per sequence: hard boundaries with forced start and length cap n_max.
 extern "C" __global__ void segment_scan(const float* p, int* bnd, int* cid, int* cstart, int* ccount, int B, int T, int n_max) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4410,7 +4457,9 @@ extern "C" __global__ void attn_decode_step_var(const float* qkv, float* k_cache
 // Grid (B, 1, 1), Block (32, 1, 1) — one warp per sequence.
 extern "C" __global__ void bdet_route_step(const float* qr, const float* kr, float* k_prev,
                                            float* p_step, int* bnd_step, int* cpos_step,
-                                           int* ccount, int* run_len, int B, int pos, int d, int n_max) {
+                                           int* ccount, int* run_len, const float* utf8_bias,
+                                           const int* tok_cur, int* tok_prev,
+                                           int B, int pos, int d, int n_max) {
     int b = blockIdx.x;
     int lane = threadIdx.x;
     if (b >= B) return;
@@ -4429,9 +4478,21 @@ extern "C" __global__ void bdet_route_step(const float* qr, const float* kr, flo
         }
         qk = warp_sum(qk); qq = warp_sum(qq); kk = warp_sum(kk);
         p = 0.5f * (1.f - qk * rsqrtf(qq * kk + 1e-12f));
+        if (lane == 0 && utf8_bias && tok_cur && tok_prev) {
+            int c0 = utf8_route_class(tok_prev[b]);
+            int c1 = utf8_route_class(tok_cur[b]);
+            if (c0 > 1 || c1 > 1) {
+                float db = utf8_bias[c0 * 16 + c1];
+                if (db != 0.f) {
+                    float pb = fminf(fmaxf(p, 1e-4f), 1.f - 1e-4f);
+                    p = 1.f / (1.f + __expf(-(logf(pb / (1.f - pb)) + db)));
+                }
+            }
+        }
     }
     for (int i = lane; i < d; i += 32) kprow[i] = krow[i];
     if (lane == 0) {
+        if (tok_prev && tok_cur) tok_prev[b] = tok_cur[b];
         p_step[b] = p;
         int cc = (pos == 0) ? 0 : ccount[b];
         int rl = (pos == 0) ? 0 : run_len[b];

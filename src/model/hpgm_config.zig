@@ -155,6 +155,10 @@ pub const Schedule = struct {
     /// Boundary gradient: 0 = straight-through (default); H > 0 = score function with the
     /// code length of the next H bytes as the reward and a per-segment-length baseline.
     sf_horizon: u32 = 0,
+    /// N42 exclude the free-bits floor slack `max(0, free_bits - kl)` from the score-function
+    /// boundary reward `hpgm_train_cost` (while keeping `free_bits` active on `q(z)/p(z)` KL gradients),
+    /// preventing the per-segment floor tax from pushing segments to `n_max` on long-range `doclex16`.
+    sf_no_fb_tax: bool = false,
 };
 
 pub const Layout = struct {

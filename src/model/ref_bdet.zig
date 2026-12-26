@@ -62,11 +62,13 @@ pub const RefBdet = struct {
         const dm: ref.StackDims = .{ .d = d, .ff = c.d_ff, .H = c.n_heads, .rope_base = c.rope_base, .eps = c.eps };
         var w_enc: [64]u32 = undefined;
         var w_mid: [64]u32 = undefined;
+        var w_dec2: [64]u32 = undefined;
         var w_dec: [64]u32 = undefined;
         var w_main: [64]u32 = undefined;
         for (0..64) |i| {
             w_enc[i] = c.enc_window;
             w_mid[i] = c.mid_window;
+            w_dec2[i] = c.effectiveDec2Window();
             w_dec[i] = c.dec_window;
             w_main[i] = std.math.maxInt(u32);
         }
@@ -232,7 +234,7 @@ pub const RefBdet = struct {
                     for (0..d) |f| y2[t * d + f] = h2[t * d + f] + conf2[t] * zs2[cid2[t] * d + f];
                 }
                 conf2s[b] = conf2;
-                dec2s[b] = try ref.stackForward(a, params, lay.dec2, w_mid[0..lay.dec2.len], dm, y2, 1, K);
+                dec2s[b] = try ref.stackForward(a, params, lay.dec2, w_dec2[0..lay.dec2.len], dm, y2, 1, K);
                 zhat[b] = dec2s[b].out;
             } else {
                 mains[b] = try ref.stackForward(a, params, lay.main, w_main[0..lay.main.len], dm, xc, 1, K);

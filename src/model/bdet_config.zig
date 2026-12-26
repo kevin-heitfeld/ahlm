@@ -42,8 +42,11 @@ pub const BdetConfig = struct {
     /// When `enc2_layers > 0` (and `dec2_layers > 0`), `main` attends globally over L2 super-chunks.
     enc2_layers: u32 = 0,
     dec2_layers: u32 = 0,
-    /// Attention window (in L1 chunks) of enc2 and dec2 layers.
+    /// Attention window (in L1 chunks) of enc2 (and dec2 when `dec2_window == 0`).
     mid_window: u32 = 31,
+    /// N42 optional asymmetric L1 attention window for `dec2` (`0` = inherit `mid_window`; e.g. `256`–`512`
+    /// gives L2 B-det a wide L1 motif-retrieval window while keeping `enc2` cheap and `main` global at L2).
+    dec2_window: u32 = 0,
     /// Maximum L1 chunks per L2 super-chunk (forced boundary).
     n_max2: u32 = 16,
     /// Target L1 chunks per L2 super-chunk for the L2 ratio loss.
@@ -67,6 +70,10 @@ pub const BdetConfig = struct {
         return c.enc2_layers > 0 or c.dec2_layers > 0;
     }
 
+    pub fn effectiveDec2Window(c: BdetConfig) u32 {
+        return if (c.dec2_window > 0) c.dec2_window else c.mid_window;
+    }
+
     pub fn headDim(c: BdetConfig) u32 {
         return c.d_model / c.n_heads;
     }
@@ -80,12 +87,12 @@ pub const BdetConfig = struct {
         if (!ok) return error.InvalidConfig;
         if (c.hasLevel2()) {
             if (c.enc2_layers == 0 or c.dec2_layers == 0 or c.n_max2 < 1 or c.target_ratio2 <= 1) return error.InvalidConfig;
-            if (c.mem.enabled() or c.moe.enabled()) return error.InvalidConfig;
+            if (c.moe.enabled()) return error.InvalidConfig;
         }
         try c.aux.validate();
         try c.mem.validate();
         try c.moe.validate();
-        if (c.mem.enabled()) {
+        if (c.mem.enabled() and !c.hasLevel2()) {
             const mid = c.mem.insertAfter(c.main_layers);
             if (mid == 0 or mid > c.main_layers) return error.InvalidConfig;
         }
@@ -255,11 +262,15 @@ pub fn forwardFlopsPerByte2(c: BdetConfig, bytes_per_chunk: f64, chunks1_per_chu
         @as(f64, @floatFromInt(c.dec_layers)) * (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.dec_window)) + 1, T / 2));
     if (c.hasLevel2()) {
         const Tc2 = Tc1 / chunks1_per_chunk2;
-        const local2 = @as(f64, @floatFromInt(c.enc2_layers + c.dec2_layers)) *
-            (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.mid_window)) + 1, Tc1 / 2)) / bytes_per_chunk;
+        const w_d2: f64 = @floatFromInt(c.effectiveDec2Window());
+        const local2 = (@as(f64, @floatFromInt(c.enc2_layers)) *
+            (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.mid_window)) + 1, Tc1 / 2)) +
+            @as(f64, @floatFromInt(c.dec2_layers)) *
+                (layer_mat + 4 * d * @min(w_d2 + 1, Tc1 / 2))) / bytes_per_chunk;
         const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc2 + 1) / 2) / (bytes_per_chunk * chunks1_per_chunk2);
+        const mem_f = c.mem.flopsPerByte(c.d_model) / bytes_per_chunk;
         const route2 = (2 * 2 * d * d) / bytes_per_chunk;
-        return local1 + local2 + main + route2 + 2 * 2 * d * d + 2 * d * 256;
+        return local1 + local2 + main + mem_f + route2 + 2 * 2 * d * d + 2 * d * 256;
     }
     const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc1 + 1) / 2) / bytes_per_chunk;
     const mem_f = c.mem.flopsPerByte(c.d_model) / bytes_per_chunk;

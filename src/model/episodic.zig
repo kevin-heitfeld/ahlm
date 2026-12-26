@@ -2317,6 +2317,67 @@ pub const Store = struct {
         return self.makeMatch(s, best_sc);
     }
 
+    /// N42 subject match returned by 100% tag-free `querySameSubject` for autonomous contradiction detection.
+    pub const SubjectMatch = struct {
+        slot: usize,
+        tag: u32,
+        data: []const u8,
+        score: f32,
+        via_title: bool,
+    };
+
+    /// N42 100% tag-free subject overlap lookup: finds an existing episode describing the same subject
+    /// WITHOUT consulting `doc`'s world tag (`tag_map`).
+    ///   Tier 1: O(1) exact canonical `Title:` match via `title_word_postings` + `title_fallback_slots`.
+    ///   Tier 2: High-salience entity overlap (`queryEntity >= min_ent_score`) for title-less subjects.
+    pub fn querySameSubject(self: *const Store, doc: []const u8, min_ent_score: f32) ?SubjectMatch {
+        if (self.n == 0 or doc.len <= ws.tag_len + 4) return null;
+        const body = doc[ws.tag_len..];
+        if (extractSlotTitle(body)) |f_title| {
+            if (f_title.len >= 4) {
+                const ah = extractTitleAnchorWord(f_title);
+                if (ah != 0) {
+                    if (self.title_word_postings.get(ah)) |lst| {
+                        for (lst.items) |s_u32| {
+                            const s: usize = @intCast(s_u32);
+                            if (s >= self.n) continue;
+                            const st = extractSlotTitle(self.slotBody(s)) orelse continue;
+                            if (asciiEqIgnoreCase(f_title, st)) {
+                                return .{ .slot = s, .tag = self.tags[s], .data = self.slotSlice(s), .score = 10.0, .via_title = true };
+                            }
+                        }
+                    }
+                }
+                for (self.title_fallback_slots.items) |s_u32| {
+                    const s: usize = @intCast(s_u32);
+                    if (s >= self.n) continue;
+                    const st = extractSlotTitle(self.slotBody(s)) orelse continue;
+                    if (asciiEqIgnoreCase(f_title, st)) {
+                        return .{ .slot = s, .tag = self.tags[s], .data = self.slotSlice(s), .score = 10.0, .via_title = true };
+                    }
+                }
+            }
+        }
+        if (min_ent_score > 0.0) {
+            if (self.queryEntity(doc)) |em| {
+                if (em.sim >= min_ent_score) {
+                    if (self.tag_map.get(em.tag)) |s| {
+                        return .{ .slot = s, .tag = em.tag, .data = em.data, .score = em.sim, .via_title = false };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /// N42 atomically supersede an existing episode at `slot` with updated `doc` (even under a brand-new `tag`),
+    /// cleanly removing old tag/word/4-gram/title postings so stale facts never leak via tag-free retrieval.
+    pub fn supersedeSlot(self: *Store, slot: usize, doc: []const u8, tag: u32) !void {
+        if (self.cap == 0 or slot >= self.n) return;
+        self.clock += 1;
+        try self.writeSlot(slot, true, doc, tag);
+    }
+
     /// N39 look up the stored slot index for `tag` (if currently cached in the LRU store).
     pub fn slotOfTag(self: *const Store, tag: u32) ?usize {
         return self.tag_map.get(tag);
@@ -3607,6 +3668,101 @@ pub const Store = struct {
     }
 };
 
+/// N42 symmetric salient factual token divergence in `[0, 1]` between two passages (ignoring tags and
+/// `Title:` lines). Returns `~0` for identical/duplicate restatements and `>= 0.20` when salient entities,
+/// roles, places, or numbers differ (candidate factual contradiction/update).
+pub fn computeFactualDivergence(old_doc: []const u8, new_doc: []const u8) f32 {
+    const stripToBody = struct {
+        fn run(doc: []const u8) []const u8 {
+            var s = if (doc.len > ws.tag_len and doc[0] == '#') doc[ws.tag_len..] else doc;
+            if (std.mem.startsWith(u8, s, "Title:")) {
+                if (std.mem.indexOfScalar(u8, s, '\n')) |nl| {
+                    s = s[nl + 1 ..];
+                }
+            }
+            return s;
+        }
+    }.run;
+    const collectTokens = struct {
+        fn run(body: []const u8, out: *[64]u64) usize {
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i < body.len and n < out.len) {
+                const c = body[i];
+                const is_alpha = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z');
+                const is_digit = (c >= '0' and c <= '9');
+                if (is_alpha) {
+                    const s0 = i;
+                    while (i < body.len and ((body[i] >= 'A' and body[i] <= 'Z') or (body[i] >= 'a' and body[i] <= 'z'))) : (i += 1) {}
+                    const tok = body[s0..i];
+                    if (tok.len >= 4) {
+                        var h: u64 = 0xcbf29ce484222325;
+                        for (tok) |ch| {
+                            const lc: u8 = if (ch >= 'A' and ch <= 'Z') ch + 32 else ch;
+                            h ^= lc;
+                            h *%= 0x100000001b3;
+                        }
+                        var dup = false;
+                        for (out[0..n]) |ex| {
+                            if (ex == h) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            out[n] = h;
+                            n += 1;
+                        }
+                    }
+                } else if (is_digit) {
+                    const s0 = i;
+                    while (i < body.len and (body[i] >= '0' and body[i] <= '9')) : (i += 1) {}
+                    const tok = body[s0..i];
+                    if (tok.len >= 2) {
+                        var h: u64 = 0x84222325cbf29ce4;
+                        for (tok) |ch| {
+                            h ^= ch;
+                            h *%= 0x100000001b3;
+                        }
+                        var dup = false;
+                        for (out[0..n]) |ex| {
+                            if (ex == h) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            out[n] = h;
+                            n += 1;
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            return n;
+        }
+    }.run;
+
+    var old_toks: [64]u64 = undefined;
+    var new_toks: [64]u64 = undefined;
+    const n_old = collectTokens(stripToBody(old_doc), &old_toks);
+    const n_new = collectTokens(stripToBody(new_doc), &new_toks);
+    if (n_old == 0 or n_new == 0) return 0.0;
+    var shared: usize = 0;
+    for (new_toks[0..n_new]) |nt| {
+        for (old_toks[0..n_old]) |ot| {
+            if (nt == ot) {
+                shared += 1;
+                break;
+            }
+        }
+    }
+    const novel_frac = @as(f32, @floatFromInt(n_new - shared)) / @as(f32, @floatFromInt(n_new));
+    const dropped_frac = @as(f32, @floatFromInt(n_old - shared)) / @as(f32, @floatFromInt(n_old));
+    return 0.5 * (novel_frac + dropped_frac);
+}
+
 test "episodic Store: LRU intros eviction, tag lookup, and tag-free content retrieval" {
     const gpa = std.testing.allocator;
     var st = try Store.init(gpa, 2, 128, .intros, .content);
@@ -4409,4 +4565,38 @@ test "episodic Store N40b: prefix-filtered sublinear queryContent matches exact 
     const m_new = st.queryContent("#999999\nReplacement unique chronicle zzz999q");
     try std.testing.expect(m_new != null);
     try std.testing.expectEqual(@as(u32, 950000), m_new.?.tag);
+}
+
+test "episodic Store N42: tag-free querySameSubject, factual divergence, and supersedeSlot" {
+    const gpa = std.testing.allocator;
+    var st = try Store.init(gpa, 16, 256, .intros, .content);
+    defer st.deinit();
+
+    const old_doc = "#000101\nTitle: Alderbrook Observatory\nAlderbrook Observatory is directed by Dr. Helena Vance in Bern since 1998.";
+    const dup_doc = "#000901\nTitle: Alderbrook Observatory\nAlderbrook Observatory is directed by Dr. Helena Vance in Bern since 1998.";
+    const rev_doc = "#000902\nTitle: Alderbrook Observatory\nAlderbrook Observatory is now led by Prof. Kenji Sato in Kyoto after 2024.";
+    const oth_doc = "#000102\nTitle: Zephyr Harbor\nZephyr Harbor handles freight vessels along the northern coastline.";
+
+    try st.add(old_doc, 101, true);
+    try st.add(oth_doc, 102, true);
+
+    // Tier-1 title match finds slot 0 regardless of different world tag (#000902 vs #000101)
+    const sm = st.querySameSubject(rev_doc, 1.5).?;
+    try std.testing.expectEqual(@as(usize, 0), sm.slot);
+    try std.testing.expectEqual(@as(u32, 101), sm.tag);
+    try std.testing.expect(sm.via_title);
+
+    // Factual divergence separates duplicate (~0) from genuine belief revision (>= 0.35)
+    try std.testing.expect(computeFactualDivergence(old_doc, dup_doc) < 0.05);
+    try std.testing.expect(computeFactualDivergence(old_doc, rev_doc) >= 0.35);
+
+    // Supersede slot 0 in place: count stays 2, old tag/facts removed, new tag/facts retrievable
+    try st.supersedeSlot(sm.slot, rev_doc, 902);
+    try std.testing.expectEqual(@as(usize, 2), st.n);
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryTag(101));
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryContent("#999999\ndirected by Dr. Helena Vance"));
+    const m_tag = st.queryTag(902).?;
+    try std.testing.expectEqual(@as(u32, 902), m_tag.tag);
+    const m_cnt = st.queryContent("#999999\nled by Prof. Kenji Sato").?;
+    try std.testing.expectEqual(@as(u32, 902), m_cnt.tag);
 }

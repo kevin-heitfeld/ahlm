@@ -48,6 +48,8 @@ pub const Kernels = struct {
     axpy: Kernel,
     // B-det (hierarchy) kernels
     route_fwd: Kernel,
+    route_utf8_fwd: Kernel,
+    route_utf8_bwd: Kernel,
     route_bwd: Kernel,
     route_bwd_var: Kernel,
     segment_scan: Kernel,

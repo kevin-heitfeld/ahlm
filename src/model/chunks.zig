@@ -154,6 +154,7 @@ const RunSummary = struct {
         seq_len: u32,
         enc_window: u32 = 0,
         mid_window: u32 = 31,
+        dec2_window: u32 = 0,
         dec_window: u32 = 0,
         n_max: u32 = 0,
         n_max2: u32 = 16,
@@ -162,6 +163,8 @@ const RunSummary = struct {
         ratio_weight: f32 = 0,
         ratio_weight2: f32 = 0.03,
         aux: ?@import("auxpred.zig").SummaryAux = null,
+        mem: ?@import("fastmem.zig").SummaryMem = null,
+        moe: ?@import("slowmoe.zig").SummaryMoe = null,
     },
     result: struct { val_bpb: f64 },
 };
@@ -216,6 +219,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
         .dec_layers = m.dec_layers,
         .enc_window = m.enc_window,
         .mid_window = m.mid_window,
+        .dec2_window = m.dec2_window,
         .dec_window = m.dec_window,
         .n_max = m.n_max,
         .n_max2 = m.n_max2,
@@ -225,6 +229,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
         .ratio_weight2 = m.ratio_weight2,
         .seq_len = m.seq_len,
         .aux = try @import("auxpred.zig").SummaryAux.config(m.aux),
+        .mem = @import("fastmem.zig").SummaryMem.toConfig(m.mem),
+        .moe = @import("slowmoe.zig").SummaryMoe.toConfig(m.moe),
     };
     try c.validate();
     const T: usize = c.seq_len;
@@ -288,6 +294,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
                 targets[b * T + t] = src[t];
                 if (t + 1 < T) inputs[b * T + t + 1] = src[t];
             }
+        }
+        if (c.mem.enabled()) {
+            try model.resetMem();
+            model.setMemMode(B, T, true);
         }
         try model.setBatch(inputs, targets);
         try model.forward(false);

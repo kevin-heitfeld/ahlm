@@ -97,6 +97,8 @@ pub const Model = struct {
     dp_extra2: f32 = 0,
     host_counts: []i32,
     host_counts2: []i32,
+    /// N42 optional script-adaptive UTF-8 byte-chunking transition adapter (ASCII locked to 0 -> zero English drift).
+    chunk_utf8: ?*ChunkUtf8Adapter = null,
 
     pub fn init(gpa: std.mem.Allocator, dev: *Device, c: bc.BdetConfig, B: usize) !Model {
         try c.validate();
@@ -125,6 +127,7 @@ pub const Model = struct {
         self.ratio_loss2 = 0;
         self.dp_extra = 0;
         self.dp_extra2 = 0;
+        self.chunk_utf8 = null;
         self.arena = .{ .gpa = gpa, .dev = dev };
         errdefer self.arena.deinit();
         self.k = try ops.Kernels.load(dev, c.headDim());
@@ -146,20 +149,28 @@ pub const Model = struct {
         const dims: stackmod.Dims = .{ .B = B, .T = self.T, .d = d, .H = c.n_heads, .ff = c.d_ff, .rope_base = c.rope_base, .eps = c.eps };
         var w_enc: [64]u32 = @splat(c.enc_window);
         var w_mid: [64]u32 = @splat(c.mid_window);
+        var w_dec2: [64]u32 = @splat(c.effectiveDec2Window());
         var w_dec: [64]u32 = @splat(c.dec_window);
         var w_main: [64]u32 = @splat(std.math.maxInt(u32));
         self.enc = try stackmod.Stack.init(gpa, a, dims, self.lay.enc, w_enc[0..c.enc_layers]);
         errdefer self.enc.deinit(gpa);
         if (c.hasLevel2()) {
             self.enc2 = try stackmod.Stack.init(gpa, a, dims, self.lay.enc2, w_mid[0..c.enc2_layers]);
-            self.dec2 = try stackmod.Stack.init(gpa, a, dims, self.lay.dec2, w_mid[0..c.dec2_layers]);
+            self.dec2 = try stackmod.Stack.init(gpa, a, dims, self.lay.dec2, w_dec2[0..c.dec2_layers]);
         } else {
             self.enc2 = null;
             self.dec2 = null;
         }
         errdefer if (self.enc2) |*e2| e2.deinit(gpa);
         errdefer if (self.dec2) |*d2| d2.deinit(gpa);
-        if (c.mem.enabled()) {
+        if (c.mem.enabled() and c.hasLevel2()) {
+            // N42 Hybrid L1+L2 B-det: global attention at L2 (`main`) + O(Tc1) L1 associative FastMem before `dec2`.
+            self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main, w_main[0..c.main_layers]);
+            self.main_hi = null;
+            self.fm_out = try a.f32s(N * d);
+            self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, N, max_b_alloc, self.lay.mem);
+            self.moe = null;
+        } else if (c.mem.enabled()) {
             const mid = c.mem.insertAfter(c.main_layers);
             self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main[0..mid], w_main[0..mid]);
             if (mid < c.main_layers) {
@@ -375,6 +386,9 @@ pub const Model = struct {
         try dev.gemm(false, false, N, d, d, 1, h, t(P, lay.wq), 0, self.qr);
         try dev.gemm(false, false, N, d, d, 1, h, t(P, lay.wk), 0, self.kr);
         try dev.launch(k.route_fwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qr.ptr, self.kr.ptr, self.prob.ptr, ci(B), ci(T), ci(d) });
+        if (self.chunk_utf8) |ca| if (ca.active) {
+            try dev.launch(k.route_utf8_fwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.inputs.ptr, ca.bias_d.ptr, self.prob.ptr, ci(B), ci(T) });
+        };
         try dev.launch(k.segment_scan, grid1(B, 64), .{ 64, 1, 1 }, 0, .{ self.prob.ptr, self.bnd.ptr, self.cid.ptr, self.cstart.ptr, self.ccount.ptr, ci(B), ci(T), ci(c.n_max) });
         try dev.download(i32, self.host_counts[0..B], self.ccount.slice(0, B));
         var Tc: usize = 1;
@@ -433,7 +447,15 @@ pub const Model = struct {
             try dev.launch(k.ema_fwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ zhat2.ptr, self.prob2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.zs2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
             d2.dims.B = B;
             d2.dims.T = Tc;
-            try dev.launch(k.dechunk_fwd_var, grid1(N1 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.zs2.ptr, self.cid2.ptr, d2.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            if (c.mem.enabled()) {
+                try dev.launch(k.dechunk_fwd_var, grid1(N1 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.zs2.ptr, self.cid2.ptr, self.fm_out.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+                const n_str = @min(self.mem_streams, B);
+                std.debug.assert(B % n_str == 0);
+                const l_seq_c = (B / n_str) * Tc;
+                try self.fm.forwardMasked(dev, k, P, self.fm_out, d2.input(), n_str, l_seq_c, c.eps, self.mem_write, want_grad, self.ccount.ptr, Tc, chunks);
+            } else {
+                try dev.launch(k.dechunk_fwd_var, grid1(N1 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.zs2.ptr, self.cid2.ptr, d2.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            }
             try d2.forward(dev, k, P);
             break :blk_l2 d2.output();
         } else blk_l1: {
@@ -549,6 +571,18 @@ pub const Model = struct {
         const main_out = if (c.hasLevel2()) self.dec2.?.output() else if (self.main_hi) |*mh| mh.output() else if (c.mem.enabled()) self.fm_out else self.main.output();
         const dmain = self.dx.slice(0, B * Tc * d);
         try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ main_out.ptr, self.zs.ptr, self.prob.ptr, self.cstart.ptr, self.ccount.ptr, self.dzs.ptr, dmain.ptr, self.dprob.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+        if (self.chunk_utf8) |ca| if (ca.active) {
+            const nf_u: f64 = @floatFromInt(N);
+            const R_u: f64 = c.target_ratio;
+            const F_u = @as(f64, @floatFromInt(self.chunks)) / nf_u;
+            const dp_extra_u: f32 = if (ca.ratio_weight > 0.0)
+                @floatCast(ca.ratio_weight * R_u / (R_u - 1.0) * ((R_u - 1.0) * F_u - (1.0 - F_u)) / nf_u)
+            else
+                0.0;
+            try dev.launch(k.route_utf8_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
+                self.inputs.ptr, self.prob.ptr, self.dprob.ptr, dp_extra_u, ca.gbias_d.ptr, ci(B), ci(T),
+            });
+        };
         if (c.hasLevel2()) {
             const N1 = B * Tc;
             const Tc2 = self.Tc2;
@@ -556,6 +590,7 @@ pub const Model = struct {
             const d2 = &self.dec2.?;
             const h2 = e2.output();
             try d2.backward(dev, k, P, G, self.ws, dmain);
+            if (c.mem.enabled()) try self.fm.backward(dev, k, P, G, self.fm_out, dmain);
             try dev.zero(f32, self.dprob2.slice(0, N1));
             try dev.zero(f32, self.dzs2.slice(0, B * Tc2 * d));
             try dev.launch(k.dechunk_bwd_var, grid1(N1 * 32, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.zs2.ptr, self.cid2.ptr, self.bnd2.ptr, self.dzs2.ptr, self.dprob2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
@@ -657,10 +692,13 @@ pub const Model = struct {
         if (self.moe == null or self.c.moe.topic_ema <= 0.0) return error.InvalidConfig;
         const mo = &self.moe.?;
         const prev_ad = if (mo.addon) |ad| ad.active else false;
+        const prev_cu = if (self.chunk_utf8) |ca| ca.active else false;
         if (mo.addon) |ad| ad.active = false;
-        defer if (mo.addon) |ad| {
-            ad.active = prev_ad;
-        };
+        self.setChunkUtf8Active(false);
+        defer {
+            if (mo.addon) |ad| ad.active = prev_ad;
+            self.setChunkUtf8Active(prev_cu);
+        }
         mo.capture_topics = out_topics;
         defer mo.capture_topics = null;
 
@@ -826,8 +864,13 @@ pub const Model = struct {
             tg_h[i] = body_bytes[i];
         }
         const prev_ad = if (self.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false;
+        const prev_cu = if (self.chunk_utf8) |ca| ca.active else false;
         self.setAddonActive(false);
-        defer self.setAddonActive(prev_ad);
+        self.setChunkUtf8Active(false);
+        defer {
+            self.setAddonActive(prev_ad);
+            self.setChunkUtf8Active(prev_cu);
+        }
 
         try self.resetMem();
         self.setShape(1, L);
@@ -1000,9 +1043,11 @@ pub const Model = struct {
 
         try dev.gemm(false, false, B_cur, d, d, 1, h, t(P, lay.wq), 0, self.qr);
         try dev.gemm(false, false, B_cur, d, d, 1, h, t(P, lay.wk), 0, self.kr);
+        const utf8_bias_ptr: u64 = if (self.chunk_utf8) |ca| (if (ca.active) ca.bias_d.ptr else 0) else 0;
         try dev.launch(k.bdet_route_step, .{ @intCast(B_cur), 1, 1 }, .{ 32, 1, 1 }, 0, .{
             self.qr.ptr,       self.kr.ptr,       kv.k_prev.ptr, kv.p_step.ptr,
             kv.bnd_step.ptr,   kv.cpos_step.ptr,  kv.ccount.ptr, kv.run_len.ptr,
+            utf8_bias_ptr,     self.inputs.ptr,   kv.tok_prev.ptr,
             ci(B_cur),         ci(pos),           ci(d),         ci(c.n_max),
         });
         try dev.launch(k.bdet_pack_active, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, .{
@@ -1162,6 +1207,130 @@ pub const Model = struct {
             try self.dev.zero(f32, self.grads.slice(dec_off, tail_len));
         }
     }
+    /// N42 attach or toggle script-adaptive UTF-8 byte-chunking adapter (zero-drift on ASCII/English).
+    pub fn setChunkUtf8Adapter(self: *Model, ca: ?*ChunkUtf8Adapter) void {
+        self.chunk_utf8 = ca;
+    }
+
+    pub fn setChunkUtf8Active(self: *Model, on: bool) void {
+        if (self.chunk_utf8) |ca| ca.active = on;
+    }
+};
+
+/// N42 Script-Adaptive Online Byte Chunking Adapter (`16 x 16 = 256` floats, 1 KB):
+/// learns causal UTF-8 byte-class transition logit shifts `bias[cls(b_{t-2}), cls(b_{t-1})]`
+/// online using the exact `dprob` gradient already computed before `main_hi`, with the pure-ASCII
+/// quadrant `(c0 <= 1 && c1 <= 1)` permanently locked at `0.0` (100% zero-drift on English!).
+pub const ChunkUtf8Adapter = struct {
+    dev: *Device,
+    bias_d: Buf,
+    gbias_d: Buf,
+    bias_h: [256]f32 = @splat(0.0),
+    m_h: [256]f32 = @splat(0.0),
+    v_h: [256]f32 = @splat(0.0),
+    step: u64 = 0,
+    lr: f32 = 0.02,
+    clip: f32 = 2.5,
+    ratio_weight: f32 = 0.03,
+    active: bool = true,
+
+    const file_magic = "AHLMUTF8";
+
+    pub fn init(dev: *Device, lr: f32, clip: f32, ratio_weight: f32) !ChunkUtf8Adapter {
+        const bias_d = try dev.alloc(f32, 256);
+        errdefer dev.free(bias_d);
+        const gbias_d = try dev.alloc(f32, 256);
+        errdefer dev.free(gbias_d);
+        try dev.zero(f32, bias_d);
+        try dev.zero(f32, gbias_d);
+        return .{
+            .dev = dev,
+            .bias_d = bias_d,
+            .gbias_d = gbias_d,
+            .lr = lr,
+            .clip = clip,
+            .ratio_weight = ratio_weight,
+        };
+    }
+
+    pub fn deinit(self: *ChunkUtf8Adapter) void {
+        self.dev.free(self.gbias_d);
+        self.dev.free(self.bias_d);
+    }
+
+    pub fn zeroGrads(self: *ChunkUtf8Adapter) !void {
+        try self.dev.zero(f32, self.gbias_d);
+    }
+
+    pub fn optimizerStep(self: *ChunkUtf8Adapter) !void {
+        if (!self.active) return;
+        var g_h: [256]f32 = undefined;
+        try self.dev.download(f32, &g_h, self.gbias_d);
+        var any_nz = false;
+        for (0..16) |c0| {
+            for (0..16) |c1| {
+                const idx = c0 * 16 + c1;
+                if (c0 <= 1 and c1 <= 1) {
+                    g_h[idx] = 0.0;
+                    self.bias_h[idx] = 0.0;
+                    continue;
+                }
+                if (g_h[idx] != 0.0) any_nz = true;
+            }
+        }
+        if (!any_nz) return;
+        self.step += 1;
+        const b1: f32 = 0.9;
+        const b2: f32 = 0.999;
+        const eps: f32 = 1e-8;
+        const s: f32 = @floatFromInt(self.step);
+        const bc1 = 1.0 - std.math.pow(f32, b1, s);
+        const bc2 = 1.0 - std.math.pow(f32, b2, s);
+        for (0..16) |c0| {
+            for (0..16) |c1| {
+                if (c0 <= 1 and c1 <= 1) continue;
+                const idx = c0 * 16 + c1;
+                const g = g_h[idx];
+                if (g == 0.0) continue;
+                self.m_h[idx] = b1 * self.m_h[idx] + (1.0 - b1) * g;
+                self.v_h[idx] = b2 * self.v_h[idx] + (1.0 - b2) * g * g;
+                const mh = self.m_h[idx] / bc1;
+                const vh = self.v_h[idx] / bc2;
+                const upd = self.bias_h[idx] - self.lr * mh / (@sqrt(vh) + eps);
+                self.bias_h[idx] = std.math.clamp(upd, -self.clip, self.clip);
+            }
+        }
+        try self.dev.upload(f32, self.bias_d, &self.bias_h);
+    }
+
+    pub fn maxAbsBias(self: *const ChunkUtf8Adapter) f32 {
+        var m: f32 = 0.0;
+        for (self.bias_h) |v| m = @max(m, @abs(v));
+        return m;
+    }
+
+    pub fn save(self: *const ChunkUtf8Adapter, io: std.Io, dir: std.Io.Dir, filename: []const u8) !void {
+        var buf: [16 + 256 * 4]u8 = undefined;
+        @memcpy(buf[0..8], file_magic);
+        std.mem.writeInt(u32, buf[8..12], 1, .little);
+        std.mem.writeInt(u32, buf[12..16], 256, .little);
+        @memcpy(buf[16..], std.mem.sliceAsBytes(&self.bias_h));
+        try dir.writeFile(io, .{ .sub_path = filename, .data = &buf });
+    }
+
+    pub fn load(dev: *Device, io: std.Io, path: []const u8) !ChunkUtf8Adapter {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .limited(1 << 20));
+        defer std.heap.page_allocator.free(raw);
+        if (raw.len < 16 + 256 * 4 or !std.mem.eql(u8, raw[0..8], file_magic)) return error.BadDataFile;
+        var ca = try ChunkUtf8Adapter.init(dev, 0.02, 2.5, 0.03);
+        errdefer ca.deinit();
+        @memcpy(std.mem.sliceAsBytes(&ca.bias_h), raw[16 .. 16 + 256 * 4]);
+        for (0..2) |c0| for (0..2) |c1| {
+            ca.bias_h[c0 * 16 + c1] = 0.0;
+        };
+        try dev.upload(f32, ca.bias_d, &ca.bias_h);
+        return ca;
+    }
 };
 
 /// Per-stack KV cache and incremental chunking/EMA/topic-EMA state for O(L) autoregressive
@@ -1187,6 +1356,7 @@ pub const KvCache = struct {
     act_cpos: IBuf,
     act_p: Buf,
     n_act: IBuf,
+    tok_prev: IBuf,
     s_topic: []Buf,
     // N31 CPU-side causal 16-bin UTF-8 byte-lead EMA state for KV-decode AddonMoE routing
     sig_ema_h: []f32,
@@ -1222,6 +1392,8 @@ pub const KvCache = struct {
         const act_cpos = try arena.i32s(B_max);
         const act_p = try arena.f32s(B_max);
         const n_act = try arena.i32s(1);
+        const tok_prev = try arena.i32s(B_max);
+        try dev.zero(i32, tok_prev);
         const sig_ema_h = try gpa.alloc(f32, B_max * addonmod.sig_dim);
         errdefer gpa.free(sig_ema_h);
         @memset(sig_ema_h, 0);
@@ -1252,6 +1424,7 @@ pub const KvCache = struct {
             .act_cpos = act_cpos,
             .act_p = act_p,
             .n_act = n_act,
+            .tok_prev = tok_prev,
             .s_topic = s_topic,
             .sig_ema_h = sig_ema_h,
             .sig_act_h = sig_act_h,
@@ -2124,4 +2297,213 @@ test "B-det N25 exact scoped backwardEx matches full backward across 2 main_hi l
             try testing.expectApproxEqAbs(gb_full[l * ad_len + i], gb_chk[i], 1e-5);
         }
     }
+}
+
+test "B-det N42: asymmetric dec2_window matches CPU reference" {
+    var c = ref_bdet.test_config_l2;
+    c.dec2_window = 6; // wider than mid_window (3)
+    try compareWithReference(c);
+}
+
+test "B-det N42: hybrid L2 + L1-FastMem forward and backward gradients match finite differences" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const c: bc.BdetConfig = .{
+        .d_model = 64,
+        .n_heads = 2,
+        .d_ff = 128,
+        .enc_layers = 1,
+        .enc2_layers = 1,
+        .main_layers = 1,
+        .dec2_layers = 1,
+        .dec_layers = 1,
+        .enc_window = 4,
+        .mid_window = 4,
+        .dec2_window = 6,
+        .dec_window = 4,
+        .n_max = 3,
+        .n_max2 = 3,
+        .target_ratio = 2.0,
+        .target_ratio2 = 2.0,
+        .ratio_weight = 0.03,
+        .ratio_weight2 = 0.03,
+        .seq_len = 24,
+        .mem = .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .balance_weight = 0.05, .bal_ema = 1.0, .write_l1 = 0.02, .soft_norm = true, .beta_bias_init = -0.3 },
+    };
+    const B: usize = 2;
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+
+    const p = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p);
+    model.initParams(p, 71);
+    var rng = Rng.init(83);
+    for (p) |*x| x.* += @floatCast((rng.uniform() - 0.5) * 0.06);
+    try model.setParams(p);
+
+    const N = B * c.seq_len;
+    const inputs = try gpa.alloc(i32, N);
+    defer gpa.free(inputs);
+    const targets = try gpa.alloc(i32, N);
+    defer gpa.free(targets);
+    for (0..B) |b| {
+        inputs[b * c.seq_len] = 256;
+        for (0..c.seq_len) |t_| {
+            const sym: i32 = @intCast((b * 29 + t_ * 11 + t_ / 2) % 256);
+            targets[b * c.seq_len + t_] = sym;
+            if (t_ + 1 < c.seq_len) inputs[b * c.seq_len + t_ + 1] = sym;
+        }
+    }
+    const losses = try gpa.alloc(f32, N);
+    defer gpa.free(losses);
+
+    model.setShape(B, c.seq_len);
+    model.setMemMode(B, c.seq_len, true);
+    try model.resetMem();
+    try model.setBatch(inputs, targets);
+    try model.forward(true);
+    try model.backward();
+    const grads = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(grads);
+    try model.getGrads(grads);
+
+    const evalLoss = struct {
+        fn f(m: *Model, params_h: []const f32, loss_h: []f32) !f64 {
+            try m.setParams(params_h);
+            try m.resetMem();
+            try m.forward(false);
+            try m.getLosses(loss_h);
+            var ce: f64 = 0;
+            for (loss_h) |x| ce += x;
+            ce /= @floatFromInt(loss_h.len);
+            const bal = try m.memBalanceLoss();
+            const mb = try m.memMeanBeta();
+            return ce + bal + @as(f64, m.c.mem.write_l1) * mb;
+        }
+    }.f;
+
+    const mp = model.lay.mem;
+    const check_tensors = [_]Tensor{ mp.gn, mp.wq, mp.wk, mp.wv, mp.wb, mp.bb, mp.go, mp.wo, mp.wr };
+    const eps: f32 = 1e-3;
+    for (check_tensors) |ten| {
+        if (ten.len() == 0) continue;
+        const idx = ten.off + @min(ten.len() - 1, 2);
+        const orig = p[idx];
+        p[idx] = orig + eps;
+        const lp = try evalLoss(&model, p, losses);
+        p[idx] = orig - eps;
+        const lm = try evalLoss(&model, p, losses);
+        p[idx] = orig;
+        const fd = (lp - lm) / (2.0 * @as(f64, eps));
+        const ana: f64 = grads[idx];
+        try testing.expectApproxEqAbs(fd, ana, 2e-2 * @max(@abs(fd), @abs(ana)) + 2e-4);
+    }
+}
+
+test "B-det N42: ChunkUtf8Adapter locks ASCII at zero drift, matches KV decode, and updates non-ASCII transitions" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const c: bc.BdetConfig = .{
+        .d_model = 64,
+        .n_heads = 2,
+        .d_ff = 128,
+        .enc_layers = 1,
+        .main_layers = 2,
+        .dec_layers = 1,
+        .enc_window = 5,
+        .dec_window = 5,
+        .n_max = 4,
+        .target_ratio = 3.0,
+        .ratio_weight = 0.03,
+        .seq_len = 24,
+        .mem = .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .layer = 1 },
+        .moe = .{ .experts = 4, .topk = 2, .d_exp = 32 },
+    };
+    var model = try Model.init(gpa, &dev, c, 1);
+    defer model.deinit();
+    const p = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p);
+    model.initParams(p, 91);
+    try model.setParams(p);
+
+    var ca = try ChunkUtf8Adapter.init(&dev, 0.05, 2.5, 0.03);
+    defer ca.deinit();
+    // Seed non-ASCII transition bias (e.g. Cyrillic lead 0xD0..0xD1 = class 7 -> continuation 0x80..0x8F = class 2)
+    ca.bias_h[7 * 16 + 2] = -1.2;
+    ca.bias_h[2 * 16 + 7] = 1.4;
+    try dev.upload(f32, ca.bias_d, &ca.bias_h);
+
+    // 1. Pure ASCII text: enabling ChunkUtf8Adapter produces IDENTICALLY ZERO drift
+    const ascii_txt = "The quick brown fox jump";
+    var in_a: [24]i32 = undefined;
+    var tg_a: [24]i32 = undefined;
+    in_a[0] = 256;
+    for (0..24) |i| {
+        tg_a[i] = ascii_txt[i];
+        if (i + 1 < 24) in_a[i + 1] = ascii_txt[i];
+    }
+    var loss_off: [24]f32 = undefined;
+    var loss_on: [24]f32 = undefined;
+    try model.resetMem();
+    model.setShape(1, 24);
+    model.setMemMode(1, 24, false);
+    try model.setBatch(&in_a, &tg_a);
+    model.setChunkUtf8Adapter(null);
+    try model.forward(false);
+    try model.getLosses(&loss_off);
+
+    model.setChunkUtf8Adapter(&ca);
+    try model.forward(false);
+    try model.getLosses(&loss_on);
+    for (loss_off, loss_on) |a, b| try testing.expectEqual(a, b);
+
+    // 2. Non-ASCII UTF-8 text (Russian Cyrillic): forward matches incremental KV decode step-for-step!
+    const ru_txt = "Привет мир тест!"; // >= 24 UTF-8 bytes
+    var in_r: [24]i32 = undefined;
+    var tg_r: [24]i32 = undefined;
+    in_r[0] = 256;
+    for (0..24) |i| {
+        tg_r[i] = ru_txt[i];
+        if (i + 1 < 24) in_r[i + 1] = ru_txt[i];
+    }
+    try model.resetMem();
+    try model.setBatch(&in_r, &tg_r);
+    try model.forward(false);
+    var logits_full: [24 * 256]f32 = undefined;
+    try dev.download(f32, &logits_full, model.logits.slice(0, 24 * 256));
+
+    var kv = try KvCache.init(gpa, &dev, &model, 1, 24);
+    defer kv.deinit();
+    var logits_step: [256]f32 = undefined;
+    for (0..24) |pos| {
+        var tok = [_]i32{in_r[pos]};
+        try model.forwardDecodeStep(&kv, 1, pos, &tok, false);
+        try dev.download(f32, &logits_step, model.logits.slice(0, 256));
+        for (0..256) |v| {
+            try testing.expectApproxEqAbs(logits_full[pos * 256 + v], logits_step[v], 2e-4);
+        }
+    }
+
+    // 3. Scoped `.main_moe` backward populates non-ASCII gradients only, and optimizerStep leaves ASCII locked at 0.0
+    try model.resetMem();
+    try model.setBatch(&in_r, &tg_r);
+    try model.forward(true);
+    try ca.zeroGrads();
+    try model.backwardEx(.main_moe, false);
+    var g_h: [256]f32 = undefined;
+    try dev.download(f32, &g_h, ca.gbias_d);
+    for (0..2) |c0| for (0..2) |c1| try testing.expectEqual(@as(f32, 0.0), g_h[c0 * 16 + c1]);
+    var non_ascii_g: f32 = 0;
+    for (g_h) |v| non_ascii_g += @abs(v);
+    try testing.expect(non_ascii_g > 1e-6);
+
+    try ca.optimizerStep();
+    try testing.expectEqual(@as(u64, 1), ca.step);
+    for (0..2) |c0| for (0..2) |c1| try testing.expectEqual(@as(f32, 0.0), ca.bias_h[c0 * 16 + c1]);
 }

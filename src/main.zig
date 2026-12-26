@@ -77,8 +77,11 @@ const usage =
     \\           --epi-cap N (0: off)  --epi-bytes B (256)  --epi-policy intros|fifo (intros)
     \\           --epi-key tag|content|tag_or_content|embed|sem_lex|ent_sem (tag)  --epi-gate-fm
     \\           --epi-moe-scale X (1.0)  --epi-delta-alpha X (1.0)  --epi-copy-anchor
-    \\           --revision-unstiff X (0.0)  --revision-unlearn X (0.0)  --bridge-consolidate
-    \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.45)
+    \\           --revision-unstiff X (0.0)  --revision-unlearn X (0.0)  --bridge-consolidate  --sleep-rationale
+    \\           --auto-contradict  --auto-contradict-ignore-tag  --auto-contradict-div X (0.20)  --auto-contradict-surp X (1.5)
+    \\           --auto-plasticity  --auto-kl-target X (0.015)  --auto-lr-min X (0.25)  --auto-lr-max X (1.5)
+    \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.45)  --addon-dynamic  --addon-merge-sim S (0.55)  --addon-recycle-max N (2)
+    \\           --chunk-utf8-adapt  --chunk-utf8-lr X (0.02)  --chunk-utf8-ratio-weight X (0.03)
     \\           --addon-gate-lo L (0.35)  --addon-gate-hi H (0.60)  --addon-clip C (0.05)  --addon-lr-scale S (4.0)
     \\           --addon-no-center  --addon-zscore  --addon-id-norm X (0.0)  --addon-route-id-norm X (-1: inherit)
     \\           --addon-sig-power P (0.0)  --addon-claim-bpb B (0.0)  --addon-fork-bpb B (0.0)  --addon-slot-stiff X (0.0)
@@ -92,6 +95,7 @@ const usage =
     \\           [--epi-embed-thresh X]  [--epi-ent-thresh X (1.75)]  [--epi-ent-cos X (0.35)]
     \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]  [--epi-z-fusion]  [--epi-z-admit X (0.0)]  [--epi-hops K (1..4)]  [--epi-hops-adaptive]
     \\           [--epi-task-b-tagfree]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
+    \\           [--self-recall-bytes N (0: off)]  [--self-recall-mode prose|rationale (prose)]  [--self-recall-min-lift X (0.0)]
     \\  keyer-train  train N21/N22/N32/N35 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
     \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-chunks K (0: doc-mean, >0: MaxSim chunks)]  [--keyer-no-qa-views]  [--keyer-strip-templates]
@@ -166,7 +170,7 @@ const usage =
     \\         --window W (encoder/decoder attention window, default 31) --n-max N (default 16)
     \\         --target-ratio R (bytes per chunk, default 4) --ratio-weight X (default 0.03)
     \\         Level-2 recursive hierarchy (optional, L=2 when --enc2-layers > 0 and --dec2-layers > 0):
-    \\         --enc2-layers N --dec2-layers N (default: 0 0) --mid-window W (L1-chunk window, default 31)
+    \\         --enc2-layers N --dec2-layers N (default: 0 0) --mid-window W (L1-chunk window, default 31) --dec2-window W (0: inherit --mid-window)
     \\         --n-max2 N (max L1 chunks per L2 chunk, default 16) --target-ratio2 R (4) --ratio-weight2 X (0.03)
     \\  Auxiliary latent prediction (Architecture A, flat and B-det; auxpred.zig):
     \\         --aux-horizons LIST (e.g. 1,2,4: rows ahead; B-det rows are chunks, flat rows
@@ -205,7 +209,7 @@ const usage =
     \\           predicted from its latent, context and position only)
     \\         --dec-segment W (segment-masked decoder: current segment plus W earlier positions)
     \\         --oracle-level L (diagnostic: posterior boundaries = true ends of level L, 1-3)
-    \\         --sf-horizon H (boundary gradient: score function with an H-byte reward; 0 = ST)
+    \\         --sf-horizon H (boundary gradient: score function with an H-byte reward; 0 = ST)  --sf-no-fb-tax (exclude free-bits floor slack from SF reward)
     \\         --oracle-until F (oracle for this fraction of steps while q imitates it, then free)
     \\         --ends-from RUN (like --oracle-level, but the ends of runs/RUN/{train,val}.ends,
     \\           e.g. from `entropy`: unsupervised warm start with --oracle-until F)
@@ -268,6 +272,7 @@ const Args = struct {
     dec_layers: u32 = 1,
     window: u32 = 31,
     mid_window: u32 = 31,
+    dec2_window: u32 = 0,
     n_max: u32 = 16,
     n_max2: u32 = 16,
     target_ratio: f32 = 4,
@@ -305,6 +310,7 @@ const Args = struct {
     oracle_level: u8 = 0,
     oracle_until: f32 = 0,
     sf_horizon: u32 = 0,
+    sf_no_fb_tax: bool = false,
     contexts: []const u8 = "1,4,16,64,256,1024",
     lags: []const u8 = "0,1,2,3,4,8,16,64",
     samples: []const u8 = "1,16,128",
@@ -426,10 +432,23 @@ const Args = struct {
     sleep_pin_all: bool = false,
     ctx_distill_bridge: bool = false,
     sleep_tagfree_chain: bool = false,
+    sleep_rationale: bool = false,
     self_recall_hops: usize = 0,
     self_recall_bytes: usize = 128,
     self_recall_blend: f32 = 0.5,
     self_recall_min_lift: f32 = 0.0,
+    self_recall_mode: []const u8 = "prose",
+    auto_contradict: bool = false,
+    auto_contradict_ignore_tag: bool = false,
+    auto_contradict_div: f32 = 0.18,
+    auto_contradict_surp: f32 = 0.65,
+    auto_plasticity: bool = false,
+    auto_kl_target: f32 = 0.018,
+    auto_lr_min: f32 = 0.45,
+    auto_lr_max: f32 = 1.50,
+    chunk_utf8_adapt: bool = false,
+    chunk_utf8_lr: f32 = 0.02,
+    chunk_utf8_ratio_weight: f32 = 0.03,
     epi_hops: usize = 1,
     epi_hops_adaptive: bool = false,
     bridge_consolidate: bool = false,
@@ -467,6 +486,9 @@ const Args = struct {
     addon_claim_bpb: f32 = 0.0,
     addon_fork_bpb: f32 = 0.0,
     addon_slot_stiff: f32 = 0.0,
+    addon_dynamic: bool = false,
+    addon_merge_sim: f32 = 0.65,
+    addon_recycle_max: u32 = 6,
     batch_given: bool = false,
     steps_given: bool = false,
     cue_bytes_given: bool = false,
@@ -640,6 +662,34 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.sleep_tagfree_chain = true;
             continue;
         }
+        if (std.mem.eql(u8, opt, "--sleep-rationale")) {
+            a.sleep_rationale = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--auto-contradict")) {
+            a.auto_contradict = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--auto-contradict-ignore-tag")) {
+            a.auto_contradict_ignore_tag = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--auto-plasticity")) {
+            a.auto_plasticity = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--addon-dynamic")) {
+            a.addon_dynamic = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--sf-no-fb-tax")) {
+            a.sf_no_fb_tax = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--chunk-utf8-adapt")) {
+            a.chunk_utf8_adapt = true;
+            continue;
+        }
         if (std.mem.eql(u8, opt, "--epi-hops-adaptive")) {
             a.epi_hops_adaptive = true;
             continue;
@@ -759,6 +809,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.window = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--mid-window")) {
             a.mid_window = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--dec2-window")) {
+            a.dec2_window = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--n-max")) {
             a.n_max = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--n-max2")) {
@@ -995,6 +1047,22 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.self_recall_blend = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--self-recall-min-lift")) {
             a.self_recall_min_lift = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--self-recall-mode")) {
+            a.self_recall_mode = val;
+        } else if (std.mem.eql(u8, opt, "--auto-contradict-div")) {
+            a.auto_contradict_div = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--auto-contradict-surp")) {
+            a.auto_contradict_surp = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--auto-kl-target")) {
+            a.auto_kl_target = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--auto-lr-min")) {
+            a.auto_lr_min = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--auto-lr-max")) {
+            a.auto_lr_max = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--chunk-utf8-lr")) {
+            a.chunk_utf8_lr = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--chunk-utf8-ratio-weight")) {
+            a.chunk_utf8_ratio_weight = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-hops")) {
             a.epi_hops = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
@@ -1051,6 +1119,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.addon_fork_bpb = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-slot-stiff")) {
             a.addon_slot_stiff = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-merge-sim")) {
+            a.addon_merge_sim = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--addon-recycle-max")) {
+            a.addon_recycle_max = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--cue-bytes")) {
             a.cue_bytes = try parseInt(usize, opt, val);
             a.cue_bytes_given = true;
@@ -1270,6 +1342,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .dec_layers = args.dec_layers,
                 .enc_window = args.window,
                 .mid_window = args.mid_window,
+                .dec2_window = args.dec2_window,
                 .dec_window = args.window,
                 .n_max = args.n_max,
                 .n_max2 = args.n_max2,
@@ -1360,6 +1433,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .ends_from = args.ends_from,
                 .release_over = args.release_over,
                 .sf_horizon = args.sf_horizon,
+                .sf_no_fb_tax = args.sf_no_fb_tax,
                 .beta_z = args.beta_z,
             },
         }, out);
@@ -1566,6 +1640,10 @@ pub fn main(init: std.process.Init) !u8 {
             .router_clip = args.router_clip,
             .revision_unstiff = args.revision_unstiff,
             .revision_unlearn = args.revision_unlearn,
+            .auto_contradict = args.auto_contradict,
+            .auto_contradict_ignore_tag = args.auto_contradict_ignore_tag,
+            .auto_contradict_div = args.auto_contradict_div,
+            .auto_contradict_surp = args.auto_contradict_surp,
             .bridge_consolidate = args.bridge_consolidate,
             .bridge_semantic = args.bridge_semantic,
             .epi_keyer = args.epi_keyer,
@@ -1589,6 +1667,14 @@ pub fn main(init: std.process.Init) !u8 {
             .sleep_pin_all = args.sleep_pin_all,
             .ctx_distill_bridge = args.ctx_distill_bridge,
             .sleep_tagfree_chain = args.sleep_tagfree_chain,
+            .sleep_rationale = args.sleep_rationale,
+            .auto_plasticity = args.auto_plasticity,
+            .auto_kl_target = args.auto_kl_target,
+            .auto_lr_min = args.auto_lr_min,
+            .auto_lr_max = args.auto_lr_max,
+            .chunk_utf8_adapt = args.chunk_utf8_adapt,
+            .chunk_utf8_lr = args.chunk_utf8_lr,
+            .chunk_utf8_ratio_weight = args.chunk_utf8_ratio_weight,
             .addon = .{
                 .experts = args.addon_experts,
                 .rank = args.addon_rank,
@@ -1605,6 +1691,9 @@ pub fn main(init: std.process.Init) !u8 {
                 .claim_bpb = args.addon_claim_bpb,
                 .fork_bpb = args.addon_fork_bpb,
                 .slot_stiff = args.addon_slot_stiff,
+                .dynamic_slots = args.addon_dynamic,
+                .merge_sim = args.addon_merge_sim,
+                .recycle_max_uses = args.addon_recycle_max,
             },
         }, out);
         return 0;
@@ -1655,6 +1744,10 @@ pub fn main(init: std.process.Init) !u8 {
             .self_recall_bytes = args.self_recall_bytes,
             .self_recall_blend = args.self_recall_blend,
             .self_recall_min_lift = args.self_recall_min_lift,
+            .self_recall_mode = std.meta.stringToEnum(recall.SelfRecallMode, args.self_recall_mode) orelse {
+                std.log.err("unknown --self-recall-mode '{s}' (prose | rationale)", .{args.self_recall_mode});
+                return 2;
+            },
             .seed = args.seed,
             .tf32 = args.tf32,
             .fp16 = args.fp16,

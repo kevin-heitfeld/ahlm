@@ -757,6 +757,17 @@ pub const Options = struct {
     /// N22 active parametric unlearning weight on belief revisions (`0` = off): when a seen world
     /// receives a revision intro, distill stale `v1` (`old_ep` or `0 B` contrastive self-dream) back to `θ_0`.
     revision_unlearn: f32 = 0.0,
+    /// N42 Autonomous, 100% tag-free contradiction detection: at ingestion, query `EpisodicStore` by subject/title/entity
+    /// (ignoring world tags), filter duplicates via factual token divergence, verify conflict via causal in-context
+    /// surprisal `topQ_bpb(new | old; θ_0) >= auto_contradict_surp`, and automatically supersede + trigger belief revision.
+    auto_contradict: bool = false,
+    /// N42 strict ablation flag: disable world-ID (`seen_world_idx`) revision detection altogether so 100% of revisions
+    /// must be discovered autonomously from content alone.
+    auto_contradict_ignore_tag: bool = false,
+    /// N42 minimum symmetric factual token divergence in `[0, 1]` to separate updates from duplicates (default `0.18`).
+    auto_contradict_div: f32 = 0.18,
+    /// N42 minimum causal in-context top-quartile surprisal `topQ_bpb(new | old; θ_0)` confirming conflict (default `0.65`, `0` = lexical only).
+    auto_contradict_surp: f32 = 0.65,
     /// N37 sleep-time parametric bridge-dreaming consolidation & ripple unlearning: during consolidation
     /// with `EpisodicStore`, link `cur` (and superseded `old_ep` on revisions) to tag-free forward-bridged
     /// episodes (`A -> B` and `A -> B -> C`) so `SlowMoE` consolidates & revises multi-hop facts parametrically.
@@ -809,6 +820,27 @@ pub const Options = struct {
     /// N41b compile tag-free (`#000000\nTitle: <A>\n`) full deductive multi-hop chains `<A_s1> <B_s1> <C_s1>`
     /// (and tag-free single-episode views on unbridged intros) into `SlowMoE` so tag-free test-time self-recall hits consolidated experts.
     sleep_tagfree_chain: bool = false,
+    /// N42 Sleep-Time Grounded Rationale Distillation: rewrite verified synthesized QAs into tag-free
+    /// `#000000\nQuestion: <Q>\nRecall: <Fact A; Fact B[; Fact C]>\nAnswer: <A>\n` traces distilled from the
+    /// in-context teacher so closed-book `--self-recall-mode rationale` emits high-lift associative traces.
+    sleep_rationale: bool = false,
+    /// N42 KL- & calibration-governed self-regulating meta-plasticity controller: monitors live
+    /// anchor-row KL (`A_anc > 0`) at zero extra forward cost and automatically adapts per-cycle
+    /// consolidation LR (`[auto_lr_min, auto_lr_max]`) and step count across short & long streams.
+    auto_plasticity: bool = false,
+    /// N42 target live anchor KL (nats/byte) governing meta-plasticity damping vs boost (default `0.018`).
+    auto_kl_target: f32 = 0.018,
+    /// N42 minimum adaptive LR multiplier when anchor KL exceeds target (default `0.45`).
+    auto_lr_min: f32 = 0.45,
+    /// N42 maximum adaptive LR multiplier when anchor KL has headroom (default `1.50`).
+    auto_lr_max: f32 = 1.50,
+    /// N42 script-adaptive online byte chunking (`16 x 16` UTF-8 byte-class transition logit adapter,
+    /// pure-ASCII quadrant permanently locked at `0.0` -> zero English drift).
+    chunk_utf8_adapt: bool = false,
+    /// N42 learning rate for `ChunkUtf8Adapter` AdamW updates (default `0.02`).
+    chunk_utf8_lr: f32 = 0.02,
+    /// N42 ratio-loss regularization weight toward `target_ratio` on non-Latin UTF-8 bytes (default `0.03`).
+    chunk_utf8_ratio_weight: f32 = 0.03,
     /// N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`, `experts = 0` = off).
     addon: addonmod.AddonConfig = .{},
 };
@@ -827,6 +859,65 @@ const EvictItem = struct {
 };
 
 const EvictDecision = enum { accept, skip_low_hits, skip_low_surp };
+
+/// N42 Self-Regulating Meta-Plasticity Controller: tracks live anchor KL divergence across
+/// consolidation cycles and dynamically modulates `(lr_mult, eff_steps)` to maximize plasticity
+/// on high-value novel/multi-hop/revision cycles while automatically throttling long streams
+/// whenever anchor drift pressure rises above `kl_target`.
+const MetaPlasticityController = struct {
+    kl_ema: f64 = 0.0,
+    lr_mult: f32 = 1.0,
+    lr_mult_min_seen: f32 = 1.0,
+    lr_mult_max_seen: f32 = 1.0,
+    lr_mult_sum: f64 = 0.0,
+    steps_sum: u64 = 0,
+    n_cycles: u64 = 0,
+    n_obs: u64 = 0,
+
+    const Plan = struct { lr_mult: f32, steps: usize };
+
+    fn planCycle(self: *MetaPlasticityController, base_steps: usize, high_value: bool, is_evict: bool, kl_target: f32, lr_min: f32, lr_max: f32, stiff_free_frac: f64) Plan {
+        var mult = std.math.clamp(self.lr_mult, lr_min, lr_max);
+        // Gentle saturation relief when almost all SlowMoE experts are stiffened yet anchor KL has headroom
+        if (self.n_obs >= 4 and stiff_free_frac < 0.05 and self.kl_ema < @as(f64, kl_target) * 0.70) {
+            mult = @min(lr_max, mult * 1.08);
+        }
+        var eff_steps = base_steps;
+        if (self.n_obs >= 2 and kl_target > 0.0) {
+            const ratio = self.kl_ema / @as(f64, kl_target);
+            if (ratio > 1.25 and !is_evict) {
+                const min_s = @max(@as(usize, 2), base_steps / 2);
+                const scaled: usize = @intFromFloat(@round(@as(f64, @floatFromInt(base_steps)) / @min(ratio, 2.0)));
+                eff_steps = std.math.clamp(scaled, min_s, base_steps);
+            } else if (high_value and ratio < 0.60) {
+                eff_steps = @min(base_steps + 2, @as(usize, 10));
+            }
+        }
+        self.lr_mult_min_seen = @min(self.lr_mult_min_seen, mult);
+        self.lr_mult_max_seen = @max(self.lr_mult_max_seen, mult);
+        self.lr_mult_sum += mult;
+        self.steps_sum += eff_steps;
+        self.n_cycles += 1;
+        return .{ .lr_mult = mult, .steps = @max(@as(usize, 1), eff_steps) };
+    }
+
+    fn observeAnchorKl(self: *MetaPlasticityController, kl_anc: f64, kl_target: f32, lr_min: f32, lr_max: f32) void {
+        if (!std.math.isFinite(kl_anc) or kl_anc < 0.0 or kl_target <= 0.0) return;
+        if (self.n_obs == 0) {
+            self.kl_ema = kl_anc;
+        } else {
+            self.kl_ema = 0.85 * self.kl_ema + 0.15 * kl_anc;
+        }
+        self.n_obs += 1;
+        const tgt: f64 = kl_target;
+        if (self.kl_ema > tgt) {
+            const damp: f32 = @floatCast(std.math.clamp(tgt / self.kl_ema, 0.86, 0.98));
+            self.lr_mult = std.math.clamp(self.lr_mult * damp, lr_min, lr_max);
+        } else if (self.kl_ema < 0.75 * tgt) {
+            self.lr_mult = std.math.clamp(self.lr_mult * 1.04, lr_min, lr_max);
+        }
+    }
+};
 
 fn decideEvictConsolidation(access_hits: u32, min_hits: u32, surp_bpb: f32, surp_thresh: f32) EvictDecision {
     if (min_hits > 0 and access_hits < min_hits) return .skip_low_hits;
@@ -1035,6 +1126,121 @@ fn fillTagFreeDeductiveSlice(src_a: []const u8, opt_b1: ?[]const u8, opt_b2: ?[]
     const cb = @min(b1_body.len, L_rep -| pos);
     @memcpy(dst[pos .. pos + cb], b1_body[0..cb]);
     return prompt_len;
+}
+
+/// N42 build a concise single-line grounded associative rationale `<A_s1>[; <B_s1>[; <C_s1>]]`
+/// from source passage(s) for Sleep-Time Rationale Distillation (`--sleep-rationale`).
+fn buildGroundedRationale(src_a: []const u8, opt_b1: ?[]const u8, opt_b2: ?[]const u8, out: []u8) usize {
+    if (out.len < 16) return 0;
+    const copySingleLine = struct {
+        fn run(src: []const u8, dst: []u8) usize {
+            var n: usize = 0;
+            var prev_sp = true;
+            for (src) |ch| {
+                if (n >= dst.len) break;
+                const c: u8 = if (ch == '\n' or ch == '\r' or ch == '\t') ' ' else ch;
+                if (c == ' ') {
+                    if (prev_sp) continue;
+                    prev_sp = true;
+                } else {
+                    prev_sp = false;
+                }
+                dst[n] = c;
+                n += 1;
+            }
+            while (n > 0 and dst[n - 1] == ' ') n -= 1;
+            return n;
+        }
+    }.run;
+
+    var pos: usize = 0;
+    const a_body = extractBodyAfterTitle(src_a);
+    if (opt_b1 == null) {
+        const s_a = extractFirstSentence(a_body, out.len);
+        return copySingleLine(s_a, out);
+    }
+    const b1_body = extractBodyAfterTitle(opt_b1.?);
+    if (opt_b2) |b2| {
+        const b2_body = extractBodyAfterTitle(b2);
+        const cap_each = @max(@as(usize, 24), (out.len -| 4) / 3);
+        pos += copySingleLine(extractFirstSentence(a_body, cap_each), out[pos .. pos + @min(cap_each, out.len -| pos)]);
+        if (pos + 2 < out.len and pos > 0) {
+            out[pos] = ';';
+            out[pos + 1] = ' ';
+            pos += 2;
+        }
+        pos += copySingleLine(extractFirstSentence(b1_body, cap_each), out[pos .. pos + @min(cap_each, out.len -| pos)]);
+        if (pos + 2 < out.len and pos > 0) {
+            out[pos] = ';';
+            out[pos + 1] = ' ';
+            pos += 2;
+        }
+        pos += copySingleLine(extractFirstSentence(b2_body, out.len -| pos), out[pos..out.len]);
+        return pos;
+    }
+    const cap_half = @max(@as(usize, 28), (out.len -| 2) / 2);
+    pos += copySingleLine(extractFirstSentence(a_body, cap_half), out[pos .. pos + @min(cap_half, out.len -| pos)]);
+    if (pos + 2 < out.len and pos > 0) {
+        out[pos] = ';';
+        out[pos + 1] = ' ';
+        pos += 2;
+    }
+    pos += copySingleLine(extractFirstSentence(b1_body, out.len -| pos), out[pos..out.len]);
+    return pos;
+}
+
+const RationaleSpans = struct {
+    recall_start: usize,
+    ans_start: usize,
+    ans_end: usize,
+};
+
+/// N42 rewrite a verified synthesized QA into a tag-free aligned rationale sequence:
+///   `#000000\nQuestion: <Q>\nRecall: <rationale>\nAnswer: <A>\n`
+/// padded to `L_rep` bytes, returning `{ recall_start, ans_start, ans_end }`.
+fn buildRationaleSeq(cand_qa: []const u8, ans_start: usize, ans_end: usize, rationale: []const u8, L_rep: usize, out_seq: []u8) ?RationaleSpans {
+    if (rationale.len < 8 or ans_end <= ans_start or ans_end > cand_qa.len) return null;
+    const q_pos = std.mem.indexOf(u8, cand_qa[0..ans_start], "Question: ") orelse return null;
+    const q_start = q_pos + "Question: ".len;
+    const a_rel = std.mem.indexOfPos(u8, cand_qa[0..ans_start], q_start, "\nAnswer: ") orelse return null;
+    const q_text = trimRightWs(cand_qa[q_start..a_rel]);
+    const ans_text = trimRightWs(cand_qa[ans_start..ans_end]);
+    if (q_text.len < 8 or ans_text.len < 2) return null;
+
+    const pfx = "#000000\nQuestion: ";
+    const mid_r = "\nRecall: ";
+    const mid_a = "\nAnswer: ";
+    const fixed_len = pfx.len + q_text.len + mid_r.len + mid_a.len + ans_text.len + 1;
+    if (fixed_len + 20 > L_rep or L_rep > out_seq.len) return null;
+
+    const max_rat = L_rep - fixed_len;
+    var r_len = @min(rationale.len, max_rat);
+    if (r_len < rationale.len) {
+        var sp = r_len;
+        while (sp > 20 and rationale[sp - 1] != ' ') : (sp -= 1) {}
+        if (sp > 20) r_len = sp - 1;
+    }
+    if (r_len < 12) return null;
+
+    @memset(out_seq[0..L_rep], ' ');
+    var p: usize = 0;
+    @memcpy(out_seq[p .. p + pfx.len], pfx);
+    p += pfx.len;
+    @memcpy(out_seq[p .. p + q_text.len], q_text);
+    p += q_text.len;
+    @memcpy(out_seq[p .. p + mid_r.len], mid_r);
+    p += mid_r.len;
+    const recall_start = p;
+    @memcpy(out_seq[p .. p + r_len], rationale[0..r_len]);
+    p += r_len;
+    @memcpy(out_seq[p .. p + mid_a.len], mid_a);
+    p += mid_a.len;
+    const new_ans_start = p;
+    @memcpy(out_seq[p .. p + ans_text.len], ans_text);
+    p += ans_text.len;
+    const new_ans_end = p;
+    if (p < L_rep) out_seq[p] = '\n';
+    return .{ .recall_start = recall_start, .ans_start = new_ans_start, .ans_end = new_ans_end };
 }
 
 /// Build compact tag-free in-context teacher prefix `[A]`, `[A\n\nB]`, or `[A\n\nB\n\nC]` into `out` (stripping `(Part N)`).
@@ -1586,17 +1792,24 @@ fn Driver(comptime M: type) type {
                             const saved_p = self.model.params;
                             const saved_p16 = self.model.opt.params_f16;
                             const saved_ad = if (comptime M == bdet.Model) (if (self.model.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false) else false;
+                            const saved_cu = if (comptime M == bdet.Model) (if (self.model.chunk_utf8) |ca| ca.active else false) else false;
                             if (ref_params) |rp| {
                                 self.model.params = rp;
                                 self.model.opt.params_f16 = ref_params_f16;
                                 if (ref_params_f16.ptr != 0) self.model.dev.bindParamsShadow(rp, ref_params_f16);
-                                if (comptime M == bdet.Model) self.model.setAddonActive(false);
+                                if (comptime M == bdet.Model) {
+                                    self.model.setAddonActive(false);
+                                    self.model.setChunkUtf8Active(false);
+                                }
                             }
                             defer if (ref_params != null) {
                                 self.model.params = saved_p;
                                 self.model.opt.params_f16 = saved_p16;
                                 if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
-                                if (comptime M == bdet.Model) self.model.setAddonActive(saved_ad);
+                                if (comptime M == bdet.Model) {
+                                    self.model.setAddonActive(saved_ad);
+                                    self.model.setChunkUtf8Active(saved_cu);
+                                }
                             };
                             try self.model.forwardDecodeStep(kv_ref.?, bc, pos, step_toks[0..bc], false);
                             if (pos >= prompt_len) {
@@ -1646,17 +1859,24 @@ fn Driver(comptime M: type) type {
                             const saved_p = self.model.params;
                             const saved_p16 = self.model.opt.params_f16;
                             const saved_ad = if (comptime M == bdet.Model) (if (self.model.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false) else false;
+                            const saved_cu = if (comptime M == bdet.Model) (if (self.model.chunk_utf8) |ca| ca.active else false) else false;
                             if (ref_params) |rp| {
                                 self.model.params = rp;
                                 self.model.opt.params_f16 = ref_params_f16;
                                 if (ref_params_f16.ptr != 0) self.model.dev.bindParamsShadow(rp, ref_params_f16);
-                                if (comptime M == bdet.Model) self.model.setAddonActive(false);
+                                if (comptime M == bdet.Model) {
+                                    self.model.setAddonActive(false);
+                                    self.model.setChunkUtf8Active(false);
+                                }
                             }
                             defer if (ref_params != null) {
                                 self.model.params = saved_p;
                                 self.model.opt.params_f16 = saved_p16;
                                 if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
-                                if (comptime M == bdet.Model) self.model.setAddonActive(saved_ad);
+                                if (comptime M == bdet.Model) {
+                                    self.model.setAddonActive(saved_ad);
+                                    self.model.setChunkUtf8Active(saved_cu);
+                                }
                             };
                             try self.model.resetMem();
                             self.model.setMemMode(bc, seq, false);
@@ -1690,6 +1910,7 @@ fn Driver(comptime M: type) type {
             n_rej_conf: usize = 0,
             n_rej_gain: usize = 0,
             n_bridge_grounded: usize = 0,
+            n_rationales: usize = 0,
             gain_sum: f64 = 0.0,
             sample_len: usize = 0,
             sample_buf: [160]u8 = @splat(0),
@@ -1711,6 +1932,7 @@ fn Driver(comptime M: type) type {
             max_out: usize,
             min_gain_bpb: f32,
             is_unlearn: bool,
+            use_rationale: bool,
             p0: ops.Buf,
             p0_f16: gpu.Buffer(u16),
             kv: *KvCache,
@@ -1786,15 +2008,22 @@ fn Driver(comptime M: type) type {
             const saved_p = self.model.params;
             const saved_p16 = self.model.opt.params_f16;
             const saved_ad = if (comptime M == bdet.Model) (if (self.model.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false) else false;
+            const saved_cu = if (comptime M == bdet.Model) (if (self.model.chunk_utf8) |ca| ca.active else false) else false;
             self.model.params = p0;
             self.model.opt.params_f16 = p0_f16;
             if (p0_f16.ptr != 0) self.model.dev.bindParamsShadow(p0, p0_f16);
-            if (comptime M == bdet.Model) self.model.setAddonActive(false);
+            if (comptime M == bdet.Model) {
+                self.model.setAddonActive(false);
+                self.model.setChunkUtf8Active(false);
+            }
             defer {
                 self.model.params = saved_p;
                 self.model.opt.params_f16 = saved_p16;
                 if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
-                if (comptime M == bdet.Model) self.model.setAddonActive(saved_ad);
+                if (comptime M == bdet.Model) {
+                    self.model.setAddonActive(saved_ad);
+                    self.model.setChunkUtf8Active(saved_cu);
+                }
             }
 
             try self.model.resetMem();
@@ -1952,11 +2181,48 @@ fn Driver(comptime M: type) type {
                 } else if (acc != p) {
                     try self.model.dev.copy(f32, dst_tl.slice(acc * L_rep * 256, L_rep * 256), dst_tl.slice(p * L_rep * 256, L_rep * 256));
                 }
+                // N42 Sleep-Time Rationale Distillation: convert the primary accepted view (`acc == 0`)
+                // into a tag-free `#000000\nQuestion: <Q>\nRecall: <Grounded Facts>\nAnswer: <A>\n` trace
+                // and compute exact in-context (or no-context unlearn) teacher logits over Recall + Answer!
+                var sample_src: []const u8 = cand_seqs[k][0..@min(L_rep, v.ans_end)];
+                if (use_rationale and acc == 0) {
+                    var rat_buf: [128]u8 = undefined;
+                    const rat_len = buildGroundedRationale(src_a, opt_b1, opt_b2, &rat_buf);
+                    var rat_seq: [512]u8 = undefined;
+                    if (buildRationaleSeq(cand_seqs[k][0..L_rep], v.ans_start, v.ans_end, rat_buf[0..rat_len], L_rep, &rat_seq)) |rsp| {
+                        const L_rt_tot: usize = if (is_unlearn) L_rep else L_ctx_pad + L_rep;
+                        if (L_rt_tot <= self.inputs.len and L_rt_tot <= self.model.max_n) {
+                            try self.model.resetMem();
+                            self.model.setShape(1, L_rt_tot);
+                            self.model.setMemMode(1, L_rt_tot, false);
+                            self.inputs[0] = @intCast(cfgmod.bos);
+                            const off_r: usize = if (is_unlearn) 0 else L_ctx_pad;
+                            for (0..L_rt_tot) |t| {
+                                const ch: u8 = if (t < off_r) (if (t < ctx_use) ctx_raw[t] else '\n') else rat_seq[t - off_r];
+                                if (t >= off_r) {
+                                    const rt = t - off_r;
+                                    self.targets[t] = if (rt >= rsp.recall_start and rt < @min(L_rep, rsp.ans_end + 1)) ch else -1;
+                                } else {
+                                    self.targets[t] = -1;
+                                }
+                                if (t + 1 < L_rt_tot) self.inputs[t + 1] = ch;
+                            }
+                            try self.model.setBatch(self.inputs[0..L_rt_tot], self.targets[0..L_rt_tot]);
+                            try self.model.forward(false);
+                            try self.model.dev.copy(f32, dst_tl.slice(acc * L_rep * 256, L_rep * 256), self.model.logits.slice(off_r * 256, L_rep * 256));
+                            @memcpy(dst_bytes[acc * L_rep ..][0..L_rep], rat_seq[0..L_rep]);
+                            dst_plens[acc] = rsp.recall_start;
+                            dst_tends[acc] = @min(L_rep, rsp.ans_end + 1);
+                            res.n_rationales += 1;
+                            sample_src = dst_bytes[acc * L_rep ..][0..@min(L_rep, rsp.ans_end)];
+                        }
+                    }
+                }
                 res.gain_sum += gain;
                 if (v.target_hop_hit) res.n_bridge_grounded += 1;
                 if (acc == 0) {
-                    const sl = @min(res.sample_buf.len, @min(L_rep, v.ans_end));
-                    @memcpy(res.sample_buf[0..sl], cand_seqs[k][0..sl]);
+                    const sl = @min(res.sample_buf.len, sample_src.len);
+                    @memcpy(res.sample_buf[0..sl], sample_src[0..sl]);
                     res.sample_len = sl;
                 }
                 acc += 1;
@@ -1990,15 +2256,22 @@ fn Driver(comptime M: type) type {
             const saved_p = self.model.params;
             const saved_p16 = self.model.opt.params_f16;
             const saved_ad = if (comptime M == bdet.Model) (if (self.model.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false) else false;
+            const saved_cu = if (comptime M == bdet.Model) (if (self.model.chunk_utf8) |ca| ca.active else false) else false;
             self.model.params = p0;
             self.model.opt.params_f16 = p0_f16;
             if (p0_f16.ptr != 0) self.model.dev.bindParamsShadow(p0, p0_f16);
-            if (comptime M == bdet.Model) self.model.setAddonActive(false);
+            if (comptime M == bdet.Model) {
+                self.model.setAddonActive(false);
+                self.model.setChunkUtf8Active(false);
+            }
             defer {
                 self.model.params = saved_p;
                 self.model.opt.params_f16 = saved_p16;
                 if (saved_p16.ptr != 0) self.model.dev.bindParamsShadow(saved_p, saved_p16);
-                if (comptime M == bdet.Model) self.model.setAddonActive(saved_ad);
+                if (comptime M == bdet.Model) {
+                    self.model.setAddonActive(saved_ad);
+                    self.model.setChunkUtf8Active(saved_cu);
+                }
             }
 
             try self.model.resetMem();
@@ -2431,7 +2704,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             kv_ref_cache = try model.initKvCache(kv_b_max, L_rep);
         }
     }
-    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.router_clip > 0 or o.expert_stiff > 0 or o.epi_copy_anchor or (o.epi_cap > 0 and o.epi_delta_alpha < 1.0) or o.revision_unlearn > 0 or (o.bridge_consolidate and o.bridge_semantic) or o.sleep_synth or o.ctx_distill_bridge or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
+    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.router_clip > 0 or o.expert_stiff > 0 or o.epi_copy_anchor or (o.epi_cap > 0 and o.epi_delta_alpha < 1.0) or o.revision_unlearn > 0 or o.auto_contradict or (o.bridge_consolidate and o.bridge_semantic) or o.sleep_synth or o.ctx_distill_bridge or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
     var params_0: ?ops.Buf = null;
     defer if (params_0) |p0| dev.free(p0);
     var params_0_f16: gpu.Buffer(u16) = .{};
@@ -2471,7 +2744,26 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             for (addon_topics_h) |*sl| sl.* = try arena.alloc(f32, c.d_model);
         }
     }
+    // N42 script-adaptive UTF-8 byte-chunking transition adapter (`ChunkUtf8Adapter`, 1 KB, ASCII locked to 0)
+    var chunk_utf8: ?bdet.ChunkUtf8Adapter = null;
+    defer if (chunk_utf8) |*ca| ca.deinit();
+    if (comptime M == bdet.Model) {
+        if (o.method == .consolidate and o.chunk_utf8_adapt) {
+            chunk_utf8 = try bdet.ChunkUtf8Adapter.init(&dev, o.chunk_utf8_lr, 2.5, o.chunk_utf8_ratio_weight);
+            model.setChunkUtf8Adapter(&chunk_utf8.?);
+        }
+    }
     var con_rev_unlearn_cycles: u64 = 0;
+    // N42 autonomous tag-free contradiction detection diagnostics
+    var auto_contra_cands: u64 = 0;
+    var auto_contra_dups: u64 = 0;
+    var auto_contra_low_surp: u64 = 0;
+    var auto_contra_confirmed: u64 = 0;
+    var auto_contra_superseded: u64 = 0;
+    var auto_contra_tp: u64 = 0;
+    var auto_contra_fp: u64 = 0;
+    var auto_contra_fn: u64 = 0;
+    var auto_contra_surp_sum: f64 = 0;
     var con_bridge_links: u64 = 0;
     var con_bridge_hop3: u64 = 0;
     var con_bridge_rev_links: u64 = 0;
@@ -2487,6 +2779,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     var synth_rej_conf: u64 = 0;
     var synth_rej_gain: u64 = 0;
     var synth_bridge_grounded: u64 = 0;
+    var synth_rationales: u64 = 0;
     var synth_evict_accepted: u64 = 0;
     var synth_rev_unlearns: u64 = 0;
     var synth_gain_sum: f64 = 0;
@@ -2502,6 +2795,8 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     var con_stiff_mean_last: f64 = 1.0;
     var con_stiff_min_last: f64 = 1.0;
     var con_stiff_free_last: f64 = 1.0;
+    var meta_plast: MetaPlasticityController = .{};
+    const anc_kl_h = try arena.alloc(f32, if (o.auto_plasticity and A_anc > 0) A_anc * L_rep else 0);
 
     // N19 hybrid episodic store (optional; strictly causal, honestly counted in stored_bytes).
     var epi_store: ?episodic.Store = null;
@@ -2687,13 +2982,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}{s} moe={d:.2} da={d:.2}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", if (o.epi_copy_anchor) "+copyAnc" else "", o.epi_moe_scale, o.epi_delta_alpha, es.storedBytes() });
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
+    if (o.auto_contradict) try log.print(", AutoContradict(div>={d:.2}, surp>={d:.2}{s})", .{
+        o.auto_contradict_div, o.auto_contradict_surp, if (o.auto_contradict_ignore_tag) ", ignore-tag" else "",
+    });
     if (o.bridge_consolidate) try log.print(", BridgeConsolidate{s}", .{if (o.bridge_semantic) "+Semantic" else ""});
     if (o.evict_consolidate) try log.print(", EvictConsolidate(topQ_surp>={d:.2}, batch={d}, min_hits={d}, unstiff={d:.2})", .{ o.evict_surp_thresh, o.evict_batch, o.evict_min_hits, o.evict_unstiff });
-    if (o.sleep_synth or o.sleep_pin_all or o.ctx_distill_bridge or o.sleep_tagfree_chain) try log.print(", SleepSynth(qa={s} k={d} w={d:.1} a={d:.2} gain>={d:.2}{s}{s}{s})", .{
+    if (o.sleep_synth or o.sleep_pin_all or o.ctx_distill_bridge or o.sleep_tagfree_chain or o.sleep_rationale) try log.print(", SleepSynth(qa={s} k={d} w={d:.1} a={d:.2} gain>={d:.2}{s}{s}{s}{s})", .{
         if (o.sleep_synth) "on" else "off", o.sleep_synth_seqs, o.sleep_synth_weight, o.sleep_synth_alpha, o.sleep_synth_gain,
-        if (o.sleep_pin_all) "+pinAll" else "", if (o.ctx_distill_bridge) "+ctxBridge" else "", if (o.sleep_tagfree_chain) "+tfChain" else "",
+        if (o.sleep_pin_all) "+pinAll" else "", if (o.ctx_distill_bridge) "+ctxBridge" else "", if (o.sleep_tagfree_chain) "+tfChain" else "", if (o.sleep_rationale) "+rationale" else "",
     });
-    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} sigp={d:.1} cbpb={d:.2} fbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.sig_power, o.addon.claim_bpb, o.addon.fork_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, am.paramCount() });
+    if (o.auto_plasticity) try log.print(", AutoPlasticity(kl_tgt={d:.3}, lr_mult=[{d:.2},{d:.2}])", .{ o.auto_kl_target, o.auto_lr_min, o.auto_lr_max });
+    if (chunk_utf8 != null) try log.print(", ChunkUtf8Adapt(lr={d:.3}, rw={d:.3})", .{ o.chunk_utf8_lr, o.chunk_utf8_ratio_weight });
+    if (addon_moe) |*am| try log.print(", AddonMoE(M={d} r={d} nov={d:.2} gate=[{d:.2},{d:.2}] ctr={s} zsc={s} idn={d:.2} rid={d:.2} sigp={d:.1} cbpb={d:.2} fbpb={d:.2} stf={d:.1} lr_sc={d:.1} clip={d:.3}{s}, {d} params)", .{ o.addon.experts, o.addon.rank, o.addon.nov_thresh, o.addon.gate_lo, o.addon.gate_hi, if (o.addon.center) "on" else "off", if (o.addon.zscore) "on" else "off", o.addon.id_norm, o.addon.effectiveRouteIdNorm(), o.addon.sig_power, o.addon.claim_bpb, o.addon.fork_bpb, o.addon.slot_stiff, o.addon.lr_scale, o.addon.clip, if (o.addon.dynamic_slots) " dyn" else "", am.paramCount() });
     if (o.method == .replay) try log.print(", replay buffer {d} docs ({d} B), {d} replay window(s)/step", .{ o.replay_docs, o.replay_docs * N, o.replay_batch });
     try log.print("\ndevice {s}{s}, model {d} params, {d:.1} MFLOP/byte forward\n", .{ dev.deviceName(), if (dev.fp16_tc) " (fp16)" else "", model.paramCount(), fwd * 1e-6 });
     try log.flush();
@@ -2964,7 +3264,86 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             }
             var stale_ep_buf: [512]u8 = undefined;
             var stale_ep_len: usize = 0;
-            if (cur_is_intro_pre and seen_world_idx.contains(cur_tag_pre)) {
+            var auto_contra_hit = false;
+            var auto_contra_slot: ?usize = null;
+            if (o.auto_contradict and cur_is_intro_pre) {
+                if (epi_store) |*es| {
+                    if (es.querySameSubject(cur_doc_bytes_pre, 2.2)) |sm| {
+                        auto_contra_cands += 1;
+                        const div = episodic.computeFactualDivergence(sm.data, cur_doc_bytes_pre);
+                        if (div < o.auto_contradict_div) {
+                            auto_contra_dups += 1;
+                        } else {
+                            var conflict_ok = true;
+                            var conf_surp: f32 = 0.0;
+                            if (o.auto_contradict_surp > 0.0 and params_0 != null) {
+                                const old_body = if (sm.data.len > ws.tag_len) sm.data[ws.tag_len..] else sm.data;
+                                const new_body = if (cur_doc_bytes_pre.len > ws.tag_len) cur_doc_bytes_pre[ws.tag_len..] else cur_doc_bytes_pre;
+                                const cap_old = @min(old_body.len, @min(@as(usize, 240), T / 2));
+                                const cap_new = @min(new_body.len, @min(@as(usize, 240), T -| (cap_old + 2)));
+                                if (cap_old >= 16 and cap_new >= 24) {
+                                    const L_cc = cap_old + 2 + cap_new;
+                                    const saved_p = model.params;
+                                    const saved_p16 = model.opt.params_f16;
+                                    model.params = params_0.?;
+                                    model.opt.params_f16 = params_0_f16;
+                                    if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
+                                    if (comptime M == bdet.Model) {
+                                        model.setAddonActive(false);
+                                        model.setChunkUtf8Active(false);
+                                    }
+                                    defer {
+                                        model.params = saved_p;
+                                        model.opt.params_f16 = saved_p16;
+                                        if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
+                                        if (comptime M == bdet.Model) {
+                                            model.setAddonActive(true);
+                                            model.setChunkUtf8Active(true);
+                                        }
+                                    }
+                                    try model.resetMem();
+                                    model.setShape(1, L_cc);
+                                    model.setMemMode(1, L_cc, false);
+                                    inputs[0] = @intCast(cfgmod.bos);
+                                    const new_off = cap_old + 2;
+                                    var score_start: usize = new_off;
+                                    if (std.mem.startsWith(u8, new_body[0..cap_new], "Title:")) {
+                                        if (std.mem.indexOfScalar(u8, new_body[0..cap_new], '\n')) |nl| {
+                                            if (nl + 8 < cap_new) score_start = new_off + nl + 1;
+                                        }
+                                    }
+                                    for (0..L_cc) |t| {
+                                        const ch: u8 = if (t < cap_old)
+                                            old_body[t]
+                                        else if (t < new_off)
+                                            '\n'
+                                        else
+                                            new_body[t - new_off];
+                                        targets[t] = if (t >= score_start) ch else -1;
+                                        if (t + 1 < L_cc) inputs[t + 1] = ch;
+                                    }
+                                    try model.setBatch(inputs[0..L_cc], targets[0..L_cc]);
+                                    try model.forward(false);
+                                    try model.getLosses(losses[0..L_cc]);
+                                    conf_surp = computeTopQuartileBpb(losses[score_start..L_cc]);
+                                    if (conf_surp < o.auto_contradict_surp) conflict_ok = false;
+                                }
+                            }
+                            if (conflict_ok) {
+                                auto_contra_hit = true;
+                                auto_contra_slot = sm.slot;
+                                auto_contra_confirmed += 1;
+                                auto_contra_surp_sum += conf_surp;
+                                stale_ep_len = @min(sm.data.len, stale_ep_buf.len);
+                                @memcpy(stale_ep_buf[0..stale_ep_len], sm.data[0..stale_ep_len]);
+                            } else {
+                                auto_contra_low_surp += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!o.auto_contradict_ignore_tag and stale_ep_len == 0 and cur_is_intro_pre and seen_world_idx.contains(cur_tag_pre)) {
                 if (preq_epi_hit) |hit| {
                     stale_ep_len = @min(hit.data.len, stale_ep_buf.len);
                     @memcpy(stale_ep_buf[0..stale_ep_len], hit.data[0..stale_ep_len]);
@@ -2975,7 +3354,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 // N40 Eviction-Triggered Sleep Consolidation: before LRU/FIFO evicts an episode,
                 // score its parametric surprisal under SlowMoE (M = 0, do_write = false) and queue
                 // high-surprisal episodes (plus their structural/semantic bridges) for consolidation.
-                if (o.method == .consolidate and o.evict_consolidate) {
+                if (o.method == .consolidate and o.evict_consolidate and auto_contra_slot == null) {
                     if (es.peekEvictionVictim(cur_tag_pre, cur_is_intro_pre)) |vic| {
                         evict_total += 1;
                         const v_hits = es.slotAccessCount(vic);
@@ -3052,7 +3431,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         }
                     }
                 }
-                try es.add(cur_doc_bytes_pre, cur_tag_pre, cur_is_intro_pre);
+                if (auto_contra_slot) |cs| {
+                    try es.supersedeSlot(cs, cur_doc_bytes_pre, cur_tag_pre);
+                    auto_contra_superseded += 1;
+                } else {
+                    try es.add(cur_doc_bytes_pre, cur_tag_pre, cur_is_intro_pre);
+                }
                 // N39 populate drift-free frozen θ_0 neural embeddings for newly stored intro episodes
                 if (cur_is_intro_pre and o.bridge_consolidate and o.bridge_semantic and (bridge_emb_dim > 0 or bridge_mv_k > 0) and params_0 != null) {
                     if (es.slotOfTag(cur_tag_pre)) |slot_i| {
@@ -3061,12 +3445,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         model.params = params_0.?;
                         model.opt.params_f16 = params_0_f16;
                         if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
-                        if (comptime M == bdet.Model) model.setAddonActive(false);
+                        if (comptime M == bdet.Model) {
+                            model.setAddonActive(false);
+                            model.setChunkUtf8Active(false);
+                        }
                         defer {
                             model.params = saved_p;
                             model.opt.params_f16 = saved_p16;
                             if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
-                            if (comptime M == bdet.Model) model.setAddonActive(true);
+                            if (comptime M == bdet.Model) {
+                                model.setAddonActive(true);
+                                model.setChunkUtf8Active(true);
+                            }
                         }
                         const sb_full = es.slotBody(slot_i);
                         const sb_emb = sb_full[0..@min(sb_full.len, 248)];
@@ -3119,7 +3509,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                     try seen_worlds.append(arena, sw);
                 }
 
-                const is_revision = cur_is_intro_pre and !is_new_world;
+                const gt_is_revision = cur_is_intro_pre and !is_new_world;
+                if (o.auto_contradict and cur_is_intro_pre) {
+                    if (auto_contra_hit and gt_is_revision) auto_contra_tp += 1 else if (auto_contra_hit and !gt_is_revision) auto_contra_fp += 1 else if (!auto_contra_hit and gt_is_revision) auto_contra_fn += 1;
+                }
+                const is_revision = if (o.auto_contradict_ignore_tag) auto_contra_hit else (gt_is_revision or auto_contra_hit);
                 const reg_con = (i + 1) % o.consolidate_every == 0 or (o.consolidate_on_intro and (is_new_world or is_revision));
                 const evict_batch_sz: usize = @max(@as(usize, 1), o.evict_batch);
                 // N40b 2-pass consolidation:
@@ -3167,7 +3561,15 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 if (obs.in_dist_skip) {
                                     addon_id_skips += 1;
                                 } else if (obs.claimed_new) {
-                                    if (obs.forked) {
+                                    if (obs.merged_into) |mi| {
+                                        try log.print("  addon MERGE slot #{d} -> #{d} & claim at doc {d} (max_cos={d:.3}, bpb={d:.2})\n", .{
+                                            obs.slot + 1, mi + 1, i + 1, obs.cos, doc_bpb,
+                                        });
+                                    } else if (obs.recycled) {
+                                        try log.print("  addon RECYCLE slot #{d}/{d} at doc {d} (max_cos={d:.3}, bpb={d:.2})\n", .{
+                                            obs.slot + 1, o.addon.experts, i + 1, obs.cos, doc_bpb,
+                                        });
+                                    } else if (obs.forked) {
                                         try log.print("  addon FORK  slot #{d}/{d} at doc {d} (max_sim={d:.3}, rel_norm={d:.2}, bpb={d:.2}, bpb_ad={d:.2})\n", .{
                                             obs.slot + 1, o.addon.experts, i + 1, obs.cos, obs.rel_norm, doc_bpb, doc_bpb_addon,
                                         });
@@ -3201,12 +3603,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 model.params = params_0.?;
                                 model.opt.params_f16 = params_0_f16;
                                 if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
-                                if (comptime M == bdet.Model) model.setAddonActive(false);
+                                if (comptime M == bdet.Model) {
+                                    model.setAddonActive(false);
+                                    model.setChunkUtf8Active(false);
+                                }
                                 defer {
                                     model.params = saved_p;
                                     model.opt.params_f16 = saved_p16;
                                     if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
-                                    if (comptime M == bdet.Model) model.setAddonActive(true);
+                                    if (comptime M == bdet.Model) {
+                                        model.setAddonActive(true);
+                                        model.setChunkUtf8Active(true);
+                                    }
                                 }
                                 const half_base = n_base_anc / 2;
                                 try drv.generateReplayEx(n_base_anc, ws.tag_len, L_rep, o.replay_temp, half_base, null, 0.0, null, .{}, kv_ptr_anc, null, &anc_rng, anc_bytes[0 .. n_base_anc * L_rep], step_logits_h, ref_logits_h);
@@ -3393,6 +3801,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         want_syn,
                                         o.sleep_synth_gain,
                                         false,
+                                        o.sleep_rationale,
                                         params_0.?,
                                         params_0_f16,
                                         &kv_cache.?,
@@ -3411,6 +3820,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     synth_rej_conf += sres.n_rej_conf;
                                     synth_rej_gain += sres.n_rej_gain;
                                     synth_bridge_grounded += sres.n_bridge_grounded;
+                                    synth_rationales += sres.n_rationales;
                                     synth_gain_sum += sres.gain_sum;
                                     for (0..sres.n_accepted) |si| {
                                         rep_is_synth[gen_start + si] = true;
@@ -3488,6 +3898,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         1,
                                         o.sleep_synth_gain,
                                         false,
+                                        o.sleep_rationale,
                                         params_0.?,
                                         params_0_f16,
                                         &kv_cache.?,
@@ -3507,6 +3918,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     synth_rej_conf += sres.n_rej_conf;
                                     synth_rej_gain += sres.n_rej_gain;
                                     synth_bridge_grounded += sres.n_bridge_grounded;
+                                    synth_rationales += sres.n_rationales;
                                     synth_gain_sum += sres.gain_sum;
                                     if (sres.n_accepted > 0) {
                                         rep_is_synth[gen_start] = true;
@@ -3694,6 +4106,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         1,
                                         o.sleep_synth_gain,
                                         true,
+                                        o.sleep_rationale,
                                         params_0.?,
                                         params_0_f16,
                                         &kv_cache.?,
@@ -3806,12 +4219,18 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             model.params = params_0.?;
                             model.opt.params_f16 = params_0_f16;
                             if (params_0_f16.ptr != 0) dev.bindParamsShadow(params_0.?, params_0_f16);
-                            if (comptime M == bdet.Model) model.setAddonActive(false);
+                            if (comptime M == bdet.Model) {
+                                model.setAddonActive(false);
+                                model.setChunkUtf8Active(false);
+                            }
                             defer {
                                 model.params = saved_p;
                                 model.opt.params_f16 = saved_p16;
                                 if (saved_p16.ptr != 0) dev.bindParamsShadow(saved_p, saved_p16);
-                                if (comptime M == bdet.Model) model.setAddonActive(true);
+                                if (comptime M == bdet.Model) {
+                                    model.setAddonActive(true);
+                                    model.setChunkUtf8Active(true);
+                                }
                             }
                             for (t_slots[0..n_ts]) |target_slot| {
                                 try model.resetMem();
@@ -3900,7 +4319,20 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         const b_rep_step = @max(@as(usize, 1), b_step_max - A_anc);
                         var rep_cursor: usize = 0;
                         var cur_cursor: usize = 0;
-                        for (0..o.consolidate_steps) |step| {
+                        const cycle_plan: MetaPlasticityController.Plan = if (o.auto_plasticity)
+                            meta_plast.planCycle(
+                                o.consolidate_steps,
+                                is_rev_pass or bridge_slot != null,
+                                is_evict_pass,
+                                o.auto_kl_target,
+                                o.auto_lr_min,
+                                o.auto_lr_max,
+                                con_stiff_free_last,
+                            )
+                        else
+                            .{ .lr_mult = 1.0, .steps = o.consolidate_steps };
+                        const eff_con_steps = cycle_plan.steps;
+                        for (0..eff_con_steps) |step| {
                             const bn_rep = if (A_anc > 0) @min(b_rep_step, n_sel) else blk: {
                                 const mb = step % n_mbs;
                                 const s0 = mb * b_step_max;
@@ -4051,7 +4483,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     if (addon_moe) |*am| am.active_batch_limit = n_lead_cur;
                                 }
                             } else if (comptime M == bdet.Model) {
-                                if (addon_moe) |*am| {
+                                if (comptime M == bdet.Model) if (chunk_utf8) |*ca| {
+            try log.print("chunk_utf8_adapt: steps={d} max_abs_bias={d:.3}\n", .{ ca.step, ca.maxAbsBias() });
+        };
+        if (addon_moe) |*am| {
                                     if (A_anc > 0 and o.consolidate_scope != .addon_only) am.active_batch_limit = bn_rep;
                                 }
                             }
@@ -4113,10 +4548,23 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         model.loss_tok.slice(row0, n_anc_tok).ptr,
                                         ops.ci(n_anc_tok), ops.ci(256), @as(f32, 0.0), inv_temp, gscale_anc, @as(f32, 0.0), @as(f32, 0.0),
                                     });
+                                    if (o.auto_plasticity and step + 1 == eff_con_steps and anc_kl_h.len == n_anc_tok) {
+                                        try dev.download(f32, anc_kl_h, model.loss_tok.slice(row0, n_anc_tok));
+                                        var ak_s: f64 = 0;
+                                        var ak_n: usize = 0;
+                                        for (0..n_anc_tok) |at| {
+                                            if (targets[row0 + at] >= 0) {
+                                                ak_s += @as(f64, anc_kl_h[at]);
+                                                ak_n += 1;
+                                            }
+                                        }
+                                        if (ak_n > 0) meta_plast.observeAnchorKl(ak_s / @as(f64, @floatFromInt(ak_n)), o.auto_kl_target, o.auto_lr_min, o.auto_lr_max);
+                                    }
                                 }
                             }
                             if (comptime M == bdet.Model) {
                                 if (addon_moe) |*am| try am.zeroGrads();
+                                if (chunk_utf8) |*ca| try ca.zeroGrads();
                                 if (o.router_adapt and o.router_free_reg > 0 and moe_stiff_d != null) {
                                     const pin_cur_b = ((o.replay_mode == .gen_cur or o.replay_mode == .dream_cur) and o.cur_per_step);
                                     model.setMoeFreeReg(o.router_free_reg, moe_stiff_d, if (pin_cur_b) 1 else bn_rep);
@@ -4142,12 +4590,14 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                 .addon_only => {},
                             }
                             updates += 1;
-                            hp.lr = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;
-                            hp.async_norm = !(want_con_log and step + 1 == o.consolidate_steps);
+                            const base_lr_step: f32 = if (updates < o.warmup_docs) o.lr * @as(f32, @floatFromInt(updates)) / @as(f32, @floatFromInt(o.warmup_docs)) else o.lr;
+                            hp.lr = base_lr_step * cycle_plan.lr_mult;
+                            hp.async_norm = !(want_con_log and step + 1 == eff_con_steps);
                             if (o.consolidate_scope == .addon_only) {
                                 last_gn = 0;
                                 if (comptime M == bdet.Model) {
                                     if (addon_moe) |*am| try am.optimizerStep(&model.k, hp);
+                                    if (chunk_utf8) |*ca| try ca.optimizerStep();
                                 }
                             } else {
                                 last_gn = if (comptime M == bdet.Model)
@@ -4159,6 +4609,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     try model.optimizerStep(hp);
                                 if (comptime M == bdet.Model) {
                                     if (addon_moe) |*am| try am.optimizerStep(&model.k, hp);
+                                    if (chunk_utf8) |*ca| try ca.optimizerStep();
                                 }
                                 // N13 decoupled post-AdamW anchor decay toward θ_0 (preserves idle SlowMoE experts).
                                 if (params_0) |p0| {
@@ -4883,6 +5334,17 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldFloat("revision_unstiff", o.revision_unstiff);
             try j.fieldFloat("revision_unlearn", o.revision_unlearn);
             try j.fieldInt("revision_unlearn_cycles", con_rev_unlearn_cycles);
+            try j.fieldBool("auto_contradict", o.auto_contradict);
+            try j.fieldBool("auto_contradict_ignore_tag", o.auto_contradict_ignore_tag);
+            try j.fieldInt("auto_contradict_cands", auto_contra_cands);
+            try j.fieldInt("auto_contradict_confirmed", auto_contra_confirmed);
+            try j.fieldInt("auto_contradict_dups", auto_contra_dups);
+            try j.fieldInt("auto_contradict_low_surp", auto_contra_low_surp);
+            try j.fieldInt("auto_contradict_superseded", auto_contra_superseded);
+            try j.fieldInt("auto_contradict_tp", auto_contra_tp);
+            try j.fieldInt("auto_contradict_fp", auto_contra_fp);
+            try j.fieldInt("auto_contradict_fn", auto_contra_fn);
+            try j.fieldFloat("auto_contradict_mean_surp", if (auto_contra_confirmed > 0) auto_contra_surp_sum / @as(f64, @floatFromInt(auto_contra_confirmed)) else 0.0);
             try j.fieldBool("bridge_consolidate", o.bridge_consolidate);
             try j.fieldBool("bridge_semantic", o.bridge_semantic);
             try j.fieldInt("bridge_links_consolidated", con_bridge_links);
@@ -4902,6 +5364,22 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldInt("evict_skipped_low_hits", evict_skipped_low_hits);
             try j.fieldInt("evict_flushes", evict_flushes);
             try j.fieldFloat("evict_mean_surp_bpb", if (evict_surp_n > 0) evict_surp_sum / @as(f64, @floatFromInt(evict_surp_n)) else 0.0);
+            try j.fieldBool("auto_plasticity", o.auto_plasticity);
+            if (o.auto_plasticity) {
+                try j.fieldFloat("auto_kl_target", o.auto_kl_target);
+                try j.fieldFloat("auto_plast_kl_ema", meta_plast.kl_ema);
+                try j.fieldFloat("auto_plast_lr_mult_mean", if (meta_plast.n_cycles > 0) meta_plast.lr_mult_sum / @as(f64, @floatFromInt(meta_plast.n_cycles)) else 1.0);
+                try j.fieldFloat("auto_plast_lr_mult_min", meta_plast.lr_mult_min_seen);
+                try j.fieldFloat("auto_plast_lr_mult_max", meta_plast.lr_mult_max_seen);
+                try j.fieldFloat("auto_plast_steps_mean", if (meta_plast.n_cycles > 0) @as(f64, @floatFromInt(meta_plast.steps_sum)) / @as(f64, @floatFromInt(meta_plast.n_cycles)) else @as(f64, @floatFromInt(o.consolidate_steps)));
+            }
+            if (comptime M == bdet.Model) {
+                try j.fieldBool("chunk_utf8_adapt", o.chunk_utf8_adapt);
+                if (chunk_utf8) |*ca| {
+                    try j.fieldInt("chunk_utf8_steps", ca.step);
+                    try j.fieldFloat("chunk_utf8_max_abs_bias", ca.maxAbsBias());
+                }
+            }
             try j.fieldBool("sleep_synth", o.sleep_synth);
             try j.fieldInt("sleep_synth_seqs", o.sleep_synth_seqs);
             try j.fieldFloat("sleep_synth_weight", o.sleep_synth_weight);
@@ -4910,9 +5388,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldBool("sleep_pin_all", o.sleep_pin_all);
             try j.fieldBool("ctx_distill_bridge", o.ctx_distill_bridge);
             try j.fieldBool("sleep_tagfree_chain", o.sleep_tagfree_chain);
+            try j.fieldBool("sleep_rationale", o.sleep_rationale);
             try j.fieldInt("bridge_ctx_distilled", con_bridge_ctx_distilled);
             try j.fieldInt("synth_tried", synth_tried);
             try j.fieldInt("synth_accepted", synth_accepted);
+            try j.fieldInt("synth_rationales", synth_rationales);
             try j.fieldInt("synth_rej_fmt", synth_rej_fmt);
             try j.fieldInt("synth_rej_echo", synth_rej_echo);
             try j.fieldInt("synth_rej_ground", synth_rej_ground);
@@ -4964,6 +5444,9 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.endObject();
         }
 
+        if (comptime M == bdet.Model) if (chunk_utf8) |*ca| {
+            try log.print("chunk_utf8_adapt: steps={d} max_abs_bias={d:.3}\n", .{ ca.step, ca.maxAbsBias() });
+        };
         if (addon_moe) |*am| {
             try am.syncSlotScalesToHost();
             try j.key("addon");
@@ -5100,6 +5583,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
         }
         if (comptime M == bdet.Model) {
             if (addon_moe) |*am| try am.save(io, dir, "addon_final.bin");
+            if (chunk_utf8) |*ca| try ca.save(io, dir, "chunk_utf8_final.bin");
         }
     }
 
@@ -5130,6 +5614,15 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 con_bridge_links, con_bridge_hop3, con_bridge_rev_links, con_bridge_sem_links, con_bridge_unlearns,
             });
         }
+        if (o.auto_contradict) {
+            const p_ac = if (auto_contra_tp + auto_contra_fp > 0) @as(f64, @floatFromInt(auto_contra_tp)) / @as(f64, @floatFromInt(auto_contra_tp + auto_contra_fp)) * 100.0 else 0.0;
+            const r_ac = if (auto_contra_tp + auto_contra_fn > 0) @as(f64, @floatFromInt(auto_contra_tp)) / @as(f64, @floatFromInt(auto_contra_tp + auto_contra_fn)) * 100.0 else 0.0;
+            try log.print("auto_contradict: cands={d} confirmed={d} (superseded={d}, dups={d}, low_surp={d}, mean_surp={d:.2} bpb) vs_tag(tp={d} fp={d} fn={d} P={d:.1}% R={d:.1}%)\n", .{
+                auto_contra_cands, auto_contra_confirmed, auto_contra_superseded, auto_contra_dups, auto_contra_low_surp,
+                if (auto_contra_confirmed > 0) auto_contra_surp_sum / @as(f64, @floatFromInt(auto_contra_confirmed)) else 0.0,
+                auto_contra_tp, auto_contra_fp, auto_contra_fn, p_ac, r_ac,
+            });
+        }
         if (o.evict_consolidate) {
             try log.print("evict_consolidate: total={d} queued={d} consolidated={d} (bridges={d}, flushes={d}) skipped_surp={d} skipped_hits={d} mean_surp={d:.3} bpb\n", .{
                 evict_total, evict_queued, evict_consolidated, evict_bridges_consolidated, evict_flushes, evict_skipped_low_surp, evict_skipped_low_hits,
@@ -5137,15 +5630,26 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             });
         }
         if (o.sleep_synth or o.ctx_distill_bridge) {
-            try log.print("sleep_synth: tried={d} accepted={d} (bridge_hit={d}, evict={d}, rev_unlearn={d}, ctx_bridges={d}) rej(fmt={d}, echo={d}, ground={d}, conf={d}, gain={d}) mean_gain={d:.3} bpb\n", .{
-                synth_tried, synth_accepted, synth_bridge_grounded, synth_evict_accepted, synth_rev_unlearns, con_bridge_ctx_distilled,
+            try log.print("sleep_synth: tried={d} accepted={d} (rationales={d}, bridge_hit={d}, evict={d}, rev_unlearn={d}, ctx_bridges={d}) rej(fmt={d}, echo={d}, ground={d}, conf={d}, gain={d}) mean_gain={d:.3} bpb\n", .{
+                synth_tried, synth_accepted, synth_rationales, synth_bridge_grounded, synth_evict_accepted, synth_rev_unlearns, con_bridge_ctx_distilled,
                 synth_rej_fmt, synth_rej_echo, synth_rej_ground, synth_rej_conf, synth_rej_gain,
                 if (synth_accepted > 0) synth_gain_sum / @as(f64, @floatFromInt(synth_accepted)) else 0.0,
             });
         }
+        if (o.auto_plasticity and meta_plast.n_cycles > 0) {
+            try log.print("auto_plasticity: kl_ema={d:.4} (tgt={d:.4}) lr_mult mean={d:.2} [{d:.2}..{d:.2}] steps_mean={d:.2}\n", .{
+                meta_plast.kl_ema, o.auto_kl_target,
+                meta_plast.lr_mult_sum / @as(f64, @floatFromInt(meta_plast.n_cycles)),
+                meta_plast.lr_mult_min_seen, meta_plast.lr_mult_max_seen,
+                @as(f64, @floatFromInt(meta_plast.steps_sum)) / @as(f64, @floatFromInt(meta_plast.n_cycles)),
+            });
+        }
+        if (comptime M == bdet.Model) if (chunk_utf8) |*ca| {
+            try log.print("chunk_utf8_adapt: steps={d} max_abs_bias={d:.3}\n", .{ ca.step, ca.maxAbsBias() });
+        };
         if (addon_moe) |*am| {
-            try log.print("addon_moe: claimed {d}/{d} domain slots (rank={d}, {d} params), uses=", .{
-                am.n_claimed, o.addon.experts, o.addon.rank, am.paramCount(),
+            try log.print("addon_moe: claimed {d}/{d} domain slots (rank={d}, merges={d}, recycles={d}, {d} params), uses=", .{
+                am.n_claimed, o.addon.experts, o.addon.rank, am.n_merges, am.n_recycles, am.paramCount(),
             });
             for (am.slot_uses[0..am.n_claimed], 0..) |su, si| {
                 if (si > 0) try log.writeAll(",");
@@ -5160,4 +5664,44 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
 
 fn secondsSince(io: Io, t: Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(t.durationTo(Io.Clock.awake.now(io)).toNanoseconds())) * 1e-9;
+}
+
+test "online N42: rationale distillation formatting and MetaPlasticityController self-regulation" {
+    // 1. Grounded rationale construction (1-hop, 2-hop, 3-hop)
+    var rat_buf: [256]u8 = undefined;
+    const p1 = "#000101\nTitle: Alderbrook Institute\nAlderbrook Institute is directed by Dr. Marcus Thorne. It was founded in 1920.";
+    const p2 = "#000102\nTitle: Dr. Marcus Thorne\nDr. Marcus Thorne studied at University of Graz. He won a medal.";
+    const p3 = "#000103\nTitle: University of Graz\nUniversity of Graz is located in Austria. It is very old.";
+
+    const r1 = buildGroundedRationale(p1, null, null, &rat_buf);
+    try std.testing.expect(r1 > 20);
+    try std.testing.expect(std.mem.indexOf(u8, rat_buf[0..r1], "Dr. Marcus Thorne") != null);
+
+    const r3 = buildGroundedRationale(p1, p2, p3, &rat_buf);
+    try std.testing.expect(r3 > 40);
+    try std.testing.expect(std.mem.indexOf(u8, rat_buf[0..r3], "; ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rat_buf[0..r3], "Austria") != null);
+
+    // 2. Rationale sequence rewrite preserves exact tag-free Question -> Recall -> Answer alignment
+    const qa = "#000101\nQuestion: In which country did the director of Alderbrook Institute study?\nAnswer: Austria\n";
+    const ans_s = std.mem.indexOf(u8, qa, "Answer: ").? + "Answer: ".len;
+    const ans_e = std.mem.indexOfPos(u8, qa, ans_s, "\n").?;
+    var seq_buf: [256]u8 = undefined;
+    const sp = buildRationaleSeq(qa, ans_s, ans_e, rat_buf[0..r3], 256, &seq_buf).?;
+    try std.testing.expect(std.mem.startsWith(u8, seq_buf[0..256], "#000000\nQuestion: In which country did the director of Alderbrook Institute study?\nRecall: "));
+    try std.testing.expectEqualStrings("Austria", seq_buf[sp.ans_start..sp.ans_end]);
+    try std.testing.expect(sp.recall_start < sp.ans_start);
+
+    // 3. MetaPlasticityController damps above kl_target, boosts below, and relieves saturation
+    var mp: MetaPlasticityController = .{};
+    for (0..6) |_| mp.observeAnchorKl(0.040, 0.015, 0.25, 1.5);
+    const damped = mp.planCycle(8, false, false, 0.015, 0.25, 1.5, 0.50);
+    try std.testing.expect(damped.lr_mult < 0.90);
+    try std.testing.expect(damped.steps < 8);
+
+    var mp_lo: MetaPlasticityController = .{};
+    for (0..6) |_| mp_lo.observeAnchorKl(0.004, 0.015, 0.25, 1.5);
+    const boosted = mp_lo.planCycle(6, true, false, 0.015, 0.25, 1.5, 0.02);
+    try std.testing.expect(boosted.lr_mult > 1.15);
+    try std.testing.expect(boosted.steps == 8);
 }
