@@ -33,6 +33,7 @@ const slowmoe = @import("slowmoe.zig");
 const addonmod = @import("addon.zig");
 const episodic = @import("episodic.zig");
 const keyer = @import("keyer.zig");
+const ctrlmod = @import("controller.zig");
 const Json = @import("../core/json.zig").Writer;
 const Rng = @import("../core/rng.zig").Rng;
 const ws = @import("../synth/worldstream.zig");
@@ -116,6 +117,15 @@ pub const Options = struct {
     /// N42 closed-book self-recall prompting mode: `prose` (entity-cued multi-hop lead continuation) or
     /// `rationale` (tag-free `#000000\nQuestion: <Q>\nRecall: ` aligned with `--sleep-rationale`).
     self_recall_mode: SelfRecallMode = .prose,
+    /// N43 optional unified learned `MemController` binary (`controller.bin`) unifying rerank/admit,
+    /// adaptive multi-hop chaining, and strictly causal 3-timescale pathway blending.
+    mem_ctrl: ?[]const u8 = null,
+    /// N43 optional output path to dump binary controller training traces (`AHLT01`) from this run.
+    ctrl_dump: ?[]const u8 = null,
+    /// N43 optional admission threshold override for `MemController` (`null` = use calibrated threshold).
+    ctrl_admit_thresh: ?f32 = null,
+    /// N43 optional multi-hop threshold override for `MemController` (`null` = use calibrated threshold).
+    ctrl_hop_thresh: ?f32 = null,
     seed: u64 = 1,
     tf32: bool = true,
     fp16: bool = false,
@@ -1265,21 +1275,35 @@ fn runWithModel(
         }
     };
     var sem_bench_active = false;
-    var sem_lit: [9]SemRetStat = @splat(.{}); // [0]=content, [1]=embed, [2]=sem_lex, [3]=entity, [4]=ent_sem, [5]=mv_embed, [6]=mv_ent_sem, [7]=z_mv_sem, [8]=rerank
-    var sem_xpara: [9]SemRetStat = @splat(.{});
-    var sem_q_ns: [9]u64 = @splat(0);
-    var sem_q_n: [9]u64 = @splat(0);
+    var sem_lit: [10]SemRetStat = @splat(.{}); // [0]=content..[8]=rerank, [9]=ctrl
+    var sem_xpara: [10]SemRetStat = @splat(.{});
+    var sem_q_ns: [10]u64 = @splat(0);
+    var sem_q_n: [10]u64 = @splat(0);
     var ivf_build_s: f64 = 0.0;
 
     var sem_keyer: ?keyer.Keyer = if (o.epi_keyer) |kp| try keyer.Keyer.load(gpa, io, kp) else null;
     defer if (sem_keyer) |*sk| sk.deinit();
     var mv_keyer_opt: ?keyer.Keyer = if (o.epi_mv_keyer) |kp| try keyer.Keyer.load(gpa, io, kp) else null;
     defer if (mv_keyer_opt) |*mk| mk.deinit();
+    var mem_ctrl_opt: ?ctrlmod.MemController = if (o.mem_ctrl) |cp| try ctrlmod.MemController.load(gpa, io, cp) else null;
+    var trace_writer: ?ctrlmod.TraceWriter = if (o.ctrl_dump != null) try ctrlmod.TraceWriter.init(gpa) else null;
+    defer if (trace_writer) |*tw| tw.deinit();
 
     // Task B `after` probe episodic pre-split (populated inside the frozen-θ_0 episodic block below)
     var ap_hit_idx: std.ArrayList(usize) = .empty;
     var ap_hit_ep: std.ArrayList([]const u8) = .empty;
     var ap_miss_idx: std.ArrayList(usize) = .empty;
+    const n_ap_all = after_probe_ids.items.len;
+    const ap_has_epi = try arena.alloc(bool, n_ap_all);
+    @memset(ap_has_epi, false);
+    const ap_p_admit = try arena.alloc(f32, n_ap_all);
+    @memset(ap_p_admit, 0.0);
+    const ap_n_hops = try arena.alloc(u8, n_ap_all);
+    @memset(ap_n_hops, 0);
+    const ap_min_hop_p = try arena.alloc(f32, n_ap_all);
+    @memset(ap_min_hop_p, 0.0);
+    const world_p_admit = try arena.alloc(f32, W_tot);
+    @memset(world_p_admit, 0.0);
     var epi_b_len: usize = 0;
     var task_b_correct: usize = 0;
     var task_b_hop2_hits: usize = 0;
@@ -1343,6 +1367,11 @@ fn runWithModel(
         es.z_admit = o.epi_z_admit;
         es.rerank = o.epi_rerank;
         es.evt_scale = o.epi_evt_scale;
+        if (mem_ctrl_opt) |*mc| {
+            es.ctrl = mc;
+            es.ctrl_admit_thresh_override = o.ctrl_admit_thresh;
+            es.ctrl_hop_thresh_override = o.ctrl_hop_thresh;
+        }
         epi_prefix_len_a = @min(es.epi_bytes, T -| L_tot);
         const tag_free_mode = (es.key_mode == .content or es.key_mode == .embed or es.key_mode == .sem_lex or es.key_mode == .ent_sem or es.key_mode == .mv_sem or es.key_mode == .mv_embed);
         const doc_strip: bool = if (sem_keyer) |*sk| sk.strip_templates else false;
@@ -1451,7 +1480,11 @@ fn runWithModel(
                 const m_mves = es.queryMvEntSemRaw(wr.cue, q_vec_opt, q_mv_opt, q_mv_n);
                 const m_zmves = es.queryMvEntSemZ(wr.cue, q_vec_opt, q_mv_opt, q_mv_n);
                 const m_rerank = es.queryMvEntSemRerank(wr.cue, q_vec_opt, q_mv_opt, q_mv_n);
-                const ms = [9]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves, m_zmves, m_rerank };
+                const m_ctrl: ?episodic.SlotMatch = if (mem_ctrl_opt) |*mc|
+                    (if ((mc.trained_mask & 1) != 0) es.queryMvEntSemCtrl(wr.cue, q_vec_opt, q_mv_opt, q_mv_n, mc) else null)
+                else
+                    null;
+                const ms = [10]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves, m_zmves, m_rerank, m_ctrl };
                 for (ms, 0..) |hm, k_i| {
                     if (wr.is_control) {
                         sem_lit[k_i].ctrl_n += 1;
@@ -1464,11 +1497,35 @@ fn runWithModel(
                         }
                     }
                 }
+                if (trace_writer) |*tw| {
+                    const pool = es.collectRerankPool(wr.cue, q_vec_opt, q_mv_opt, q_mv_n);
+                    if (pool.n > 0) {
+                        var g_idx: i8 = -1;
+                        if (!wr.is_control) {
+                            for (0..pool.n) |ci| {
+                                if (es.slotTag(pool.slots[ci]) == true_tag) {
+                                    g_idx = @intCast(ci);
+                                    break;
+                                }
+                            }
+                        }
+                        var rec: ctrlmod.RerankAdmitRec = .{
+                            .n_cands = @intCast(pool.n),
+                            .gold_idx = g_idx,
+                            .is_ctrl = if (wr.is_control) 1 else 0,
+                            .dual_agree_top = pool.dual[0],
+                            .cands = pool.feats,
+                            .cand_dual = pool.dual,
+                        };
+                        try tw.writeRerankAdmit(&rec);
+                    }
+                }
             }
             if (es.queryWithMultiVec(wr.cue, q_tag, q_vec_opt, q_mv_opt, q_mv_n)) |hm| {
                 const use_len = @min(hm.data.len, epi_prefix_len_a);
                 if (use_len > 0) {
                     world_epi[wi] = hm.data[0..use_len];
+                    world_p_admit[wi] = hm.conf;
                     if (wr.is_control) {
                         epi_ctrl_hits += 1;
                     } else {
@@ -1552,7 +1609,14 @@ fn runWithModel(
                 const m_rerank = es.queryMvEntSemRerank(doc_b, q_xp, q_mv_xp, q_mv_xp_n);
                 tq1 = Io.Clock.awake.now(io);
                 sem_q_ns[8] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
-                const ms = [9]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves, m_zmves, m_rerank };
+                tq = tq1;
+                const m_ctrl: ?episodic.SlotMatch = if (mem_ctrl_opt) |*mc|
+                    (if ((mc.trained_mask & 1) != 0) es.queryMvEntSemCtrl(doc_b, q_xp, q_mv_xp, q_mv_xp_n, mc) else null)
+                else
+                    null;
+                tq1 = Io.Clock.awake.now(io);
+                sem_q_ns[9] += @intCast(@max(0, tq.durationTo(tq1).toNanoseconds()));
+                const ms = [10]?episodic.SlotMatch{ m_lex, m_emb, m_fus, m_ent, m_es, m_mv, m_mves, m_zmves, m_rerank, m_ctrl };
                 for (ms, 0..) |hm, k_i| {
                     sem_q_n[k_i] += 1;
                     if (is_ctrl_never) {
@@ -1566,6 +1630,29 @@ fn runWithModel(
                         }
                     }
                 }
+                if (trace_writer) |*tw| {
+                    const pool = es.collectRerankPool(doc_b, q_xp, q_mv_xp, q_mv_xp_n);
+                    if (pool.n > 0) {
+                        var g_idx: i8 = -1;
+                        if (!is_ctrl_never) {
+                            for (0..pool.n) |ci| {
+                                if (es.slotTag(pool.slots[ci]) == true_tag) {
+                                    g_idx = @intCast(ci);
+                                    break;
+                                }
+                            }
+                        }
+                        var rec: ctrlmod.RerankAdmitRec = .{
+                            .n_cands = @intCast(pool.n),
+                            .gold_idx = g_idx,
+                            .is_ctrl = if (is_ctrl_never) 1 else 0,
+                            .dual_agree_top = pool.dual[0],
+                            .cands = pool.feats,
+                            .cand_dual = pool.dual,
+                        };
+                        try tw.writeRerankAdmit(&rec);
+                    }
+                }
             }
         }
         // Pre-split Task B `after` probes: exact tag lookup for tag-keyed stores, or strictly causal
@@ -1573,13 +1660,14 @@ fn runWithModel(
         // with optional N36 2-hop iterative bridge chaining (`--epi-hops 2`).
         const hop_bytes: usize = @min(es.epi_bytes, (T - N) / epi_hops);
         epi_b_len = epi_hops * hop_bytes;
-        const h2_raw_h: []f32 = if (epi_hops > 1 and tag_free_mode) try gpa.alloc(f32, raw_dim) else &.{};
+        const need_h2_bufs = (epi_hops > 1 or trace_writer != null) and tag_free_mode;
+        const h2_raw_h: []f32 = if (need_h2_bufs) try gpa.alloc(f32, raw_dim) else &.{};
         defer if (h2_raw_h.len > 0) gpa.free(h2_raw_h);
-        const h2_proj_h: []f32 = if (epi_hops > 1 and tag_free_mode) try gpa.alloc(f32, emb_dim) else &.{};
+        const h2_proj_h: []f32 = if (need_h2_bufs) try gpa.alloc(f32, emb_dim) else &.{};
         defer if (h2_proj_h.len > 0) gpa.free(h2_proj_h);
-        const h2_mv_raw_h: []f32 = if (epi_hops > 1 and tag_free_mode and mv_k > 0) try gpa.alloc(f32, mv_k * mv_raw_dim) else &.{};
+        const h2_mv_raw_h: []f32 = if (need_h2_bufs and mv_k > 0) try gpa.alloc(f32, mv_k * mv_raw_dim) else &.{};
         defer if (h2_mv_raw_h.len > 0) gpa.free(h2_mv_raw_h);
-        const h2_mv_proj_h: []f32 = if (epi_hops > 1 and tag_free_mode and mv_k > 0) try gpa.alloc(f32, mv_k * mv_dim) else &.{};
+        const h2_mv_proj_h: []f32 = if (need_h2_bufs and mv_k > 0) try gpa.alloc(f32, mv_k * mv_dim) else &.{};
         defer if (h2_mv_proj_h.len > 0) gpa.free(h2_mv_proj_h);
 
         for (0..after_probe_ids.items.len) |idx| {
@@ -1631,9 +1719,81 @@ fn runWithModel(
                 break :blk es.queryWithMultiVec(q_slice, null, q_v, q_mv_b, q_mv_bn);
             } else null;
 
+            if (trace_writer) |*tw| {
+                if (q_slice_opt) |qs| {
+                    const pool = es.collectRerankPool(qs, q_v_opt, q_mv_b, q_mv_bn);
+                    if (pool.n > 0) {
+                        var g_idx: i8 = -1;
+                        for (0..pool.n) |ci| {
+                            const tg = es.slotTag(pool.slots[ci]);
+                            const is_g = if (gold_chain) |gc| gc.contains(tg) else (tg == true_tag);
+                            if (is_g) {
+                                g_idx = @intCast(ci);
+                                break;
+                            }
+                        }
+                        var rec: ctrlmod.RerankAdmitRec = .{
+                            .n_cands = @intCast(pool.n),
+                            .gold_idx = g_idx,
+                            .is_ctrl = 0,
+                            .dual_agree_top = pool.dual[0],
+                            .cands = pool.feats,
+                            .cand_dual = pool.dual,
+                        };
+                        try tw.writeRerankAdmit(&rec);
+                    }
+                }
+            }
+
             if (hm1) |m1| {
                 const h1_ok = if (gold_chain) |gc| gc.contains(m1.tag) else (m1.tag == true_tag);
+                ap_has_epi[idx] = true;
+                ap_p_admit[idx] = m1.conf;
+                ap_min_hop_p[idx] = m1.conf;
+                ap_n_hops[idx] = 1;
                 if (epi_hops == 1) {
+                    // When dumping controller traces on 1-hop QA, also record negative (STOP) Hop-2 examples
+                    if (trace_writer) |*tw| {
+                        if (tag_free_mode) if (q_slice_opt) |qs| {
+                            var bbuf: [320]u8 = undefined;
+                            const f_b = if (m1.data.len > ws.tag_len) m1.data[ws.tag_len..] else m1.data[0..0];
+                            const q_b = if (qs.len > ws.tag_len) qs[ws.tag_len..] else qs[0..0];
+                            const n1 = @min(f_b.len, 160);
+                            const n2 = @min(q_b.len, 128);
+                            @memcpy(bbuf[0..n1], f_b[0..n1]);
+                            bbuf[n1] = '\n';
+                            @memcpy(bbuf[n1 + 1 ..][0..n2], q_b[0..n2]);
+                            const bridge_txt = bbuf[0 .. n1 + 1 + n2];
+                            const br_doc = keyer.prepareEmbedText(bridge_txt, doc_strip, &st_buf1);
+                            if (comptime M == bdet.Model) try model.extractEmbedMode(br_doc, emode, h2_raw_h) else try model.extractEmbed(br_doc, h2_raw_h);
+                            const h_v_1: []const f32 = if (sem_keyer) |*sk| v1b: {
+                                sk.project(h2_raw_h, h2_proj_h);
+                                break :v1b h2_proj_h;
+                            } else h2_raw_h;
+                            var h_mv_1: ?[]const f32 = null;
+                            var h_mvn_1: usize = 0;
+                            if (comptime M == bdet.Model) if (mv_k > 0) {
+                                const br_mv = keyer.prepareEmbedText(bridge_txt, mv_strip, &st_buf2);
+                                h_mvn_1 = try model.extractTopChunkEmbeds(br_mv, mv_emode, mv_k, h2_mv_raw_h);
+                                if (mv_sk) |mk| {
+                                    for (0..h_mvn_1) |ci_k| mk.project(h2_mv_raw_h[ci_k * mv_raw_dim ..][0..mv_raw_dim], h2_mv_proj_h[ci_k * mv_dim ..][0..mv_dim]);
+                                    h_mv_1 = h2_mv_proj_h;
+                                } else {
+                                    h_mv_1 = h2_mv_raw_h;
+                                }
+                            };
+                            const hpool = es.collectHopPool(m1.data, qs, q_v_opt, q_mv_b, q_mv_bn, h_v_1, h_mv_1, h_mvn_1, &.{m1.tag});
+                            if (hpool.n > 0) {
+                                var hrec: ctrlmod.HopRec = .{
+                                    .n_cands = @intCast(hpool.n),
+                                    .gold_idx = -1, // 1-hop QA: should STOP cleanly!
+                                    .hop_idx = 1,
+                                    .cands = hpool.feats,
+                                };
+                                try tw.writeHop(&hrec);
+                            }
+                        };
+                    }
                     if (m1.data.len >= hop_bytes) {
                         try ap_hit_idx.append(arena, idx);
                         try ap_hit_ep.append(arena, m1.data[0..hop_bytes]);
@@ -1642,7 +1802,7 @@ fn runWithModel(
                         continue;
                     }
                 } else {
-                    // N36/N37 iterative k-hop chaining (2..4 hops, optional adaptive stopping)
+                    // N36/N37/N43 iterative k-hop chaining (2..4 hops, optional adaptive or MemController stopping)
                     var visited_tags: [4]u32 = @splat(0);
                     var chain_data: [4][]const u8 = undefined;
                     visited_tags[0] = m1.tag;
@@ -1660,8 +1820,8 @@ fn runWithModel(
                             var h_v_opt: ?[]const f32 = null;
                             var h_mv_opt: ?[]const f32 = null;
                             var h_mvn: usize = 0;
-                            // Skip neural bridge embedding extraction on Hop 3+ under adaptive_strict (Tier 1a/1b only)
-                            if (hop_i == 1 or !o.epi_hops_adaptive) {
+                            // Extract bridge embeddings on Hop 2+ (always when MemController or ctrl_dump is active)
+                            if (hop_i == 1 or !o.epi_hops_adaptive or mem_ctrl_opt != null or trace_writer != null) {
                                 var bbuf: [320]u8 = undefined;
                                 const frontier = chain_data[n_found - 1];
                                 const f_b = if (frontier.len > ws.tag_len) frontier[ws.tag_len..] else frontier[0..0];
@@ -1689,6 +1849,35 @@ fn runWithModel(
                                     }
                                 };
                             }
+                            if (trace_writer) |*tw| {
+                                const hpool = es.collectHopPool(chain_data[n_found - 1], qs, q_v_opt, q_mv_b, q_mv_bn, h_v_opt, h_mv_opt, h_mvn, visited_tags[0..n_found]);
+                                if (hpool.n > 0) {
+                                    var g_hi: i8 = -1;
+                                    if (gold_chain) |gc| {
+                                        for (0..hpool.n) |ci| {
+                                            const tg = es.slotTag(hpool.slots[ci]);
+                                            if (gc.contains(tg)) {
+                                                var seen_v = false;
+                                                for (visited_tags[0..n_found]) |vt| if (vt == tg) {
+                                                    seen_v = true;
+                                                    break;
+                                                };
+                                                if (!seen_v) {
+                                                    g_hi = @intCast(ci);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    var hrec: ctrlmod.HopRec = .{
+                                        .n_cands = @intCast(hpool.n),
+                                        .gold_idx = g_hi,
+                                        .hop_idx = @intCast(hop_i),
+                                        .cands = hpool.feats,
+                                    };
+                                    try tw.writeHop(&hrec);
+                                }
+                            }
                             break :hblk es.queryHopNext(chain_data[n_found - 1], qs, q_v_opt, q_mv_b, q_mv_bn, h_v_opt, h_mv_opt, h_mvn, visited_tags[0..n_found], o.epi_hops_adaptive);
                         } else null;
 
@@ -1696,6 +1885,8 @@ fn runWithModel(
                             visited_tags[n_found] = mn.tag;
                             chain_data[n_found] = mn.data;
                             n_found += 1;
+                            ap_n_hops[idx] = @intCast(n_found);
+                            ap_min_hop_p[idx] = @min(ap_min_hop_p[idx], mn.conf);
                             const hn_ok = if (gold_chain) |gc| gc.contains(mn.tag) else false;
                             if (hop_i == 1) {
                                 task_b_hop2_hits += 1;
@@ -1874,6 +2065,69 @@ fn runWithModel(
     }
 
     // Task B `after` probes were already pre-split above into `ap_hit_idx` / `ap_hit_ep` / `ap_miss_idx`.
+
+    // ---- N43 Unified 3-Timescale BlendCache (allocated only when `--mem-ctrl` or `--ctrl-dump` is set) ----
+    const need_blend_cache = (mem_ctrl_opt != null or trace_writer != null) and !o.task_d_only and n_ap_all > 0;
+    const ap_first_bf1 = try arena.alloc(usize, if (need_blend_cache) n_ap_all else 0);
+    const ap_bf1_off = try arena.alloc(usize, if (need_blend_cache) n_ap_all else 0);
+    const ap_bf1_cnt = try arena.alloc(usize, if (need_blend_cache) n_ap_all else 0);
+    var total_bf1_bytes: usize = 0;
+    if (need_blend_cache) {
+        for (0..n_ap_all) |ai| {
+            const pi = after_probe_ids.items[ai];
+            const cls_b = probe_cls[pi * T + N ..][0..N];
+            var f_pos: usize = N;
+            var cnt: usize = 0;
+            for (1..N) |t| {
+                if ((cls_b[t] & 15) == @intFromEnum(ws.Class.body_first)) {
+                    if (f_pos == N) f_pos = t;
+                    cnt += 1;
+                }
+            }
+            ap_first_bf1[ai] = f_pos;
+            ap_bf1_off[ai] = total_bf1_bytes;
+            ap_bf1_cnt[ai] = cnt;
+            total_bf1_bytes += cnt;
+        }
+    }
+    const bc_n_ap: usize = if (need_blend_cache) n_ap_all else 0;
+    const bc_cue_bpb_base = try arena.alloc(f32, bc_n_ap);
+    const bc_cue_bpb_slow = try arena.alloc(f32, bc_n_ap);
+    const bc_cue_bpb_fast = try arena.alloc(f32, bc_n_ap);
+    const bc_cue_bpb_epi = try arena.alloc(f32, bc_n_ap);
+    const bc_h_a0 = try arena.alloc([ctrlmod.n_blend_paths]f32, bc_n_ap);
+    const bc_p_a0_slow = try arena.alloc(f32, bc_n_ap * 256);
+    const bc_p_a0_epi = try arena.alloc(f32, bc_n_ap * 256);
+    const bc_avail = try arena.alloc(u8, bc_n_ap);
+    const bc_sr_lift = try arena.alloc(f32, bc_n_ap);
+    const bc_sr_bpb = try arena.alloc(f32, bc_n_ap);
+    if (need_blend_cache) {
+        @memset(bc_cue_bpb_base, 0.0);
+        @memset(bc_cue_bpb_slow, 0.0);
+        @memset(bc_cue_bpb_fast, 0.0);
+        @memset(bc_cue_bpb_epi, 0.0);
+        @memset(bc_h_a0, @splat(0.0));
+        @memset(bc_p_a0_slow, 0.0);
+        @memset(bc_p_a0_epi, 0.0);
+        @memset(bc_avail, 0);
+        @memset(bc_sr_lift, 0.0);
+        @memset(bc_sr_bpb, 0.0);
+    }
+    const bc_target_p: [][ctrlmod.n_blend_paths]f32 = if (need_blend_cache and trace_writer != null and total_bf1_bytes > 0)
+        try gpa.alloc([ctrlmod.n_blend_paths]f32, total_bf1_bytes)
+    else
+        &.{};
+    defer if (bc_target_p.len > 0) gpa.free(bc_target_p);
+    if (bc_target_p.len > 0) @memset(bc_target_p, @splat(0.0));
+
+    var bc_probs_full: [ctrlmod.n_blend_paths][]f32 = @splat(&.{});
+    defer for (bc_probs_full) |sl| if (sl.len > 0) gpa.free(sl);
+    if (need_blend_cache and mem_ctrl_opt != null and total_bf1_bytes > 0) {
+        for (0..ctrlmod.n_blend_paths) |pm| {
+            bc_probs_full[pm] = try gpa.alloc(f32, total_bf1_bytes * 256);
+            @memset(bc_probs_full[pm], 0.0);
+        }
+    }
 
     for (regime_cfgs, 0..) |rc, ri| {
         if (!rc.run) continue;
@@ -2094,6 +2348,37 @@ fn runWithModel(
                 const doc_b = probe[pi * T + N ..][0..N];
                 const loss_b = losses_h[b * N ..][0..N];
 
+                // N43 record strictly causal query-prefix BPB, answer-start entropy, and pathway probs
+                if (need_blend_cache and !rc.use_epi) {
+                    const f_pos = ap_first_bf1[a_i];
+                    if (f_pos > ws.tag_len + 2 and (ri == 0 or ri == 1 or ri == 3)) {
+                        var cs: f64 = 0.0;
+                        var cn: usize = 0;
+                        for (ws.tag_len..f_pos) |ct| {
+                            cs += @as(f64, loss_b[ct]) * inv_ln2;
+                            cn += 1;
+                        }
+                        const cbpb: f32 = if (cn > 0) @floatCast(cs / @as(f64, @floatFromInt(cn))) else 0.0;
+                        if (ri == 0) bc_cue_bpb_base[a_i] = cbpb else if (ri == 1) bc_cue_bpb_slow[a_i] = cbpb else if (ri == 3) bc_cue_bpb_fast[a_i] = cbpb;
+                    }
+                    if ((ri == 1 or ri == 3) and f_pos < N) {
+                        const pm: usize = if (ri == 1) @intFromEnum(ctrlmod.Path.slow) else @intFromEnum(ctrlmod.Path.fast);
+                        const l0 = probe_logits_h[(b * N + f_pos) * 256 ..][0..256];
+                        bc_h_a0[a_i][pm] = ctrlmod.logitEntropyBits(l0);
+                        if (ri == 1) ctrlmod.softmax256(l0, bc_p_a0_slow[a_i * 256 ..][0..256]);
+                        bc_avail[a_i] |= (@as(u8, 1) << @intCast(pm));
+                        var off_i = ap_bf1_off[a_i];
+                        var p_tmp: [256]f32 = undefined;
+                        for (1..N) |bt| {
+                            if ((cls_b[bt] & 15) != @intFromEnum(ws.Class.body_first)) continue;
+                            ctrlmod.softmax256(probe_logits_h[(b * N + bt) * 256 ..][0..256], &p_tmp);
+                            if (bc_target_p.len > 0) bc_target_p[off_i][pm] = p_tmp[doc_b[bt]];
+                            if (bc_probs_full[pm].len > 0) @memcpy(bc_probs_full[pm][off_i * 256 ..][0..256], &p_tmp);
+                            off_i += 1;
+                        }
+                    }
+                }
+
                 var t: usize = 1;
                 while (t < N) {
                     if ((cls_b[t] & 15) != @intFromEnum(ws.Class.body_first)) {
@@ -2196,6 +2481,36 @@ fn runWithModel(
                     const cls_b = probe_cls[pi * T + N ..][0..N];
                     const doc_b = probe[pi * T + N ..][0..N];
                     const loss_b = losses_h[b * L_tot_b + L_ep ..][0..N];
+
+                    // N43 record strictly causal episodic query-prefix BPB, answer-start entropy, and probs
+                    if (need_blend_cache and (ri == 4 or ri == 5)) {
+                        const f_pos = ap_first_bf1[a_i];
+                        if (ri == 4 and f_pos > ws.tag_len + 2) {
+                            var cs: f64 = 0.0;
+                            var cn: usize = 0;
+                            for (ws.tag_len..f_pos) |ct| {
+                                cs += @as(f64, loss_b[ct]) * inv_ln2;
+                                cn += 1;
+                            }
+                            bc_cue_bpb_epi[a_i] = if (cn > 0) @floatCast(cs / @as(f64, @floatFromInt(cn))) else 0.0;
+                        }
+                        if (f_pos < N) {
+                            const pm: usize = if (ri == 4) @intFromEnum(ctrlmod.Path.epi) else @intFromEnum(ctrlmod.Path.slow_epi);
+                            const l0 = probe_logits_h[(b * N + f_pos) * 256 ..][0..256];
+                            bc_h_a0[a_i][pm] = ctrlmod.logitEntropyBits(l0);
+                            if (ri == 4) ctrlmod.softmax256(l0, bc_p_a0_epi[a_i * 256 ..][0..256]);
+                            bc_avail[a_i] |= (@as(u8, 1) << @intCast(pm));
+                            var off_i = ap_bf1_off[a_i];
+                            var p_tmp: [256]f32 = undefined;
+                            for (1..N) |bt| {
+                                if ((cls_b[bt] & 15) != @intFromEnum(ws.Class.body_first)) continue;
+                                ctrlmod.softmax256(probe_logits_h[(b * N + bt) * 256 ..][0..256], &p_tmp);
+                                if (bc_target_p.len > 0) bc_target_p[off_i][pm] = p_tmp[doc_b[bt]];
+                                if (bc_probs_full[pm].len > 0) @memcpy(bc_probs_full[pm][off_i * 256 ..][0..256], &p_tmp);
+                                off_i += 1;
+                            }
+                        }
+                    }
 
                     var t: usize = 1;
                     while (t < N) {
@@ -2491,10 +2806,10 @@ fn runWithModel(
                     }
                 }
 
-                // N41b Strictly Causal Parametric Familiarity Gate (`Δ_mem = bpb(trace; θ_0) - bpb(trace; θ_end)`):
+                // N41b/N43 Strictly Causal Parametric Familiarity Gate (`Δ_mem = bpb(trace; θ_0) - bpb(trace; θ_end)`):
                 // Scores ONLY the model's self-recalled bytes strictly before the question (zero answer peeking!)
-                // to reject generic pretraining hallucinations (`Δ_mem < self_recall_min_lift`).
-                if (o.self_recall_min_lift > 0.0 and L_sr_tot >= 32) {
+                // to reject generic pretraining hallucinations (`Δ_mem < self_recall_min_lift`) or feed `MemController`.
+                if ((o.self_recall_min_lift > 0.0 or (sri == 0 and need_blend_cache)) and L_sr_tot >= 32) {
                     const b_ver: usize = @max(@as(usize, 1), @min(b_probe, model.max_n / L_sr_tot));
                     const bpb_end_arr = try arena.alloc(f64, n_ap);
                     const bpb_base_arr = try arena.alloc(f64, n_ap);
@@ -2568,6 +2883,10 @@ fn runWithModel(
                             sr_mem_lift[ai] = bpb_base_arr[ai] - bpb_end_arr[ai];
                             sr_res[sri].mem_lift_sum += sr_mem_lift[ai];
                             sr_res[sri].mem_lift_n += 1;
+                            if (sri == 0 and need_blend_cache) {
+                                bc_sr_lift[ai] = @floatCast(std.math.clamp(sr_mem_lift[ai], -2.0, 6.0));
+                                bc_sr_bpb[ai] = @floatCast(std.math.clamp(bpb_end_arr[ai], 0.0, 8.0));
+                            }
                         }
                     }
                 }
@@ -2680,6 +2999,26 @@ fn runWithModel(
                         const w_eff: f64 = if (use_sr_row) w_blend else 0.0;
                         const w_raw: f64 = if (use_sr_row) 1.0 else 0.0;
 
+                        // N43 record self-recall pathway into BlendCache (regardless of hardcoded `min_lift`,
+                        // so `MemController` learns its own smooth lift gate end-to-end!)
+                        if (sri == 0 and need_blend_cache and sr_valid[ai] and !sr_degen[ai]) {
+                            const f_pos = ap_first_bf1[ai];
+                            if (f_pos < N) {
+                                const pm: usize = @intFromEnum(ctrlmod.Path.sr);
+                                bc_h_a0[ai][pm] = ctrlmod.logitEntropyBits(probe_logits_h[(b * N + f_pos) * 256 ..][0..256]);
+                                bc_avail[ai] |= (@as(u8, 1) << @intCast(pm));
+                                var off_i = ap_bf1_off[ai];
+                                var p_tmp: [256]f32 = undefined;
+                                for (1..N) |bt| {
+                                    if ((cls_b[bt] & 15) != @intFromEnum(ws.Class.body_first)) continue;
+                                    ctrlmod.softmax256(probe_logits_h[(b * N + bt) * 256 ..][0..256], &p_tmp);
+                                    if (bc_target_p.len > 0) bc_target_p[off_i][pm] = p_tmp[doc_b[bt]];
+                                    if (bc_probs_full[pm].len > 0) @memcpy(bc_probs_full[pm][off_i * 256 ..][0..256], &p_tmp);
+                                    off_i += 1;
+                                }
+                            }
+                        }
+
                         var t: usize = 1;
                         while (t < N) {
                             if ((cls_b[t] & 15) != @intFromEnum(ws.Class.body_first)) {
@@ -2736,6 +3075,218 @@ fn runWithModel(
                     p0_sr += bn;
                 }
             }
+        }
+    }
+
+    // ---- N43 Unified 3-Timescale Memory Controller Evaluation & Trace Dump ----
+    const CtrlEvalResult = struct {
+        active: bool = false,
+        cb_active: bool = false,
+        bf1_all: Bf1Agg = .{},
+        bf1_q: [4]Bf1Agg = @splat(.{}),
+        cb_bf1_all: Bf1Agg = .{},
+        cb_bf1_q: [4]Bf1Agg = @splat(.{}),
+        mean_w: [ctrlmod.n_blend_paths]f64 = @splat(0.0),
+        cb_mean_w: [ctrlmod.n_blend_paths]f64 = @splat(0.0),
+        n_probes: usize = 0,
+        n_cb_probes: usize = 0,
+    };
+    var ctrl_eval: CtrlEvalResult = .{};
+    if (need_blend_cache) {
+        const inv_ln2_c: f64 = 1.0 / @log(@as(f64, 2.0));
+        var w_sum_open: [ctrlmod.n_blend_paths]f64 = @splat(0.0);
+        var w_sum_cb: [ctrlmod.n_blend_paths]f64 = @splat(0.0);
+        var mix_p: [256]f32 = undefined;
+
+        for (0..n_ap_all) |ai| {
+            const cnt = ap_bf1_cnt[ai];
+            if (cnt == 0) continue;
+            const av_m = bc_avail[ai];
+            const has_e = ((av_m & 1) != 0) or ((av_m & 2) != 0);
+            const has_f = (av_m & 8) != 0;
+            const has_s = (av_m & 16) != 0;
+            const js_es: f32 = if (((av_m & 1) != 0) and ((av_m & 4) != 0))
+                ctrlmod.probJsBits(bc_p_a0_epi[ai * 256 ..][0..256], bc_p_a0_slow[ai * 256 ..][0..256])
+            else
+                0.0;
+            const d_slow_cue: f32 = if (bc_cue_bpb_base[ai] > 0.0 and bc_cue_bpb_slow[ai] > 0.0)
+                std.math.clamp(bc_cue_bpb_base[ai] - bc_cue_bpb_slow[ai], -4.0, 4.0)
+            else
+                0.0;
+            const d_fast_cue: f32 = if (has_f and bc_cue_bpb_slow[ai] > 0.0 and bc_cue_bpb_fast[ai] > 0.0)
+                std.math.clamp(bc_cue_bpb_slow[ai] - bc_cue_bpb_fast[ai], -4.0, 4.0)
+            else
+                0.0;
+            const d_epi_cue: f32 = if (has_e and bc_cue_bpb_base[ai] > 0.0 and bc_cue_bpb_epi[ai] > 0.0)
+                std.math.clamp(bc_cue_bpb_base[ai] - bc_cue_bpb_epi[ai], -4.0, 4.0)
+            else
+                0.0;
+            const feat: [ctrlmod.d_blend]f32 = .{
+                if (has_e) 1.0 else 0.0,
+                if (has_e) ap_p_admit[ai] else 0.0,
+                if (has_e) @as(f32, @floatFromInt(@min(ap_n_hops[ai], 3))) / 3.0 else 0.0,
+                if (has_e) ap_min_hop_p[ai] else 0.0,
+                if (has_f) 1.0 else 0.0,
+                if (has_s) 1.0 else 0.0,
+                if (has_s) bc_sr_lift[ai] else 0.0,
+                if (has_s) bc_sr_bpb[ai] else 0.0,
+                d_slow_cue,
+                d_fast_cue,
+                d_epi_cue,
+                bc_h_a0[ai][2],
+                if (has_e) bc_h_a0[ai][0] else 0.0,
+                if (has_f) bc_h_a0[ai][3] else 0.0,
+                if (has_s) bc_h_a0[ai][4] else 0.0,
+                js_es,
+            };
+            const off_start = ap_bf1_off[ai];
+            if (trace_writer) |*tw| {
+                if (av_m != 0 and bc_target_p.len > 0) {
+                    try tw.writeBlend(&feat, av_m, bc_target_p[off_start..][0..cnt]);
+                }
+            }
+            if (mem_ctrl_opt) |*mc| {
+                if ((mc.trained_mask & 4) != 0 and av_m != 0 and bc_probs_full[2].len > 0) {
+                    const pi = after_probe_ids.items[ai];
+                    const q = after_probe_q.items[ai];
+                    const cls_b = probe_cls[pi * T + N ..][0..N];
+                    const doc_b = probe[pi * T + N ..][0..N];
+                    var avail_arr: [ctrlmod.n_blend_paths]bool = undefined;
+                    for (0..ctrlmod.n_blend_paths) |pm| avail_arr[pm] = ((av_m >> @intCast(pm)) & 1) != 0;
+
+                    // Mode 1: Open-book unified 3-timescale controller (`ctrl`)
+                    ctrl_eval.active = true;
+                    const w_open = mc.predictBlend(&feat, avail_arr);
+                    for (0..ctrlmod.n_blend_paths) |pm| w_sum_open[pm] += w_open[pm];
+                    ctrl_eval.n_probes += 1;
+
+                    // Mode 2: Closed-book unified controller (`ctrl_cb`: masks epi & slow_epi)
+                    var avail_cb = avail_arr;
+                    avail_cb[0] = false;
+                    avail_cb[1] = false;
+                    const do_cb = avail_cb[2] or avail_cb[3] or avail_cb[4];
+                    var w_cb: [ctrlmod.n_blend_paths]f32 = @splat(0.0);
+                    if (do_cb) {
+                        var feat_cb = feat;
+                        feat_cb[0] = 0.0;
+                        feat_cb[1] = 0.0;
+                        feat_cb[2] = 0.0;
+                        feat_cb[3] = 0.0;
+                        feat_cb[10] = 0.0;
+                        feat_cb[12] = 0.0;
+                        feat_cb[15] = 0.0;
+                        w_cb = mc.predictBlend(&feat_cb, avail_cb);
+                        for (0..ctrlmod.n_blend_paths) |pm| w_sum_cb[pm] += w_cb[pm];
+                        ctrl_eval.cb_active = true;
+                        ctrl_eval.n_cb_probes += 1;
+                    }
+
+                    // Score exact 256-way byte probability mixtures across all `body_first` spans
+                    var off_i = off_start;
+                    var t: usize = 1;
+                    while (t < N) {
+                        if ((cls_b[t] & 15) != @intFromEnum(ws.Class.body_first)) {
+                            t += 1;
+                            continue;
+                        }
+                        const w_start = t;
+                        while (t < N and (cls_b[t] & 15) == @intFromEnum(ws.Class.body_first)) : (t += 1) {}
+                        const w_end = t;
+                        var open_exact = true;
+                        var cb_exact = true;
+                        for (w_start..w_end) |pos| {
+                            const tgt: usize = doc_b[pos];
+                            // Open-book mixture
+                            @memset(&mix_p, 0.0);
+                            for (0..ctrlmod.n_blend_paths) |pm| {
+                                const wm = w_open[pm];
+                                if (wm <= 0.0) continue;
+                                const src = bc_probs_full[pm][off_i * 256 ..][0..256];
+                                for (0..256) |v| mix_p[v] += wm * src[v];
+                            }
+                            const pt_o = @max(@as(f64, mix_p[tgt]), 1e-12);
+                            const bits_o = -@log(pt_o) * inv_ln2_c;
+                            var bet_o: usize = 0;
+                            for (mix_p) |v| if (v > mix_p[tgt]) {
+                                bet_o += 1;
+                            };
+                            const top1_o = (bet_o == 0);
+                            const top5_o = (bet_o < 5);
+                            ctrl_eval.bf1_all.bytes += 1;
+                            ctrl_eval.bf1_all.bits += bits_o;
+                            if (top1_o) ctrl_eval.bf1_all.top1 += 1;
+                            if (top5_o) ctrl_eval.bf1_all.top5 += 1;
+                            ctrl_eval.bf1_q[q].bytes += 1;
+                            ctrl_eval.bf1_q[q].bits += bits_o;
+                            if (top1_o) ctrl_eval.bf1_q[q].top1 += 1;
+                            if (top5_o) ctrl_eval.bf1_q[q].top5 += 1;
+                            if (pos > w_start and !top1_o) open_exact = false;
+
+                            // Closed-book mixture
+                            if (do_cb) {
+                                @memset(&mix_p, 0.0);
+                                for (2..ctrlmod.n_blend_paths) |pm| {
+                                    const wm = w_cb[pm];
+                                    if (wm <= 0.0) continue;
+                                    const src = bc_probs_full[pm][off_i * 256 ..][0..256];
+                                    for (0..256) |v| mix_p[v] += wm * src[v];
+                                }
+                                const pt_c = @max(@as(f64, mix_p[tgt]), 1e-12);
+                                const bits_c = -@log(pt_c) * inv_ln2_c;
+                                var bet_c: usize = 0;
+                                for (mix_p) |v| if (v > mix_p[tgt]) {
+                                    bet_c += 1;
+                                };
+                                const top1_c = (bet_c == 0);
+                                const top5_c = (bet_c < 5);
+                                ctrl_eval.cb_bf1_all.bytes += 1;
+                                ctrl_eval.cb_bf1_all.bits += bits_c;
+                                if (top1_c) ctrl_eval.cb_bf1_all.top1 += 1;
+                                if (top5_c) ctrl_eval.cb_bf1_all.top5 += 1;
+                                ctrl_eval.cb_bf1_q[q].bytes += 1;
+                                ctrl_eval.cb_bf1_q[q].bits += bits_c;
+                                if (top1_c) ctrl_eval.cb_bf1_q[q].top1 += 1;
+                                if (top5_c) ctrl_eval.cb_bf1_q[q].top5 += 1;
+                                if (pos > w_start and !top1_c) cb_exact = false;
+                            }
+                            off_i += 1;
+                        }
+                        if (w_end - w_start >= 4) {
+                            ctrl_eval.bf1_all.words_total += 1;
+                            ctrl_eval.bf1_q[q].words_total += 1;
+                            if (open_exact) {
+                                ctrl_eval.bf1_all.words_exact += 1;
+                                ctrl_eval.bf1_q[q].words_exact += 1;
+                            }
+                            if (do_cb) {
+                                ctrl_eval.cb_bf1_all.words_total += 1;
+                                ctrl_eval.cb_bf1_q[q].words_total += 1;
+                                if (cb_exact) {
+                                    ctrl_eval.cb_bf1_all.words_exact += 1;
+                                    ctrl_eval.cb_bf1_q[q].words_exact += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (ctrl_eval.n_probes > 0) {
+            const inv_p = 1.0 / @as(f64, @floatFromInt(ctrl_eval.n_probes));
+            for (0..ctrlmod.n_blend_paths) |pm| ctrl_eval.mean_w[pm] = w_sum_open[pm] * inv_p;
+        }
+        if (ctrl_eval.n_cb_probes > 0) {
+            const inv_c = 1.0 / @as(f64, @floatFromInt(ctrl_eval.n_cb_probes));
+            for (0..ctrlmod.n_blend_paths) |pm| ctrl_eval.cb_mean_w[pm] = w_sum_cb[pm] * inv_c;
+        }
+    }
+    if (trace_writer) |*tw| {
+        if (o.ctrl_dump) |dp| {
+            try tw.save(io, dp);
+            try log.print("ctrl-dump saved {s}: rerank={d} hop={d} blend={d} evict={d} ({d} B)\n", .{
+                dp, tw.n_rerank, tw.n_hop, tw.n_blend, tw.n_evict, tw.buf.items.len,
+            });
+            try log.flush();
         }
     }
 
@@ -2951,8 +3502,9 @@ fn runWithModel(
             try j.endObject();
         }
         if (sem_bench_active) {
-            const mnames = [9][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem", "z_mv_sem", "rerank" };
-            const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) 9 else 5;
+            const mnames = [10][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem", "z_mv_sem", "rerank", "ctrl" };
+            const has_ctrl_ret = (mem_ctrl_opt != null and (mem_ctrl_opt.?.trained_mask & 1) != 0);
+            const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) (if (has_ctrl_ret) 10 else 9) else 5;
             try j.key("sem_bench");
             try j.beginObject();
             inline for (.{ .{ "literal_cue", sem_lit }, .{ "cross_para", sem_xpara } }) |pair| {
@@ -2973,6 +3525,45 @@ fn runWithModel(
                     }
                     try j.endObject();
                 }
+                try j.endObject();
+            }
+            try j.endObject();
+        }
+        if (ctrl_eval.active or ctrl_eval.cb_active or mem_ctrl_opt != null) {
+            try j.key("mem_controller");
+            try j.beginObject();
+            if (o.mem_ctrl) |cp| try j.fieldStr("path", cp);
+            if (mem_ctrl_opt) |mc| {
+                try j.fieldInt("trained_mask", mc.trained_mask);
+                try j.fieldFloat("admit_thresh", o.ctrl_admit_thresh orelse mc.cal_admit_thresh);
+                try j.fieldFloat("hop_thresh", o.ctrl_hop_thresh orelse mc.cal_hop_thresh);
+            }
+            if (ctrl_eval.active) {
+                try j.key("ctrl");
+                try j.beginObject();
+                try j.fieldFloat("w_epi", ctrl_eval.mean_w[0]);
+                try j.fieldFloat("w_slow_epi", ctrl_eval.mean_w[1]);
+                try j.fieldFloat("w_slow", ctrl_eval.mean_w[2]);
+                try j.fieldFloat("w_fast", ctrl_eval.mean_w[3]);
+                try j.fieldFloat("w_sr", ctrl_eval.mean_w[4]);
+                try writeBf1Json(&j, "bf1_all", ctrl_eval.bf1_all);
+                try writeBf1Json(&j, "bf1_q1", ctrl_eval.bf1_q[0]);
+                try writeBf1Json(&j, "bf1_q2", ctrl_eval.bf1_q[1]);
+                try writeBf1Json(&j, "bf1_q3", ctrl_eval.bf1_q[2]);
+                try writeBf1Json(&j, "bf1_q4", ctrl_eval.bf1_q[3]);
+                try j.endObject();
+            }
+            if (ctrl_eval.cb_active) {
+                try j.key("ctrl_cb");
+                try j.beginObject();
+                try j.fieldFloat("w_slow", ctrl_eval.cb_mean_w[2]);
+                try j.fieldFloat("w_fast", ctrl_eval.cb_mean_w[3]);
+                try j.fieldFloat("w_sr", ctrl_eval.cb_mean_w[4]);
+                try writeBf1Json(&j, "bf1_all", ctrl_eval.cb_bf1_all);
+                try writeBf1Json(&j, "bf1_q1", ctrl_eval.cb_bf1_q[0]);
+                try writeBf1Json(&j, "bf1_q2", ctrl_eval.cb_bf1_q[1]);
+                try writeBf1Json(&j, "bf1_q3", ctrl_eval.cb_bf1_q[2]);
+                try writeBf1Json(&j, "bf1_q4", ctrl_eval.cb_bf1_q[3]);
                 try j.endObject();
             }
             try j.endObject();
@@ -3114,8 +3705,9 @@ fn runWithModel(
         }
     }
     if (sem_bench_active) {
-        const mnames = [9][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem", "z_mv_sem", "rerank" };
-        const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) 9 else 5;
+        const mnames = [10][]const u8{ "content", "embed", "sem_lex", "entity", "ent_sem", "mv_embed", "mv_ent_sem", "z_mv_sem", "rerank", "ctrl" };
+        const has_ctrl_ret = (mem_ctrl_opt != null and (mem_ctrl_opt.?.trained_mask & 1) != 0);
+        const n_m: usize = if (epi_store != null and epi_store.?.mv_k > 0) (if (has_ctrl_ret) 10 else 9) else 5;
         if (epi_store) |*es| {
             if (es.ivf_clusters > 0) {
                 try log.print("Task D tag-free retrieval benchmark (IVF C={d} P={d}, build={d:.2}s; lit 48B | xpara 96B):\n", .{ es.ivf_clusters, es.ivf_nprobe, ivf_build_s });
@@ -3190,6 +3782,39 @@ fn runWithModel(
                 sr.bf1_mix_q[3].top1Acc() * 100.0,
                 sr.bf1_raw.bpb(),
                 sr.bf1_raw.wordExact() * 100.0,
+            });
+        }
+    }
+    if (ctrl_eval.active or ctrl_eval.cb_active) {
+        try log.writeAll("Unified Learned Memory Controller (N43 3-timescale blend):\n");
+        if (ctrl_eval.active) {
+            try log.print("  ctrl    (w=[epi:{d:.2} sepi:{d:.2} slow:{d:.2} fast:{d:.2} sr:{d:.2}]): bf1={d:6.4} top1={d:5.2}% EM={d:6.2}% [{d:4.1}/{d:4.1}/{d:4.1}/{d:4.1}]\n", .{
+                ctrl_eval.mean_w[0],
+                ctrl_eval.mean_w[1],
+                ctrl_eval.mean_w[2],
+                ctrl_eval.mean_w[3],
+                ctrl_eval.mean_w[4],
+                ctrl_eval.bf1_all.bpb(),
+                ctrl_eval.bf1_all.top1Acc() * 100.0,
+                ctrl_eval.bf1_all.wordExact() * 100.0,
+                ctrl_eval.bf1_q[0].top1Acc() * 100.0,
+                ctrl_eval.bf1_q[1].top1Acc() * 100.0,
+                ctrl_eval.bf1_q[2].top1Acc() * 100.0,
+                ctrl_eval.bf1_q[3].top1Acc() * 100.0,
+            });
+        }
+        if (ctrl_eval.cb_active) {
+            try log.print("  ctrl_cb (w=[slow:{d:.2} fast:{d:.2} sr:{d:.2}], 0 B external):   bf1={d:6.4} top1={d:5.2}% EM={d:6.2}% [{d:4.1}/{d:4.1}/{d:4.1}/{d:4.1}]\n", .{
+                ctrl_eval.cb_mean_w[2],
+                ctrl_eval.cb_mean_w[3],
+                ctrl_eval.cb_mean_w[4],
+                ctrl_eval.cb_bf1_all.bpb(),
+                ctrl_eval.cb_bf1_all.top1Acc() * 100.0,
+                ctrl_eval.cb_bf1_all.wordExact() * 100.0,
+                ctrl_eval.cb_bf1_q[0].top1Acc() * 100.0,
+                ctrl_eval.cb_bf1_q[1].top1Acc() * 100.0,
+                ctrl_eval.cb_bf1_q[2].top1Acc() * 100.0,
+                ctrl_eval.cb_bf1_q[3].top1Acc() * 100.0,
             });
         }
     }

@@ -25,6 +25,7 @@ const online = @import("model/online.zig");
 const recall = @import("model/recall.zig");
 const episodic = @import("model/episodic.zig");
 const keyer = @import("model/keyer.zig");
+const controller = @import("model/controller.zig");
 
 const usage =
     \\usage: ahlm-bench <command> [options]
@@ -80,6 +81,7 @@ const usage =
     \\           --revision-unstiff X (0.0)  --revision-unlearn X (0.0)  --bridge-consolidate  --sleep-rationale
     \\           --auto-contradict  --auto-contradict-ignore-tag  --auto-contradict-div X (0.20)  --auto-contradict-surp X (1.5)
     \\           --auto-plasticity  --auto-kl-target X (0.004)  --auto-lr-min X (0.25)  --auto-lr-max X (1.5)
+    \\           --mem-ctrl PATH  --ctrl-dump PATH
     \\           --addon-experts M (0: off)  --addon-rank R (64)  --addon-nov-thresh T (0.45)  --addon-dynamic  --addon-merge-sim S (0.55)  --addon-recycle-max N (2)
     \\           --chunk-utf8-adapt  --chunk-utf8-lr X (0.004)  --chunk-utf8-ratio-weight X (0.03)
     \\           --addon-gate-lo L (0.35)  --addon-gate-hi H (0.60)  --addon-clip C (0.05)  --addon-lr-scale S (4.0)
@@ -96,6 +98,10 @@ const usage =
     \\           [--epi-mv-k K (0: off, e.g. 8)]  [--epi-mv-thresh X (0.55)]  [--epi-mv-margin X (0.03)]  [--epi-z-fusion]  [--epi-z-admit X (0.0)]  [--epi-hops K (1..4)]  [--epi-hops-adaptive]
     \\           [--epi-task-b-tagfree]  [--epi-moe-scale X (1.0)]  [--epi-delta-alpha X (1.0)]  [--task-d-only]  [--seed S]
     \\           [--self-recall-bytes N (0: off)]  [--self-recall-mode prose|rationale (prose)]  [--self-recall-min-lift X (0.0)]
+    \\           [--mem-ctrl PATH]  [--ctrl-dump PATH]  [--ctrl-admit-thresh X]  [--ctrl-hop-thresh X]
+    \\  ctrl-train   train N43 unified 4-head MemController on dumped traces (CPU, ~1-3s):
+    \\           --traces PATH[,PATH...]  --out DIR  [--steps N (1200)]  [--lr X (3e-3)]  [--wd X (1e-2)]
+    \\           [--ctrl-fp-weight X (1.5)]  [--target-fp X (0.08)]  [--seed S (1)]
     \\  keyer-train  train N21/N22/N32/N35 lightweight contrastive InfoNCE semantic keyer on frozen B-det embeddings:
     \\           --run META  [--params FILE]  --data DIR[,DIR...]  --out DIR  [--schedule S (blocked)]
     \\           [--embed-mode lo|hi|lo_hi (lo_hi)]  [--keyer-chunks K (0: doc-mean, >0: MaxSim chunks)]  [--keyer-no-qa-views]  [--keyer-strip-templates]
@@ -449,6 +455,12 @@ const Args = struct {
     chunk_utf8_adapt: bool = false,
     chunk_utf8_lr: f32 = 0.004,
     chunk_utf8_ratio_weight: f32 = 0.03,
+    mem_ctrl: ?[]const u8 = null,
+    ctrl_dump: ?[]const u8 = null,
+    ctrl_admit_thresh: ?f32 = null,
+    ctrl_hop_thresh: ?f32 = null,
+    ctrl_traces: ?[]const u8 = null,
+    ctrl_fp_weight: f32 = 1.5,
     epi_hops: usize = 1,
     epi_hops_adaptive: bool = false,
     bridge_consolidate: bool = false,
@@ -1063,6 +1075,18 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.chunk_utf8_lr = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--chunk-utf8-ratio-weight")) {
             a.chunk_utf8_ratio_weight = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--mem-ctrl")) {
+            a.mem_ctrl = val;
+        } else if (std.mem.eql(u8, opt, "--ctrl-dump")) {
+            a.ctrl_dump = val;
+        } else if (std.mem.eql(u8, opt, "--ctrl-admit-thresh")) {
+            a.ctrl_admit_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--ctrl-hop-thresh")) {
+            a.ctrl_hop_thresh = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--traces")) {
+            a.ctrl_traces = val;
+        } else if (std.mem.eql(u8, opt, "--ctrl-fp-weight")) {
+            a.ctrl_fp_weight = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-hops")) {
             a.epi_hops = try parseInt(usize, opt, val);
         } else if (std.mem.eql(u8, opt, "--epi-moe-scale")) {
@@ -1675,6 +1699,8 @@ pub fn main(init: std.process.Init) !u8 {
             .chunk_utf8_adapt = args.chunk_utf8_adapt,
             .chunk_utf8_lr = args.chunk_utf8_lr,
             .chunk_utf8_ratio_weight = args.chunk_utf8_ratio_weight,
+            .mem_ctrl = args.mem_ctrl,
+            .ctrl_dump = args.ctrl_dump,
             .addon = .{
                 .experts = args.addon_experts,
                 .rank = args.addon_rank,
@@ -1748,9 +1774,30 @@ pub fn main(init: std.process.Init) !u8 {
                 std.log.err("unknown --self-recall-mode '{s}' (prose | rationale)", .{args.self_recall_mode});
                 return 2;
             },
+            .mem_ctrl = args.mem_ctrl,
+            .ctrl_dump = args.ctrl_dump,
+            .ctrl_admit_thresh = args.ctrl_admit_thresh,
+            .ctrl_hop_thresh = args.ctrl_hop_thresh,
             .seed = args.seed,
             .tf32 = args.tf32,
             .fp16 = args.fp16,
+        }, out);
+        return 0;
+    } else if (std.mem.eql(u8, args.command, "ctrl-train")) {
+        const traces = args.ctrl_traces orelse {
+            std.log.err("ctrl-train requires --traces PATH[,PATH...]", .{});
+            return 2;
+        };
+        const out_dir = args.out orelse "runs/n43-mem-ctrl";
+        try controller.runTrain(gpa, io, .{
+            .traces = traces,
+            .out_dir = out_dir,
+            .steps = if (args.steps_given) args.steps else 1200,
+            .lr = if (args.lr_given) args.lr else 3e-3,
+            .wd = args.wd,
+            .fp_weight = args.ctrl_fp_weight,
+            .target_fp = if (args.target_fp != 0.03) args.target_fp else 0.08,
+            .seed = args.seed,
         }, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "keyer-train")) {
@@ -2102,6 +2149,7 @@ test {
     _ = @import("model/train.zig");
     _ = @import("model/episodic.zig");
     _ = @import("model/keyer.zig");
+    _ = @import("model/controller.zig");
     _ = @import("model/addon.zig");
     _ = @import("model/online.zig");
     _ = @import("model/recall.zig");

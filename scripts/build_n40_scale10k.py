@@ -98,14 +98,15 @@ def build_scale10k(
     enwiki_shard_offset: int = 30,
     doc_len: int = 2048,
     data_seed: int = 40,
+    split: str = "validation",
 ) -> tuple[int, int, int]:
     out_dir.mkdir(parents=True, exist_ok=True)
     N = doc_len
     T = 2 * N
     rng = random.Random(data_seed * 1009 + 4001)
 
-    # 1. Load SQuAD validation worlds
-    squad_val = qa31.load_squad_grouped("validation", squad_cache)
+    # 1. Load SQuAD worlds (`split` = validation for eval, train for disjoint controller calibration)
+    squad_val = qa31.load_squad_grouped(split, squad_cache)
     squad_pool: list[dict] = []
     for title, paras in squad_val:
         if len(paras) >= 2:
@@ -134,8 +135,8 @@ def build_scale10k(
     if len(rec_squad) < n_squad:
         raise RuntimeError(f"Only found {len(rec_squad)} SQuAD worlds, needed {n_squad}")
 
-    # 2. Load HotpotQA validation 2-hop items (disjoint titles from controls)
-    hp_raw = mh36.load_hotpot_items("validation", hotpot_cache, max_items=4000)
+    # 2. Load HotpotQA 2-hop items (disjoint titles from controls)
+    hp_raw = mh36.load_hotpot_items(split, hotpot_cache, max_items=4000)
     rng.shuffle(hp_raw)
     used_hp_titles: set[str] = set(ctrl_base_titles)
     for w in rec_squad:
@@ -369,6 +370,7 @@ def main():
     ap.add_argument("--enwiki-shard-offset", type=int, default=30)
     ap.add_argument("--doc-len", type=int, default=2048)
     ap.add_argument("--data-seed", type=int, default=40)
+    ap.add_argument("--split", choices=["train", "validation"], default="validation")
     args = ap.parse_args()
     build_scale10k(
         out_dir=args.out,
@@ -382,6 +384,7 @@ def main():
         enwiki_shard_offset=args.enwiki_shard_offset,
         doc_len=args.doc_len,
         data_seed=args.data_seed,
+        split=args.split,
     )
 
 

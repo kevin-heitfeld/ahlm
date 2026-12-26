@@ -49,6 +49,7 @@ const slowmoe = @import("slowmoe.zig");
 const addonmod = @import("addon.zig");
 const episodic = @import("episodic.zig");
 const keyer = @import("keyer.zig");
+const ctrlmod = @import("controller.zig");
 const train = @import("train.zig");
 const perf = @import("../core/perf.zig");
 const Json = @import("../core/json.zig").Writer;
@@ -841,6 +842,11 @@ pub const Options = struct {
     chunk_utf8_lr: f32 = 0.004,
     /// N42 ratio-loss regularization weight toward `target_ratio` on non-Latin UTF-8 bytes (default `0.03`).
     chunk_utf8_ratio_weight: f32 = 0.03,
+    /// N43 optional unified learned `MemController` binary (`controller.bin`) governing pre-eviction
+    /// consolidation selection and adaptive `FastMem` release decay.
+    mem_ctrl: ?[]const u8 = null,
+    /// N43 optional output path to dump online eviction consolidation traces (`AHLT01`) for `ctrl-train`.
+    ctrl_dump: ?[]const u8 = null,
     /// N22 zero-initialized prototype-routed additive LoRA-MoE domain bank (`AddonMoE`, `experts = 0` = off).
     addon: addonmod.AddonConfig = .{},
 };
@@ -853,6 +859,7 @@ const EvictItem = struct {
     bridge_len: u16 = 0,
     bridge2_len: u16 = 0,
     surp_bpb: f32 = 0.0,
+    ctrl_feat: [ctrlmod.d_evict]f32 = @splat(0.0),
     data: [max_evict_bytes]u8 = @splat(0),
     bridge: [max_evict_bytes]u8 = @splat(0),
     bridge2: [max_evict_bytes]u8 = @splat(0),
@@ -2707,7 +2714,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             kv_ref_cache = try model.initKvCache(kv_b_max, L_rep);
         }
     }
-    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.router_clip > 0 or o.expert_stiff > 0 or o.epi_copy_anchor or (o.epi_cap > 0 and o.epi_delta_alpha < 1.0) or o.revision_unlearn > 0 or o.auto_contradict or (o.bridge_consolidate and o.bridge_semantic) or o.sleep_synth or o.ctx_distill_bridge or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
+    const need_p0 = o.method == .consolidate and (o.anchor_wd > 0 or o.lower_anchor_wd > 0 or o.anchor_clip > 0 or o.router_clip > 0 or o.expert_stiff > 0 or o.epi_copy_anchor or (o.epi_cap > 0 and o.epi_delta_alpha < 1.0) or o.revision_unlearn > 0 or o.auto_contradict or (o.bridge_consolidate and o.bridge_semantic) or o.sleep_synth or o.ctx_distill_bridge or o.mem_ctrl != null or o.ctrl_dump != null or (o.anchor_refresh > 0 and P_anc > 0) or (o.dream_cfg > 0 and (o.dream_ref == .init or o.dream_ref == .mix)));
     var params_0: ?ops.Buf = null;
     defer if (params_0) |p0| dev.free(p0);
     var params_0_f16: gpu.Buffer(u16) = .{};
@@ -2879,6 +2886,16 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     var evict_flushes: u64 = 0;
     var evict_surp_sum: f64 = 0;
     var evict_surp_n: u64 = 0;
+    // N43 Unified Learned Memory Controller (`MemController` Head 4 + online eviction trace writer)
+    var mem_ctrl_opt: ?ctrlmod.MemController = if (o.mem_ctrl) |cp| try ctrlmod.MemController.load(gpa, io, cp) else null;
+    var online_trace_writer: ?ctrlmod.TraceWriter = if (o.ctrl_dump != null) try ctrlmod.TraceWriter.init(gpa) else null;
+    defer if (online_trace_writer) |*tw| tw.deinit();
+    var ctrl_evict_p_sum: f64 = 0;
+    var ctrl_evict_n: u64 = 0;
+    var ctrl_evict_accept: u64 = 0;
+    var ctrl_release_sum: f64 = 0;
+    var ctrl_release_n: u64 = 0;
+    var ctrl_last_release_decay: f32 = o.release_decay;
     var bridge_st_buf1: [512]u8 = undefined;
     var bridge_st_buf2: [512]u8 = undefined;
     var epi_preq_hits: u64 = 0;
@@ -3379,9 +3396,69 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             try model.forward(false);
                             try model.getLosses(losses[0..L_ev]);
                             const surp_bpb: f32 = if (L_ev > ws.tag_len) computeTopQuartileBpb(losses[ws.tag_len..L_ev]) else 0.0;
+                            var mean_surp_slow: f32 = 0.0;
+                            if (L_ev > ws.tag_len) {
+                                var sl_sum: f64 = 0.0;
+                                for (losses[ws.tag_len..L_ev]) |lv| sl_sum += @as(f64, lv);
+                                mean_surp_slow = @floatCast((sl_sum / @as(f64, @floatFromInt(L_ev - ws.tag_len))) / @log(@as(f64, 2.0)));
+                            }
+                            var ev_feat: [ctrlmod.d_evict]f32 = @splat(0.0);
+                            const use_ctrl_ev = (mem_ctrl_opt != null and (mem_ctrl_opt.?.trained_mask & 8) != 0);
+                            if (use_ctrl_ev or online_trace_writer != null) {
+                                var surp_base: f32 = surp_bpb;
+                                if (params_0) |p0_ev| {
+                                    const saved_pe = model.params;
+                                    const saved_pe16 = model.opt.params_f16;
+                                    model.params = p0_ev;
+                                    model.opt.params_f16 = params_0_f16;
+                                    if (params_0_f16.ptr != 0) dev.bindParamsShadow(p0_ev, params_0_f16);
+                                    if (comptime M == bdet.Model) {
+                                        model.setAddonActive(false);
+                                        model.setChunkUtf8Active(false);
+                                    }
+                                    try model.forward(false);
+                                    try model.getLosses(losses[0..L_ev]);
+                                    surp_base = if (L_ev > ws.tag_len) computeTopQuartileBpb(losses[ws.tag_len..L_ev]) else 0.0;
+                                    model.params = saved_pe;
+                                    model.opt.params_f16 = saved_pe16;
+                                    if (saved_pe16.ptr != 0) dev.bindParamsShadow(saved_pe, saved_pe16);
+                                    if (comptime M == bdet.Model) {
+                                        model.setAddonActive(true);
+                                        model.setChunkUtf8Active(true);
+                                    }
+                                }
+                                const has_br: f32 = if (es.queryForwardBridge(v_data, &.{v_tag}) != null or es.queryReverseBridge(v_data, &.{v_tag}) != null) 1.0 else 0.0;
+                                const age_f: f32 = std.math.clamp(@as(f32, @floatFromInt(es.slotAge(vic))) / @as(f32, @floatFromInt(@max(es.cap, 1))), 0.0, 4.0);
+                                ev_feat = .{
+                                    surp_bpb,
+                                    mean_surp_slow,
+                                    surp_base,
+                                    surp_base - surp_bpb,
+                                    surp_bpb / @max(surp_base, 0.5),
+                                    @log(1.0 + @as(f32, @floatFromInt(v_hits))),
+                                    age_f,
+                                    has_br,
+                                    @floatCast(con_stiff_free_last),
+                                    @floatCast(std.math.clamp(meta_plast.kl_ema / 0.004, 0.0, 4.0)),
+                                };
+                            }
                             evict_surp_sum += surp_bpb;
                             evict_surp_n += 1;
-                            switch (decideEvictConsolidation(v_hits, o.evict_min_hits, surp_bpb, o.evict_surp_thresh)) {
+                            const ev_dec: EvictDecision = if (use_ctrl_ev) blk_ce: {
+                                const cd = mem_ctrl_opt.?.predictEvict(&ev_feat);
+                                ctrl_evict_p_sum += cd.p_consolidate;
+                                ctrl_evict_n += 1;
+                                ctrl_last_release_decay = cd.release_decay;
+                                if (cd.should_consolidate) {
+                                    ctrl_evict_accept += 1;
+                                    break :blk_ce .accept;
+                                }
+                                break :blk_ce .skip_low_surp;
+                            } else if (online_trace_writer != null)
+                                (if (surp_bpb >= 0.40) .accept else .skip_low_surp)
+                            else
+                                decideEvictConsolidation(v_hits, o.evict_min_hits, surp_bpb, o.evict_surp_thresh);
+                            switch (ev_dec) {
                                 .skip_low_hits => evict_skipped_low_hits += 1,
                                 .skip_low_surp => evict_skipped_low_surp += 1,
                                 .accept => {
@@ -3389,6 +3466,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                         .tag = v_tag,
                                         .len = @intCast(@min(v_data.len, max_evict_bytes)),
                                         .surp_bpb = surp_bpb,
+                                        .ctrl_feat = ev_feat,
                                     };
                                     @memcpy(item.data[0..item.len], v_data[0..item.len]);
                                     if (o.bridge_consolidate) {
@@ -3851,10 +3929,10 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                         // and optional N41 sleep-time grounded QAs) with zero dream-rollout overhead, protected by `A_anc` anchors.
                         const ev_slot_start: usize = gen_start;
                         var n_ev_slots: usize = 0;
+                        var ev_popped_items: [8]EvictItem = undefined;
+                        var n_ev_popped: usize = 0;
                         if (is_evict_pass and evict_queue.items.len > 0) {
                             const max_ev_slots = n_sel -| gen_start;
-                            var ev_popped_items: [8]EvictItem = undefined;
-                            var n_ev_popped: usize = 0;
                             for (evict_queue.items) |*item| {
                                 if (n_ev_slots >= max_ev_slots) break;
                                 const s_ev = gen_start + n_ev_slots;
@@ -4726,19 +4804,61 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                             }
                         }
 
+                        // N43 measure real post-flush parametric consolidation yield for `--ctrl-dump` Head 4 training
+                        if (is_evict_pass and online_trace_writer != null and n_ev_popped > 0) {
+                            for (0..@min(n_ev_popped, ev_popped_items.len)) |ei| {
+                                const it_e = &ev_popped_items[ei];
+                                const L_ev2: usize = @min(@as(usize, it_e.len), L_rep);
+                                if (L_ev2 <= ws.tag_len + 4) continue;
+                                try model.resetMem();
+                                model.setShape(1, L_ev2);
+                                model.setMemMode(1, L_ev2, false);
+                                inputs[0] = @intCast(cfgmod.bos);
+                                for (0..L_ev2) |t_ev| {
+                                    targets[t_ev] = if (t_ev < ws.tag_len) -1 else it_e.data[t_ev];
+                                    if (t_ev + 1 < L_ev2) inputs[t_ev + 1] = it_e.data[t_ev];
+                                }
+                                try model.setBatch(inputs[0..L_ev2], targets[0..L_ev2]);
+                                try model.forward(false);
+                                try model.getLosses(losses[0..L_ev2]);
+                                const surp_after = computeTopQuartileBpb(losses[ws.tag_len..L_ev2]);
+                                const yield_bpb = it_e.surp_bpb - surp_after;
+                                const y_con: u8 = if (yield_bpb >= 0.15 and (it_e.surp_bpb >= 1.50 or it_e.bridge_len > ws.tag_len)) 1 else 0;
+                                const y_rel: f32 = std.math.clamp(0.98 - 0.10 * @min(@max(yield_bpb / 1.5, 0.0), 1.0), 0.86, 0.98);
+                                var erec: ctrlmod.EvictRec = .{
+                                    .feat = it_e.ctrl_feat,
+                                    .surp_before = it_e.surp_bpb,
+                                    .surp_after = surp_after,
+                                    .target_consolidate = y_con,
+                                    .target_release = y_rel,
+                                };
+                                try online_trace_writer.?.writeEvict(&erec);
+                            }
+                        }
+
                         // 4. Release FastMem state M (regular consolidation cycles only; eviction flushes consolidate old store slots)
                         if (!is_evict_pass) {
+                            const eff_rel_decay: f32 = blk_rel: {
+                                if (mem_ctrl_opt) |*mc| {
+                                    if ((mc.trained_mask & 8) != 0 and ctrl_evict_n > 0) {
+                                        ctrl_release_sum += ctrl_last_release_decay;
+                                        ctrl_release_n += 1;
+                                        break :blk_rel ctrl_last_release_decay;
+                                    }
+                                }
+                                break :blk_rel o.release_decay;
+                            };
                             switch (o.release_mode) {
                             .none => {
                                 con_bank_keep_sum += 1.0;
                                 con_bank_keep_n += 1;
                             },
                             .uniform => {
-                                if (o.release_decay == 0.0) {
+                                if (eff_rel_decay == 0.0) {
                                     try dev.zero(f32, ms);
-                                } else if (o.release_decay < 1.0) {
+                                } else if (eff_rel_decay < 1.0) {
                                     try dev.launch(model.k.scale_buf, ops.grid1(ms.len, 256), .{ 256, 1, 1 }, 0, .{
-                                        ms.ptr, @as(i64, @intCast(ms.len)), o.release_decay,
+                                        ms.ptr, @as(i64, @intCast(ms.len)), eff_rel_decay,
                                     });
                                     switch (c.mem.effectiveStateBits()) {
                                         8 => try dev.launch(model.k.fm_quant_i8, ops.grid1(@as(usize, c.mem.heads) * 32, 256), .{ 256, 1, 1 }, 0, .{
@@ -4749,7 +4869,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     }
                                 }
                                 drv.version += 1;
-                                con_bank_keep_sum += o.release_decay;
+                                con_bank_keep_sum += eff_rel_decay;
                                 con_bank_keep_n += 1;
                             },
                             .selective, .selective_cur => {
@@ -5381,6 +5501,13 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
             try j.fieldInt("evict_skipped_low_hits", evict_skipped_low_hits);
             try j.fieldInt("evict_flushes", evict_flushes);
             try j.fieldFloat("evict_mean_surp_bpb", if (evict_surp_n > 0) evict_surp_sum / @as(f64, @floatFromInt(evict_surp_n)) else 0.0);
+            if (o.mem_ctrl) |cp| {
+                try j.fieldStr("mem_ctrl", cp);
+                try j.fieldInt("ctrl_evict_n", ctrl_evict_n);
+                try j.fieldInt("ctrl_evict_accept", ctrl_evict_accept);
+                try j.fieldFloat("ctrl_evict_mean_p", if (ctrl_evict_n > 0) ctrl_evict_p_sum / @as(f64, @floatFromInt(ctrl_evict_n)) else 0.0);
+                try j.fieldFloat("ctrl_release_mean", if (ctrl_release_n > 0) ctrl_release_sum / @as(f64, @floatFromInt(ctrl_release_n)) else @as(f64, o.release_decay));
+            }
             try j.fieldBool("auto_plasticity", o.auto_plasticity);
             if (o.auto_plasticity) {
                 try j.fieldFloat("auto_kl_target", o.auto_kl_target);
@@ -5645,6 +5772,20 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                 evict_total, evict_queued, evict_consolidated, evict_bridges_consolidated, evict_flushes, evict_skipped_low_surp, evict_skipped_low_hits,
                 if (evict_surp_n > 0) evict_surp_sum / @as(f64, @floatFromInt(evict_surp_n)) else 0.0,
             });
+        }
+        if (mem_ctrl_opt != null and (ctrl_evict_n > 0 or ctrl_release_n > 0)) {
+            try log.print("mem_controller (online): evict_accept={d}/{d} (mean_p={d:.3}) release_decay_mean={d:.3}\n", .{
+                ctrl_evict_accept,
+                ctrl_evict_n,
+                if (ctrl_evict_n > 0) ctrl_evict_p_sum / @as(f64, @floatFromInt(ctrl_evict_n)) else 0.0,
+                if (ctrl_release_n > 0) ctrl_release_sum / @as(f64, @floatFromInt(ctrl_release_n)) else @as(f64, o.release_decay),
+            });
+        }
+        if (online_trace_writer) |*tw| {
+            if (o.ctrl_dump) |dp| {
+                try tw.save(io, dp);
+                try log.print("ctrl-dump (online) saved {s}: evict={d} ({d} B)\n", .{ dp, tw.n_evict, tw.buf.items.len });
+            }
         }
         if (o.sleep_synth or o.ctx_distill_bridge) {
             try log.print("sleep_synth: tried={d} accepted={d} (rationales={d}, bridge_hit={d}, evict={d}, rev_unlearn={d}, ctx_bridges={d}) rej(fmt={d}, echo={d}, ground={d}, conf={d}, gain={d}) mean_gain={d:.3} bpb\n", .{

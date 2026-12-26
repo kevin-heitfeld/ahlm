@@ -18,6 +18,7 @@ const std = @import("std");
 const Io = std.Io;
 const ws = @import("../synth/worldstream.zig");
 const Rng = @import("../core/rng.zig").Rng;
+const ctrlmod = @import("controller.zig");
 
 pub const Policy = enum(u8) {
     /// Keep introductions of the `cap` most recently used worlds (LRU eviction).
@@ -50,6 +51,8 @@ pub const SlotMatch = struct {
     tag: u32,
     gen: u64,
     sim: f32,
+    /// N43 calibrated confidence `p_admit` / `p_hop` in `(0, 1]` (`1.0` for exact/tag/hand-tuned hits).
+    conf: f32 = 1.0,
 };
 
 fn toLowerAscii(b: u8) u8 {
@@ -522,6 +525,10 @@ pub const Store = struct {
     rerank: bool = false,
     /// N40 EVT Z-threshold scale factor (`0.85` default; adds `evt_scale * (sqrt(2 ln N) - sqrt(2 ln 256))`).
     evt_scale: f32 = 0.85,
+    /// N43 optional unified learned `MemController` replacing hand-tuned rerank/admit/hop thresholds.
+    ctrl: ?*const ctrlmod.MemController = null,
+    ctrl_admit_thresh_override: ?f32 = null,
+    ctrl_hop_thresh_override: ?f32 = null,
 
     pub fn init(gpa: std.mem.Allocator, cap: usize, epi_bytes: usize, policy: Policy, key_mode: KeyMode) !Store {
         const data_buf = try gpa.alloc(u8, cap * epi_bytes);
@@ -957,6 +964,10 @@ pub const Store = struct {
         return if (s < self.n) self.access_counts[s] else 0;
     }
 
+    pub fn slotAge(self: *const Store, s: usize) u64 {
+        return if (s < self.n) self.gen_counter -| self.gens[s] else 0;
+    }
+
     pub fn slotData(self: *const Store, s: usize) []const u8 {
         return self.slotSlice(s);
     }
@@ -1139,7 +1150,11 @@ pub const Store = struct {
     }
 
     fn makeMatch(self: *const Store, s: usize, sim: f32) SlotMatch {
-        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = sim };
+        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = sim, .conf = 1.0 };
+    }
+
+    fn makeMatchConf(self: *const Store, s: usize, sim: f32, conf: f32) SlotMatch {
+        return .{ .data = self.slotSlice(s), .tag = self.tags[s], .gen = self.gens[s], .sim = sim, .conf = conf };
     }
 
     fn finalizeScoreDetail(best_slot: usize, best_sim: f32, second_sim: f32, valid_n: usize, sum: f64, sumsq: f64) ScoreDetail {
@@ -1960,8 +1975,215 @@ pub const Store = struct {
         return null;
     }
 
-    /// N31/N34/N35/N40 fused literal + calibrated salient entity + multi-vector MaxSim / doc-mean neural lookup.
+    /// N43 candidate pool with standardized 12-dim cross-retriever features shared between
+    /// `--ctrl-dump` trace collection and `queryMvEntSemCtrl` inference.
+    pub const RerankPool = struct {
+        n: usize = 0,
+        slots: [ctrlmod.max_rerank_cands]usize = @splat(0),
+        feats: [ctrlmod.max_rerank_cands][ctrlmod.d_rerank]f32 = @splat(@splat(0.0)),
+        dual: [ctrlmod.max_rerank_cands]f32 = @splat(0.0),
+        sim_emb: [ctrlmod.max_rerank_cands]f32 = @splat(0.0),
+        sim_mv: [ctrlmod.max_rerank_cands]f32 = @splat(0.0),
+        has_emb: bool = false,
+        has_mv: bool = false,
+    };
+
+    pub fn collectRerankPool(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) RerankPool {
+        var out: RerankPool = .{};
+        if (self.n == 0) return out;
+        const rmv_opt: ?TopKResult = if (q_mv) |qm| self.scoreMultiVecTopKExcluding(qm, n_q_mv, q_vec, &.{}, false) else null;
+        const remb_opt: ?TopKResult = if (q_vec) |qv| self.scoreEmbedTopKExcluding(qv, &.{}, false) else null;
+        out.has_emb = remb_opt != null;
+        out.has_mv = rmv_opt != null;
+
+        const addSlot = struct {
+            fn f(p: *RerankPool, s: usize) void {
+                if (p.n >= ctrlmod.max_rerank_cands) return;
+                for (p.slots[0..p.n]) |ps| {
+                    if (ps == s) return;
+                }
+                p.slots[p.n] = s;
+                p.n += 1;
+            }
+        }.f;
+
+        if (rmv_opt) |rmv| {
+            for (rmv.top[0..rmv.top_n]) |c| addSlot(&out, c.slot);
+        }
+        if (remb_opt) |remb| {
+            for (remb.top[0..remb.top_n]) |c| addSlot(&out, c.slot);
+        }
+        if (self.queryEntity(cue)) |em| {
+            if (self.tag_map.get(em.tag)) |eslot| addSlot(&out, eslot);
+        }
+        if (out.n == 0) return out;
+
+        // Extract rare query words once for candidate-level entity corroboration
+        var qw_h: [48]u32 = undefined;
+        var qw_w: [48]f32 = undefined;
+        var q_n: usize = 0;
+        const max_df: u32 = if (self.n >= 20) @max(@as(u32, 3), @as(u32, @intCast(self.n / 20))) else @as(u32, @intCast(self.n));
+        const n_docs_f: f64 = @floatFromInt(self.n + 2);
+        const single_rare: f32 = @floatCast(@log(n_docs_f / 2.0));
+        const inv_sr: f32 = 1.0 / @max(@as(f32, 1e-4), single_rare);
+        if (cue.len >= ws.tag_len + 5) {
+            const body = cue[ws.tag_len..];
+            var i: usize = 0;
+            while (i < body.len and q_n < qw_h.len) {
+                while (i < body.len and !isAsciiAlpha(body[i])) : (i += 1) {}
+                const st = i;
+                while (i < body.len and isAsciiAlpha(body[i])) : (i += 1) {}
+                const len = i - st;
+                if (len < 5 or len > 48) continue;
+                const h = hashWordLower(body[st..i]);
+                const df = self.word_df.get(h) orelse continue;
+                if (df == 0 or df > max_df) continue;
+                var dup = false;
+                for (qw_h[0..q_n]) |prev| {
+                    if (prev == h) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                const idf: f32 = @floatCast(@log(n_docs_f / @as(f64, @floatFromInt(df + 1))));
+                const lbonus: f32 = 1.0 + 0.02 * @as(f32, @floatFromInt(@min(len - 5, 7)));
+                qw_h[q_n] = h;
+                qw_w[q_n] = idf * lbonus;
+                q_n += 1;
+            }
+        }
+
+        const evt_log: f32 = evtZBonus(self.n, 1.0);
+        const strict_ent: f32 = if (self.min_ent_cos > 1.0) 1.0 else 0.0;
+        var z_emb_arr: [ctrlmod.max_rerank_cands]f32 = @splat(0.0);
+        var z_mv_arr: [ctrlmod.max_rerank_cands]f32 = @splat(0.0);
+
+        for (0..out.n) |ci| {
+            const s = out.slots[ci];
+            const sim_emb: f32 = if (remb_opt) |re| (self.evalEmbedAtSlot(q_vec.?, s) orelse re.detail.bg_mean) else 0.0;
+            const sim_mv: f32 = if (rmv_opt) |rm| (self.evalMultiVecAtSlot(q_mv.?, n_q_mv, s) orelse rm.detail.bg_mean) else 0.0;
+            const z_emb: f32 = if (remb_opt) |re| std.math.clamp((sim_emb - re.detail.bg_mean) / re.detail.bg_std, -3.0, 18.0) else 0.0;
+            const z_mv: f32 = if (rmv_opt) |rm| std.math.clamp((sim_mv - rm.detail.bg_mean) / rm.detail.bg_std, -3.0, 18.0) else 0.0;
+            out.sim_emb[ci] = sim_emb;
+            out.sim_mv[ci] = sim_mv;
+            z_emb_arr[ci] = z_emb;
+            z_mv_arr[ci] = z_mv;
+
+            const cov: f32 = if (rmv_opt) |rm| self.evalMultiVecChunkCov(q_mv.?, n_q_mv, s, rm.detail.bg_mean + 2.0 * rm.detail.bg_std) else 0.0;
+            var ent_idf: f32 = 0;
+            if (q_n > 0) {
+                const sw = self.words[s][0..self.word_lens[s]];
+                for (0..q_n) |k| {
+                    for (sw) |wh| {
+                        if (wh == qw_h[k]) {
+                            ent_idf += qw_w[k];
+                            break;
+                        }
+                    }
+                }
+            }
+            const ent_norm = @min(ent_idf * inv_sr, 4.0);
+
+            var dual_v: f32 = 0.0;
+            if (remb_opt != null and rmv_opt != null) {
+                const re = remb_opt.?;
+                const rm = rmv_opt.?;
+                const top1_e = (s == re.detail.slot);
+                const top1_m = (s == rm.detail.slot);
+                if (top1_e and top1_m) {
+                    dual_v = 1.0;
+                } else {
+                    var in_e3 = false;
+                    var in_m3 = false;
+                    for (re.top[0..@min(re.top_n, 3)]) |c| if (c.slot == s) {
+                        in_e3 = true;
+                        break;
+                    };
+                    for (rm.top[0..@min(rm.top_n, 3)]) |c| if (c.slot == s) {
+                        in_m3 = true;
+                        break;
+                    };
+                    if ((top1_e and in_m3) or (top1_m and in_e3)) dual_v = 0.5;
+                }
+            }
+            out.dual[ci] = dual_v;
+            out.feats[ci] = .{
+                sim_emb,
+                sim_mv,
+                z_emb,
+                z_mv,
+                0.0, // z_emb_margin filled below
+                0.0, // z_mv_margin filled below
+                cov,
+                ent_norm,
+                if (remb_opt != null) 1.0 else 0.0,
+                if (rmv_opt != null) 1.0 else 0.0,
+                evt_log,
+                strict_ent,
+            };
+        }
+
+        // Fill per-candidate z margins relative to best OTHER candidate in pool
+        for (0..out.n) |ci| {
+            var best_oe: f32 = -3.0;
+            var best_om: f32 = -3.0;
+            for (0..out.n) |cj| {
+                if (cj == ci) continue;
+                if (z_emb_arr[cj] > best_oe) best_oe = z_emb_arr[cj];
+                if (z_mv_arr[cj] > best_om) best_om = z_mv_arr[cj];
+            }
+            if (out.n == 1) {
+                best_oe = 0.0;
+                best_om = 0.0;
+            }
+            out.feats[ci][4] = if (remb_opt != null) std.math.clamp(z_emb_arr[ci] - best_oe, -6.0, 12.0) else 0.0;
+            out.feats[ci][5] = if (rmv_opt != null) std.math.clamp(z_mv_arr[ci] - best_om, -6.0, 12.0) else 0.0;
+        }
+        return out;
+    }
+
+    /// N43 Learned Memory Controller cross-retriever reranker + calibrated admission/abstention gate.
+    pub fn queryMvEntSemCtrl(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize, ctrl: *const ctrlmod.MemController) ?SlotMatch {
+        if (self.n == 0) return null;
+        if (self.queryContent(cue)) |m| return .{ .data = m.data, .tag = m.tag, .gen = m.gen, .sim = m.sim, .conf = 0.995 };
+        if (q_vec == null and q_mv == null) return self.queryEntity(cue);
+
+        const pool = self.collectRerankPool(cue, q_vec, q_mv, n_q_mv);
+        if (pool.n == 0) return null;
+
+        var best_i: usize = 0;
+        var best_s: f32 = -1e30;
+        var sec_s: f32 = -1e30;
+        for (0..pool.n) |ci| {
+            const sc = ctrl.scoreRerankCand(&pool.feats[ci]);
+            if (sc > best_s) {
+                sec_s = best_s;
+                best_s = sc;
+                best_i = ci;
+            } else if (sc > sec_s) {
+                sec_s = sc;
+            }
+        }
+        const margin: f32 = if (pool.n >= 2) (best_s - sec_s) else best_s;
+        const af = ctrlmod.MemController.buildAdmitFeat(&pool.feats[best_i], margin, pool.dual[best_i]);
+        const p_admit = ctrl.predictAdmit(&af);
+        const th = self.ctrl_admit_thresh_override orelse ctrl.cal_admit_thresh;
+        if (p_admit >= th) {
+            const rep_sim: f32 = if (pool.has_emb and pool.has_mv)
+                0.5 * (pool.sim_emb[best_i] + pool.sim_mv[best_i])
+            else
+                @max(pool.sim_emb[best_i], pool.sim_mv[best_i]);
+            return self.makeMatchConf(pool.slots[best_i], rep_sim, p_admit);
+        }
+        return null;
+    }
+
+    /// N31/N34/N35/N40/N43 fused literal + calibrated salient entity + multi-vector MaxSim / doc-mean neural lookup.
     pub fn queryMvEntSem(self: *const Store, cue: []const u8, q_vec: ?[]const f32, q_mv: ?[]const f32, n_q_mv: usize) ?SlotMatch {
+        if (self.ctrl) |c| {
+            if ((c.trained_mask & 1) != 0) return self.queryMvEntSemCtrl(cue, q_vec, q_mv, n_q_mv, c);
+        }
         if (self.rerank) return self.queryMvEntSemRerank(cue, q_vec, q_mv, n_q_mv);
         if (self.z_fusion) return self.queryMvEntSemZ(cue, q_vec, q_mv, n_q_mv);
         return self.queryMvEntSemRaw(cue, q_vec, q_mv, n_q_mv);
@@ -2617,6 +2839,252 @@ pub const Store = struct {
     ///   Tier 1a: Forward bridge — `frontier_data` mentions `Title(s)` (disambiguated by `Q` lexical + neural score)
     ///   Tier 1b: Comparison bridge — `q_cue` mentions another distinct `Title(s)`
     ///   Tier 1c: Reverse bridge — `slot(s)` mentions `Title(frontier)` (Hop 2 only when `adaptive_strict`)
+    /// N43 diverse multi-tier next-hop candidate pool with 14-dim features shared between
+    /// `--ctrl-dump` trace collection and `queryHopNextCtrl` learned hop continuation/stopping.
+    pub const HopPool = struct {
+        n: usize = 0,
+        slots: [ctrlmod.max_hop_cands]usize = @splat(0),
+        feats: [ctrlmod.max_hop_cands][ctrlmod.d_hop]f32 = @splat(@splat(0.0)),
+    };
+
+    pub fn collectHopPool(
+        self: *const Store,
+        frontier_data: []const u8,
+        q_cue: []const u8,
+        q_vec: ?[]const f32,
+        q_mv: ?[]const f32,
+        n_q_mv: usize,
+        h_vec: ?[]const f32,
+        h_mv: ?[]const f32,
+        n_h_mv: usize,
+        exclude_tags: []const u32,
+    ) HopPool {
+        var out: HopPool = .{};
+        if (self.n <= exclude_tags.len) return out;
+        const e1_body = if (frontier_data.len > ws.tag_len) frontier_data[ws.tag_len..] else frontier_data[0..0];
+        const q_body = if (q_cue.len > ws.tag_len) q_cue[ws.tag_len..] else q_cue[0..0];
+        const e1_title = extractSlotTitle(e1_body);
+
+        const addSlot = struct {
+            fn f(p: *HopPool, s: usize) void {
+                if (p.n >= ctrlmod.max_hop_cands) return;
+                for (p.slots[0..p.n]) |ps| {
+                    if (ps == s) return;
+                }
+                p.slots[p.n] = s;
+                p.n += 1;
+            }
+        }.f;
+
+        // 1. Top-2 Forward Title Bridge candidates (`e1_body` mentions `Title(s)`)
+        {
+            var top_s: [2]?usize = .{ null, null };
+            var top_sc: [2]f32 = .{ -1e9, -1e9 };
+            var cand_buf: [512]u32 = undefined;
+            const use_inv = self.collectTitleCandidates(e1_body, &cand_buf);
+            const total_iter = if (use_inv) |nc| nc else self.n;
+            for (0..total_iter) |ii| {
+                const s: usize = if (use_inv != null) @intCast(cand_buf[ii]) else ii;
+                if (s >= self.n or tagInSlice(self.tags[s], exclude_tags)) continue;
+                const sb = self.slotBody(s);
+                const st = extractSlotTitle(sb) orelse continue;
+                if (st.len < 4) continue;
+                if (e1_title) |et| if (asciiEqIgnoreCase(et, st)) continue;
+                if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                if (!containsTitleBoundary(e1_body, st)) continue;
+                const len_b: f32 = @min(@as(f32, @floatFromInt(st.len)), 40.0) * 0.02;
+                const q_lex: f32 = questionWordOverlap(q_body, sb) * 0.35;
+                const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
+                const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
+                const sc: f32 = 1.0 + len_b + q_lex + 1.5 * q_emb + 1.5 * q_mvs;
+                if (sc > top_sc[0]) {
+                    top_sc[1] = top_sc[0];
+                    top_s[1] = top_s[0];
+                    top_sc[0] = sc;
+                    top_s[0] = s;
+                } else if (sc > top_sc[1]) {
+                    top_sc[1] = sc;
+                    top_s[1] = s;
+                }
+            }
+            for (top_s) |opt_s| if (opt_s) |s| addSlot(&out, s);
+        }
+
+        // 2. Comparison Title Bridge (`q_cue` mentions another stored title)
+        if (self.queryTitleMentionEx(q_cue, q_vec, q_mv, n_q_mv, exclude_tags)) |m| {
+            if (self.tag_map.get(m.tag)) |s| addSlot(&out, s);
+        }
+
+        // 3. Top-2 Reverse Title Bridge (`slotBody(s)` mentions `Title(frontier)`)
+        if (e1_title) |et| {
+            if (et.len >= 5) {
+                var top_s: [2]?usize = .{ null, null };
+                var top_sc: [2]f32 = .{ -1e9, -1e9 };
+                for (0..self.n) |s| {
+                    if (tagInSlice(self.tags[s], exclude_tags)) continue;
+                    const sb = self.slotBody(s);
+                    if (extractSlotTitle(sb)) |st| {
+                        if (asciiEqIgnoreCase(et, st)) continue;
+                        if (exclude_tags.len > 0 and self.slotTitleMatchesExcluded(st, exclude_tags)) continue;
+                    }
+                    if (!containsTitleBoundary(sb, et)) continue;
+                    const q_ov: f32 = questionWordOverlap(q_body, sb);
+                    const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
+                    const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
+                    const sc: f32 = 1.0 + q_ov * 0.35 + 1.5 * q_emb + 1.5 * q_mvs;
+                    if (sc > top_sc[0]) {
+                        top_sc[1] = top_sc[0];
+                        top_s[1] = top_s[0];
+                        top_sc[0] = sc;
+                        top_s[0] = s;
+                    } else if (sc > top_sc[1]) {
+                        top_sc[1] = sc;
+                        top_s[1] = s;
+                    }
+                }
+                for (top_s) |opt_s| if (opt_s) |s| addSlot(&out, s);
+            }
+        }
+
+        // 4. Salient Entity Bridge (`queryEntityExcluding`)
+        if (self.queryEntityExcluding(frontier_data, q_body, exclude_tags, false)) |m| {
+            if (self.tag_map.get(m.tag)) |s| addSlot(&out, s);
+        }
+
+        // 5. Neural Bridge top-K (`scoreMultiVecTopKExcluding` + `scoreEmbedTopKExcluding`)
+        const rmv_opt: ?TopKResult = if (h_mv) |qm| self.scoreMultiVecTopKExcluding(qm, n_h_mv, h_vec, exclude_tags, true) else null;
+        const remb_opt: ?TopKResult = if (h_vec) |qv| self.scoreEmbedTopKExcluding(qv, exclude_tags, true) else null;
+        if (rmv_opt) |rmv| {
+            for (rmv.top[0..@min(rmv.top_n, 4)]) |c| addSlot(&out, c.slot);
+        }
+        if (remb_opt) |remb| {
+            for (remb.top[0..@min(remb.top_n, 4)]) |c| addSlot(&out, c.slot);
+        }
+        if (out.n == 0) return out;
+
+        // Rare frontier words for exact `ent_bridge_norm` feature on every hop candidate
+        var fw_h: [48]u32 = undefined;
+        var fw_w: [48]f32 = undefined;
+        var f_n: usize = 0;
+        const max_df: u32 = if (self.n >= 20) @max(@as(u32, 3), @as(u32, @intCast(self.n / 20))) else @as(u32, @intCast(self.n));
+        const n_docs_f: f64 = @floatFromInt(self.n + 2);
+        const single_rare: f32 = @floatCast(@log(n_docs_f / 2.0));
+        const inv_sr: f32 = 1.0 / @max(@as(f32, 1e-4), single_rare);
+        {
+            var i: usize = 0;
+            while (i < e1_body.len and f_n < fw_h.len) {
+                while (i < e1_body.len and !isAsciiAlpha(e1_body[i])) : (i += 1) {}
+                const st = i;
+                while (i < e1_body.len and isAsciiAlpha(e1_body[i])) : (i += 1) {}
+                const len = i - st;
+                if (len < 5 or len > 48) continue;
+                const h = hashWordLower(e1_body[st..i]);
+                const df = self.word_df.get(h) orelse continue;
+                if (df == 0 or df > max_df) continue;
+                var dup = false;
+                for (fw_h[0..f_n]) |prev| if (prev == h) {
+                    dup = true;
+                    break;
+                };
+                if (dup) continue;
+                fw_h[f_n] = h;
+                fw_w[f_n] = @floatCast(@log(n_docs_f / @as(f64, @floatFromInt(df + 1))));
+                f_n += 1;
+            }
+        }
+
+        const hop_idx_norm: f32 = @as(f32, @floatFromInt(@min(exclude_tags.len, 3))) / 3.0;
+        const evt_log: f32 = evtZBonus(self.n, 1.0);
+
+        for (0..out.n) |ci| {
+            const s = out.slots[ci];
+            const sb = self.slotBody(s);
+            const st_opt = extractSlotTitle(sb);
+            const is_fwd: f32 = if (st_opt) |st|
+                (if (st.len >= 4 and (e1_title == null or !asciiEqIgnoreCase(e1_title.?, st)) and containsTitleBoundary(e1_body, st)) 1.0 else 0.0)
+            else
+                0.0;
+            const is_cmp: f32 = if (st_opt) |st|
+                (if (st.len >= 4 and containsTitleBoundary(q_body, st)) 1.0 else 0.0)
+            else
+                0.0;
+            const is_rev: f32 = if (e1_title) |et|
+                (if (et.len >= 5 and (st_opt == null or !asciiEqIgnoreCase(et, st_opt.?)) and containsTitleBoundary(sb, et)) 1.0 else 0.0)
+            else
+                0.0;
+            const tlen_norm: f32 = if (st_opt) |st| @min(@as(f32, @floatFromInt(st.len)), 40.0) / 40.0 else 0.0;
+            const q_ov: f32 = @min(questionWordOverlap(q_body, sb), 5.0) / 5.0;
+            const q_emb: f32 = if (q_vec) |qv| (self.evalEmbedAtSlot(qv, s) orelse 0.0) else 0.0;
+            const q_mvs: f32 = if (q_mv) |qm| (self.evalMultiVecAtSlot(qm, n_q_mv, s) orelse 0.0) else 0.0;
+            const h_emb: f32 = if (remb_opt) |re| (self.evalEmbedAtSlot(h_vec.?, s) orelse re.detail.bg_mean) else 0.0;
+            const h_mvs: f32 = if (rmv_opt) |rm| (self.evalMultiVecAtSlot(h_mv.?, n_h_mv, s) orelse rm.detail.bg_mean) else 0.0;
+            const h_z_emb: f32 = if (remb_opt) |re| std.math.clamp((h_emb - re.detail.bg_mean) / re.detail.bg_std, -3.0, 18.0) else 0.0;
+            const h_z_mv: f32 = if (rmv_opt) |rm| std.math.clamp((h_mvs - rm.detail.bg_mean) / rm.detail.bg_std, -3.0, 18.0) else 0.0;
+            var ent_idf: f32 = 0.0;
+            if (f_n > 0) {
+                const sw = self.words[s][0..self.word_lens[s]];
+                for (0..f_n) |k| {
+                    for (sw) |wh| {
+                        if (wh == fw_h[k]) {
+                            ent_idf += fw_w[k];
+                            break;
+                        }
+                    }
+                }
+            }
+            const ent_norm = @min(ent_idf * inv_sr, 4.0);
+            out.feats[ci] = .{
+                hop_idx_norm,
+                is_fwd,
+                is_cmp,
+                is_rev,
+                tlen_norm,
+                q_ov,
+                q_emb,
+                q_mvs,
+                h_emb,
+                h_mvs,
+                h_z_emb,
+                h_z_mv,
+                ent_norm,
+                evt_log,
+            };
+        }
+        return out;
+    }
+
+    /// N43 Learned Memory Controller next-hop selection & adaptive stopping policy.
+    pub fn queryHopNextCtrl(
+        self: *const Store,
+        frontier_data: []const u8,
+        q_cue: []const u8,
+        q_vec: ?[]const f32,
+        q_mv: ?[]const f32,
+        n_q_mv: usize,
+        h_vec: ?[]const f32,
+        h_mv: ?[]const f32,
+        n_h_mv: usize,
+        exclude_tags: []const u32,
+        ctrl: *const ctrlmod.MemController,
+    ) ?SlotMatch {
+        const pool = self.collectHopPool(frontier_data, q_cue, q_vec, q_mv, n_q_mv, h_vec, h_mv, n_h_mv, exclude_tags);
+        if (pool.n == 0) return null;
+        var best_i: usize = 0;
+        var best_p: f32 = -1.0;
+        for (0..pool.n) |ci| {
+            const p = ctrl.predictHop(&pool.feats[ci]);
+            if (p > best_p) {
+                best_p = p;
+                best_i = ci;
+            }
+        }
+        const th = self.ctrl_hop_thresh_override orelse ctrl.cal_hop_thresh;
+        if (best_p >= th) {
+            return self.makeMatchConf(pool.slots[best_i], best_p, best_p);
+        }
+        return null;
+    }
+
     ///   Tier 2 : Salient multi-entity IDF bridge from `frontier_data` (Hop 2 only when `adaptive_strict`)
     ///   Tier 3 : Z-calibrated neural bridge (`h_vec` / `h_mv` over `[frontier + Q]`; Hop 2 only + high-confidence when `adaptive_strict`)
     pub fn queryHopNext(
@@ -2632,6 +3100,11 @@ pub const Store = struct {
         exclude_tags: []const u32,
         adaptive_strict: bool,
     ) ?SlotMatch {
+        if (self.ctrl) |c| {
+            if ((c.trained_mask & 2) != 0) {
+                return self.queryHopNextCtrl(frontier_data, q_cue, q_vec, q_mv, n_q_mv, h_vec, h_mv, n_h_mv, exclude_tags, c);
+            }
+        }
         if (self.n <= exclude_tags.len) return null;
         const e1_body = if (frontier_data.len > ws.tag_len) frontier_data[ws.tag_len..] else frontier_data[0..0];
         const q_body = if (q_cue.len > ws.tag_len) q_cue[ws.tag_len..] else q_cue[0..0];
@@ -4611,4 +5084,113 @@ test "episodic Store N42: tag-free querySameSubject, factual divergence, and sup
     try std.testing.expectEqual(@as(u32, 902), m_tag.tag);
     const m_cnt = st.queryContent("#999999\nled by Prof. Kenji Sato").?;
     try std.testing.expectEqual(@as(u32, 902), m_cnt.tag);
+}
+
+test "episodic Store N43: MemController rerank/admit and adaptive hop integration" {
+    const gpa = std.testing.allocator;
+    var st = try Store.init(gpa, 16, 256, .intros, .mv_sem);
+    defer st.deinit();
+    try st.initEmbeddings(8);
+
+    const d0 = "#000001\nTitle: Northwind Institute\nNorthwind Institute is directed by Dr. Clara Lin since 2019.";
+    const d1 = "#000002\nTitle: Dr. Clara Lin\nDr. Clara Lin graduated from Zurich Polytechnic in physics.";
+    const d2 = "#000003\nTitle: Harbor Museum\nHarbor Museum displays maritime instruments from Bergen.";
+    const d3 = "#000004\nTitle: Solar Orchard\nSolar Orchard grows citrus near Valencia.";
+    try st.add(d0, 1, true);
+    try st.add(d1, 2, true);
+    try st.add(d2, 3, true);
+    try st.add(d3, 4, true);
+
+    const e0 = [_]f32{ 1, 0, 0, 0, 0, 0, 0, 0 };
+    const e1 = [_]f32{ 0, 1, 0, 0, 0, 0, 0, 0 };
+    const e2 = [_]f32{ 0, 0, 1, 0, 0, 0, 0, 0 };
+    const e3 = [_]f32{ 0, 0, 0, 1, 0, 0, 0, 0 };
+    st.setSlotEmbed(0, &e0);
+    st.setSlotEmbed(1, &e1);
+    st.setSlotEmbed(2, &e2);
+    st.setSlotEmbed(3, &e3);
+
+    // Collect rerank pool for positive query (aligned with d0) and unseen control query (orthogonal)
+    const q_pos = "#000000\nQuestion: Where did Northwind Institute director study?";
+    const q_ctrl = "#000000\nQuestion: What telescope orbits Ganymede?";
+    const v_pos = [_]f32{ 0.96, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const v_ctrl = [_]f32{ 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+    const pool_pos = st.collectRerankPool(q_pos, &v_pos, null, 0);
+    const pool_ctrl = st.collectRerankPool(q_ctrl, &v_ctrl, null, 0);
+    try std.testing.expect(pool_pos.n >= 2);
+    try std.testing.expect(pool_ctrl.n >= 2);
+
+    // Collect hop pool from d0 (should find d1 via forward title bridge "Dr. Clara Lin")
+    const h_pos = [_]f32{ 0.1, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const hpool_cont = st.collectHopPool(d0, q_pos, &v_pos, null, 0, &h_pos, null, 0, &.{1});
+    try std.testing.expect(hpool_cont.n >= 1);
+    var gold_h: i8 = -1;
+    for (0..hpool_cont.n) |ci| {
+        if (st.slotTag(hpool_cont.slots[ci]) == 2) {
+            gold_h = @intCast(ci);
+            break;
+        }
+    }
+    try std.testing.expect(gold_h >= 0);
+
+    // Train a MemController directly on these real Store-extracted pools + negative stop hop from d2
+    const hpool_stop = st.collectHopPool(d2, "#000000\nQuestion: Where is Harbor Museum?", &e2, null, 0, &e2, null, 0, &.{3});
+    var ds = ctrlmod.TraceDataset.init(gpa);
+    defer ds.deinit();
+    var g_pos_i: i8 = -1;
+    for (0..pool_pos.n) |ci| if (st.slotTag(pool_pos.slots[ci]) == 1) {
+        g_pos_i = @intCast(ci);
+        break;
+    };
+    try std.testing.expect(g_pos_i >= 0);
+    for (0..24) |_| {
+        try ds.rerank.append(gpa, .{
+            .n_cands = @intCast(pool_pos.n),
+            .gold_idx = g_pos_i,
+            .is_ctrl = 0,
+            .dual_agree_top = pool_pos.dual[0],
+            .cands = pool_pos.feats,
+            .cand_dual = pool_pos.dual,
+        });
+        try ds.rerank.append(gpa, .{
+            .n_cands = @intCast(pool_ctrl.n),
+            .gold_idx = -1,
+            .is_ctrl = 1,
+            .dual_agree_top = pool_ctrl.dual[0],
+            .cands = pool_ctrl.feats,
+            .cand_dual = pool_ctrl.dual,
+        });
+        try ds.hop.append(gpa, .{
+            .n_cands = @intCast(hpool_cont.n),
+            .gold_idx = gold_h,
+            .hop_idx = 1,
+            .cands = hpool_cont.feats,
+        });
+        if (hpool_stop.n > 0) {
+            try ds.hop.append(gpa, .{
+                .n_cands = @intCast(hpool_stop.n),
+                .gold_idx = -1,
+                .hop_idx = 1,
+                .cands = hpool_stop.feats,
+            });
+        }
+    }
+
+    var ctrl: ctrlmod.MemController = undefined;
+    _ = try ctrlmod.trainFromTraces(gpa, &ds, 200, 5e-3, 1e-3, 1.5, 0.05, 9, &ctrl);
+    st.ctrl = &ctrl;
+
+    // Positive query admitted with exact tag 1 and conf >= thresh; unseen control cleanly abstained!
+    const m_pos = st.queryMvEntSem(q_pos, &v_pos, null, 0);
+    try std.testing.expect(m_pos != null);
+    try std.testing.expectEqual(@as(u32, 1), m_pos.?.tag);
+    try std.testing.expect(m_pos.?.conf >= ctrl.cal_admit_thresh);
+    try std.testing.expectEqual(@as(?SlotMatch, null), st.queryMvEntSem(q_ctrl, &v_ctrl, null, 0));
+
+    // Hop-2 query continues cleanly to tag 2 on 2-hop chain and stops cleanly (null) on 1-hop Harbor Museum!
+    const mh_cont = st.queryHopNext(d0, q_pos, &v_pos, null, 0, &h_pos, null, 0, &.{1}, true);
+    try std.testing.expect(mh_cont != null);
+    try std.testing.expectEqual(@as(u32, 2), mh_cont.?.tag);
+    const mh_stop = st.queryHopNext(d2, "#000000\nQuestion: Where is Harbor Museum?", &e2, null, 0, &e2, null, 0, &.{3}, true);
+    try std.testing.expectEqual(@as(?SlotMatch, null), mh_stop);
 }

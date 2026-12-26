@@ -1541,6 +1541,7 @@ def main():
     ap.add_argument("--cp-every", type=int, default=64, help="Checkpoint cadence in worlds (default 64)")
     ap.add_argument("--doc-len", type=int, default=2048, help="Single document length in bytes (default 2048)")
     ap.add_argument("--data-seed", type=int, default=1)
+    ap.add_argument("--split", choices=["train", "validation"], default="validation", help="HotpotQA split for hotpot mode (default validation)")
     ap.add_argument("--synthetic-smoke", action="store_true", help="Run fast offline self-test of all 3 modes")
     args = ap.parse_args()
 
@@ -1565,9 +1566,9 @@ def main():
         )
         print(f"Wrote {out_dir} in {time.time() - t0:.1f}s: {nd} stream docs, {np_} probes, {ne} checkpoints")
     elif args.mode == "hotpot":
-        print(f"Loading hotpotqa/hotpot_qa validation split into {args.hotpot_cache}...")
-        items = load_hotpot_items("validation", Path(args.hotpot_cache), max_items=4000)
-        print(f"  loaded {len(items)} clean 2-hop HotpotQA validation items")
+        print(f"Loading hotpotqa/hotpot_qa {args.split} split into {args.hotpot_cache}...")
+        items = load_hotpot_items(args.split, Path(args.hotpot_cache), max_items=4000)
+        print(f"  loaded {len(items)} clean 2-hop HotpotQA {args.split} items")
         nd, np_, ne = build_hotpot_eval_package(
             out_dir, items, args.worlds, args.controls, args.doc_len, args.cp_every, args.data_seed
         )

@@ -1184,6 +1184,7 @@ def main():
     ap.add_argument("--cp-every", type=int, default=32, help="Checkpoint cadence in worlds (default 32)")
     ap.add_argument("--doc-len", type=int, default=2048, help="Single document length in bytes (default 2048)")
     ap.add_argument("--data-seed", type=int, default=1)
+    ap.add_argument("--split", choices=["train", "validation"], default="validation", help="SQuAD split for eval mode (default validation)")
     ap.add_argument("--synthetic-smoke", action="store_true", help="Run fast offline self-test of all 3 modes (no download)")
     args = ap.parse_args()
 
@@ -1220,9 +1221,9 @@ def main():
         )
         print(f"Wrote {out_dir} in {time.time() - t0:.1f}s: {n_tr} train windows, {n_val} val windows")
     elif args.mode == "eval":
-        print(f"Loading rajpurkar/squad validation split into {qa_cache}...")
-        squad_va = load_squad_grouped("validation", qa_cache)
-        print(f"  loaded {len(squad_va)} SQuAD validation articles")
+        print(f"Loading rajpurkar/squad {args.split} split into {qa_cache}...")
+        squad_va = load_squad_grouped(args.split, qa_cache)
+        print(f"  loaded {len(squad_va)} SQuAD {args.split} articles")
         n_docs, n_probes, n_ev = build_eval_package(
             out_dir, squad_va, args.worlds, args.controls, args.docs_per_world, args.doc_len, args.cp_every, args.data_seed
         )
