@@ -355,12 +355,12 @@ Key findings from the clean 2×2 (`Gauss/Cat × fbe 0/0.25` + `B-res/B-strict`) 
   achieves **1.3088 bits/byte** exact source score from its generative prior alone — beating `flat W = 256`
   (`1.3106`), beating `B-det` (`1.3327`) by −0.024 bits/byte, and matching the oracle-segmented model
   (`1.3061`) to within `0.0027` bits/byte, because sampling discrete codes avoids Gaussian prior tail mismatch.
-- **Boundary-tax interaction at 16 KiB (`doclex16`):** on `doclex16` (`d16-hpgm-gauss-fbe025-12k` and
+- **Boundary-tax interaction at 16 KiB (`doclex16`) — SOLVED in N42 (§4.6):** on `doclex16` (`d16-hpgm-gauss-fbe025-12k` and
   `d16-hpgm-cat64-v2-ent-12k`), `fbe = 0.25` keeps `R_z > 0` (`0.0371` / `0.0138`, `Δ₁ᶻ = +0.105` / `+0.171`),
-  but because the per-segment floor adds a `0.25 nat/segment` tax into `hpgm_train_cost` whenever
-  `kl_j < 0.25`, the score-function boundary gradient pushes segments to `n_max = 16.00 B/seg` (`R_M = 0`,
-  val `1.7364` / `1.7483`, trailing `d16-hpgm-ent-ga4-12k`'s `1.7129` at `4.84 B/seg`). A per-byte (rather
-  than per-segment) free-bits floor or excluding the floor slack from the SF boundary reward avoids this.
+  but because the per-segment floor added a `0.25 nat/segment` tax into `hpgm_train_cost` whenever
+  `kl_j < 0.25`, the score-function boundary gradient pushed segments to `n_max = 16.00 B/seg` (`R_M = 0`,
+  val `1.7364` / `1.7483`). Excluding the floor slack from the SF boundary reward (`--sf-no-fb-tax`) completely
+  cured this in N42 (**4.75 B/seg**, `2.3%` forced, Syl F1 `0.406`, `R_z = 0.1199`, `Δ₁ᶻ = +0.289`, **IWAE `1.6980`**).
 
 **2. 1-level vs. 2-level `B-det` on 32 KiB `doclex32` (2,048 train / 32 val docs, 12k steps, eff. batch 4, L4):**
 
@@ -395,6 +395,29 @@ Key findings from the clean 2×2 (`Gauss/Cat × fbe 0/0.25` + `B-res/B-strict`) 
   distinct 4.4-byte motifs at unaligned phase boundaries (`L2 motif F1 0.02–0.05`, at chance), blocking
   exact motif-level retrieval in global attention. Multi-level chunking therefore needs either
   coarser semantic units (16–64 B phrases/regimes) or L1 fine-grained retrieval alongside L2 global context.
+
+### 4.6 N42 / N42b Follow-Up: Curing `doclex16` HPGM Boundary-Tax Collapse & Hybrid `L1 + L2` `B-det` on `doclex32`
+
+**1. Curing `doclex16` HPGM segment stretching (`--sf-no-fb-tax`, 12k steps, eff. batch 4, L4):**
+
+| Model (`doclex16`, Gaussian `d_z = 32`, `fbe = 0.25`) | `B/seg` (% forced) | Syl F1 (prec) | Motif F1 | **R_z (bits/B)** | **Δ₁ᶻ (prior samp / mean)** | val ELBO | **IWAE K = 64** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `d16-hpgm-ent-ga4-12k` *(unsup, `fbe = 0`)* | 4.84 (2.8 %) | 0.392 | 0.272 | 0.00003 | +0.0002 / +0.0001 | 1.7129 | — |
+| `d16-hpgm-gauss-fbe025-12k` *(taxed SF reward)* | 16.00 (100.0 %) | 0.1136 (0.627) | 0.0957 | 0.0371 | +0.1049 / +0.0468 | 1.7364 | 1.7274 |
+| **`n42-d16-hpgm-gauss-nofbtax` (`--sf-no-fb-tax`)** | **4.75 (2.3 %)** | **0.4056 (0.844)** | **0.2777** | **0.1199 (3.2×)** | **+0.2886 / +0.1312 (2.75×)** | **1.7073** | **1.6980** |
+
+Passing `sf_fb = 0.0` to `hpgm_train_cost` while keeping `free_bits = 0.25` active on `q(z)/p(z)` KL gradients completely eliminates the per-segment floor tax: segments stay cleanly at `4.75 B/seg` (`2.3%` forced), `R_z` triples to `0.1199` bits/byte, `Δ₁ᶻ` jumps `2.75×` to `+0.2886`, and `IWAE K = 64` hits **`1.6980` bits/byte** (−0.0294 vs `d16-hpgm-gauss-fbe025-12k`, beating `d16-hpgm-ent-ga4-12k` while keeping latents fully active).
+
+**2. Hybrid `L1 + L2` `B-det` on 32 KiB `doclex32` (`--dec2-window 256` and `L2 Global Main + O(Tc1) L1 FastMem`, 12k steps, eff. batch 4, L4):**
+
+| Model (`doclex32`, `true = 1.3291`, 12k steps) | `β̄` (end) | **val BPB** | gap | `near` / `far` *(1.094 / 1.485)* | L1 Syl F1 (`0` / `−1`) | `1`-B chunks | L2 Syl F1 |
+|---|---:|---:|---:|---|---:|---:|---:|
+| `d32-bdet2-11211-12k-s1` *(baseline `L = 2`)* | — | 1.7150 | +0.3859 | 1.6004 / 1.8640 | 0.260 / 0.260 | 37.1 % | 0.025 |
+| `n42-d32-bdet2-dec2w256` *(`--dec2-window 256`)* | — | 1.7149 | +0.3858 | 1.6006 / 1.8633 | 0.201 / 0.262 | 51.8 % | 0.016 |
+| `n42-d32-bdet2-l1fm` *(`16`-bank L1 FM, `wl1 = 0.002`)* | 0.016 | 1.7110 | +0.3819 | 1.5897 / 1.8670 | **0.395** / 0.397 | **1.1 %** | **0.124** |
+| **`n42b-d32-bdet2-l1fm64` *(`64`-bank L1 FM, `wl1 = 0, bb = −1`)*** | **0.115** | **1.7095** | **+0.3803** | **1.5883** / 1.8643 | 0.232 / **0.558** | 4.4 % | 0.068 *(0.187 off −1)* |
+
+Adding `O(Tc1)` routed `FastMem` between `dechunk2` and `dec2` improves 2-level `B-det` to **1.7095 BPB** (−0.0055 vs baseline `L = 2`) and dramatically stabilizes L1/L2 chunking (1-byte chunks `37.1% → 1.1–4.4%`, offset-`−1` L1 Syl F1 **0.558**, Motif F1 **0.338**). Removing step-0 `write_l1` unlocked active memory writes (`β̄ = 0.016 → 0.115`), while showing that breaking `body_recur_far` (`1.864` vs `1.485`) across `~8,400` L1 chunks inside a single document from scratch still requires a short-to-long intra-document reset curriculum.
 
 ## 5. Diagnostics
 
@@ -495,19 +518,21 @@ reflects the source: content beyond the next motif depends on the past only thro
 
 ## 8. Open questions
 
-- **Preventing continuous-latent collapse (`R_z > 0`) under learned boundaries — SOLVED on `ambiguous` (`--free-bits-end 0.25`, 3/3 seeds):**
+- **Preventing continuous-latent collapse (`R_z > 0`) under learned boundaries — SOLVED on both `ambiguous` (`--free-bits-end 0.25`, 3/3 seeds) and 16 KiB `doclex16` (`--sf-no-fb-tax`, N42):**
   holding a persistent `0.25 nat/segment` floor sustains `R_z = 0.1168 ± 0.0036` bits/byte
   (`Δ₁ᶻ = +0.312 ± 0.018`), passes Gate G1 (`IWAE K = 64 = 1.3130 ± 0.0002` vs B-det `1.31394`)
   across all 3 seeds, cures `B-strict` collapse, and with discrete categorical codes (`--z-cat`)
-  achieves `1.3088` bits/byte unconditional prior generation. Remaining refinement: decouple the
-  per-segment floor slack from the SF boundary reward so 16 KiB `doclex16` HPGM keeps `~4–5 B/seg`
-  instead of stretching segments to `n_max = 16`.
+  achieves `1.3088` bits/byte unconditional prior generation. On 16 KiB `doclex16`, adding
+  `--sf-no-fb-tax` removes the per-segment floor slack from the SF boundary reward, restoring
+  `4.75 B/seg` (`2.3%` forced, Syl F1 `0.406`, `R_z = 0.1199`, `Δ₁ᶻ = +0.289`) and reaching
+  **`IWAE K = 64 = 1.6980`** (new HPGM record on `doclex16`).
 - **Granularity matching in multi-level (`L = 2`) chunk hierarchies:** 1-level `B-det` (`~4 B/chunk`)
-  now beats every flat baseline on both 16 KiB `doclex16` and 32 KiB `doclex32` at lower compute,
+  beats every flat baseline on both 16 KiB `doclex16` and 32 KiB `doclex32` at lower compute,
   whereas 2-level `B-det` (`4×4 ≈ 16 B/chunk2`) delivers the compute/throughput win (`4.80 MFLOP/B`,
-  faster than `Flat W = 256`) but merges ~3.7 motifs per L2 token, blocking motif-level lookup.
-  Multi-level chunking needs either coarser retrieval units (16–64 B phrases/regimes) or hybrid
-  L1-retrieval + L2-global architectures.
+  faster than `Flat W = 256`) and improves to `1.7095` BPB (`L1` offset-`−1` Syl F1 `0.558`) when
+  paired with `64`-bank L1 `FastMem` (`n42b-d32-bdet2-l1fm64`, `β̄ = 0.115`). Breaking `body_recur_far`
+  (`1.864 → 1.485`) across 8,400 L1 chunks inside single-document training remains an open credit-assignment
+  problem (likely needing an intra-document reset curriculum).
 
 ## 9. Reproduction
 

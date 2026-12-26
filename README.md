@@ -5,32 +5,35 @@ Transformers on **raw UTF-8 bytes** (`V = 256`, no tokenizer):
 
 1. **Learned multi-level byte hierarchies (M2–M4):** deterministic dynamic chunking (`B-det`) vs.
    causal semi-Markov latent hierarchies (`HPGM`).
-2. **Lifelong continual & one-shot learning without catastrophic forgetting (N1–N41b):** a
+2. **Lifelong continual & one-shot learning without catastrophic forgetting (N1–N42b):** a
    **3-timescale Complementary Learning Systems (CLS)** architecture combining `B-det` dynamic
-   chunking (scaled to `339.1M` params), `0`-FLOP routed gated delta-rule **`FastMem`**, sparse
+   chunking (scaled to `339.1M` params + optional `1 KB` zero-English-drift script-adaptive UTF-8
+   chunking `--chunk-utf8-adapt`), `0`-FLOP routed gated delta-rule **`FastMem`**, sparse
    hybrid-topic **`SlowMoE`** (`256` experts, `0.78%` active) + optional surprisal-gated
-   centered/z-scored/UTF-8-signature-gated **`cur`-only `AddonMoE`** domain bank with dream-pool
-   amortization, trust-region/stiffness/contrastive-REM, bidirectional + Z-verified semantic
+   centered/z-scored/UTF-8-signature-gated **`cur`-only dynamic `AddonMoE`** (`--addon-dynamic`
+   recycle-before-merge) with dream-pool amortization, trust-region/stiffness/contrastive-REM,
+   closed-loop anchor-KL meta-plasticity (`--auto-plasticity`), bidirectional + Z-verified semantic
    sleep-time bridge consolidation (`--bridge-consolidate --bridge-semantic`) + ripple unlearning,
-   **sleep-time grounded QA synthesis, in-context teacher distillation & tag-free deductive chains**
-   (`--sleep-synth --ctx-distill-bridge --sleep-tagfree-chain`), and **dedicated eviction-triggered
-   sleep consolidation** (`--evict-consolidate --evict-unstiff`), paired with an optional bounded
-   LRU **`EpisodicStore`** (`16 KB – 14.9 MB`, up to **`10,240+` episodes**) with SIMD 2-level
+   **sleep-time grounded QA & rationale distillation** (`--sleep-synth --ctx-distill-bridge
+   --sleep-tagfree-chain --sleep-rationale`), and **dedicated eviction-triggered sleep
+   consolidation** (`--evict-consolidate --evict-unstiff`), paired with an optional bounded LRU
+   **`EpisodicStore`** (`16 KB – 14.9 MB`, up to **`10,240+` episodes**) with **100% tag-free
+   autonomous contradiction detection & in-place supersession (`--auto-contradict`)**, SIMD 2-level
    spherical IVF / PLAID centroid-MaxSim (`--epi-ivf-clusters`), exact prefix-filtered 4-gram &
    salient-word postings, EVT cross-retriever reranking (`--epi-rerank`), `--epi-delta-alpha`
-   gating, template-stripped universal QA+prose MaxSim keyers (`--keyer-strip-templates --keyer-chunks`),
-   strictly causal tag-free Task B lookup, adaptive `k`-hop episodic bridge chaining
-   (`--epi-hops 1..4 --epi-hops-adaptive`), and causal familiarity-gated parametric self-recall
-   (`--self-recall-hops --self-recall-min-lift`).
+   gating, template-stripped universal QA+prose MaxSim keyers (`--keyer-strip-templates
+   --keyer-chunks`), strictly causal tag-free Task B lookup, adaptive `k`-hop episodic bridge
+   chaining (`--epi-hops 1..4 --epi-hops-adaptive`), and causal familiarity-gated rationale
+   self-recall (`--self-recall-mode rationale --self-recall-min-lift`).
 
 > **Start here — Consolidated Research Reports:**
-> - **Persistent Learning & Continual Adaptation Synthesis (N1–N41b):**
+> - **Persistent Learning & Continual Adaptation Synthesis (N1–N42b):**
 >   [docs/reports/persistent_learning_summary.md](docs/reports/persistent_learning_summary.md)
->   *(architecture, master results table, solved vs. cleanly falsified hypotheses, CLI recipes, and complete N4–N41b report index)*
-> - **Learned Hierarchies at Small Scale (M2–M4 & `doclex16`):**
+>   *(architecture, master results table, solved vs. cleanly falsified hypotheses, CLI recipes, and complete N4–N42b report index)*
+> - **Learned Hierarchies at Small Scale (M2–M4, `doclex16` & `doclex32`):**
 >   [docs/reports/hierarchy_at_small_scale.md](docs/reports/hierarchy_at_small_scale.md)
 
-## Headline Results (N16–N41b, Zero Retraining + Lightweight QA SFT)
+## Headline Results (N16–N42b, Zero Retraining + Lightweight QA SFT)
 
 All continual-learning results below run **zero retraining** on a single Wikipedia-only byte-level
 checkpoint (`n16-bdet384-hmoe256-enwiki-144k`: `145.1M` params, `val = 1.1397` BPB; and scaled
@@ -48,6 +51,7 @@ checkpoint (`n16-bdet384-hmoe256-enwiki-144k`: `145.1M` params, `val = 1.1397` B
 | **Multi-hop compositional continual QA, 3-hop ripple revision & semantic bridge consolidation** (`HotpotQA val` `192w`/`384` articles, `Ripple-2` `320` eps, `Ripple-3` `384` eps) | `339M` 3-timescale CLS + **adaptive `k`-hop tag-free chaining (`--epi-hops 1..4 --epi-hops-adaptive`)** + **bidirectional + Z-verified semantic sleep-time bridge consolidation (`--bridge-consolidate --bridge-semantic`)** + `n38` universal keyers + elastic `sft-mix3k` | **Real `192w` (`384`-article) HotpotQA `val` (raw `Question:`, N36–N39)**: `--bridge-semantic` **`2.15×` consolidated bridges (`212 → 456`, `+200` semantic)**, setting all-time **parametric `full` EM `21.88%` (`+4.69 pp` over base, `+18%` `slow` hits, `dEnW +0.0093`)** and adaptive `k = 3` hits **`43.75%` (`sft36`) / `42.71%` (`sft-mix3k`) `slow_epi` EM** (`79.2–79.7%` joint exact, `mean 2.02` hops); **2-Hop Ripple (N36–N37)**: **`111×` parametric override margin (`+0.1076` BPB)**, **`100.0%` exact chaining**, **`40.45%` `slow_epi` EM @ `dEnW = 0.0000`**; **3-Hop Ripple-3 (`Org → Dir → Uni`, N37–N39)**: **`100.0%` exact tag-free 3-hop chaining (`mean 3.00`), all-time record `54.69%` `slow_epi` & `epi` EM (`100%` oracle parity), `98.4%` `hybrid` (`63/64`) / `95.3%` `slow_epi` / `0%`-stale override, and `23.4%` pure parametric `full` override (`3.0×` N38)**! | [N36](docs/reports/persistent_learning_n36.md)–[N39](docs/reports/persistent_learning_n39.md) |
 | **Sublinear `10K+`-episode retrieval, EVT reranking & eviction-triggered consolidation** (`10,240` eps, bounded `SQuAD`/`HotpotQA`/`seq4`) | `EpisodicStore` (`14.85 MB` IVF `C=256`, PLAID `mv_ivf`, exact 4-gram/word postings, `--epi-rerank`) + **`--evict-consolidate` (`topQ` surprisal, 2-pass flush, `--evict-unstiff 0.35`)** | **`10,240`-episode scale test (N40/N40b)**: **`2.12 ms/q` end-to-end (`23.7×` faster than linear `z_mv_sem`, `entity 9 µs`, `embed 0.12 ms`, `mv_embed 1.14 ms [11.6×, 99.6% ret]`, exact `content 1.90 ms [19.8×]`)**, **`2.44×` lower FP (`34.4% → 14.1%`)** at **`88.6%` prec (`+4.4 pp`)**, flat Q1–Q4 Task B QA (**`97.2%` hit / `93.1%` prec, `bf1 −0.4395`, `20.7%` EM = `2.63×` base**); `rerank` cuts `512w` SQuAD FP `−15.6 pp` (`+9.3 pp` prec) & hits **`100%` prec / `6.25%` FP (`0%` `lit` FP)** on HotpotQA; **eviction consolidation (`+4–6%` wall time)** lifts pure parametric `SlowMoE (M = 0)` on **all 3 bounded benchmarks** (**`+31%` SQuAD `slow η`**, **`−0.0245` BPB / `2.10×` Q1 recall** on HotpotQA, **`1.74×` arXiv & `6.83×` Code evicted recall** on `seq4`, `dEnW ≤ +0.0108`)! | [N40](docs/reports/persistent_learning_n40.md) |
 | **Closed-book multi-hop sleep synthesis, tag-free deductive chains & verified self-recall** (`Ripple-3`, bounded/full `HotpotQA`, bounded `SQuAD`) | `0 B` `SlowMoE` + **`--sleep-synth --ctx-distill-bridge --sleep-tagfree-chain --surp-thresh 0.85`** + **`--self-recall-min-lift 0.15`** | **3-Hop Ripple-3 (N41b)**: closed-book `slow (M = 0)` slashes **`bf1 1.5566 → 1.2395` (`−0.317` vs N39)**, nearly doubles **EM (`6.94% → 11.46%`; `full 12.33%`)**, jumps **closed-book belief-revision override `10.6×` (`3.1% → 32.8%`; `full 34.4%`)**, and hits **negative EnWiki forgetting (`dEnW = −0.0017`)**; **HotpotQA `cap=192` & full**: `slow (M = 0)` hits **`29.0–29.8%` `η_end`, `1.0141` BPB, `79.90%` `top1`** (**beating raw bounded `epi 78.44%` with `0 B`!**), `19.79–20.31%` EM, **`slow_epi & hybrid 43.23%` EM**, `83%` of evicted articles already consolidated, and **`−39%..−40%` lower `dEnW` (`+0.0065–0.0074`)**; causal `--self-recall-min-lift 0.15` eliminates hallucination drift across all 4 suites! | [N41](docs/reports/persistent_learning_n41.md) |
+| **Closed-book rationale distillation, 100% tag-free belief revision, auto-plasticity, dynamic `AddonMoE` & script-adaptive UTF-8 chunking** (`Ripple-3`, `HotpotQA`, `Mutable 256w`, `SQuAD 512w`, `10-domain 6-script`, `doclex16/32`) | `--sleep-rationale`, `--self-recall-mode rationale`, `--auto-contradict`, `--auto-plasticity`, `--addon-dynamic`, `--chunk-utf8-adapt`, `--sf-no-fb-tax`, `L2 + L1 FastMem` | **Rationale distillation (N42)**: `slow (M=0)` hits **`1.1213`** (`slow_epi` EM **`55.56%`**, `dEnW −0.0014`) on Ripple-3 & **`0.9685`** (`top1 80.37%`) on HotpotQA, jumping verified self-recall activation to **`89.6%` (`172/192`, `+0.46 bpb` lift, `+1.22–1.56 pp` EM)**; **100% tag-free `--auto-contradict` (N42b)**: **`192/192 TP, 0 FP, 0 FN` (`100.0% P/R`)** across Ripple-3 (`slow 50.0%` / `hybrid 100.0%`) & `256w` Mutable QA (`slow bf1 1.1449`, `slow_epi 70.3% / 0%` stale, `dEnW +0.0009`); **Self-regulation & dynamic capacity (N42b)**: calibrated `--auto-plasticity` cuts SQuAD `dEnW` to **`+0.0099`** (`0.44×` LR), and recycle-first `M=12` `AddonMoE` + `c<=2`-locked `ChunkUtf8Adapter` matches N34 (`Mean10 −0.1626`, `25%` fewer params, `0.000000` English drift, beats fixed chunker on `de/el/ar/ja`); **Hierarchy (N42/N42b)**: `--sf-no-fb-tax` cures `doclex16` HPGM (`4.75 B/seg`, Syl F1 `0.406`, `R_z 3.2×`, IWAE **`1.6980`**), `L2 + 64`-bank L1 FM hits **`1.7095`** on `doclex32`! | [N42](docs/reports/persistent_learning_n42.md) · [hierarchy](docs/reports/hierarchy_at_small_scale.md) |
 
 The original design and research plans live in [docs/planning/](docs/planning/):
 
@@ -75,7 +79,7 @@ The original design and research plans live in [docs/planning/](docs/planning/):
 |---|---|---|
 | **M2** | Synthetic HSMM benchmark (`ambiguous`, `topics`, `doclex`, exact likelihood & oracle posteriors) | **complete** |
 | **M3** | Byte-model baselines: flat windowed Transformers and deterministic chunking (`B-det`) | **complete** (`B-det` beats flat on `doclex16` & natural English at `−42%` FLOPs) |
-| **M4** | HPGM with one latent level (`B-res` / `B-strict`, gates G0–G1, fallback Architecture A) | **closed, negative result** at small scale ([hierarchy report](docs/reports/hierarchy_at_small_scale.md)) |
+| **M4 / H2 / N42** | HPGM (`B-res` / `B-strict`, gates G0–G1, `--free-bits-end`, `--z-cat`, `--sf-no-fb-tax`) & 2-level `B-det` + L1 `FastMem` (`doclex16/32/64`) | **complete** (Gate G1 + `R_z > 0` passed on `ambiguous` & `doclex16` [`1.6980` IWAE, `4.75 B/seg`]; [hierarchy report](docs/reports/hierarchy_at_small_scale.md)) |
 | **N2–N4** | `WorldStream` benchmark + sparse routed gated delta-rule `FastMem` (`0` online train FLOPs) | **complete** (`3–8×` over OGD, `91.9%` 64-doc retention; [N4](docs/reports/persistent_learning_n4.md)) |
 | **N5–N16** | Natural-text transfer (`WikiText-103` → 1-epoch English Wikipedia), `256E` hybrid `SlowMoE` (`1.1397` BPB), zero-storage dream consolidation, `L_∞` `--anchor-clip` + `--sparse-adamw`, `1,024`-article (`16.8 MB`) handoff | **complete** ([N5](docs/reports/persistent_learning_n5.md)–[N16](docs/reports/persistent_learning_n16.md)) |
 | **N17–N25** | `4.57×` GPU speedups, exact scoped `backwardEx`, `15–20×` `--task-d-only`, OOD transfer, 4-domain (`95.2%` of ceiling) & 6-phase revisit (`Mean6 −0.2254`), `EpisodicStore`, calibrated `entity`/`ent_sem` (`6.2%` FP), `--epi-delta-alpha`, surprisal-gated `AddonMoE`, `WorldStream-Mutable` + `--revision-unlearn` | **complete** ([synthesis](docs/reports/persistent_learning_summary.md), [N17](docs/reports/persistent_learning_n17.md)–[N25](docs/reports/persistent_learning_n25.md)) |
@@ -91,7 +95,8 @@ The original design and research plans live in [docs/planning/](docs/planning/):
 | **N39** | **Elastic-anchored multi-task SFT (`--init-anchor-wd 0.05 --init-anchor-clip 0.01`, `3,000` steps @ `3e-5`)** & **Tier-3 Z-verified semantic sleep-time bridge consolidation (`--bridge-semantic` + hardened `len >= 8` reverse bridges)** | **Unifies 1/2/3-hop continual QA & shatters 3-hop and parametric records**: cuts base EnWiki drift **`2.3×`** vs N38 despite `2×` SFT steps; **3-Hop Ripple-3** hits all-time **`54.69%` `slow_epi` & `epi` EM (`100%` oracle parity)**, **`98.4%` `hybrid` (`63/64`) / `95.3%` `slow_epi` / `0%`-stale override**, and **`23.4%` pure parametric `full` override (`3.0×` N38; first `slow` override `3.1%`)**; controlled HotpotQA ablation proves `--bridge-semantic` **`2.15×` bridges (`212 → 456`, `+200` semantic)**, setting all-time **parametric `full` EM `21.88%` (`+4.69 pp` over base, `+18%` `slow` hits, `dEnW +0.0093`)**, while unified `sft-mix3k` reclaims **`42.19–42.71%` HotpotQA `slow_epi` EM (`+4.17 pp` vs N38)** | **complete** ([N39](docs/reports/persistent_learning_n39.md)) |
 | **N40 / N40b** | **Sublinear `10K+`-episode store (`--epi-ivf-clusters 256`, PLAID centroid-MaxSim `mv_ivf`, exact prefix-filtered 4-gram & word postings)**, **EVT cross-retriever reranker (`--epi-rerank --epi-evt-scale 0.85`)** & **dedicated 2-pass eviction-triggered sleep consolidation (`--evict-consolidate`, top-quartile factual surprisal, `--evict-unstiff 0.35`)** | **`23.7×` faster `10,240`-episode queries (`2.12 ms/q`, `14.85 MB`, `1.56 s` IVF build), `2.44×` lower `10K` FP (`14.1%` @ `88.6%` prec), flat Q1–Q4 `10K` Task B QA (`97.2%` hit / `93.1%` prec, `20.7%` EM = `2.63×` base)**; `rerank` cuts `512w` SQuAD FP `−15.6 pp` (`+9.3 pp` prec) & hits **`100.0%` prec / `6.25%` FP (`0%` `lit` FP)** on HotpotQA; dedicated eviction flushes (`+4–6%` wall time) lift pure parametric `SlowMoE (M = 0)` across **all 3 bounded benchmarks** (`+31%` SQuAD `slow η`, `−0.0245` BPB / `2.10×` Q1 recall on HotpotQA, **`1.74×` arXiv & `6.83×` Code** evicted recall on `seq4`, `dEnW ≤ +0.0108`) | **complete** ([N40](docs/reports/persistent_learning_n40.md)) |
 | **N41 / N41b** | **Sleep-time grounded QA synthesis & in-context teacher distillation (`--sleep-synth --ctx-distill-bridge`)**, **tag-free deductive multi-hop chains (`--sleep-tagfree-chain`)**, **entity-surprisal-focused `SlowMoE` plasticity (`--surp-thresh 0.85`)** & **causal familiarity-gated test-time self-recall (`--self-recall-min-lift 0.15`)** | **Shatters closed-book `SlowMoE (M = 0, 0 B)` multi-hop records while cutting `dEnW`**: Ripple-3 `slow (M = 0)` **`bf1 1.5566 → 1.2395` (`−0.317`)**, **`11.46%` / `full 12.33%` EM (`~2×`)**, **`10.6×` closed-book belief-revision override (`32.8%`; `full 34.4%`)**, **negative forgetting (`dEnW −0.0017`)**; HotpotQA `slow (M = 0)` **`29.0–29.8%` `η_end`, `1.0141` BPB, `79.90%` `top1`** (beating raw bounded `epi 78.44%` on `cap=192`!), `19.79–20.31%` EM, **`slow_epi & hybrid 43.23%` EM**, `dEnW +0.0065–0.0074` (`−39%..−40%`); bounded SQuAD `slow` beats raw `epi` on generative recall (`1.33` hits / `67.2%` `any_hit`), while confirming `lr 5e-5, steps 6` (`N41`) is optimal for 1-hop QA BPB (`1.3229`) | **complete** ([N41](docs/reports/persistent_learning_n41.md)) |
-| **N42+** | Scaling base pretraining beyond `< 1` epoch English Wikipedia (`1B` / multilingual / instruction-rich pretraining); multi-level hierarchy at larger scale; online RL / verifiable reward reasoning over consolidated `SlowMoE` | **open frontier** |
+| **N42 / N42b** | **Sleep-time rationale distillation & aligned self-recall (`--sleep-rationale`, `--self-recall-mode rationale`)**, **100% tag-free autonomous contradiction detection (`--auto-contradict`)**, **closed-loop anchor-KL meta-plasticity (`--auto-plasticity`)**, **recycle-before-merge dynamic `AddonMoE` (`--addon-dynamic`)**, **script-isolated EWC `cur`-only UTF-8 chunking (`--chunk-utf8-adapt`)**, **HPGM `--sf-no-fb-tax`**, & **hybrid `L2 B-det + L1 FastMem`** | **complete** (`89.6%` verified self-recall / Ripple-3 `slow 1.121` & `slow_epi 55.56%` EM / HotpotQA `slow 0.969`; **`100.0% P / 100.0% R` (`192/192`)** tag-free contradiction detection; `dEnW +0.0099` auto-damped SQuAD; `M=12` dynamic + `0.000000`-ASCII-drift UTF-8 chunking beating fixed chunker on `de/el/ar/ja`; `doclex16` HPGM `1.6980` IWAE at `4.75 B/seg`; [N42](docs/reports/persistent_learning_n42.md)) |
+| **N43+** | Scaling base pretraining beyond `< 1` epoch English Wikipedia (`1B` / multilingual / instruction-rich pretraining); intra-doc reset curriculum for single-doc `L2 + L1 FastMem`; online RL / verifiable reward reasoning over consolidated `SlowMoE` | **open frontier** |
 
 ## Build and test
 
@@ -155,17 +160,17 @@ src/
     stack.zig           transformer layer stack with optional FastMem & SlowMoE
     fastmem.zig         N4 sparse routed gated delta-rule associative memory (fp16/f32/int8)
     slowmoe.zig         N7–N34 hybrid local+topic sparse SlowMoE FFN experts (up to 256E)
-    addon.zig           N22–N34 zero-init z-score + UTF-8 script-gated AddonMoE (`cur`-only isolated)
-    episodic.zig        N19–N34 compact LRU EpisodicStore (tag, DF-pruned IDF 4-gram, entity, embed, mv_sem)
-    keyer.zig           N21–N32 contrastive InfoNCE semantic keyer (`1024d lo_hi` + `K`-chunk ColBERT MaxSim)
+    addon.zig           N22–N42b zero-init z-score + UTF-8 script-gated dynamic AddonMoE (`cur`-only, recycle-before-merge)
+    episodic.zig        N19–N42b compact LRU EpisodicStore (IVF/PLAID, prefix-filtered 4-gram/word, EVT rerank, tag-free `querySameSubject`/`supersedeSlot`)
+    keyer.zig           N21–N38 contrastive InfoNCE semantic keyer (`1024d lo_hi`, `K`-chunk MaxSim, `--keyer-strip-templates`)
     gpt.zig             flat GPU model + O(L) KV-cache + chunk embedding extraction
-    bdet.zig            B-det GPU model + O(L) KV-cached decoding + chunk embedding extraction
-    hpgm.zig            HPGM GPU model
+    bdet.zig            B-det GPU model (`L=1/2`, L1 `FastMem`, `ChunkUtf8Adapter`, `O(L)` KV-cached decode, embeddings)
+    hpgm.zig            HPGM GPU model (Gaussian/Categorical latents, `--free-bits-end`, `--sf-no-fb-tax`)
     auxpred.zig         Architecture A auxiliary multi-horizon latent prediction
     ref.zig / ref_bdet.zig / ref_hpgm.zig   f64 CPU references & finite-difference verifiers
-    train.zig           pretraining & warm-start SFT driver (`--init-from`), resumable checkpoints, evaluation
-    online.zig          N2–N34 online learning & CLS consolidation (dual-anchor REM, stiffness, AddonMoE, unlearning)
-    recall.zig          N17–N34 7-regime generative recall, Task A/B/D & 100% tag-free QA evaluator (`ahlm-bench recall`)
+    train.zig           pretraining & warm-start SFT driver (`--init-from`, `--init-anchor-wd/clip`), resumable checkpoints, evaluation
+    online.zig          N2–N42b online learning & CLS consolidation (REM, stiffness, dynamic AddonMoE, auto-plasticity, auto-contradict, rationale synth, UTF-8 chunking)
+    recall.zig          N17–N42b 7-regime generative recall, Task A/B/D, adaptive multi-hop QA & aligned rationale self-recall (`ahlm-bench recall`)
     generate.zig / chunks.zig / segments.zig / entropy.zig / gradbias.zig   analysis & sampling tools
 scripts/
   build_n6_wiki.py          natural-text WorldStream builder (WikiText-103, EnWiki, arXiv, code, PG-19 books)
@@ -180,7 +185,7 @@ colab/
   ahlm.ipynb / pack.sh / jobs-*.sh   Colab L4 training & online-sweep harness
 docs/
   planning/             original v0.1–v0.2 research planning documents
-  reports/              consolidated synthesis (`persistent_learning_summary.md`) + M2–M4 & N4–N34 reports
+  reports/              consolidated synthesis (`persistent_learning_summary.md`) + M2–M4 & N4–N42b reports
 ```
 
 ## M2: synthetic HSMM benchmark
