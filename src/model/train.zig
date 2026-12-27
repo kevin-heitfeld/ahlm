@@ -1321,6 +1321,13 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     mem_stream = ms;
                 } else ms.deinit(gpa);
             };
+            if (mem_stream == null and o.mem_reset_sched.len > 0) {
+                const r0 = memResetAt(o, start);
+                model.setMemIntraReset(r0);
+                try log.print("FastMem intra-doc curriculum (single-doc): reset every {d} chunks (0 = full doc; sched", .{r0});
+                for (o.mem_reset_sched, 0..) |rv, si| try log.print("{s}{d}", .{ if (si == 0) " " else "->", rv });
+                try log.writeAll(")\n");
+            }
         }
     }
 
@@ -1348,19 +1355,29 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
     for (start..o.steps) |step| {
         if (o.profile_steps > 0 and step == prof_first) dev.prof = &profiler;
         if (comptime has_mem) {
-            if (mem_on) if (mem_stream) |*ms| {
-                const want_reset = memResetAt(o, step);
-                if (want_reset != cur_mem_reset) {
-                    cur_mem_reset = want_reset;
-                    ms.docs_since_reset = 0;
-                    @memset(&ms.ring, null);
-                    try model.resetMem();
-                    const s_seg = 2 * B;
-                    const par: usize = if (want_reset > 0 and want_reset < s_seg and s_seg % want_reset == 0) s_seg / want_reset else 1;
-                    try log.print("step {d}: FastMem curriculum -> reset every {d} docs ({d}x{d}-doc streams)\n", .{ step, want_reset, par, s_seg / par });
-                    try log.flush();
+            if (mem_on) {
+                if (mem_stream) |*ms| {
+                    const want_reset = memResetAt(o, step);
+                    if (want_reset != cur_mem_reset) {
+                        cur_mem_reset = want_reset;
+                        ms.docs_since_reset = 0;
+                        @memset(&ms.ring, null);
+                        try model.resetMem();
+                        const s_seg = 2 * B;
+                        const par: usize = if (want_reset > 0 and want_reset < s_seg and s_seg % want_reset == 0) s_seg / want_reset else 1;
+                        try log.print("step {d}: FastMem curriculum -> reset every {d} docs ({d}x{d}-doc streams)\n", .{ step, want_reset, par, s_seg / par });
+                        try log.flush();
+                    }
+                } else if (o.mem_reset_sched.len > 0) {
+                    const want_reset = memResetAt(o, step);
+                    if (want_reset != cur_mem_reset) {
+                        cur_mem_reset = want_reset;
+                        try log.print("step {d}: FastMem intra-doc curriculum -> reset every {d} chunks (0 = full doc)\n", .{ step, want_reset });
+                        try log.flush();
+                    }
+                    model.setMemIntraReset(cur_mem_reset);
                 }
-            };
+            }
             if (mem_on) model.fm.c.write_l1 = memWl1At(c.mem.write_l1, o.mem_wl1_warmup, step, o.steps);
         }
         const sched = o.hpgm.at(step, o.steps);
@@ -1563,12 +1580,16 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     // N42: for single-document benchmarks (e.g. L2 B-det + L1 FastMem on doclex32 where
                     // mem_stream == null), enable causal within-document writes during eval (reset per batch).
                     model.setMemMode(B, T, mem_stream == null);
+                    model.setMemIntraReset(0);
                 }
             }
             const ev = try evaluate(gpa, &model, val, T, near, cls_ptr, if (step + 1 == o.steps) val_nll else null);
             if (step + 1 == o.steps) final_ev = ev;
             if (comptime has_mem) {
-                if (mem_on) try dev.copy(f32, model.fm.m_init, mem_saved.?);
+                if (mem_on) {
+                    try dev.copy(f32, model.fm.m_init, mem_saved.?);
+                    if (mem_stream == null and o.mem_reset_sched.len > 0) model.setMemIntraReset(cur_mem_reset);
+                }
             }
             last_ev = ev;
             last_val = ev.bpb;
@@ -1669,6 +1690,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                 try model.resetMem();
                 model.setShape(B, T);
                 model.setMemMode(B, T, mem_stream == null);
+                model.setMemIntraReset(0);
             }
         }
         break :blk_fev try evaluate(gpa, &model, val, T, near, cls_ptr, val_nll);
@@ -1998,7 +2020,7 @@ fn is_bdet_type(comptime M: type) bool {
 /// far back the trained model looks): `context` replaces the run's total context (split over
 /// the layers as in training), `layer_window` gives every layer the same window. Writes
 /// runs/<name>/val_nll_<tag>.f32 and prints BPB and near-regime-start BPB.
-pub fn evalRun(gpa: std.mem.Allocator, io: Io, run_name: []const u8, context: ?u32, layer_window: ?u32, batch: usize, log: *Io.Writer) !void {
+pub fn evalRun(gpa: std.mem.Allocator, io: Io, run_name: []const u8, context: ?u32, layer_window: ?u32, bytes_path: ?[]const u8, doc_len_override: ?usize, batch: usize, fp16: bool, log: *Io.Writer) !void {
     const Summary = struct {
         data_dir: []const u8,
         model: struct { arch: []const u8, d_model: u32, n_layers: u32, n_heads: u32, d_ff: u32, seq_len: u32, context: std.json.Value, aux: ?auxmod.SummaryAux = null },
@@ -2013,7 +2035,8 @@ pub fn evalRun(gpa: std.mem.Allocator, io: Io, run_name: []const u8, context: ?u
         std.log.err("run {s} is not a flat run (arch {s})", .{ run_name, m.arch });
         return error.NotFlat;
     }
-    var c: Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = m.seq_len, .aux = try auxmod.SummaryAux.config(m.aux) };
+    const T: usize = doc_len_override orelse m.seq_len;
+    var c: Config = .{ .d_model = m.d_model, .n_layers = m.n_layers, .n_heads = m.n_heads, .d_ff = m.d_ff, .seq_len = @intCast(T), .aux = try auxmod.SummaryAux.config(m.aux) };
     c.context = switch (m.context) {
         .integer => |w| @intCast(w),
         else => null,
@@ -2021,23 +2044,29 @@ pub fn evalRun(gpa: std.mem.Allocator, io: Io, run_name: []const u8, context: ?u
     if (context) |w| c.context = w;
     c.layer_window = layer_window;
     try c.validate();
-    const T: usize = c.seq_len;
 
     const data_dir = parsed.value.data_dir;
-    const val = try loadSplit(gpa, io, data_dir, "val", T);
+    const val: Data = if (bytes_path) |bp| blk: {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, bp, gpa, .unlimited);
+        if (raw.len % T != 0) return error.BadDataFile;
+        break :blk .{ .bytes = raw, .docs = raw.len / T };
+    } else try loadSplit(gpa, io, data_dir, "val", T);
     defer gpa.free(val.bytes);
-    var near = try loadNear(gpa, io, data_dir, val.bytes.len);
+    var near: ?Near = if (bytes_path == null) try loadNear(gpa, io, data_dir, val.bytes.len) else null;
     defer if (near) |*nr| nr.deinit(gpa);
     const true_near: f64 = if (near) |nr| nr.true_bits / @as(f64, @floatFromInt(nr.count)) else std.math.nan(f64);
-    const bench_text = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "{s}/summary.json", .{data_dir}), gpa, .limited(16 << 20));
-    defer gpa.free(bench_text);
-    const bparsed = try std.json.parseFromSlice(BenchSummary, gpa, bench_text, .{ .ignore_unknown_fields = true });
-    defer bparsed.deinit();
-    const true_bpb = bparsed.value.splits.val.true_bpb;
+    const true_bpb: f64 = if (bytes_path == null) blk_tb: {
+        const bench_text = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "{s}/summary.json", .{data_dir}), gpa, .limited(16 << 20));
+        defer gpa.free(bench_text);
+        const bparsed = try std.json.parseFromSlice(BenchSummary, gpa, bench_text, .{ .ignore_unknown_fields = true });
+        defer bparsed.deinit();
+        break :blk_tb bparsed.value.splits.val.true_bpb;
+    } else 0.0;
 
     var dev = try gpu.Device.init(gpa, io);
     defer dev.deinit();
-    var model = try gpt.Model.init(gpa, &dev, c, batch);
+    if (fp16) try dev.setFp16Tc(true);
+    var model = try gpt.Model.init(gpa, &dev, c, @min(batch, val.docs));
     defer model.deinit();
     const params_raw = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&buf, "runs/{s}/params.bin", .{run_name}), gpa, .unlimited);
     defer gpa.free(params_raw);
@@ -2051,6 +2080,10 @@ pub fn evalRun(gpa: std.mem.Allocator, io: Io, run_name: []const u8, context: ?u
     defer gpa.free(nll);
     const ev = try evaluate(gpa, &model, val, T, near, null, nll);
 
+    if (bytes_path) |bp| {
+        try log.print("eval {s} on {s} ({d} docs x {d} B): BPB {d:.4}\n", .{ run_name, bp, val.docs, T, ev.bpb });
+        return;
+    }
     var tag_buf: [64]u8 = undefined;
     const tag = if (layer_window) |w|
         try std.fmt.bufPrint(&tag_buf, "lw{d}", .{w})

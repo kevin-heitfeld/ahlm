@@ -3018,7 +3018,7 @@ extern "C" __global__ void fm_route_bwd(const float* probs, const int* topk_idx,
 // Grid: (H, S_str, 1), Block: (32, 1, 1). d_k <= 32, d_v <= 16.
 extern "C" __global__ void fm_dense_fwd(const float* q, const float* k, const float* v, const float* beta, const float* gamma,
                                         const float* M_init, float* y, float* e_buf, float* M_ckpt, float* M_final,
-                                        int S_str, int L_seq, int H, int d_k, int d_v, int ckpt_stride, int do_write) {
+                                        int S_str, int L_seq, int H, int d_k, int d_v, int ckpt_stride, int do_write, int intra_reset) {
     int h = blockIdx.x, s = blockIdx.y, lane = threadIdx.x;
     if (h >= H || s >= S_str) return;
     long m_off = ((long)s * H + h) * d_k * d_v;
@@ -3027,6 +3027,9 @@ extern "C" __global__ void fm_dense_fwd(const float* q, const float* k, const fl
     for (int j = 0; j < d_v; j++) m[j] = lane < d_k ? M_init[m_off + (long)lane * d_v + j] : 0.f;
     long base_t = (long)s * L_seq;
     for (int t = 0; t < L_seq; t++) {
+        if (intra_reset > 0 && t > 0 && (t % intra_reset == 0)) {
+            for (int j = 0; j < d_v; j++) m[j] = 0.f;
+        }
         if (M_ckpt != nullptr && (t % ckpt_stride == 0)) {
             int ci = t / ckpt_stride;
             long coff = (((long)s * H + h) * n_ckpts + ci) * d_k * d_v;
@@ -3063,7 +3066,7 @@ extern "C" __global__ void fm_dense_fwd(const float* q, const float* k, const fl
 extern "C" __global__ void fm_dense_bwd(const float* q, const float* k, const float* beta, const float* gamma,
                                         const float* e_buf, const float* M_ckpt, const float* M_final, const float* dy,
                                         float* dq, float* dk, float* dv, float* dbeta, float* dgamma,
-                                        int S_str, int L_seq, int H, int d_k, int d_v, int ckpt_stride, int do_write) {
+                                        int S_str, int L_seq, int H, int d_k, int d_v, int ckpt_stride, int do_write, int intra_reset) {
     extern __shared__ float m_sh[];
     int h = blockIdx.x, s = blockIdx.y, lane = threadIdx.x;
     if (h >= H || s >= S_str) return;
@@ -3097,6 +3100,9 @@ extern "C" __global__ void fm_dense_bwd(const float* q, const float* k, const fl
         float m[16];
         for (int j = 0; j < d_v; j++) m[j] = lane < d_k ? M_ckpt[coff + (long)lane * d_v + j] : 0.f;
         for (int t = c0; t < c1; t++) {
+            if (intra_reset > 0 && t > c0 && (t % intra_reset == 0)) {
+                for (int j = 0; j < d_v; j++) m[j] = 0.f;
+            }
             int sh_off = ((t - c0) * d_k + lane) * d_v;
             if (lane < d_k) for (int j = 0; j < d_v; j++) m_sh[sh_off + j] = m[j];
             long tok = base_t + t;
@@ -3140,6 +3146,9 @@ extern "C" __global__ void fm_dense_bwd(const float* q, const float* k, const fl
                 if (lane == 0) dgamma[tok * H + h] = dg;
             }
             if (lane == 0) dbeta[tok * H + h] = db;
+            if (intra_reset > 0 && t > 0 && (t % intra_reset == 0)) {
+                for (int j = 0; j < d_v; j++) dm[j] = 0.f;
+            }
         }
     }
 }
@@ -3246,7 +3255,7 @@ extern "C" __global__ void fm_routed_fwd(const float* q, const float* k, const f
                                          const int* bank_off, const int* bank_len, const int* ckpt_off, const int* bank_evt,
                                          const float* topk_w, const float* M_init,
                                          float* yp_buf, float* e_buf, float* M_ckpt, float* M_final,
-                                         int S_str, int L_seq, int G, int d_k, int d_v, int topk, int ckpt_stride, int do_write) {
+                                         int S_str, int L_seq, int G, int d_k, int d_v, int topk, int ckpt_stride, int do_write, int intra_reset) {
     int w_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int h = blockIdx.x * (blockDim.x >> 5) + w_id;
@@ -3269,7 +3278,17 @@ extern "C" __global__ void fm_routed_fwd(const float* q, const float* k, const f
     int cnt = bank_len[sg];
     int cbase = ckpt_off[sg];
     long base_t = (long)s * L_seq;
+    int prev_blk = 0;
     for (int r = 0; r < cnt; r++) {
+        int ev = bank_evt[e0 + r];
+        int t = ev >> 2;
+        if (intra_reset > 0) {
+            int blk = t / intra_reset;
+            if (blk != prev_blk) {
+                for (int j = 0; j < d_v; j++) m[j] = 0.f;
+                prev_blk = blk;
+            }
+        }
         if (M_ckpt != nullptr && (r % ckpt_stride == 0)) {
             int ci = r / ckpt_stride;
             long coff = (long)(cbase + ci) * d_k * d_v;
@@ -3278,8 +3297,6 @@ extern "C" __global__ void fm_routed_fwd(const float* q, const float* k, const f
                 else for (int j = 0; j < d_v; j++) M_ckpt[coff + (long)lane * d_v + j] = m[j];
             }
         }
-        int ev = bank_evt[e0 + r];
-        int t = ev >> 2;
         int slot = ev & 3;
         long tok = base_t + t;
         long sl = tok * topk + slot;
@@ -3328,6 +3345,9 @@ extern "C" __global__ void fm_routed_fwd(const float* q, const float* k, const f
             }
         }
     }
+    if (intra_reset > 0 && L_seq > 0 && ((L_seq - 1) / intra_reset) != prev_blk) {
+        for (int j = 0; j < d_v; j++) m[j] = 0.f;
+    }
     if (lane < d_k) {
         if (d_v == 4) *reinterpret_cast<float4*>(M_final + m_off + (long)lane * 4) = make_float4(m[0], m[1], m[2], m[3]);
         else for (int j = 0; j < d_v; j++) M_final[m_off + (long)lane * d_v + j] = m[j];
@@ -3354,7 +3374,7 @@ extern "C" __global__ void fm_routed_bwd(const float* q, const float* k, const f
                                          const float* topk_w, const float* yp_buf, const float* e_buf,
                                          const float* M_ckpt, const float* M_final, const float* dy,
                                          float* dq_sl, float* dk_sl, float* dv_sl, float* db_sl, float* dg_sl, float* dw_sl,
-                                         int S_str, int L_seq, int G, int d_k, int d_v, int topk, int ckpt_stride, int do_write) {
+                                         int S_str, int L_seq, int G, int d_k, int d_v, int topk, int ckpt_stride, int do_write, int intra_reset) {
     extern __shared__ float m_sh_all[];
     int w_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -3416,12 +3436,20 @@ extern "C" __global__ void fm_routed_bwd(const float* q, const float* k, const f
         } else {
             for (int j = 0; j < d_v; j++) m[j] = lane < d_k ? M_ckpt[coff + (long)lane * d_v + j] : 0.f;
         }
+        int prev_blk = (intra_reset > 0) ? ((bank_evt[e0 + r0] >> 2) / intra_reset) : 0;
         for (int r = r0; r < r1; r++) {
+            int ev = bank_evt[e0 + r];
+            int t = ev >> 2;
+            if (intra_reset > 0) {
+                int blk = t / intra_reset;
+                if (blk != prev_blk) {
+                    for (int j = 0; j < d_v; j++) m[j] = 0.f;
+                    prev_blk = blk;
+                }
+            }
             // Bank-conflict-free shared layout [ckpt_stride, d_v, d_k]: consecutive lanes hit consecutive banks.
             int sh_row = (r - r0) * d_v * d_k + lane;
             if (lane < d_k) for (int j = 0; j < d_v; j++) m_sh[sh_row + j * d_k] = m[j];
-            int ev = bank_evt[e0 + r];
-            int t = ev >> 2;
             int slot = ev & 3;
             long tok = base_t + t;
             long sl = tok * topk + slot;
@@ -3512,6 +3540,13 @@ extern "C" __global__ void fm_routed_bwd(const float* q, const float* k, const f
             if (lane == 0) {
                 db_sl[sl] = db_eff * w;
                 dw_sl[sl] = dw_read + db_eff * b_raw;
+            }
+            if (intra_reset > 0) {
+                int blk = t / intra_reset;
+                int pblk = (r == 0) ? 0 : ((bank_evt[e0 + r - 1] >> 2) / intra_reset);
+                if (blk != pblk) {
+                    for (int j = 0; j < d_v; j++) dm[j] = 0.f;
+                }
             }
         }
     }

@@ -127,7 +127,7 @@ fn scoreEnds(gpa: std.mem.Allocator, ends: []const u8, labels: []const sampler.L
     return st;
 }
 
-pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, rule: Rule, rate: ?f64, batch: usize, log: *Io.Writer) !void {
+pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, rule: Rule, rate: ?f64, batch: usize, fp16: bool, log: *Io.Writer) !void {
     const sum_text = try readFile(gpa, io, "runs/{s}/summary.json", .{run_name});
     defer gpa.free(sum_text);
     const parsed = try std.json.parseFromSlice(Summary, gpa, sum_text, .{ .ignore_unknown_fields = true });
@@ -148,6 +148,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, rule: Rule, rat
 
     var dev = try gpu.Device.init(gpa, io);
     defer dev.deinit();
+    if (fp16) try dev.setFp16Tc(true);
     var model = try gpt.Model.init(gpa, &dev, c, batch);
     defer model.deinit();
     {
@@ -164,12 +165,19 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, rule: Rule, rat
     const val = try readFile(gpa, io, "{s}/val.bytes", .{data_dir});
     defer gpa.free(val);
     if (val.len % T != 0) return error.BadDataFile;
-    const label_raw = try readFile(gpa, io, "{s}/val.labels", .{data_dir});
-    defer gpa.free(label_raw);
-    if (label_raw.len != val.len * @sizeOf(sampler.Label)) return error.BadDataFile;
-    const labels = try gpa.alloc(sampler.Label, val.len);
-    defer gpa.free(labels);
-    @memcpy(std.mem.sliceAsBytes(labels), label_raw);
+    var labels_opt: ?[]sampler.Label = null;
+    defer if (labels_opt) |l| gpa.free(l);
+    {
+        var lbuf: [512]u8 = undefined;
+        const lpath = try std.fmt.bufPrint(&lbuf, "{s}/val.labels", .{data_dir});
+        if (Io.Dir.cwd().readFileAlloc(io, lpath, gpa, .unlimited)) |label_raw| {
+            defer gpa.free(label_raw);
+            if (label_raw.len != val.len * @sizeOf(sampler.Label)) return error.BadDataFile;
+            const lab = try gpa.alloc(sampler.Label, val.len);
+            @memcpy(std.mem.sliceAsBytes(lab), label_raw);
+            labels_opt = lab;
+        } else |_| {}
+    }
 
     const ent = try gpa.alloc(f32, val.len);
     defer gpa.free(ent);
@@ -194,37 +202,47 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, rule: Rule, rat
 
     const ends = try gpa.alloc(u8, val.len);
     defer gpa.free(ends);
-    const rates = [_]f64{ 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50 };
-    const Sig = struct { name: []const u8, x: []const f32, rule: Rule };
-    const sigs = [_]Sig{
-        .{ .name = "entropy, abs", .x = ent, .rule = .abs },
-        .{ .name = "entropy, rise", .x = ent, .rule = .rise },
-        .{ .name = "surprisal, abs", .x = sur, .rule = .abs },
-    };
-    try log.print("{s:<16} {s:>6} {s:>8} {s:>9} {s:>9} {s:>9} {s:>9}  motif F1 at offset -2..+2\n", .{ "signal", "rate", "theta", "motif F1", "chance", "motif P", "syl F1" });
-    for (sigs) |sg| {
-        for (rates) |r| {
-            const th = try quantile(gpa, sg.x, T, sg.rule, r);
-            makeEnds(sg.x, T, sg.rule, th, ends);
-            const st = try scoreEnds(gpa, ends, labels, T);
-            const c0 = st.counts[1][chunks.max_offset];
-            try log.print("{s:<16} {d:>6.3} {d:>8.3} {d:>9.4} {d:>9.4} {d:>9.4} {d:>9.4} ", .{
-                sg.name, @as(f64, @floatFromInt(st.predicted)) / @as(f64, @floatFromInt(st.positions)), th, c0.f1(), st.chanceF1(1), c0.precision(), st.counts[0][chunks.max_offset].f1(),
-            });
-            for (st.counts[1]) |cc| try log.print(" {d:.3}", .{cc.f1()});
-            try log.writeAll("\n");
+    if (labels_opt) |labels| {
+        const rates = [_]f64{ 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50 };
+        const Sig = struct { name: []const u8, x: []const f32, rule: Rule };
+        const sigs = [_]Sig{
+            .{ .name = "entropy, abs", .x = ent, .rule = .abs },
+            .{ .name = "entropy, rise", .x = ent, .rule = .rise },
+            .{ .name = "surprisal, abs", .x = sur, .rule = .abs },
+        };
+        try log.print("{s:<16} {s:>6} {s:>8} {s:>9} {s:>9} {s:>9} {s:>9}  motif F1 at offset -2..+2\n", .{ "signal", "rate", "theta", "motif F1", "chance", "motif P", "syl F1" });
+        for (sigs) |sg| {
+            for (rates) |r| {
+                const th = try quantile(gpa, sg.x, T, sg.rule, r);
+                makeEnds(sg.x, T, sg.rule, th, ends);
+                const st = try scoreEnds(gpa, ends, labels, T);
+                const c0 = st.counts[1][chunks.max_offset];
+                try log.print("{s:<16} {d:>6.3} {d:>8.3} {d:>9.4} {d:>9.4} {d:>9.4} {d:>9.4} ", .{
+                    sg.name, @as(f64, @floatFromInt(st.predicted)) / @as(f64, @floatFromInt(st.positions)), th, c0.f1(), st.chanceF1(1), c0.precision(), st.counts[0][chunks.max_offset].f1(),
+                });
+                for (st.counts[1]) |cc| try log.print(" {d:.3}", .{cc.f1()});
+                try log.writeAll("\n");
+            }
+            try log.flush();
         }
-        try log.flush();
     }
 
     const r = rate orelse return;
     const th = try quantile(gpa, ent, T, rule, r);
     makeEnds(ent, T, rule, th, ends);
     try dir.writeFile(io, .{ .sub_path = "val.ends", .data = ends });
-    const st = try scoreEnds(gpa, ends, labels, T);
-    try log.print("\nrule {s}, rate {d:.3}: theta {d:.4} bits; val motif F1 {d:.4} (chance {d:.4}); wrote runs/{s}/val.ends\n", .{
-        @tagName(rule), r, th, st.counts[1][chunks.max_offset].f1(), st.chanceF1(1), run_name,
-    });
+    if (labels_opt) |labels| {
+        const st = try scoreEnds(gpa, ends, labels, T);
+        try log.print("\nrule {s}, rate {d:.3}: theta {d:.4} bits; val motif F1 {d:.4} (chance {d:.4}); wrote runs/{s}/val.ends\n", .{
+            @tagName(rule), r, th, st.counts[1][chunks.max_offset].f1(), st.chanceF1(1), run_name,
+        });
+    } else {
+        var vcnt: usize = 0;
+        for (ends) |e| vcnt += e;
+        try log.print("\nrule {s}, rate {d:.3}: theta {d:.4} bits; val {d:.4} ends/B; wrote runs/{s}/val.ends\n", .{
+            @tagName(rule), r, th, @as(f64, @floatFromInt(vcnt)) / @as(f64, @floatFromInt(val.len)), run_name,
+        });
+    }
     try log.flush();
 
     const train = try readFile(gpa, io, "{s}/train.bytes", .{data_dir});

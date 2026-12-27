@@ -123,10 +123,10 @@ pub const Loaded = struct {
 /// `self` must not move after this call (the model keeps a pointer to the device).
 /// `params_file` overrides runs/NAME/params.bin (e.g. a checkpoint params_step<N>.bin).
 pub fn load(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, params_file: ?[]const u8) !void {
-    return loadWithLen(self, gpa, io, run_name, batch, params_file, null);
+    return loadWithLen(self, gpa, io, run_name, batch, params_file, null, false);
 }
 
-pub fn loadWithLen(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, params_file: ?[]const u8, len_override: ?usize) !void {
+pub fn loadWithLen(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, params_file: ?[]const u8, len_override: ?usize, fp16: bool) !void {
     const sum_text = try readFile(gpa, io, "runs/{s}/summary.json", .{run_name});
     defer gpa.free(sum_text);
     self.parsed = try std.json.parseFromSlice(RunSummary, gpa, sum_text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
@@ -188,6 +188,7 @@ pub fn loadWithLen(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []co
     errdefer if (self.oracle_ends) |e| gpa.free(e);
     self.dev = try gpu.Device.init(gpa, io);
     errdefer self.dev.deinit();
+    if (fp16) try self.dev.setFp16Tc(true);
     self.model = try hpgm.Model.init(gpa, &self.dev, self.c, batch);
     errdefer self.model.deinit();
     const params_raw = try readFile(gpa, io, "runs/{s}/{s}", .{ run_name, params_file orelse "params.bin" });
@@ -278,9 +279,9 @@ fn writeStats(j: *Json, st: *const chunks.Stats, oracle: [chunks.n_levels]f64) !
 /// val splits, written as runs/OUT/{train,val}.ends (one u8 per byte) for `train --ends-from
 /// OUT`: one round of self-training from the model's own segmentation. Val is scored against
 /// the true motif ends.
-pub fn writeEnds(gpa: std.mem.Allocator, io: Io, run_name: []const u8, out_run: []const u8, batch: usize, log: *Io.Writer) !void {
+pub fn writeEnds(gpa: std.mem.Allocator, io: Io, run_name: []const u8, out_run: []const u8, batch: usize, fp16: bool, log: *Io.Writer) !void {
     var L: Loaded = undefined;
-    try load(&L, gpa, io, run_name, batch, null);
+    try loadWithLen(&L, gpa, io, run_name, batch, null, null, fp16);
     defer L.deinit(gpa);
     const T: usize = L.c.seq_len;
     const B = batch;
@@ -326,39 +327,49 @@ pub fn writeEnds(gpa: std.mem.Allocator, io: Io, run_name: []const u8, out_run: 
         for (ends) |e| count += e;
         try log.print("{s}: {d} docs, 1 end per {d:.2} bytes -> runs/{s}/{s}.ends\n", .{ split, docs, @as(f64, @floatFromInt(bytes.len)) / @as(f64, @floatFromInt(@max(1, count))), out_run, split });
         if (std.mem.eql(u8, split, "val")) {
-            const label_raw = try readFile(gpa, io, "{s}/val.labels", .{data_dir});
-            defer gpa.free(label_raw);
-            if (label_raw.len != bytes.len * @sizeOf(sampler.Label)) return error.BadDataFile;
-            const labels = try gpa.alloc(sampler.Label, bytes.len);
-            defer gpa.free(labels);
-            @memcpy(std.mem.sliceAsBytes(labels), label_raw);
-            const e32 = try gpa.alloc(i32, T);
-            defer gpa.free(e32);
-            var st: chunks.Stats = .{};
-            for (0..docs) |d| {
-                for (e32, ends[d * T ..][0..T]) |*x, e| x.* = e;
-                st.addEnds(e32, labels[d * T ..][0..T], L.c.n_max);
-            }
-            try printStats(log, "val ends", &st, lagOracleF1(gpa, io, data_dir, L.c.lookahead), "lag orc");
+            var lbuf: [512]u8 = undefined;
+            const lpath = try std.fmt.bufPrint(&lbuf, "{s}/val.labels", .{data_dir});
+            if (Io.Dir.cwd().readFileAlloc(io, lpath, gpa, .unlimited)) |label_raw| {
+                defer gpa.free(label_raw);
+                if (label_raw.len != bytes.len * @sizeOf(sampler.Label)) return error.BadDataFile;
+                const labels = try gpa.alloc(sampler.Label, bytes.len);
+                defer gpa.free(labels);
+                @memcpy(std.mem.sliceAsBytes(labels), label_raw);
+                const e32 = try gpa.alloc(i32, T);
+                defer gpa.free(e32);
+                var st: chunks.Stats = .{};
+                for (0..docs) |d| {
+                    for (e32, ends[d * T ..][0..T]) |*x, e| x.* = e;
+                    st.addEnds(e32, labels[d * T ..][0..T], L.c.n_max);
+                }
+                try printStats(log, "val ends", &st, lagOracleF1(gpa, io, data_dir, L.c.lookahead), "lag orc");
+            } else |_| {}
         }
         try log.flush();
     }
 }
 
-pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, log: *Io.Writer) !void {
+pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, fp16: bool, log: *Io.Writer) !void {
     var L: Loaded = undefined;
-    try load(&L, gpa, io, run_name, batch, null);
+    try loadWithLen(&L, gpa, io, run_name, batch, null, null, fp16);
     defer L.deinit(gpa);
     const c = L.c;
     const T: usize = c.seq_len;
     const B = batch;
     const data_dir = L.parsed.value.data_dir;
-    const label_raw = try readFile(gpa, io, "{s}/val.labels", .{data_dir});
-    defer gpa.free(label_raw);
-    if (label_raw.len != L.bytes.len * @sizeOf(sampler.Label)) return error.BadDataFile;
-    const labels = try gpa.alloc(sampler.Label, L.bytes.len);
-    defer gpa.free(labels);
-    @memcpy(std.mem.sliceAsBytes(labels), label_raw);
+    var labels_opt: ?[]sampler.Label = null;
+    defer if (labels_opt) |l| gpa.free(l);
+    {
+        var lbuf: [512]u8 = undefined;
+        const lpath = try std.fmt.bufPrint(&lbuf, "{s}/val.labels", .{data_dir});
+        if (Io.Dir.cwd().readFileAlloc(io, lpath, gpa, .unlimited)) |label_raw| {
+            defer gpa.free(label_raw);
+            if (label_raw.len != L.bytes.len * @sizeOf(sampler.Label)) return error.BadDataFile;
+            const lab = try gpa.alloc(sampler.Label, L.bytes.len);
+            @memcpy(std.mem.sliceAsBytes(lab), label_raw);
+            labels_opt = lab;
+        } else |_| {}
+    }
 
     const inputs = try gpa.alloc(i32, B * T);
     defer gpa.free(inputs);
@@ -372,6 +383,18 @@ pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usi
     defer gpa.free(lp);
     const prior_ends = try gpa.alloc(i32, B * T);
     defer gpa.free(prior_ends);
+    const dz: usize = c.d_z;
+    const zhat_h: []f32 = if (c.z_cat) try gpa.alloc(f32, B * T * dz) else &.{};
+    defer if (c.z_cat) gpa.free(zhat_h);
+    const start_h: []i32 = if (c.z_cat) try gpa.alloc(i32, B * T) else &.{};
+    defer if (c.z_cat) gpa.free(start_h);
+    var code_counts: [256]u64 = @splat(0);
+    const max_ex: usize = 6;
+    const max_ex_len: usize = 20;
+    var code_ex_n: [256]u8 = @splat(0);
+    var code_ex_len: [256][max_ex]u8 = @splat(@splat(0));
+    var code_ex_buf: [256][max_ex][max_ex_len]u8 = undefined;
+    var total_cat_segs: u64 = 0;
 
     var post_st: chunks.Stats = .{};
     var prior_st: chunks.Stats = .{};
@@ -391,11 +414,61 @@ pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usi
         try L.dev.download(i32, mend, L.model.mend);
         try L.dev.download(i32, valid, L.model.valid);
         try L.dev.download(f32, lp, L.model.lp);
+        if (c.z_cat) {
+            try L.dev.download(f32, zhat_h, L.model.zhat);
+            try L.dev.download(i32, start_h, L.model.start);
+        }
         for (prior_ends, valid, lp) |*pe, v, x| pe.* = if (v == 0) 1 else @intFromBool(x > 0);
         for (0..n) |b| {
-            const lab = labels[(doc + b) * T ..][0..T];
-            post_st.addEnds(mend[b * T ..][0..T], lab, c.n_max);
-            prior_st.addEnds(prior_ends[b * T ..][0..T], lab, c.n_max);
+            if (labels_opt) |labels| {
+                const lab = labels[(doc + b) * T ..][0..T];
+                post_st.addEnds(mend[b * T ..][0..T], lab, c.n_max);
+                prior_st.addEnds(prior_ends[b * T ..][0..T], lab, c.n_max);
+            } else {
+                post_st.addEndsNoLabels(mend[b * T ..][0..T], c.n_max);
+                prior_st.addEndsNoLabels(prior_ends[b * T ..][0..T], c.n_max);
+            }
+            if (c.z_cat) {
+                const doc_bytes = L.bytes[(doc + b) * T ..][0..T];
+                const m_doc = mend[b * T ..][0..T];
+                const s_doc = start_h[b * T ..][0..T];
+                var t: usize = 0;
+                while (t < T) {
+                    if (s_doc[t] == 0 and t > 0) {
+                        t += 1;
+                        continue;
+                    }
+                    var e = t;
+                    while (e + 1 < T and m_doc[e] == 0) e += 1;
+                    const zrow = zhat_h[(b * T + t) * dz ..][0..dz];
+                    var pick: usize = 0;
+                    var best_v: f32 = zrow[0];
+                    for (1..dz) |k| if (zrow[k] > best_v) {
+                        best_v = zrow[k];
+                        pick = k;
+                    };
+                    code_counts[pick] += 1;
+                    total_cat_segs += 1;
+                    const seg = doc_bytes[t .. e + 1];
+                    const take = @min(seg.len, max_ex_len);
+                    const cur_n = code_ex_n[pick];
+                    if (cur_n < max_ex and take > 0) {
+                        var dup = false;
+                        for (0..cur_n) |ei| {
+                            if (code_ex_len[pick][ei] == take and std.mem.eql(u8, code_ex_buf[pick][ei][0..take], seg[0..take])) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            @memcpy(code_ex_buf[pick][cur_n][0..take], seg[0..take]);
+                            code_ex_len[pick][cur_n] = @intCast(take);
+                            code_ex_n[pick] = cur_n + 1;
+                        }
+                    }
+                    t = e + 1;
+                }
+            }
         }
         doc += n;
     }
@@ -408,6 +481,46 @@ pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usi
     try log.writeAll("\n");
     try printStats(log, "prior hazard (teacher-forced)", &prior_st, lag_0, "lag-0 orc");
     try log.writeAll("(oracle: exact posterior P(end at j | b_0..b_j+lag) > 1/2, from <data>/lag_oracle.json)\n");
+
+    var active_codes: usize = 0;
+    var code_entropy: f64 = 0;
+    var code_ppl: f64 = 0;
+    if (c.z_cat and total_cat_segs > 0) {
+        const tot_f: f64 = @floatFromInt(total_cat_segs);
+        for (0..dz) |k| {
+            if (code_counts[k] == 0) continue;
+            active_codes += 1;
+            const p = @as(f64, @floatFromInt(code_counts[k])) / tot_f;
+            code_entropy -= p * @log2(p);
+        }
+        code_ppl = std.math.pow(f64, 2.0, code_entropy);
+        try log.print("\ndiscrete codebook (z_cat K={d}): active {d}/{d}, H(c) {d:.3} bits (ppl {d:.2}, max {d:.3} bits)\n", .{
+            dz, active_codes, dz, code_entropy, code_ppl, @log2(@as(f64, @floatFromInt(dz))),
+        });
+        var order: [256]usize = undefined;
+        for (0..dz) |k| order[k] = k;
+        const Ctx = struct { cnts: *const [256]u64 };
+        std.mem.sort(usize, order[0..dz], Ctx{ .cnts = &code_counts }, struct {
+            fn gt(ctx: Ctx, a: usize, b: usize) bool {
+                return ctx.cnts[a] > ctx.cnts[b];
+            }
+        }.gt);
+        for (0..@min(dz, @as(usize, 8))) |rank| {
+            const k = order[rank];
+            if (code_counts[k] == 0) break;
+            try log.print("  code {d:>3} ({d:>5.2}%): ", .{ k, 100.0 * @as(f64, @floatFromInt(code_counts[k])) / tot_f });
+            for (0..code_ex_n[k]) |ei| {
+                if (ei > 0) try log.writeAll(" | ");
+                try log.writeAll("\"");
+                const seg = code_ex_buf[k][ei][0..code_ex_len[k][ei]];
+                for (seg) |ch| {
+                    if (ch == '\n') try log.writeAll("\\n") else if (ch == '\t') try log.writeAll("\\t") else if (ch >= 32 and ch < 127) try log.writeByte(ch) else try log.print("\\x{x:0>2}", .{ch});
+                }
+                try log.writeAll("\"");
+            }
+            try log.writeAll("\n");
+        }
+    }
 
     var dbuf: [512]u8 = undefined;
     var dir = try Io.Dir.cwd().openDir(io, try std.fmt.bufPrint(&dbuf, "runs/{s}", .{run_name}), .{});
@@ -422,6 +535,17 @@ pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usi
     try j.fieldInt("val_docs", L.docs);
     try j.fieldFloat("sampled_bytes_per_segment", sampled_bps);
     try j.fieldInt("lookahead", c.lookahead);
+    if (c.z_cat) {
+        try j.key("codebook");
+        try j.beginObject();
+        try j.fieldInt("k", dz);
+        try j.fieldInt("active_codes", active_codes);
+        try j.fieldFloat("entropy_bits", code_entropy);
+        try j.fieldFloat("perplexity", code_ppl);
+        try j.key("counts");
+        try j.intArray(code_counts[0..dz]);
+        try j.endObject();
+    }
     try j.key("posterior");
     try writeStats(&j, &post_st, lag_q);
     try j.key("prior_hazard");
@@ -439,9 +563,9 @@ fn logSumExp(xs: []const f64) f64 {
     return m + @log(s);
 }
 
-pub fn iwae(gpa: std.mem.Allocator, io: Io, run_name: []const u8, ks: []const usize, docs_limit: ?usize, len_override: ?usize, batch: usize, log: *Io.Writer) !void {
+pub fn iwae(gpa: std.mem.Allocator, io: Io, run_name: []const u8, ks: []const usize, docs_limit: ?usize, len_override: ?usize, batch: usize, fp16: bool, log: *Io.Writer) !void {
     var L: Loaded = undefined;
-    try loadWithLen(&L, gpa, io, run_name, batch, null, len_override);
+    try loadWithLen(&L, gpa, io, run_name, batch, null, len_override, fp16);
     defer L.deinit(gpa);
     const T: usize = L.c.seq_len;
     const B = batch;
@@ -566,9 +690,9 @@ pub fn iwae(gpa: std.mem.Allocator, io: Io, run_name: []const u8, ks: []const us
 /// Latent ablation probe (Delta_1^z, v0.2 Section 7): on validation documents, compares the
 /// posterior ELBO against replacing segment latents z_j with (a) prior samples z_j ~ p(.|u_j),
 /// (b) prior mean z_j = mu_p(u_j), and (c) zero latents z_j = 0, along the same segmentation.
-pub fn probe(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs_limit: ?usize, batch: usize, log: *Io.Writer) !void {
+pub fn probe(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs_limit: ?usize, batch: usize, fp16: bool, log: *Io.Writer) !void {
     var L: Loaded = undefined;
-    try load(&L, gpa, io, run_name, batch, null);
+    try loadWithLen(&L, gpa, io, run_name, batch, null, null, fp16);
     defer L.deinit(gpa);
     const T: usize = L.c.seq_len;
     const B = batch;

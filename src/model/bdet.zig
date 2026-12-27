@@ -291,6 +291,10 @@ pub const Model = struct {
         try self.fm.resetState(self.dev);
     }
 
+    pub fn setMemIntraReset(self: *Model, intra_reset: usize) void {
+        self.fm.intra_reset = intra_reset;
+    }
+
     pub fn commitMem(self: *Model, n_streams: usize) !void {
         try self.fm.commitState(self.dev, &self.k, n_streams);
     }

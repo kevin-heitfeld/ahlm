@@ -52,6 +52,8 @@ const AnySummary = struct {
         ratio_weight: f32 = 0.03,
         ratio_weight2: f32 = 0.03,
         aux: ?auxmod.SummaryAux = null,
+        mem: ?@import("fastmem.zig").SummaryMem = null,
+        moe: ?@import("slowmoe.zig").SummaryMoe = null,
     },
 };
 
@@ -79,7 +81,7 @@ fn randNormal(rng: *Rng) f32 {
     return @floatCast(@sqrt(-2.0 * @log(u_1)) * @cos(2.0 * std.math.pi * u_2));
 }
 
-pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs: usize, doc_len: usize, batch: usize, seed: u64, out_path: []const u8, log: *Io.Writer) !void {
+pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs: usize, doc_len: usize, batch: usize, seed: u64, fp16: bool, out_path: []const u8, log: *Io.Writer) !void {
     var pbuf: [512]u8 = undefined;
     const sum_text = try Io.Dir.cwd().readFileAlloc(io, try std.fmt.bufPrint(&pbuf, "runs/{s}/summary.json", .{run_name}), gpa, .limited(16 << 20));
     defer gpa.free(sum_text);
@@ -96,6 +98,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs: usize, do
 
     var dev = try gpu.Device.init(gpa, io);
     defer dev.deinit();
+    if (fp16) try dev.setFp16Tc(true);
     var rng = Rng.init(seed);
 
     if (std.mem.eql(u8, m.arch, "flat")) {
@@ -106,6 +109,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs: usize, do
             .d_ff = m.d_ff,
             .seq_len = @intCast(T),
             .aux = try auxmod.SummaryAux.config(m.aux),
+            .mem = @import("fastmem.zig").SummaryMem.toConfig(m.mem),
         };
         c.context = switch (m.context) {
             .integer => |w| @intCast(w),
@@ -138,6 +142,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs: usize, do
             .ratio_weight2 = m.ratio_weight2,
             .seq_len = @intCast(T),
             .aux = try auxmod.SummaryAux.config(m.aux),
+            .mem = @import("fastmem.zig").SummaryMem.toConfig(m.mem),
+            .moe = @import("slowmoe.zig").SummaryMoe.toConfig(m.moe),
         };
         try c.validate();
         var model = try bdet.Model.init(gpa, &dev, c, B);
@@ -207,6 +213,12 @@ fn genDet(gpa: std.mem.Allocator, dev: *gpu.Device, model: anytype, docs: usize,
         @memset(inputs, 0);
         for (0..B) |b| inputs[b * T] = @intCast(cfgmod.bos);
         for (0..T) |t| {
+            if (comptime @hasField(@TypeOf(model.*), "fm")) {
+                if (model.c.mem.enabled()) {
+                    try model.resetMem();
+                    model.setMemMode(B, T, true);
+                }
+            }
             try model.setBatch(inputs, targets);
             try model.forward(false);
             try dev.download(f32, logits, model.logits);

@@ -208,6 +208,10 @@ pub const Model = struct {
         try self.fm.commitState(self.dev, &self.k, n_streams);
     }
 
+    pub fn setMemIntraReset(self: *Model, intra_reset: usize) void {
+        self.fm.intra_reset = intra_reset;
+    }
+
     pub fn memBalanceLoss(self: *Model) !f64 {
         return self.fm.balanceLoss(self.dev);
     }

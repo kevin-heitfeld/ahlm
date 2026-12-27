@@ -341,6 +341,10 @@ pub const FastMem = struct {
     last_ccount: u64 = 0,
     last_doc_tc: usize = 0,
     last_n_valid: usize = 0,
+    /// Optional intra-document periodic state reset (in chunks/tokens; 0 = off).
+    /// Used during single-document long-context curriculum training (N44).
+    intra_reset: usize = 0,
+    last_intra_reset: usize = 0,
 
     pub fn init(arena: *ops.DevArena, dev: *Device, c: MemConfig, d: usize, max_n: usize, max_streams: usize, mp: MemParams) !FastMem {
         const empty: Buf = .{ .ptr = 0, .len = 0 };
@@ -583,6 +587,8 @@ pub const FastMem = struct {
         self.last_ccount = ccount_ptr;
         self.last_doc_tc = doc_tc;
         self.last_n_valid = nv;
+        const ir = self.intra_reset;
+        self.last_intra_reset = ir;
         const d = self.d;
         const hp: usize = c.projHeads();
         const dk = c.dkTotal();
@@ -646,6 +652,7 @@ pub const FastMem = struct {
                 self.yp_buf.ptr,       self.e_buf.ptr,        ckpt_ptr,              self.m_final.ptr,
                 ci(n_streams),         ci(l_seq),             ci(c.heads),           ci(c.d_k),
                 ci(c.d_v),             ci(c.topk),            ci(ckpt_stride),       wr_flag,
+                ci(ir),
             });
             try dev.launch(k.fm_routed_combine_fwd, grid1(N * c.d_v, 256), .{ 256, 1, 1 }, 0, .{
                 self.yp_buf.ptr, self.topk_w.ptr, self.y.ptr, ci(N), ci(c.d_v), ci(c.topk),
@@ -656,7 +663,7 @@ pub const FastMem = struct {
                 gamma_ptr,      self.m_init.ptr, self.y.ptr,     self.e_buf.ptr,
                 ckpt_ptr,       self.m_final.ptr, ci(n_streams), ci(l_seq),
                 ci(c.heads),    ci(c.d_k),      ci(c.d_v),       ci(ckpt_stride),
-                wr_flag,
+                wr_flag,        ci(ir),
             });
         }
 
@@ -719,6 +726,7 @@ pub const FastMem = struct {
         const ccount_ptr = self.last_ccount;
         const doc_tc = self.last_doc_tc;
         const nv = @max(@as(usize, 1), self.last_n_valid);
+        const ir = self.last_intra_reset;
         if (c.isRouted()) {
             const r: usize = c.topk;
             const bwd_warps: u32 = if (bwd_smem == 0 or bwd_smem * 4 <= 48 * 1024) 4 else 1;
@@ -731,6 +739,7 @@ pub const FastMem = struct {
                 dgamma_ptr,            self.dw_sl.ptr,
                 ci(n_streams),         ci(l_seq),             ci(c.heads),           ci(c.d_k),
                 ci(c.d_v),             ci(r),                 ci(ckpt_stride),       wr_flag,
+                ci(ir),
             });
             try dev.launch(k.fm_routed_reduce_bwd, grid1(N * c.d_k, 256), .{ 256, 1, 1 }, 0, .{ self.dq_sl.ptr, self.dq.ptr, ci(N), ci(c.d_k), ci(r), ccount_ptr, ci(doc_tc) });
             try dev.launch(k.fm_routed_reduce_bwd, grid1(N * c.d_k, 256), .{ 256, 1, 1 }, 0, .{ self.dk_sl.ptr, self.dk.ptr, ci(N), ci(c.d_k), ci(r), ccount_ptr, ci(doc_tc) });
@@ -753,6 +762,7 @@ pub const FastMem = struct {
                 self.dq.ptr,    self.dk.ptr,    self.dv.ptr,      self.dbeta.ptr,
                 dgamma_ptr,     ci(n_streams),  ci(l_seq),        ci(c.heads),
                 ci(c.d_k),      ci(c.d_v),      ci(ckpt_stride),  wr_flag,
+                ci(ir),
             });
         }
 
@@ -858,6 +868,24 @@ pub fn refRun(
     l_seq: usize,
     eps: f64,
     do_write: bool,
+    dx_out: ?[]const f64,
+) !RefResult {
+    return refRunEx(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, eps, do_write, 0, dx_out);
+}
+
+pub fn refRunEx(
+    gpa: std.mem.Allocator,
+    c: MemConfig,
+    mp: MemParams,
+    d: usize,
+    params: []const f64,
+    x_in: []const f64,
+    m_init: []const f64,
+    n_streams: usize,
+    l_seq: usize,
+    eps: f64,
+    do_write: bool,
+    intra_reset: usize,
     dx_out: ?[]const f64,
 ) !RefResult {
     const N = n_streams * l_seq;
@@ -1008,6 +1036,7 @@ pub fn refRun(
     for (0..n_streams) |s| {
         const ms = m_final[s * se ..][0..se];
         for (0..l_seq) |t_i| {
+            if (intra_reset > 0 and t_i > 0 and (t_i % intra_reset == 0)) @memset(ms, 0);
             const tok = s * l_seq + t_i;
             if (dx_out != null) @memcpy(m_hist[tok * se ..][0..se], ms);
             if (c.isRouted()) {
@@ -1191,6 +1220,7 @@ pub fn refRun(
                     }
                 }
             }
+            if (intra_reset > 0 and t_i > 0 and (t_i % intra_reset == 0)) @memset(dm, 0);
         }
     }
 
@@ -1307,6 +1337,10 @@ fn randNorm(rng: *Rng) f64 {
 }
 
 fn checkFd(c: MemConfig, do_write: bool, seed: u64) !void {
+    return checkFdEx(c, do_write, 0, seed);
+}
+
+fn checkFdEx(c: MemConfig, do_write: bool, intra_reset: usize, seed: u64) !void {
     const gpa = testing.allocator;
     const d: usize = 16;
     const n_streams: usize = 2;
@@ -1333,12 +1367,12 @@ fn checkFd(c: MemConfig, do_write: bool, seed: u64) !void {
     defer gpa.free(w_out);
     for (w_out) |*w| w.* = randNorm(&rng) * 0.4;
 
-    var res = try refRun(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, 1e-5, do_write, w_out);
+    var res = try refRunEx(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, 1e-5, do_write, intra_reset, w_out);
     defer res.deinit(gpa);
 
     const evalLoss = struct {
-        fn f(gpa_: std.mem.Allocator, c_: MemConfig, mp_: MemParams, d_: usize, p_: []const f64, x_: []const f64, m_: []const f64, ns_: usize, ls_: usize, dw_: bool, wo_: []const f64) !f64 {
-            var r_ = try refRun(gpa_, c_, mp_, d_, p_, x_, m_, ns_, ls_, 1e-5, dw_, null);
+        fn f(gpa_: std.mem.Allocator, c_: MemConfig, mp_: MemParams, d_: usize, p_: []const f64, x_: []const f64, m_: []const f64, ns_: usize, ls_: usize, dw_: bool, ir_: usize, wo_: []const f64) !f64 {
+            var r_ = try refRunEx(gpa_, c_, mp_, d_, p_, x_, m_, ns_, ls_, 1e-5, dw_, ir_, null);
             defer r_.deinit(gpa_);
             var loss: f64 = r_.bal_loss;
             for (r_.x_out, wo_) |xo, w| loss += xo * w;
@@ -1354,9 +1388,9 @@ fn checkFd(c: MemConfig, do_write: bool, seed: u64) !void {
     while (idx < total) : (idx += stride) {
         const orig = params[idx];
         params[idx] = orig + eps_fd;
-        const lp = try evalLoss(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, do_write, w_out);
+        const lp = try evalLoss(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, do_write, intra_reset, w_out);
         params[idx] = orig - eps_fd;
-        const lm = try evalLoss(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, do_write, w_out);
+        const lm = try evalLoss(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, do_write, intra_reset, w_out);
         params[idx] = orig;
         const fd = (lp - lm) / (2.0 * eps_fd);
         const ana = res.grads[idx];
@@ -1374,9 +1408,9 @@ fn checkFd(c: MemConfig, do_write: bool, seed: u64) !void {
     while (xi < x_in.len) : (xi += x_stride) {
         const orig = x_in[xi];
         x_in[xi] = orig + eps_fd;
-        const lp = try evalLoss(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, do_write, w_out);
+        const lp = try evalLoss(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, do_write, intra_reset, w_out);
         x_in[xi] = orig - eps_fd;
-        const lm = try evalLoss(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, do_write, w_out);
+        const lm = try evalLoss(gpa, c, mp, d, params, x_in, m_init, n_streams, l_seq, do_write, intra_reset, w_out);
         x_in[xi] = orig;
         const fd = (lp - lm) / (2.0 * eps_fd);
         const ana = res.dx_in[xi];
@@ -1387,16 +1421,22 @@ fn checkFd(c: MemConfig, do_write: bool, seed: u64) !void {
     }
 }
 
-test "FastMem f64 reference gradients match finite differences (dense, routed, decay, read-only)" {
+test "FastMem f64 reference gradients match finite differences (dense, routed, decay, read-only, intra_reset)" {
     try checkFd(.{ .heads = 2, .d_k = 8, .d_v = 4, .topk = 0, .decay = false }, true, 101);
     try checkFd(.{ .heads = 2, .d_k = 8, .d_v = 4, .topk = 0, .decay = true }, true, 102);
     try checkFd(.{ .heads = 6, .d_k = 8, .d_v = 4, .topk = 2, .decay = false, .balance_weight = 0.05, .write_l1 = 0.1 }, true, 103);
     try checkFd(.{ .heads = 6, .d_k = 8, .d_v = 4, .topk = 2, .decay = true, .balance_weight = 0.05 }, true, 104);
     try checkFd(.{ .heads = 2, .d_k = 8, .d_v = 4, .topk = 0, .decay = false }, false, 105);
     try checkFd(.{ .heads = 6, .d_k = 8, .d_v = 4, .topk = 2, .decay = false }, false, 106);
+    try checkFdEx(.{ .heads = 2, .d_k = 8, .d_v = 4, .topk = 0, .decay = false }, true, 5, 107);
+    try checkFdEx(.{ .heads = 6, .d_k = 8, .d_v = 4, .topk = 2, .decay = true, .balance_weight = 0.05 }, true, 5, 108);
 }
 
 fn checkGpuVsRef(dev: *Device, k: *const ops.Kernels, c: MemConfig, l_seq: usize, do_write: bool, seed: u64) !void {
+    return checkGpuVsRefEx(dev, k, c, l_seq, do_write, 0, seed);
+}
+
+fn checkGpuVsRefEx(dev: *Device, k: *const ops.Kernels, c: MemConfig, l_seq: usize, do_write: bool, intra_reset: usize, seed: u64) !void {
     const gpa = testing.allocator;
     const d: usize = 32;
     const n_streams: usize = 2;
@@ -1435,7 +1475,7 @@ fn checkGpuVsRef(dev: *Device, k: *const ops.Kernels, c: MemConfig, l_seq: usize
     defer gpa.free(dx32);
     for (dx32, dx64) |*a, *b| { a.* = @floatCast(randNorm(&rng) * 0.05); b.* = a.*; }
 
-    var ref = try refRun(gpa, c, mp, d, p64, x64, m64, n_streams, l_seq, 1e-5, do_write, dx64);
+    var ref = try refRunEx(gpa, c, mp, d, p64, x64, m64, n_streams, l_seq, 1e-5, do_write, intra_reset, dx64);
     defer ref.deinit(gpa);
 
     var arena: ops.DevArena = .{ .gpa = gpa, .dev = dev };
@@ -1451,6 +1491,7 @@ fn checkGpuVsRef(dev: *Device, k: *const ops.Kernels, c: MemConfig, l_seq: usize
     try dev.upload(f32, dDx, dx32);
 
     var fm = try FastMem.init(&arena, dev, c, d, N, n_streams, mp);
+    fm.intra_reset = intra_reset;
     try dev.upload(f32, fm.m_init, m32);
     try fm.forward(dev, k, dP, dXin, dXout, n_streams, l_seq, 1e-5, do_write, true);
     const bal_gpu = if (do_write) try fm.balanceLoss(dev) + (if (c.write_l1 > 0) @as(f64, c.write_l1) * try fm.meanBeta(dev, gpa) else 0) else 0;
@@ -1503,6 +1544,10 @@ test "FastMem GPU forward and backward match f64 CPU reference (spanning checkpo
     try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .bal_ema = 1.0 }, 40, false, 205);
     try checkGpuVsRef(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .balance_weight = 0.02, .bal_ema = 1.0, .write_l1 = 0.01, .soft_norm = true }, 140, true, 206);
     try checkGpuVsRef(&dev, &k, .{ .heads = 4, .d_k = 16, .d_v = 8, .topk = 0, .decay = false, .write_l1 = 0.01, .soft_norm = true }, 64, true, 207);
+    // N44 intra-document reset boundaries (non-multiple of ckpt_stride=16, spanning both d_v=4 and d_v=8 paths)
+    try checkGpuVsRefEx(&dev, &k, .{ .heads = 4, .d_k = 16, .d_v = 8, .topk = 0, .decay = false, .soft_norm = true }, 140, true, 25, 208);
+    try checkGpuVsRefEx(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 8, .topk = 2, .decay = false, .balance_weight = 0.02, .bal_ema = 1.0, .soft_norm = true }, 140, true, 25, 209);
+    try checkGpuVsRefEx(&dev, &k, .{ .heads = 8, .d_k = 16, .d_v = 4, .topk = 2, .decay = true, .balance_weight = 0.02, .bal_ema = 1.0, .soft_norm = true }, 140, true, 16, 210);
 
     // Verify per-bank int8 quantization kernel (fm_quant_i8) bounds and zero-bank invariance.
     {

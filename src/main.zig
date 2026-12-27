@@ -1510,10 +1510,10 @@ pub fn main(init: std.process.Init) !u8 {
             .out_dir = out_dir,
         }, out);
     } else if (std.mem.eql(u8, args.command, "chunks")) {
-        try chunks.run(gpa, io, args.run, args.batch, out);
+        try chunks.run(gpa, io, args.run, args.batch, args.fp16, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "segments")) {
-        try segments.segments(gpa, io, args.run, args.batch, out);
+        try segments.segments(gpa, io, args.run, args.batch, args.fp16, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "online")) {
         const method = std.meta.stringToEnum(online.Method, args.method) orelse {
@@ -1836,7 +1836,7 @@ pub fn main(init: std.process.Init) !u8 {
             std.log.err("ends needs --out RUN (writes runs/RUN/{{train,val}}.ends)", .{});
             return 2;
         };
-        try segments.writeEnds(gpa, io, args.run, out_run, args.batch, out);
+        try segments.writeEnds(gpa, io, args.run, out_run, args.batch, args.fp16, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "gradbias")) {
         const k = if (std.mem.eql(u8, args.samples, "1,16,128")) 64 else parseInt(usize, "--samples", args.samples) catch return 2;
@@ -1845,26 +1845,26 @@ pub fn main(init: std.process.Init) !u8 {
     } else if (std.mem.eql(u8, args.command, "iwae")) {
         var list: [16]usize = undefined;
         const ks = parseList("--samples", args.samples, &list) catch return 2;
-        try segments.iwae(gpa, io, args.run, ks, args.docs, args.doc_len, args.batch, out);
+        try segments.iwae(gpa, io, args.run, ks, args.docs, args.doc_len, args.batch, args.fp16, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "probe")) {
-        try segments.probe(gpa, io, args.run, args.docs, args.batch, out);
+        try segments.probe(gpa, io, args.run, args.docs, args.batch, args.fp16, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "generate")) {
         var out_buf2: [256]u8 = undefined;
         const doc_len = args.doc_len orelse 512;
         const out_path = args.out orelse try std.fmt.bufPrint(&out_buf2, "runs/{s}/gen_{d}.bytes", .{ args.run, doc_len });
-        try generate.run(gpa, io, args.run, args.docs orelse 16, doc_len, args.batch, args.seed, out_path, out);
+        try generate.run(gpa, io, args.run, args.docs orelse 16, doc_len, args.batch, args.seed, args.fp16, out_path, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "entropy")) {
         const rule = std.meta.stringToEnum(entropy.Rule, args.rule) orelse {
             std.log.err("unknown --rule '{s}' (abs | rise)", .{args.rule});
             return 2;
         };
-        try entropy.run(gpa, io, args.run, rule, args.rate, args.batch, out);
+        try entropy.run(gpa, io, args.run, rule, args.rate, args.batch, args.fp16, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "eval")) {
-        try train.evalRun(gpa, io, args.run, args.context, args.layer_window, args.batch, out);
+        try train.evalRun(gpa, io, args.run, args.context, args.layer_window, args.bytes_path, args.doc_len, args.batch, args.fp16, out);
         return 0;
     } else if (std.mem.eql(u8, args.command, "runs")) {
         try train.listRuns(gpa, io, out);

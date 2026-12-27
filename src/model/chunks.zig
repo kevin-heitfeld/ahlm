@@ -124,6 +124,41 @@ pub const Stats = struct {
         }
     }
 
+    /// Record chunk lengths and predicted boundary rate without ground-truth labels (natural text).
+    pub fn addDocNoLabels(s: *Stats, bnd: []const i32, n_max: u32) void {
+        const T = bnd.len;
+        std.debug.assert(T >= 3);
+        for (0..T - 2) |j| {
+            s.positions += 1;
+            if (bnd[j + 2] != 0) s.predicted += 1;
+        }
+        var len: usize = 0;
+        for (bnd, 0..) |x, t| {
+            if (x != 0 and t > 0) s.closeChunk(len, n_max);
+            if (x != 0) len = 0;
+            len += 1;
+        }
+        s.closeChunk(len, n_max);
+    }
+
+    /// Record segment lengths and predicted boundary rate from HPGM ends without labels (natural text).
+    pub fn addEndsNoLabels(s: *Stats, ends: []const i32, n_max: u32) void {
+        const T = ends.len;
+        std.debug.assert(T >= 2);
+        for (0..T - 1) |j| {
+            s.positions += 1;
+            if (ends[j] != 0) s.predicted += 1;
+        }
+        var len: usize = 0;
+        for (ends, 0..) |x, t| {
+            len += 1;
+            if (x != 0 or t == T - 1) {
+                s.closeChunk(len, n_max);
+                len = 0;
+            }
+        }
+    }
+
     fn closeChunk(s: *Stats, len: usize, n_max: u32) void {
         s.chunks += 1;
         s.chunk_len[@min(len, s.chunk_len.len - 1)] += 1;
@@ -197,7 +232,7 @@ fn oracleF1(gpa: std.mem.Allocator, text: []const u8) ![n_levels]f64 {
     return res;
 }
 
-pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, log: *Io.Writer) !void {
+pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, fp16: bool, log: *Io.Writer) !void {
     const sum_text = try readFile(gpa, io, "runs/{s}/summary.json", .{run_name});
     defer gpa.free(sum_text);
     const parsed = try std.json.parseFromSlice(RunSummary, gpa, sum_text, .{ .ignore_unknown_fields = true });
@@ -237,19 +272,28 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
 
     const bytes = try readFile(gpa, io, "{s}/val.bytes", .{rs.data_dir});
     defer gpa.free(bytes);
-    const label_raw = try readFile(gpa, io, "{s}/val.labels", .{rs.data_dir});
-    defer gpa.free(label_raw);
+    if (bytes.len % T != 0) return error.BadDataFile;
+    const docs = bytes.len / T;
+    var labels_opt: ?[]sampler.Label = null;
+    defer if (labels_opt) |l| gpa.free(l);
+    {
+        var lbuf: [512]u8 = undefined;
+        const lpath = try std.fmt.bufPrint(&lbuf, "{s}/val.labels", .{rs.data_dir});
+        if (Io.Dir.cwd().readFileAlloc(io, lpath, gpa, .unlimited)) |label_raw| {
+            defer gpa.free(label_raw);
+            if (label_raw.len != bytes.len * @sizeOf(sampler.Label)) return error.BadDataFile;
+            const lab = try gpa.alloc(sampler.Label, bytes.len);
+            @memcpy(std.mem.sliceAsBytes(lab), label_raw);
+            labels_opt = lab;
+        } else |_| {}
+    }
     const bench_text = try readFile(gpa, io, "{s}/summary.json", .{rs.data_dir});
     defer gpa.free(bench_text);
-    if (bytes.len % T != 0 or label_raw.len != bytes.len * @sizeOf(sampler.Label)) return error.BadDataFile;
-    const docs = bytes.len / T;
-    const labels = try gpa.alloc(sampler.Label, bytes.len);
-    defer gpa.free(labels);
-    @memcpy(std.mem.sliceAsBytes(labels), label_raw);
     const oracle = try oracleF1(gpa, bench_text);
 
     var dev = try gpu.Device.init(gpa, io);
     defer dev.deinit();
+    if (fp16) try dev.setFp16Tc(true);
     var model = try bdet.Model.init(gpa, &dev, c, batch);
     defer model.deinit();
     const params_raw = try readFile(gpa, io, "runs/{s}/params.bin", .{run_name});
@@ -309,17 +353,31 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usize, l
         }
         for (0..n) |b| {
             for (losses[b * T ..][0..T]) |x| bits += x;
-            const lab = labels[(doc + b) * T ..][0..T];
-            st.addDoc(bnd[b * T ..][0..T], lab, c.n_max);
-            if (has_l2) {
-                @memset(bnd2_bytes, 0);
-                const k2: usize = @intCast(model.host_counts2[b]);
-                for (0..k2) |m2| {
-                    const c1_idx: usize = @intCast(cstart2[b * model.Tc + m2]);
-                    const byte_pos: usize = @intCast(cstart1[b * T + c1_idx]);
-                    bnd2_bytes[byte_pos] = 1;
+            if (labels_opt) |labels| {
+                const lab = labels[(doc + b) * T ..][0..T];
+                st.addDoc(bnd[b * T ..][0..T], lab, c.n_max);
+                if (has_l2) {
+                    @memset(bnd2_bytes, 0);
+                    const k2: usize = @intCast(model.host_counts2[b]);
+                    for (0..k2) |m2| {
+                        const c1_idx: usize = @intCast(cstart2[b * model.Tc + m2]);
+                        const byte_pos: usize = @intCast(cstart1[b * T + c1_idx]);
+                        bnd2_bytes[byte_pos] = 1;
+                    }
+                    st2.addDoc(bnd2_bytes, lab, c.n_max * c.n_max2);
                 }
-                st2.addDoc(bnd2_bytes, lab, c.n_max * c.n_max2);
+            } else {
+                st.addDocNoLabels(bnd[b * T ..][0..T], c.n_max);
+                if (has_l2) {
+                    @memset(bnd2_bytes, 0);
+                    const k2: usize = @intCast(model.host_counts2[b]);
+                    for (0..k2) |m2| {
+                        const c1_idx: usize = @intCast(cstart2[b * model.Tc + m2]);
+                        const byte_pos: usize = @intCast(cstart1[b * T + c1_idx]);
+                        bnd2_bytes[byte_pos] = 1;
+                    }
+                    st2.addDocNoLabels(bnd2_bytes, c.n_max * c.n_max2);
+                }
             }
         }
         doc += n;
