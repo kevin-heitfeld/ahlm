@@ -1081,6 +1081,49 @@ extern "C" __global__ void scatter_add_rows(const float* src, const int* cstart,
     if (j < ccount[b]) dst[((long)b * T + cstart[b * T + j]) * d + f] += src[i];
 }
 
+// N45a Strictly causal segment mean-pooling for B-det (L1 & L2):
+// dst[b, 0] = src[b, 0]; for 1 <= j < ccount[b], dst[b, j] = mean_{t = a_{j-1}+1 .. a_j} src[b, t];
+// for j >= ccount[b], dst[b, j] = 0. All t <= a_j (zero causal leakage).
+extern "C" __global__ void pool_rows_fwd(const float* src, const int* cstart, const int* ccount, float* dst, int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j >= ccount[b]) {
+        dst[i] = 0.f;
+        return;
+    }
+    if (j == 0) {
+        dst[i] = src[((long)b * T) * d + f];
+    } else {
+        int a0 = cstart[b * T + j - 1];
+        int a1 = cstart[b * T + j];
+        float s = 0.f;
+        for (int t = a0 + 1; t <= a1; t++) s += src[((long)b * T + t) * d + f];
+        dst[i] = s / (float)(a1 - a0);
+    }
+}
+
+// Backward of pool_rows_fwd: intervals (a_{j-1}, a_j] are strictly disjoint and exclude 0 -> race-free.
+extern "C" __global__ void pool_rows_bwd(const float* src, const int* cstart, const int* ccount, float* dst, int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j >= ccount[b]) return;
+    float g = src[i];
+    if (j == 0) {
+        dst[((long)b * T) * d + f] += g;
+    } else {
+        int a0 = cstart[b * T + j - 1];
+        int a1 = cstart[b * T + j];
+        float gs = g / (float)(a1 - a0);
+        for (int t = a0 + 1; t <= a1; t++) dst[((long)b * T + t) * d + f] += gs;
+    }
+}
+
 // EMA over chunks: zs_j = P_j z_j + (1 - P_j) zs_{j-1}, P_j = p at the start of chunk j.
 // One thread per (b, feature).
 extern "C" __global__ void ema_fwd(const float* z, const float* p, const int* cstart, const int* ccount, float* zs, int B, int T, int Tc, int d) {

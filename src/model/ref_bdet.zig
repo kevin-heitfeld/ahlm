@@ -157,7 +157,18 @@ pub const RefBdet = struct {
         for (0..B) |b| {
             const K = kcount[b];
             const xc = try self.zeros(K * d);
-            for (0..K) |j| @memcpy(xc[j * d ..][0..d], h[(b * T + starts[b * T + j]) * d ..][0..d]);
+            for (0..K) |j| {
+                if (c.pool_main and j > 0) {
+                    const a0 = starts[b * T + j - 1];
+                    const a1 = starts[b * T + j];
+                    const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
+                    for (a0 + 1 .. a1 + 1) |tt| for (0..d) |f| {
+                        xc[j * d + f] += h[(b * T + tt) * d + f] * inv;
+                    };
+                } else {
+                    @memcpy(xc[j * d ..][0..d], h[(b * T + starts[b * T + j]) * d ..][0..d]);
+                }
+            }
             xcs[b] = xc;
             if (has_l2) {
                 enc2s[b] = try ref.stackForward(a, params, lay.enc2, w_mid[0..lay.enc2.len], dm, xc, 1, K);
@@ -214,7 +225,18 @@ pub const RefBdet = struct {
                 bnd2_off += K;
 
                 const xc2 = try self.zeros(K2 * d);
-                for (0..K2) |jj| @memcpy(xc2[jj * d ..][0..d], h2[starts2[jj] * d ..][0..d]);
+                for (0..K2) |jj| {
+                    if (c.pool_main and jj > 0) {
+                        const a0 = starts2[jj - 1];
+                        const a1 = starts2[jj];
+                        const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
+                        for (a0 + 1 .. a1 + 1) |tt| for (0..d) |f| {
+                            xc2[jj * d + f] += h2[tt * d + f] * inv;
+                        };
+                    } else {
+                        @memcpy(xc2[jj * d ..][0..d], h2[starts2[jj] * d ..][0..d]);
+                    }
+                }
                 xcs2[b] = xc2;
                 mains[b] = try ref.stackForward(a, params, lay.main, w_main[0..lay.main.len], dm, xc2, 1, K2);
                 zhat2s[b] = mains[b].out;
@@ -388,8 +410,17 @@ pub const RefBdet = struct {
                 for (dz2, dzaux[b]) |*u, v| u.* += v;
                 const dxc2 = try ref.stackBackward(a, params, gr, lay.main, dm, mains[b], dz2);
                 for (0..K2) |jj| {
-                    const row = starts2s[b][jj] * d;
-                    for (0..d) |f| dh2[row + f] += dxc2[jj * d + f];
+                    if (c.pool_main and jj > 0) {
+                        const a0 = starts2s[b][jj - 1];
+                        const a1 = starts2s[b][jj];
+                        const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
+                        for (a0 + 1 .. a1 + 1) |tt| for (0..d) |f| {
+                            dh2[tt * d + f] += dxc2[jj * d + f] * inv;
+                        };
+                    } else {
+                        const row = starts2s[b][jj] * d;
+                        for (0..d) |f| dh2[row + f] += dxc2[jj * d + f];
+                    }
                 }
                 for (dprob2) |*v| v.* += dratio2;
                 const dq2 = try self.zeros(K * d);
@@ -424,8 +455,17 @@ pub const RefBdet = struct {
                 break :blk try ref.stackBackward(a, params, gr, lay.main, dm, mains[b], dz);
             };
             for (0..K) |jj| {
-                const row = (b * T + starts[b * T + jj]) * d;
-                for (0..d) |f| dh[row + f] += dxc[jj * d + f];
+                if (c.pool_main and jj > 0) {
+                    const a0 = starts[b * T + jj - 1];
+                    const a1 = starts[b * T + jj];
+                    const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
+                    for (a0 + 1 .. a1 + 1) |tt| for (0..d) |f| {
+                        dh[(b * T + tt) * d + f] += dxc[jj * d + f] * inv;
+                    };
+                } else {
+                    const row = (b * T + starts[b * T + jj]) * d;
+                    for (0..d) |f| dh[row + f] += dxc[jj * d + f];
+                }
             }
         }
         const dratio = c.ratio_weight * R / (R - 1) * ((R - 1) * F - (1 - F)) / nf;
@@ -538,6 +578,18 @@ test "B-det reference gradients match finite differences (auxiliary prediction, 
 
 test "B-det 2-level reference gradients match finite differences (exact confidence)" {
     try fdCheck(test_config_l2);
+}
+
+test "B-det N45a: L1 pool_main reference gradients match finite differences" {
+    var c = test_config;
+    c.pool_main = true;
+    try fdCheck(c);
+}
+
+test "B-det N45a: L2 pool_main reference gradients match finite differences" {
+    var c = test_config_l2;
+    c.pool_main = true;
+    try fdCheck(c);
 }
 
 fn fdCheck(c_in: BdetConfig) !void {

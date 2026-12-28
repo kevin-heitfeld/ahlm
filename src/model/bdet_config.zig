@@ -52,6 +52,10 @@ pub const BdetConfig = struct {
     /// Target L1 chunks per L2 super-chunk for the L2 ratio loss.
     target_ratio2: f32 = 4,
     ratio_weight2: f32 = 0.03,
+    /// N45a strictly causal segment mean-pooling into `enc2`/`main`: chunk `j >= 1` receives
+    /// `mean_{t = a_{j-1}+1 .. a_j} h[t]` (all `t <= a_j`, summarizing the entire previous chunk
+    /// instead of only its final boundary state `h[a_j]`). Applies to both L1 and L2 when enabled.
+    pool_main: bool = false,
     seq_len: u32 = 4096,
     rope_base: f32 = 10000,
     eps: f32 = 1e-5,

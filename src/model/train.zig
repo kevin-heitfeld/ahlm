@@ -1076,12 +1076,14 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
     } else {
         const c = cfg;
         if (c.hasLevel2()) {
-            try log.print("model: B-det (L=2), d={d} H={d} ff={d} layers {d}/{d}/{d}/{d}/{d} (enc1/enc2/main/dec2/dec1), windows {d}/{d}/{d}, n_max {d}/{d}, target {d}x{d} (w {d}/{d}), {d} params", .{
+            try log.print("model: B-det (L=2{s}), d={d} H={d} ff={d} layers {d}/{d}/{d}/{d}/{d} (enc1/enc2/main/dec2/dec1), windows {d}/{d}/{d}, n_max {d}/{d}, target {d}x{d} (w {d}/{d}), {d} params", .{
+                if (c.pool_main) ", pool" else "",
                 c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.enc2_layers, c.main_layers, c.dec2_layers, c.dec_layers,
                 c.enc_window, c.mid_window, c.dec_window, c.n_max, c.n_max2, c.target_ratio, c.target_ratio2, c.ratio_weight, c.ratio_weight2, n_params,
             });
         } else {
-            try log.print("model: B-det, d={d} H={d} ff={d} layers enc/main/dec {d}/{d}/{d}, windows {d}/{d}, n_max {d}, target {d} B/chunk (weight {d}), {d} params", .{
+            try log.print("model: B-det{s}, d={d} H={d} ff={d} layers enc/main/dec {d}/{d}/{d}, windows {d}/{d}, n_max {d}, target {d} B/chunk (weight {d}), {d} params", .{
+                if (c.pool_main) " (pool)" else "",
                 c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.main_layers, c.dec_layers, c.enc_window, c.dec_window, c.n_max, c.target_ratio, c.ratio_weight, n_params,
             });
         }
@@ -1817,6 +1819,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         if (c.hasLevel2()) try j.fieldFloat("target_ratio2", c.target_ratio2);
         try j.fieldFloat("ratio_weight", c.ratio_weight);
         if (c.hasLevel2()) try j.fieldFloat("ratio_weight2", c.ratio_weight2);
+        if (c.pool_main) try j.fieldBool("pool_main", true);
         try j.fieldFloat("bytes_per_chunk", model.bytesPerChunk());
         if (c.hasLevel2()) {
             try j.fieldFloat("chunks1_per_chunk2", model.chunksPerChunk2());

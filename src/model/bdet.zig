@@ -410,7 +410,7 @@ pub const Model = struct {
             const d2 = &self.dec2.?;
             e2.dims.B = B;
             e2.dims.T = Tc;
-            try dev.launch(k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, e2.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, e2.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
             try e2.forward(dev, k, P);
             const h2 = e2.output();
             const N1 = B * Tc;
@@ -444,7 +444,7 @@ pub const Model = struct {
             }
             self.main.dims.B = B;
             self.main.dims.T = Tc2;
-            try dev.launch(k.gather_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.main.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.main.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
             try self.main.forward(dev, k, P);
             const zhat2 = self.main.output();
             if (self.aux.nh > 0) try self.aux.forward(dev, k, P, zhat2, self.main.input(), self.ccount2, self.host_counts2[0..B], B, Tc2, want_grad);
@@ -465,7 +465,7 @@ pub const Model = struct {
         } else blk_l1: {
             self.main.dims.B = B;
             self.main.dims.T = Tc;
-            try dev.launch(k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
             try self.main.forward(dev, k, P);
             const mo_out = if (c.mem.enabled()) blk: {
                 const fm_dst = if (self.main_hi) |*mh| mh.input() else self.fm_out;
@@ -607,7 +607,7 @@ pub const Model = struct {
             try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ self.main.output().ptr, self.zs2.ptr, self.prob2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.dzs2.ptr, dmain2.ptr, self.dprob2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
             if (self.aux.nh > 0) try self.aux.backward(dev, P, G, self.main.output(), dmain2, B * Tc2);
             try self.main.backward(dev, k, P, G, self.ws, dmain2);
-            try dev.launch(k.scatter_add_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ dmain2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.dh2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            try dev.launch(if (c.pool_main) k.pool_rows_bwd else k.scatter_add_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ dmain2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.dh2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
             const dq2 = self.ws.dO.slice(0, N1 * d);
             const dk2 = self.ws.dh.slice(0, N1 * d);
             try dev.launch(k.route_bwd_var, grid1(N1 * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qr2.ptr, self.kr2.ptr, self.dprob2.ptr, self.ccount.ptr, self.dp_extra2, dq2.ptr, dk2.ptr, ci(B), ci(Tc), ci(d) });
@@ -616,7 +616,7 @@ pub const Model = struct {
             try dev.gemm(false, true, N1, d, d, 1, dq2, t(P, lay.wq2), 1, self.dh2);
             try dev.gemm(false, true, N1, d, d, 1, dk2, t(P, lay.wk2), 1, self.dh2);
             try e2.backward(dev, k, P, G, self.ws, self.dh2.slice(0, N1 * d));
-            try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.dh2.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            try dev.launch(if (c.pool_main) k.pool_rows_bwd else k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.dh2.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         } else {
             if (!scoped_hi and self.aux.nh > 0) try self.aux.backward(dev, P, G, main_out, dmain, B * Tc);
             if (c.mem.enabled()) {
@@ -631,7 +631,7 @@ pub const Model = struct {
                 try self.fm.backward(dev, k, P, G, self.main.output(), dmain);
             }
             try self.main.backward(dev, k, P, G, self.ws, dmain);
-            try dev.launch(k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            try dev.launch(if (c.pool_main) k.pool_rows_bwd else k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
         }
         // routing (dq -> qr buffer is still needed: write dq/dk into ws scratch)
         const dq = self.ws.dO.slice(0, N * d);
@@ -806,7 +806,7 @@ pub const Model = struct {
         const Tc: usize = @max(@as(usize, 1), @as(usize, @intCast(self.host_counts[0])));
         self.main.dims.B = 1;
         self.main.dims.T = Tc;
-        try dev.launch(k.gather_rows, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+        try dev.launch(if (self.c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
         try self.main.forward(dev, k, P);
 
         const tmp = try self.gpa.alloc(f32, Tc * d);
@@ -2316,6 +2316,18 @@ test "B-det N25 exact scoped backwardEx matches full backward across 2 main_hi l
 test "B-det N42: asymmetric dec2_window matches CPU reference" {
     var c = ref_bdet.test_config_l2;
     c.dec2_window = 6; // wider than mid_window (3)
+    try compareWithReference(c);
+}
+
+test "B-det N45a: L1 pool_main matches CPU reference" {
+    var c = ref_bdet.test_config;
+    c.pool_main = true;
+    try compareWithReference(c);
+}
+
+test "B-det N45a: L2 pool_main matches CPU reference" {
+    var c = ref_bdet.test_config_l2;
+    c.pool_main = true;
     try compareWithReference(c);
 }
 

@@ -98,8 +98,11 @@ def main() -> None:
         mf = m.get("forward_flops_per_byte", 0.0) * 1e-6
         kbs = tr.get("train_bytes_per_second", 0.0) * 1e-3
         arch = m.get("arch", "?")
-        if arch == "bdet" and m.get("enc2_layers", 0) > 0:
-            arch = "bdet-L2+FM" if (m.get("mem", {}) or {}).get("heads", 0) > 0 else "bdet-L2"
+        if arch == "bdet":
+            if m.get("enc2_layers", 0) > 0:
+                arch = "bdet-L2+FM" if (m.get("mem", {}) or {}).get("heads", 0) > 0 else "bdet-L2"
+            if m.get("pool_main", False):
+                arch += "+pool"
         elif arch == "hpgm":
             arch = "hpgm-cat" if m.get("z_cat", False) else "hpgm-gauss"
 

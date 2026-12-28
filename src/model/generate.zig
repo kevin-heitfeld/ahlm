@@ -140,6 +140,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs: usize, do
             .target_ratio2 = m.target_ratio2,
             .ratio_weight = m.ratio_weight,
             .ratio_weight2 = m.ratio_weight2,
+            .pool_main = m.pool_main,
             .seq_len = @intCast(T),
             .aux = try auxmod.SummaryAux.config(m.aux),
             .mem = @import("fastmem.zig").SummaryMem.toConfig(m.mem),

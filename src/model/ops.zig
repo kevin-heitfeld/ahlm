@@ -56,6 +56,8 @@ pub const Kernels = struct {
     segment_scan_var: Kernel,
     gather_rows: Kernel,
     scatter_add_rows: Kernel,
+    pool_rows_fwd: Kernel,
+    pool_rows_bwd: Kernel,
     ema_fwd: Kernel,
     ema_bwd: Kernel,
     dechunk_fwd: Kernel,

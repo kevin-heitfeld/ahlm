@@ -1377,6 +1377,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .target_ratio2 = args.target_ratio2,
                 .ratio_weight = args.ratio_weight,
                 .ratio_weight2 = args.ratio_weight2,
+                .pool_main = args.pool_main,
                 .aux = aux_cfg,
                 .mem = mem_cfg,
                 .moe = .{
