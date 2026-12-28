@@ -101,7 +101,9 @@ def main() -> None:
         if arch == "bdet":
             if m.get("enc2_layers", 0) > 0:
                 arch = "bdet-L2+FM" if (m.get("mem", {}) or {}).get("heads", 0) > 0 else "bdet-L2"
-            if m.get("pool_main", False):
+            if m.get("pool_gate", False):
+                arch += "+pgate"
+            elif m.get("pool_main", False):
                 arch += "+pool"
         elif arch == "hpgm":
             arch = "hpgm-cat" if m.get("z_cat", False) else "hpgm-gauss"
@@ -117,6 +119,12 @@ def main() -> None:
             bc_str = f"{res['bytes_per_segment']:.2f}"
 
         extra_parts = []
+        if "pool_alpha1_mean" in m:
+            a1 = m["pool_alpha1_mean"]
+            if "pool_alpha2_mean" in m:
+                extra_parts.append(f"a1={a1:.2f}/a2={m['pool_alpha2_mean']:.2f}")
+            else:
+                extra_parts.append(f"a1={a1:.2f}")
         iwae_p = rd / "iwae.json"
         if iwae_p.exists():
             iw = json.loads(iwae_p.read_text(encoding="utf-8"))

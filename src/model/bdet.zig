@@ -370,6 +370,48 @@ pub const Model = struct {
         return @as(f64, @floatFromInt(self.chunks_bytes)) / @as(f64, @floatFromInt(@max(1, self.chunks2)));
     }
 
+    pub const PoolGateStats = struct {
+        mean_alpha1: f64,
+        min_alpha1: f64,
+        max_alpha1: f64,
+        mean_alpha2: f64 = 0,
+        min_alpha2: f64 = 0,
+        max_alpha2: f64 = 0,
+    };
+
+    /// N45b telemetry: mean/min/max sigmoid(pool_g) across channels for L1 (and L2 when enabled).
+    pub fn poolGateStats(self: *const Model) !?PoolGateStats {
+        if (!self.c.pool_gate) return null;
+        const d: usize = self.c.d_model;
+        const buf = try self.gpa.alloc(f32, d);
+        defer self.gpa.free(buf);
+        const summarize = struct {
+            fn f(vals: []const f32) struct { mean: f64, lo: f64, hi: f64 } {
+                var sum: f64 = 0;
+                var lo: f64 = 1;
+                var hi: f64 = 0;
+                for (vals) |x| {
+                    const a = 1.0 / (1.0 + @exp(-@as(f64, x)));
+                    sum += a;
+                    lo = @min(lo, a);
+                    hi = @max(hi, a);
+                }
+                return .{ .mean = sum / @as(f64, @floatFromInt(vals.len)), .lo = lo, .hi = hi };
+            }
+        }.f;
+        try self.dev.download(f32, buf, t(self.params, self.lay.pool_g1));
+        const s1 = summarize(buf);
+        var out: PoolGateStats = .{ .mean_alpha1 = s1.mean, .min_alpha1 = s1.lo, .max_alpha1 = s1.hi };
+        if (self.c.hasLevel2()) {
+            try self.dev.download(f32, buf, t(self.params, self.lay.pool_g2));
+            const s2 = summarize(buf);
+            out.mean_alpha2 = s2.mean;
+            out.min_alpha2 = s2.lo;
+            out.max_alpha2 = s2.hi;
+        }
+        return out;
+    }
+
     pub fn forward(self: *Model, want_grad: bool) !void {
         const z = perf.zone("bdet.forward");
         defer z.end();
@@ -410,7 +452,11 @@ pub const Model = struct {
             const d2 = &self.dec2.?;
             e2.dims.B = B;
             e2.dims.T = Tc;
-            try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, e2.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            if (c.pool_gate) {
+                try dev.launch(k.pool_gate_rows_fwd, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, t(P, lay.pool_g1).ptr, e2.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            } else {
+                try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, e2.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            }
             try e2.forward(dev, k, P);
             const h2 = e2.output();
             const N1 = B * Tc;
@@ -444,7 +490,11 @@ pub const Model = struct {
             }
             self.main.dims.B = B;
             self.main.dims.T = Tc2;
-            try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.main.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            if (c.pool_gate) {
+                try dev.launch(k.pool_gate_rows_fwd, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.cstart2.ptr, self.ccount2.ptr, t(P, lay.pool_g2).ptr, self.main.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            } else {
+                try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.main.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            }
             try self.main.forward(dev, k, P);
             const zhat2 = self.main.output();
             if (self.aux.nh > 0) try self.aux.forward(dev, k, P, zhat2, self.main.input(), self.ccount2, self.host_counts2[0..B], B, Tc2, want_grad);
@@ -465,7 +515,11 @@ pub const Model = struct {
         } else blk_l1: {
             self.main.dims.B = B;
             self.main.dims.T = Tc;
-            try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            if (c.pool_gate) {
+                try dev.launch(k.pool_gate_rows_fwd, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, t(P, lay.pool_g1).ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            } else {
+                try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            }
             try self.main.forward(dev, k, P);
             const mo_out = if (c.mem.enabled()) blk: {
                 const fm_dst = if (self.main_hi) |*mh| mh.input() else self.fm_out;
@@ -607,7 +661,11 @@ pub const Model = struct {
             try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ self.main.output().ptr, self.zs2.ptr, self.prob2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.dzs2.ptr, dmain2.ptr, self.dprob2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
             if (self.aux.nh > 0) try self.aux.backward(dev, P, G, self.main.output(), dmain2, B * Tc2);
             try self.main.backward(dev, k, P, G, self.ws, dmain2);
-            try dev.launch(if (c.pool_main) k.pool_rows_bwd else k.scatter_add_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ dmain2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.dh2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            if (c.pool_gate) {
+                try dev.launch(k.pool_gate_rows_bwd, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ dmain2.ptr, h2.ptr, self.cstart2.ptr, self.ccount2.ptr, t(P, lay.pool_g2).ptr, self.dh2.ptr, t(G, lay.pool_g2).ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            } else {
+                try dev.launch(if (c.pool_main) k.pool_rows_bwd else k.scatter_add_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ dmain2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.dh2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            }
             const dq2 = self.ws.dO.slice(0, N1 * d);
             const dk2 = self.ws.dh.slice(0, N1 * d);
             try dev.launch(k.route_bwd_var, grid1(N1 * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qr2.ptr, self.kr2.ptr, self.dprob2.ptr, self.ccount.ptr, self.dp_extra2, dq2.ptr, dk2.ptr, ci(B), ci(Tc), ci(d) });
@@ -616,7 +674,11 @@ pub const Model = struct {
             try dev.gemm(false, true, N1, d, d, 1, dq2, t(P, lay.wq2), 1, self.dh2);
             try dev.gemm(false, true, N1, d, d, 1, dk2, t(P, lay.wk2), 1, self.dh2);
             try e2.backward(dev, k, P, G, self.ws, self.dh2.slice(0, N1 * d));
-            try dev.launch(if (c.pool_main) k.pool_rows_bwd else k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.dh2.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            if (c.pool_gate) {
+                try dev.launch(k.pool_gate_rows_bwd, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.dh2.ptr, h.ptr, self.cstart.ptr, self.ccount.ptr, t(P, lay.pool_g1).ptr, self.dh.ptr, t(G, lay.pool_g1).ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            } else {
+                try dev.launch(if (c.pool_main) k.pool_rows_bwd else k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ self.dh2.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            }
         } else {
             if (!scoped_hi and self.aux.nh > 0) try self.aux.backward(dev, P, G, main_out, dmain, B * Tc);
             if (c.mem.enabled()) {
@@ -631,7 +693,11 @@ pub const Model = struct {
                 try self.fm.backward(dev, k, P, G, self.main.output(), dmain);
             }
             try self.main.backward(dev, k, P, G, self.ws, dmain);
-            try dev.launch(if (c.pool_main) k.pool_rows_bwd else k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            if (c.pool_gate) {
+                try dev.launch(k.pool_gate_rows_bwd, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, h.ptr, self.cstart.ptr, self.ccount.ptr, t(P, lay.pool_g1).ptr, self.dh.ptr, t(G, lay.pool_g1).ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            } else {
+                try dev.launch(if (c.pool_main) k.pool_rows_bwd else k.scatter_add_rows, grid1(B * Tc * d, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.cstart.ptr, self.ccount.ptr, self.dh.ptr, ci(B), ci(T), ci(Tc), ci(d) });
+            }
         }
         // routing (dq -> qr buffer is still needed: write dq/dk into ws scratch)
         const dq = self.ws.dO.slice(0, N * d);
@@ -806,7 +872,11 @@ pub const Model = struct {
         const Tc: usize = @max(@as(usize, 1), @as(usize, @intCast(self.host_counts[0])));
         self.main.dims.B = 1;
         self.main.dims.T = Tc;
-        try dev.launch(if (self.c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+        if (self.c.pool_gate) {
+            try dev.launch(k.pool_gate_rows_fwd, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, t(P, self.lay.pool_g1).ptr, self.main.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+        } else {
+            try dev.launch(if (self.c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+        }
         try self.main.forward(dev, k, P);
 
         const tmp = try self.gpa.alloc(f32, Tc * d);
@@ -1067,9 +1137,16 @@ pub const Model = struct {
         const n_act: usize = @intCast(n_act_h[0]);
 
         if (n_act > 0) {
-            try dev.launch(k.bdet_gather_act, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
-                h.ptr, kv.act_seq.ptr, self.main.input().ptr, ci(n_act), ci(d),
-            });
+            if (c.pool_gate or c.pool_main) {
+                const gate_ptr: u64 = if (c.pool_gate) t(P, lay.pool_g1).ptr else 0;
+                try dev.launch(k.bdet_pool_gather_act, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                    h.ptr, kv.act_seq.ptr, kv.pool_sum.ptr, kv.pool_cnt.ptr, gate_ptr, self.main.input().ptr, ci(n_act), ci(pos), ci(d),
+                });
+            } else {
+                try dev.launch(k.bdet_gather_act, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                    h.ptr, kv.act_seq.ptr, self.main.input().ptr, ci(n_act), ci(d),
+                });
+            }
             try self.main.forwardStepVar(dev, k, P, &kv.main, 0, n_act, kv.act_seq, kv.act_cpos, null);
             const main_out = if (c.mem.enabled()) blk: {
                 const fm_dst = if (self.main_hi) |*mh| mh.input() else self.fm_out;
@@ -1109,6 +1186,11 @@ pub const Model = struct {
             } else self.main.output();
             try dev.launch(k.bdet_ema_step, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
                 main_out.ptr, kv.act_seq.ptr, kv.act_cpos.ptr, kv.act_p.ptr, kv.z_prev.ptr, ci(n_act), ci(d),
+            });
+        }
+        if (c.pool_gate or c.pool_main) {
+            try dev.launch(k.bdet_pool_update_step, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
+                h.ptr, kv.bnd_step.ptr, kv.pool_sum.ptr, kv.pool_cnt.ptr, ci(B_cur), ci(pos), ci(d),
             });
         }
 
@@ -1371,6 +1453,8 @@ pub const KvCache = struct {
     act_p: Buf,
     n_act: IBuf,
     tok_prev: IBuf,
+    pool_sum: Buf,
+    pool_cnt: IBuf,
     s_topic: []Buf,
     // N31 CPU-side causal 16-bin UTF-8 byte-lead EMA state for KV-decode AddonMoE routing
     sig_ema_h: []f32,
@@ -1408,6 +1492,10 @@ pub const KvCache = struct {
         const n_act = try arena.i32s(1);
         const tok_prev = try arena.i32s(B_max);
         try dev.zero(i32, tok_prev);
+        const pool_sum = try arena.f32s(B_max * d);
+        const pool_cnt = try arena.i32s(B_max);
+        try dev.zero(f32, pool_sum);
+        try dev.zero(i32, pool_cnt);
         const sig_ema_h = try gpa.alloc(f32, B_max * addonmod.sig_dim);
         errdefer gpa.free(sig_ema_h);
         @memset(sig_ema_h, 0);
@@ -1439,6 +1527,8 @@ pub const KvCache = struct {
             .act_p = act_p,
             .n_act = n_act,
             .tok_prev = tok_prev,
+            .pool_sum = pool_sum,
+            .pool_cnt = pool_cnt,
             .s_topic = s_topic,
             .sig_ema_h = sig_ema_h,
             .sig_act_h = sig_act_h,
@@ -2329,6 +2419,99 @@ test "B-det N45a: L2 pool_main matches CPU reference" {
     var c = ref_bdet.test_config_l2;
     c.pool_main = true;
     try compareWithReference(c);
+}
+
+test "B-det N45b: L1 pool_gate matches CPU reference" {
+    var c = ref_bdet.test_config;
+    c.pool_gate = true;
+    try compareWithReference(c);
+}
+
+test "B-det N45b: L2 pool_gate matches CPU reference" {
+    var c = ref_bdet.test_config_l2;
+    c.pool_gate = true;
+    try compareWithReference(c);
+}
+
+test "B-det N45b: forwardDecodeStep matches full forward with pool_main and pool_gate" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const L: usize = 48;
+    const B: usize = 3;
+    const modes = [_]struct { pool_main: bool, pool_gate: bool }{
+        .{ .pool_main = true, .pool_gate = false },
+        .{ .pool_main = false, .pool_gate = true },
+    };
+    for (modes) |mode| {
+        const c: bc.BdetConfig = .{
+            .d_model = 64,
+            .n_heads = 2,
+            .d_ff = 128,
+            .enc_layers = 1,
+            .main_layers = 3,
+            .dec_layers = 1,
+            .enc_window = 15,
+            .dec_window = 15,
+            .n_max = 6,
+            .pool_main = mode.pool_main,
+            .pool_gate = mode.pool_gate,
+            .seq_len = L,
+            .mem = .{ .heads = 8, .d_k = 16, .d_v = 4, .topk = 2, .layer = 1, .decay = true, .soft_norm = true },
+            .moe = .{ .experts = 8, .topk = 2, .d_exp = 32, .topic_ema = 0.2 },
+        };
+        var model = try Model.init(gpa, &dev, c, B);
+        defer model.deinit();
+        const p = try gpa.alloc(f32, model.paramTotal());
+        defer gpa.free(p);
+        model.initParams(p, 0x45B0_1234);
+        var rng = Rng.init(0x45B0_5678);
+        if (mode.pool_gate) {
+            for (p[model.lay.pool_g1.off..][0..model.lay.pool_g1.len()]) |*x| {
+                x.* = @floatCast((rng.uniform() - 0.5) * 3.0);
+            }
+        }
+        try model.setParams(p);
+
+        const inputs = try gpa.alloc(i32, B * L);
+        defer gpa.free(inputs);
+        const targets = try gpa.alloc(i32, B * L);
+        defer gpa.free(targets);
+        for (0..B * L) |i| {
+            inputs[i] = @intCast(rng.below(256));
+            targets[i] = -1;
+        }
+        try model.resetMem();
+        model.setShape(B, L);
+        model.setMemMode(B, L, false);
+        try model.setBatch(inputs, targets);
+        try model.forward(false);
+        const full_logits = try gpa.alloc(f32, B * L * 256);
+        defer gpa.free(full_logits);
+        try dev.download(f32, full_logits, model.logits.slice(0, B * L * 256));
+
+        var kv = try model.initKvCache(B, L);
+        defer kv.deinit();
+        const step_logits = try gpa.alloc(f32, B * 256);
+        defer gpa.free(step_logits);
+        var step_toks: [B]i32 = undefined;
+        var max_err: f32 = 0;
+        for (0..L) |pos| {
+            for (0..B) |b| step_toks[b] = inputs[b * L + pos];
+            try model.forwardDecodeStep(&kv, B, pos, &step_toks, false);
+            try dev.download(f32, step_logits, model.logits.slice(0, B * 256));
+            for (0..B) |b| {
+                for (0..256) |v| {
+                    const got = step_logits[b * 256 + v];
+                    const exp = full_logits[(b * L + pos) * 256 + v];
+                    max_err = @max(max_err, @abs(got - exp));
+                }
+            }
+        }
+        try testing.expect(max_err < 1e-4);
+    }
 }
 
 test "B-det N42: hybrid L2 + L1-FastMem forward and backward gradients match finite differences" {

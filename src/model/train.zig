@@ -1077,13 +1077,13 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
         const c = cfg;
         if (c.hasLevel2()) {
             try log.print("model: B-det (L=2{s}), d={d} H={d} ff={d} layers {d}/{d}/{d}/{d}/{d} (enc1/enc2/main/dec2/dec1), windows {d}/{d}/{d}, n_max {d}/{d}, target {d}x{d} (w {d}/{d}), {d} params", .{
-                if (c.pool_main) ", pool" else "",
+                if (c.pool_gate) ", pool-gate" else if (c.pool_main) ", pool" else "",
                 c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.enc2_layers, c.main_layers, c.dec2_layers, c.dec_layers,
                 c.enc_window, c.mid_window, c.dec_window, c.n_max, c.n_max2, c.target_ratio, c.target_ratio2, c.ratio_weight, c.ratio_weight2, n_params,
             });
         } else {
             try log.print("model: B-det{s}, d={d} H={d} ff={d} layers enc/main/dec {d}/{d}/{d}, windows {d}/{d}, n_max {d}, target {d} B/chunk (weight {d}), {d} params", .{
-                if (c.pool_main) " (pool)" else "",
+                if (c.pool_gate) " (pool-gate)" else if (c.pool_main) " (pool)" else "",
                 c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.main_layers, c.dec_layers, c.enc_window, c.dec_window, c.n_max, c.target_ratio, c.ratio_weight, n_params,
             });
         }
@@ -1633,6 +1633,14 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     try log.print("  B/c1 {d:.2} c1/c2 {d:.2} (B/c2 {d:.1})", .{ model.bytesPerChunk(), model.chunksPerChunk2(), model.bytesPerChunk2() })
                 else
                     try log.print("  B/chunk {d:.2}", .{model.bytesPerChunk()});
+                if (do_eval and model.c.pool_gate) {
+                    if (try model.poolGateStats()) |pg| {
+                        if (model.c.hasLevel2())
+                            try log.print("  α1={d:.3} α2={d:.3}", .{ pg.mean_alpha1, pg.mean_alpha2 })
+                        else
+                            try log.print("  α1={d:.3}", .{pg.mean_alpha1});
+                    }
+                }
             }
             if (is_hpgm and o.hpgm.target_rate > 0) try log.print("  rate {d:.3} mu {d:.3}", .{ last_rate, rate_mu });
             if (is_hpgm) try log.print("  B/seg {d:.2}  D/R_M/R_z {d:.3}/{d:.3}/{d:.3}  beta_z {d:.2} tau {d:.2}", .{ model.bytesPerChunk(), train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau });
@@ -1820,6 +1828,19 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("ratio_weight", c.ratio_weight);
         if (c.hasLevel2()) try j.fieldFloat("ratio_weight2", c.ratio_weight2);
         if (c.pool_main) try j.fieldBool("pool_main", true);
+        if (c.pool_gate) {
+            try j.fieldBool("pool_gate", true);
+            if (try model.poolGateStats()) |pg| {
+                try j.fieldFloat("pool_alpha1_mean", pg.mean_alpha1);
+                try j.fieldFloat("pool_alpha1_min", pg.min_alpha1);
+                try j.fieldFloat("pool_alpha1_max", pg.max_alpha1);
+                if (c.hasLevel2()) {
+                    try j.fieldFloat("pool_alpha2_mean", pg.mean_alpha2);
+                    try j.fieldFloat("pool_alpha2_min", pg.min_alpha2);
+                    try j.fieldFloat("pool_alpha2_max", pg.max_alpha2);
+                }
+            }
+        }
         try j.fieldFloat("bytes_per_chunk", model.bytesPerChunk());
         if (c.hasLevel2()) {
             try j.fieldFloat("chunks1_per_chunk2", model.chunksPerChunk2());

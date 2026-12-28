@@ -209,6 +209,7 @@ const usage =
     \\         --boundary-freeze F (warm start: posterior boundaries frozen for this fraction, 0)
     \\         --strict (B-strict: the main network sees the past only through the latents)
     \\         --pool-main (v0.2 Section 2.5: segment-pooled encoder summary into the main network)
+    \\         --pool-gate (B-det N45b: learned per-channel sigmoid gate blending pooled summary and boundary state)
     \\         --pool-z (v0.2 Eq. 7 & Section 3.2: segment-pooled q(z) with sampled boundary log-ratio)
     \\         --dec-window W (decoder window, default: --window)
     \\         --no-dec-bytes (decoder input without byte content: bytes of a segment are
@@ -308,6 +309,7 @@ const Args = struct {
     boundary_freeze: f32 = 0,
     strict: bool = false,
     pool_main: bool = false,
+    pool_gate: bool = false,
     pool_z: bool = false,
     target_rate: f32 = 0,
     rate_lr: f32 = 0.02,
@@ -555,6 +557,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--pool-main")) {
             a.pool_main = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--pool-gate")) {
+            a.pool_gate = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--pool-z")) {
@@ -1378,6 +1384,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .ratio_weight = args.ratio_weight,
                 .ratio_weight2 = args.ratio_weight2,
                 .pool_main = args.pool_main,
+                .pool_gate = args.pool_gate,
                 .aux = aux_cfg,
                 .mem = mem_cfg,
                 .moe = .{

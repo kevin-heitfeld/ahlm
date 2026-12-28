@@ -56,6 +56,11 @@ pub const BdetConfig = struct {
     /// `mean_{t = a_{j-1}+1 .. a_j} h[t]` (all `t <= a_j`, summarizing the entire previous chunk
     /// instead of only its final boundary state `h[a_j]`). Applies to both L1 and L2 when enabled.
     pool_main: bool = false,
+    /// N45b learned per-channel gated causal pooling residual:
+    /// `u_j = sigmoid(g) * mean_{t = a_{j-1}+1 .. a_j} h[t] + (1 - sigmoid(g)) * h[a_j]`,
+    /// with independent per-level gates `pool_g1` (L1) and `pool_g2` (L2, when L2 is enabled)
+    /// initialized to `0.0` (`sigmoid(0) = 0.5`). Takes precedence over `pool_main` when enabled.
+    pool_gate: bool = false,
     seq_len: u32 = 4096,
     rope_base: f32 = 10000,
     eps: f32 = 1e-5,
@@ -111,9 +116,11 @@ pub const Layout = struct {
     enc: []LayerParams,
     wq: Tensor,
     wk: Tensor,
+    pool_g1: Tensor,
     enc2: []LayerParams,
     wq2: Tensor,
     wk2: Tensor,
+    pool_g2: Tensor,
     main: []LayerParams,
     dec2: []LayerParams,
     dec: []LayerParams,
@@ -160,14 +167,25 @@ pub const Layout = struct {
         errdefer gpa.free(self.enc);
         self.wq = try T.t(&off, &list, gpa, d, d, false);
         self.wk = try T.t(&off, &list, gpa, d, d, false);
+        if (c.pool_gate) {
+            self.pool_g1 = try T.t(&off, &list, gpa, 1, d, false);
+        } else {
+            self.pool_g1 = .{ .off = 0, .rows = 0, .cols = 0, .decay = false };
+        }
         if (c.hasLevel2()) {
             self.enc2 = try T.layers(&off, &list, gpa, c.enc2_layers, d, c.d_ff);
             self.wq2 = try T.t(&off, &list, gpa, d, d, false);
             self.wk2 = try T.t(&off, &list, gpa, d, d, false);
+            if (c.pool_gate) {
+                self.pool_g2 = try T.t(&off, &list, gpa, 1, d, false);
+            } else {
+                self.pool_g2 = .{ .off = 0, .rows = 0, .cols = 0, .decay = false };
+            }
         } else {
             self.enc2 = &.{};
             self.wq2 = .{ .off = 0, .rows = 0, .cols = 0, .decay = false };
             self.wk2 = .{ .off = 0, .rows = 0, .cols = 0, .decay = false };
+            self.pool_g2 = .{ .off = 0, .rows = 0, .cols = 0, .decay = false };
         }
         errdefer if (self.enc2.len > 0) gpa.free(self.enc2);
         self.main = try T.layers(&off, &list, gpa, c.main_layers, d, c.d_ff);
@@ -245,6 +263,10 @@ pub fn initParams(lay: *const Layout, c: BdetConfig, params: []f32, seed: u64) v
                 x.* = @floatCast(@sqrt(-2.0 * @log(u_1)) * @cos(2.0 * std.math.pi * u_2) * sd);
             }
         }
+    }
+    if (c.pool_gate) {
+        @memset(params[lay.pool_g1.off..][0..lay.pool_g1.len()], 0);
+        if (has_l2) @memset(params[lay.pool_g2.off..][0..lay.pool_g2.len()], 0);
     }
     lay.mem.initSpecial(c.mem, params, rs);
     if (lay.moe.len > 0) slowmoe.scaleInitParams(lay.moe, params, rs);

@@ -1124,6 +1124,74 @@ extern "C" __global__ void pool_rows_bwd(const float* src, const int* cstart, co
     }
 }
 
+// N45b Learned per-channel gated causal segment pooling for B-det (L1 & L2):
+// alpha[f] = sigmoid(gate[f]).
+// dst[b, 0, f] = src[b, 0, f];
+// for 1 <= j < ccount[b]:
+//   m = mean_{t = a_{j-1}+1 .. a_j} src[b, t, f]
+//   dst[b, j, f] = alpha[f] * m + (1 - alpha[f]) * src[b, a_j, f]
+// Strictly causal (t <= a_j); alpha -> 0 recovers gather_rows, alpha -> 1 recovers pool_rows_fwd.
+extern "C" __global__ void pool_gate_rows_fwd(const float* src, const int* cstart, const int* ccount,
+                                              const float* gate, float* dst, int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j >= ccount[b]) {
+        dst[i] = 0.f;
+        return;
+    }
+    if (j == 0) {
+        dst[i] = src[((long)b * T) * d + f];
+    } else {
+        int a0 = cstart[b * T + j - 1];
+        int a1 = cstart[b * T + j];
+        float s = 0.f;
+        for (int t = a0 + 1; t <= a1; t++) s += src[((long)b * T + t) * d + f];
+        float m = s / (float)(a1 - a0);
+        float hb = src[((long)b * T + a1) * d + f];
+        float a = 1.f / (1.f + expf(-gate[f]));
+        dst[i] = a * m + (1.f - a) * hb;
+    }
+}
+
+// Backward of pool_gate_rows_fwd: writes to d_src are race-free (disjoint (a_{j-1}, a_j] intervals);
+// gate gradients accumulate via atomicAdd into d_gate[f].
+extern "C" __global__ void pool_gate_rows_bwd(const float* d_out, const float* src, const int* cstart,
+                                              const int* ccount, const float* gate, float* d_src, float* d_gate,
+                                              int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j >= ccount[b]) return;
+    float g = d_out[i];
+    if (j == 0) {
+        d_src[((long)b * T) * d + f] += g;
+    } else {
+        int a0 = cstart[b * T + j - 1];
+        int a1 = cstart[b * T + j];
+        float a = 1.f / (1.f + expf(-gate[f]));
+        float inv_len = 1.f / (float)(a1 - a0);
+        float gs = g * a * inv_len;
+        float s = 0.f;
+        for (int t = a0 + 1; t <= a1; t++) {
+            long off = ((long)b * T + t) * d + f;
+            s += src[off];
+            d_src[off] += gs;
+        }
+        long off_b = ((long)b * T + a1) * d + f;
+        d_src[off_b] += g * (1.f - a);
+        if (d_gate != nullptr) {
+            float m = s * inv_len;
+            float hb = src[off_b];
+            atomicAdd(&d_gate[f], g * (m - hb) * a * (1.f - a));
+        }
+    }
+}
+
 // EMA over chunks: zs_j = P_j z_j + (1 - P_j) zs_{j-1}, P_j = p at the start of chunk j.
 // One thread per (b, feature).
 extern "C" __global__ void ema_fwd(const float* z, const float* p, const int* cstart, const int* ccount, float* zs, int B, int T, int Tc, int d) {
@@ -4655,6 +4723,49 @@ extern "C" __global__ void bdet_gather_act(const float* src, const int* act_seq,
     if (idx >= (long)n_act * d) return;
     int i = (int)(idx / d), f = (int)(idx % d);
     dst[idx] = src[(long)act_seq[i] * d + f];
+}
+
+// N45b Streaming causal segment pooling (plain or gated) for active sequences in KV-cached decode:
+// At pos == 0: dst[i, f] = h[b, f].
+// At pos > 0: m = (pool_sum[b, f] + h[b, f]) / (pool_cnt[b] + 1);
+//   if gate != nullptr: dst[i, f] = sigmoid(gate[f]) * m + (1 - sigmoid(gate[f])) * h[b, f]
+//   else:               dst[i, f] = m
+extern "C" __global__ void bdet_pool_gather_act(const float* h, const int* act_seq, const float* pool_sum,
+                                                const int* pool_cnt, const float* gate, float* dst,
+                                                int n_act, int pos, int d) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)n_act * d) return;
+    int i = (int)(idx / d), f = (int)(idx % d);
+    int b = act_seq[i];
+    long off = (long)b * d + f;
+    float hb = h[off];
+    if (pos == 0) {
+        dst[idx] = hb;
+        return;
+    }
+    float m = (pool_sum[off] + hb) / (float)(pool_cnt[b] + 1);
+    if (gate != nullptr) {
+        float a = 1.f / (1.f + expf(-gate[f]));
+        dst[idx] = a * m + (1.f - a) * hb;
+    } else {
+        dst[idx] = m;
+    }
+}
+
+// N45b Update streaming causal segment pool accumulators after bdet_pool_gather_act:
+// Resets (pool_sum[b], pool_cnt[b]) to 0 on pos == 0 or boundary; otherwise accumulates h[b].
+extern "C" __global__ void bdet_pool_update_step(const float* h, const int* bnd_step, float* pool_sum,
+                                                 int* pool_cnt, int B, int pos, int d) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)B * d) return;
+    int b = (int)(idx / d), f = (int)(idx % d);
+    if (pos == 0 || bnd_step[b] != 0) {
+        pool_sum[idx] = 0.f;
+        if (f == 0) pool_cnt[b] = 0;
+    } else {
+        pool_sum[idx] += h[idx];
+        if (f == 0) pool_cnt[b] += 1;
+    }
 }
 
 // Incremental chunk EMA update for active sequences:

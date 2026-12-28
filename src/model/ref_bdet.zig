@@ -158,7 +158,20 @@ pub const RefBdet = struct {
             const K = kcount[b];
             const xc = try self.zeros(K * d);
             for (0..K) |j| {
-                if (c.pool_main and j > 0) {
+                if (c.pool_gate and j > 0) {
+                    const a0 = starts[b * T + j - 1];
+                    const a1 = starts[b * T + j];
+                    const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
+                    const pg1 = p(params, lay.pool_g1);
+                    for (0..d) |f| {
+                        var s: f64 = 0;
+                        for (a0 + 1 .. a1 + 1) |tt| s += h[(b * T + tt) * d + f];
+                        const m = s * inv;
+                        const hb = h[(b * T + a1) * d + f];
+                        const al = 1.0 / (1.0 + @exp(-pg1[f]));
+                        xc[j * d + f] = al * m + (1.0 - al) * hb;
+                    }
+                } else if (c.pool_main and j > 0) {
                     const a0 = starts[b * T + j - 1];
                     const a1 = starts[b * T + j];
                     const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
@@ -226,7 +239,20 @@ pub const RefBdet = struct {
 
                 const xc2 = try self.zeros(K2 * d);
                 for (0..K2) |jj| {
-                    if (c.pool_main and jj > 0) {
+                    if (c.pool_gate and jj > 0) {
+                        const a0 = starts2[jj - 1];
+                        const a1 = starts2[jj];
+                        const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
+                        const pg2 = p(params, lay.pool_g2);
+                        for (0..d) |f| {
+                            var s: f64 = 0;
+                            for (a0 + 1 .. a1 + 1) |tt| s += h2[tt * d + f];
+                            const m = s * inv;
+                            const hb = h2[a1 * d + f];
+                            const al = 1.0 / (1.0 + @exp(-pg2[f]));
+                            xc2[jj * d + f] = al * m + (1.0 - al) * hb;
+                        }
+                    } else if (c.pool_main and jj > 0) {
                         const a0 = starts2[jj - 1];
                         const a1 = starts2[jj];
                         const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
@@ -410,7 +436,26 @@ pub const RefBdet = struct {
                 for (dz2, dzaux[b]) |*u, v| u.* += v;
                 const dxc2 = try ref.stackBackward(a, params, gr, lay.main, dm, mains[b], dz2);
                 for (0..K2) |jj| {
-                    if (c.pool_main and jj > 0) {
+                    if (c.pool_gate and jj > 0) {
+                        const a0 = starts2s[b][jj - 1];
+                        const a1 = starts2s[b][jj];
+                        const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
+                        const pg2 = p(params, lay.pool_g2);
+                        const dpg2 = g(gr, lay.pool_g2);
+                        for (0..d) |f| {
+                            const gv = dxc2[jj * d + f];
+                            const al = 1.0 / (1.0 + @exp(-pg2[f]));
+                            var s: f64 = 0;
+                            for (a0 + 1 .. a1 + 1) |tt| {
+                                s += h2[tt * d + f];
+                                dh2[tt * d + f] += gv * al * inv;
+                            }
+                            dh2[a1 * d + f] += gv * (1.0 - al);
+                            const m = s * inv;
+                            const hb = h2[a1 * d + f];
+                            dpg2[f] += gv * (m - hb) * al * (1.0 - al);
+                        }
+                    } else if (c.pool_main and jj > 0) {
                         const a0 = starts2s[b][jj - 1];
                         const a1 = starts2s[b][jj];
                         const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
@@ -455,7 +500,26 @@ pub const RefBdet = struct {
                 break :blk try ref.stackBackward(a, params, gr, lay.main, dm, mains[b], dz);
             };
             for (0..K) |jj| {
-                if (c.pool_main and jj > 0) {
+                if (c.pool_gate and jj > 0) {
+                    const a0 = starts[b * T + jj - 1];
+                    const a1 = starts[b * T + jj];
+                    const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
+                    const pg1 = p(params, lay.pool_g1);
+                    const dpg1 = g(gr, lay.pool_g1);
+                    for (0..d) |f| {
+                        const gv = dxc[jj * d + f];
+                        const al = 1.0 / (1.0 + @exp(-pg1[f]));
+                        var s: f64 = 0;
+                        for (a0 + 1 .. a1 + 1) |tt| {
+                            s += h[(b * T + tt) * d + f];
+                            dh[(b * T + tt) * d + f] += gv * al * inv;
+                        }
+                        dh[(b * T + a1) * d + f] += gv * (1.0 - al);
+                        const m = s * inv;
+                        const hb = h[(b * T + a1) * d + f];
+                        dpg1[f] += gv * (m - hb) * al * (1.0 - al);
+                    }
+                } else if (c.pool_main and jj > 0) {
                     const a0 = starts[b * T + jj - 1];
                     const a1 = starts[b * T + jj];
                     const inv: f64 = 1.0 / @as(f64, @floatFromInt(a1 - a0));
@@ -589,6 +653,18 @@ test "B-det N45a: L1 pool_main reference gradients match finite differences" {
 test "B-det N45a: L2 pool_main reference gradients match finite differences" {
     var c = test_config_l2;
     c.pool_main = true;
+    try fdCheck(c);
+}
+
+test "B-det N45b: L1 pool_gate reference gradients match finite differences" {
+    var c = test_config;
+    c.pool_gate = true;
+    try fdCheck(c);
+}
+
+test "B-det N45b: L2 pool_gate reference gradients match finite differences" {
+    var c = test_config_l2;
+    c.pool_gate = true;
     try fdCheck(c);
 }
 
