@@ -2462,6 +2462,51 @@ extern "C" __global__ void hpgm_zhat_cat_bwd(const float* QZ, const float* bqz, 
     }
 }
 
+// N44b Categorical batch-marginal codebook load-balancing:
+// Pass 1: accumulate sum_{n: start[n]!=0} softmax(QZ[n] + bqz) into marg[0..dz] (caller zeros marg first).
+extern "C" __global__ void hpgm_zcat_marg(const float* QZ, const float* bqz, const int* start, float* marg, int N, int dz) {
+    int n = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (n >= N || !start[n]) return;
+    const float* q = QZ + (long)n * dz;
+    float mq = NEG_INF;
+    for (int f = lane; f < dz; f += 32) mq = fmaxf(mq, q[f] + bqz[f]);
+    mq = warp_max(mq);
+    float sq = 0.f;
+    for (int f = lane; f < dz; f += 32) sq += __expf(q[f] + bqz[f] - mq);
+    float lseq = mq + logf(warp_sum(sq));
+    for (int f = lane; f < dz; f += 32) atomicAdd(&marg[f], __expf(q[f] + bqz[f] - lseq));
+}
+
+// Pass 2: exact gradient of (z_cat_bal * segments / N) * sum_k (q_bar_k + eps) log(K * (q_bar_k + eps)) w.r.t. QZ+bqz:
+// dQZ[n, k] += scale * q_{n,k} * (log(q_bar_k + eps) - sum_j q_{n,j} log(q_bar_j + eps)) for start[n] != 0.
+extern "C" __global__ void hpgm_zcat_bal_bwd(const float* QZ, const float* bqz, const int* start, const float* marg,
+                                             float inv_segs, float scale, float* dQZ, int N, int dz) {
+    int n = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (n >= N || !start[n]) return;
+    const float* q = QZ + (long)n * dz;
+    float* gq = dQZ + (long)n * dz;
+    float mq = NEG_INF;
+    for (int f = lane; f < dz; f += 32) mq = fmaxf(mq, q[f] + bqz[f]);
+    mq = warp_max(mq);
+    float sq = 0.f;
+    for (int f = lane; f < dz; f += 32) sq += __expf(q[f] + bqz[f] - mq);
+    float lseq = mq + logf(warp_sum(sq));
+    float dot = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        float qk = __expf(q[f] + bqz[f] - lseq);
+        float lg = logf(marg[f] * inv_segs + 1e-7f);
+        dot += qk * lg;
+    }
+    dot = warp_sum(dot);
+    for (int f = lane; f < dz; f += 32) {
+        float qk = __expf(q[f] + bqz[f] - lseq);
+        float lg = logf(marg[f] * inv_segs + 1e-7f);
+        gq[f] += scale * qk * (lg - dot);
+    }
+}
+
 // Boundary terms per position: lp = lp_raw + bp[cnt - 1]; on free (valid) positions:
 // - sampled_kl == 0 (default): analytic Bernoulli KL(q || p), dlp = scale (p - q),
 //   dlq = (scale (lq - lp) + rate) q (1 - q).

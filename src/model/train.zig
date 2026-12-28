@@ -82,6 +82,8 @@ pub const HpgmTraining = struct {
     sf_horizon: u32 = 0,
     /// N42 exclude free-bits floor slack from score-function boundary reward (keeps free_bits on q(z)/p(z)).
     sf_no_fb_tax: bool = false,
+    /// N44b batch-marginal codebook load-balancing weight for `--z-cat` (0 = off).
+    z_cat_bal: f32 = 0,
     /// Fraction of the steps during which the posterior boundaries are frozen at their initial
     /// rate (warm start, v0.2 Section 3.4); boundary_warmup counts from its end.
     boundary_freeze: f32 = 0,
@@ -102,6 +104,7 @@ pub const HpgmTraining = struct {
             .free_bits = if (in_warmup) h.free_bits else h.free_bits_end,
             .tau = h.tau_start * std.math.pow(f32, h.tau_end / h.tau_start, prog),
             .sf_no_fb_tax = h.sf_no_fb_tax,
+            .z_cat_bal = h.z_cat_bal,
         };
     }
 };
@@ -1381,6 +1384,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             if (mem_on) model.fm.c.write_l1 = memWl1At(c.mem.write_l1, o.mem_wl1_warmup, step, o.steps);
         }
         const sched = o.hpgm.at(step, o.steps);
+        var hpgm_rate_active = false;
         if (comptime is_hpgm) {
             // oracle phase ends: release the boundaries (evaluation follows suit)
             const fstep: f32 = @floatFromInt(step);
@@ -1408,6 +1412,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     if (step == @as(usize, @intFromFloat(@ceil(rel0)))) try log.print("step {d}: gradual release starts\n", .{step});
                 }
             }
+            hpgm_rate_active = o.hpgm.target_rate > 0 and !sch.freeze_boundaries;
             model.setSchedule(sch);
         }
         if (grad_acc) |gbuf| try dev.zero(f32, gbuf);
@@ -1489,7 +1494,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             try model.forward(true);
             if (auxOf(&model)) |ax| acc_aux += (ax.weightedLoss() / ax.c.lossWeight()) * inv_ga;
             if (comptime is_hpgm) {
-                if (o.hpgm.target_rate > 0 and !sched.freeze_boundaries) {
+                if (hpgm_rate_active) {
                     rate_sum += try model.expectedRate();
                 }
             }
@@ -1509,7 +1514,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
             }
         }
         if (comptime is_hpgm) {
-            if (o.hpgm.target_rate > 0 and !sched.freeze_boundaries) {
+            if (hpgm_rate_active) {
                 last_rate = rate_sum * inv_ga;
                 rate_mu += o.hpgm.rate_lr * @as(f32, @floatCast(last_rate - o.hpgm.target_rate));
             }
@@ -1906,6 +1911,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("release_over", o.hpgm.release_over);
         try j.fieldInt("sf_horizon", o.hpgm.sf_horizon);
         if (o.hpgm.sf_no_fb_tax) try j.fieldBool("sf_no_fb_tax", true);
+        if (o.hpgm.z_cat_bal > 0) try j.fieldFloat("z_cat_bal", o.hpgm.z_cat_bal);
     }
     try j.fieldFloat("seconds", train_secs);
     try j.fieldFloat("train_bytes_per_second", @as(f64, @floatFromInt(o.steps * B * ga * T)) / train_secs);

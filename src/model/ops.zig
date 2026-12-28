@@ -80,6 +80,8 @@ pub const Kernels = struct {
     hpgm_kl_cat_bwd: Kernel,
     hpgm_zhat_bwd: Kernel,
     hpgm_zhat_cat_bwd: Kernel,
+    hpgm_zcat_marg: Kernel,
+    hpgm_zcat_bal_bwd: Kernel,
     hpgm_boundary: Kernel,
     hpgm_st_bwd: Kernel,
     hpgm_count_bias_grad: Kernel,

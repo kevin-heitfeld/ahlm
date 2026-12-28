@@ -386,9 +386,17 @@ pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usi
     const dz: usize = c.d_z;
     const zhat_h: []f32 = if (c.z_cat) try gpa.alloc(f32, B * T * dz) else &.{};
     defer if (c.z_cat) gpa.free(zhat_h);
+    const qz_h: []f32 = if (c.z_cat) try gpa.alloc(f32, B * T * dz) else &.{};
+    defer if (c.z_cat) gpa.free(qz_h);
+    var bqz_h: [256]f32 = @splat(0);
+    if (c.z_cat) {
+        const lay = &L.model.lay;
+        try L.dev.download(f32, bqz_h[0..dz], L.model.params.slice(lay.b_qz.off, dz));
+    }
     const start_h: []i32 = if (c.z_cat) try gpa.alloc(i32, B * T) else &.{};
     defer if (c.z_cat) gpa.free(start_h);
     var code_counts: [256]u64 = @splat(0);
+    var marg_probs: [256]f64 = @splat(0);
     const max_ex: usize = 6;
     const max_ex_len: usize = 20;
     var code_ex_n: [256]u8 = @splat(0);
@@ -416,6 +424,7 @@ pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usi
         try L.dev.download(f32, lp, L.model.lp);
         if (c.z_cat) {
             try L.dev.download(f32, zhat_h, L.model.zhat);
+            try L.dev.download(f32, qz_h, L.model.qz);
             try L.dev.download(i32, start_h, L.model.start);
         }
         for (prior_ends, valid, lp) |*pe, v, x| pe.* = if (v == 0) 1 else @intFromBool(x > 0);
@@ -449,6 +458,12 @@ pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usi
                     };
                     code_counts[pick] += 1;
                     total_cat_segs += 1;
+                    const qrow = qz_h[(b * T + t) * dz ..][0..dz];
+                    var mq: f64 = -std.math.inf(f64);
+                    for (0..dz) |k| mq = @max(mq, @as(f64, qrow[k] + bqz_h[k]));
+                    var sq: f64 = 0;
+                    for (0..dz) |k| sq += @exp(@as(f64, qrow[k] + bqz_h[k]) - mq);
+                    for (0..dz) |k| marg_probs[k] += @exp(@as(f64, qrow[k] + bqz_h[k]) - mq) / sq;
                     const seg = doc_bytes[t .. e + 1];
                     const take = @min(seg.len, max_ex_len);
                     const cur_n = code_ex_n[pick];
@@ -485,17 +500,22 @@ pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usi
     var active_codes: usize = 0;
     var code_entropy: f64 = 0;
     var code_ppl: f64 = 0;
+    var marg_entropy: f64 = 0;
+    var marg_ppl: f64 = 0;
     if (c.z_cat and total_cat_segs > 0) {
         const tot_f: f64 = @floatFromInt(total_cat_segs);
         for (0..dz) |k| {
+            const mp = marg_probs[k] / tot_f;
+            if (mp > 1e-12) marg_entropy -= mp * @log2(mp);
             if (code_counts[k] == 0) continue;
             active_codes += 1;
             const p = @as(f64, @floatFromInt(code_counts[k])) / tot_f;
             code_entropy -= p * @log2(p);
         }
         code_ppl = std.math.pow(f64, 2.0, code_entropy);
-        try log.print("\ndiscrete codebook (z_cat K={d}): active {d}/{d}, H(c) {d:.3} bits (ppl {d:.2}, max {d:.3} bits)\n", .{
-            dz, active_codes, dz, code_entropy, code_ppl, @log2(@as(f64, @floatFromInt(dz))),
+        marg_ppl = std.math.pow(f64, 2.0, marg_entropy);
+        try log.print("\ndiscrete codebook (z_cat K={d}): MAP active {d}/{d}, H_map {d:.3} bits (ppl {d:.2}) | soft marginal H_marg {d:.3} bits (ppl {d:.2}, max {d:.3} bits)\n", .{
+            dz, active_codes, dz, code_entropy, code_ppl, marg_entropy, marg_ppl, @log2(@as(f64, @floatFromInt(dz))),
         });
         var order: [256]usize = undefined;
         for (0..dz) |k| order[k] = k;
@@ -542,6 +562,8 @@ pub fn segments(gpa: std.mem.Allocator, io: Io, run_name: []const u8, batch: usi
         try j.fieldInt("active_codes", active_codes);
         try j.fieldFloat("entropy_bits", code_entropy);
         try j.fieldFloat("perplexity", code_ppl);
+        try j.fieldFloat("marg_entropy_bits", marg_entropy);
+        try j.fieldFloat("marg_perplexity", marg_ppl);
         try j.key("counts");
         try j.intArray(code_counts[0..dz]);
         try j.endObject();

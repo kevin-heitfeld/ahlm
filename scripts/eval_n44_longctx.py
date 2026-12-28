@@ -128,7 +128,9 @@ def main() -> None:
             sg = json.loads(seg_p.read_text(encoding="utf-8"))
             cb = sg.get("codebook")
             if cb:
-                extra_parts.append(f"cb={cb['active_codes']}/{cb['k']} H={cb['entropy_bits']:.2f}b")
+                hm = cb.get("marg_entropy_bits")
+                hm_s = f"/Hm={hm:.2f}b" if isinstance(hm, (int, float)) else ""
+                extra_parts.append(f"cb={cb['active_codes']}/{cb['k']} H={cb['entropy_bits']:.2f}b{hm_s}")
         extra_str = ", ".join(extra_parts) if extra_parts else "-"
         far_str = f"{far:.4f}" if isinstance(far, (int, float)) else "-"
 

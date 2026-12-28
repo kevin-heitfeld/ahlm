@@ -131,6 +131,7 @@ pub const Model = struct {
     dzprev: Buf,
     dzhat: Buf,
     dys: Buf,
+    zcat_marg: Buf,
     ones: Buf,
     scalar: Buf,
     step: u64 = 0,
@@ -263,6 +264,7 @@ pub const Model = struct {
         self.dzprev = try a.f32s(N * dz);
         self.dzhat = try a.f32s(N * dz);
         self.dys = try a.f32s(N);
+        self.zcat_marg = try a.f32s(dz);
         self.ones = try a.f32s(N);
         self.scalar = try a.f32s(1);
         {
@@ -632,10 +634,15 @@ pub const Model = struct {
         } else try dev.launch(k.hpgm_st_bwd, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.dys.ptr, self.y.ptr, self.valid.ptr, 1.0 / self.sched.tau, self.dlq.ptr, ci(B), ci(T) });
         if (mixing) try dev.launch(k.hpgm_mix_grad, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.lq_own.ptr, self.fixed_ends.ptr, self.valid.ptr, self.sched.oracle_mix, 1.0 / nf, self.dlq.ptr, ci(N) });
         // posterior heads
-        if (c.z_cat)
-            try dev.launch(k.hpgm_zhat_cat_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.eps.ptr, self.dzhat.ptr, 1.0 / self.sched.tau, self.dqz.ptr, ci(N), ci(dz) })
-        else
-            try dev.launch(k.hpgm_zhat_bwd, grid1(N * dz, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.eps.ptr, self.dzhat.ptr, self.dqz.ptr, ci(N), ci(dz) });
+        if (c.z_cat) {
+            try dev.launch(k.hpgm_zhat_cat_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.eps.ptr, self.dzhat.ptr, 1.0 / self.sched.tau, self.dqz.ptr, ci(N), ci(dz) });
+            if (self.sched.z_cat_bal > 0 and self.segments > 0) {
+                try dev.zero(f32, self.zcat_marg);
+                try dev.launch(k.hpgm_zcat_marg, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.start.ptr, self.zcat_marg.ptr, ci(N), ci(dz) });
+                const inv_segs: f32 = 1.0 / @as(f32, @floatFromInt(self.segments));
+                try dev.launch(k.hpgm_zcat_bal_bwd, grid1(N * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.start.ptr, self.zcat_marg.ptr, inv_segs, self.sched.z_cat_bal / nf, self.dqz.ptr, ci(N), ci(dz) });
+            }
+        } else try dev.launch(k.hpgm_zhat_bwd, grid1(N * dz, 256), .{ 256, 1, 1 }, 0, .{ self.qz.ptr, t(P, lay.b_qz).ptr, self.eps.ptr, self.dzhat.ptr, self.dqz.ptr, ci(N), ci(dz) });
         try dev.gemm(true, false, 1, zpd, N, 1, self.ones, self.dqz, 0, t(G, lay.b_qz));
         try dev.gemm(true, false, d, zpd, N, 1, self.xz, self.dqz, 0, t(G, lay.w_qz));
         try dev.gemm(false, true, N, d, zpd, 1, self.dqz, t(P, lay.w_qz), 0, tmp);
@@ -719,6 +726,10 @@ test "HPGM GPU loss and gradients match the CPU reference (categorical z_cat, B-
     try gpuCheck(.{ .z_cat = true, .strict = true });
 }
 
+test "HPGM GPU loss and gradients match the CPU reference (categorical z_cat + z_cat_bal)" {
+    try gpuCheck(.{ .z_cat = true, .z_cat_bal = 0.6 });
+}
+
 fn gpuCheck(vr: ref_hpgm.Variant) !void {
     const gpa = testing.allocator;
     var dev = try gpu.testDevice();
@@ -768,7 +779,7 @@ fn gpuCheck(vr: ref_hpgm.Variant) !void {
         a.* = @floatCast(b.*);
         b.* = a.*;
     }
-    const sched: hc.Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7, .freeze_boundaries = vr.freeze, .rate_mu = -0.3 };
+    const sched: hc.Schedule = .{ .beta_m = 0.7, .beta_z = 0.9, .free_bits = 0, .tau = 0.7, .freeze_boundaries = vr.freeze, .rate_mu = -0.3, .z_cat_bal = vr.z_cat_bal };
 
     var r = ref_hpgm.RefHpgm.init(gpa, c, lay, B, T);
     defer r.deinit();

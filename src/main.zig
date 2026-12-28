@@ -203,7 +203,7 @@ const usage =
     \\         --lookahead K (boundary posterior lookahead, 1) --z-lookahead K (latent posterior, 8)
     \\         --kl-warmup F (fraction of steps, 0.1) --free-bits X (nats per segment in warm-up, 0)
     \\         --free-bits-end X (persistent minimum-rate floor after kl-warmup, default 0)
-    \\         --z-cat (discrete categorical segment latent of size --d-z via Gumbel-Softmax ST)
+    \\         --z-cat (discrete categorical segment latent of size --d-z via Gumbel-Softmax ST)  --z-cat-bal W (marginal codebook balance, 0)
     \\         --tau-start X --tau-end X (Concrete temperature, 1.0 -> 0.3) --beta-m X (1) --beta-z X (1)
     \\         --boundary-warmup F (fraction of steps over which beta_m rises from 0, default 0)
     \\         --boundary-freeze F (warm start: posterior boundaries frozen for this fraction, 0)
@@ -299,6 +299,7 @@ const Args = struct {
     free_bits: f32 = 0,
     free_bits_end: f32 = 0,
     z_cat: bool = false,
+    z_cat_bal: f32 = 0,
     tau_start: f32 = 1.0,
     tau_end: f32 = 0.3,
     beta_m: f32 = 1,
@@ -874,6 +875,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.boundary_warmup = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--sf-horizon")) {
             a.sf_horizon = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--z-cat-bal")) {
+            a.z_cat_bal = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--oracle-until")) {
             a.oracle_until = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--oracle-level")) {
@@ -1367,7 +1370,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .enc_window = args.window,
                 .mid_window = args.mid_window,
                 .dec2_window = args.dec2_window,
-                .dec_window = args.window,
+                .dec_window = args.dec_window orelse args.window,
                 .n_max = args.n_max,
                 .n_max2 = args.n_max2,
                 .target_ratio = args.target_ratio,
@@ -1458,6 +1461,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .release_over = args.release_over,
                 .sf_horizon = args.sf_horizon,
                 .sf_no_fb_tax = args.sf_no_fb_tax,
+                .z_cat_bal = args.z_cat_bal,
                 .beta_z = args.beta_z,
             },
         }, out);

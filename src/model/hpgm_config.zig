@@ -159,6 +159,10 @@ pub const Schedule = struct {
     /// boundary reward `hpgm_train_cost` (while keeping `free_bits` active on `q(z)/p(z)` KL gradients),
     /// preventing the per-segment floor tax from pushing segments to `n_max` on long-range `doclex16`.
     sf_no_fb_tax: bool = false,
+    /// N44b batch-marginal codebook load-balancing weight for `--z-cat` (0 = off): adds
+    /// `z_cat_bal * (segments / N) * sum_k (q_bar_k + eps) log(K * (q_bar_k + eps))` into `dQZ`
+    /// only (boundary-neutral, excluded from reported ELBO and SF boundary reward).
+    z_cat_bal: f32 = 0,
 };
 
 pub const Layout = struct {

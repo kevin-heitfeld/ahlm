@@ -417,7 +417,15 @@ Passing `sf_fb = 0.0` to `hpgm_train_cost` while keeping `free_bits = 0.25` acti
 | `n42-d32-bdet2-l1fm` *(`16`-bank L1 FM, `wl1 = 0.002`)* | 0.016 | 1.7110 | +0.3819 | 1.5897 / 1.8670 | **0.395** / 0.397 | **1.1 %** | **0.124** |
 | **`n42b-d32-bdet2-l1fm64` *(`64`-bank L1 FM, `wl1 = 0, bb = −1`)*** | **0.115** | **1.7095** | **+0.3803** | **1.5883** / 1.8643 | 0.232 / **0.558** | 4.4 % | 0.068 *(0.187 off −1)* |
 
-Adding `O(Tc1)` routed `FastMem` between `dechunk2` and `dec2` improves 2-level `B-det` to **1.7095 BPB** (−0.0055 vs baseline `L = 2`) and dramatically stabilizes L1/L2 chunking (1-byte chunks `37.1% → 1.1–4.4%`, offset-`−1` L1 Syl F1 **0.558**, Motif F1 **0.338**). Removing step-0 `write_l1` unlocked active memory writes (`β̄ = 0.016 → 0.115`), while showing that breaking `body_recur_far` (`1.864` vs `1.485`) across `~8,400` L1 chunks inside a single document from scratch still requires a short-to-long intra-document reset curriculum.
+Adding `O(Tc1)` routed `FastMem` between `dechunk2` and `dec2` improves 2-level `B-det` to **1.7095 BPB** (−0.0055 vs baseline `L = 2`) and dramatically stabilizes L1/L2 chunking (1-byte chunks `37.1% → 1.1–4.4%`, offset-`−1` L1 Syl F1 **0.558**, Motif F1 **0.338**). Removing step-0 `write_l1` unlocked active memory writes (`β̄ = 0.016 → 0.115`), motivating the N44 test below.
+
+### 4.7 N44: Real `16–32 KiB` Natural Text (PG-19 Books & Python Code) and Intra-Document Curriculum
+
+Full controlled results (15 runs on Colab L4, `--fp16`, `d = 256, H = 8, ff = 1024`, eff. batch 4, repo/book-disjoint `16 KiB` & `32 KiB` PG-19 books and Python code) live in [persistent_learning_n44.md](persistent_learning_n44.md). Headline outcomes:
+
+1. **Unsupervised discrete HPGM (`--z-cat`, `K = 64`, `--sf-no-fb-tax`, `--free-bits-end 0.25`) beats `B-det` and `Flat W = 256` on real `16 KiB` PG-19 English books at lower compute:** `n44-books16-hpgm-cat64` reaches **`1.6148` ELBO** (`−0.0609` BPB vs `B-det 1.6757`, `−0.0615` BPB vs `Flat W = 256 1.6763`; `IWAE64 = 1.6339` vs `1.6363` ELBO on 16-doc subset) at **`4.93 MFLOP/B`** (`−9%` vs `B-det`, `−26%` vs `Flat`), winning on **every byte class** (`body_recur_far 1.8525` vs `1.9126`), maintaining **`4.69 B/seg` (`0.0%` forced)** with **`84.3%` unsupervised English word-end F1** (offset `−1`), active latents (`R_z = 0.0810`, `Δ₁ᶻ = +0.3053`), and `100%` valid UTF-8 prior-sampled prose/verse. Codebook diagnostics reveal MAP argmax skew (`code 53 = 99.69%`, `3/64` MAP codes) despite active stochastic `R_z`, pointing to a batch-marginal codebook diversity regularizer; on low-entropy `16 KiB` Python code, unconstrained `--target-rate 0` shrank segments to `1.22 B/seg` (`17.39 MFLOP/B`), requiring `--target-rate 0.25` for a FLOP-matched code run.
+2. **Granularity matching confirmed on BOTH real `32 KiB` natural corpora (`L = 2` beats `L = 1`):** Unlike synthetic `doclex32` (`~4.4 B` motifs), on real `32 KiB` PG-19 books **`n44-books32-bdet2-l1fm64-curric`** (`5.13 MFLOP/B`, `3.32 B/c1`, `12.8 B/c2`) beats `L = 1` `bdet1` (`1.6240` vs `1.6345` at `−25%` FLOPs) and **beats `Flat W = 1024` (`7.47 MFLOP/B`) on `body_recur_far` (`1.8522` vs `1.8711`, `−0.0189` BPB) at `−31%` fewer FLOPs**, with `L2` aligning to paragraph breaks (`16.3%` F1 = `8.6×` chance). On `32 KiB` Python code, pure **`n44-code32-bdet2`** (`5.04 MFLOP/B`, `3.19 B/c1`, `15.3 B/c2`) beats `L = 1` `bdet1` by **`−0.0987` BPB (`1.0853` vs `1.1840`)** and beats `Flat W = 256` on both `recur_near` (`0.9375` vs `1.0265`) and `recur_far` (`1.6041` vs `1.6116`) at `−25%` fewer FLOPs (`L1` token-end F1 `58.9%`, `L2` `def`/`class` recall `59.4%` = `8.2×` chance), while class breakdowns trace `Flat W = 1024`'s code edge (`0.8934`) directly to local byte-level copy (`recur_near 0.4050` with `256 B/layer` vs `bdet2`'s `dec_window = 31`).
+3. **Late-LR intra-document `FastMem` reset curriculum cleanly falsified:** Annealing `intra_reset` `256 → 4096 → 0` at step `10k / 12k` (when cosine LR was `16%` of peak, without decay/sparsity) slightly trailed no-curriculum N42b on `doclex32` (`1.7129` vs `1.7095`, `far 1.8685` vs `1.8643`) and trailed pure `L = 2` on `code32` (`1.1036` vs `1.0853`).
 
 ## 5. Diagnostics
 
@@ -518,21 +526,10 @@ reflects the source: content beyond the next motif depends on the past only thro
 
 ## 8. Open questions
 
-- **Preventing continuous-latent collapse (`R_z > 0`) under learned boundaries — SOLVED on both `ambiguous` (`--free-bits-end 0.25`, 3/3 seeds) and 16 KiB `doclex16` (`--sf-no-fb-tax`, N42):**
-  holding a persistent `0.25 nat/segment` floor sustains `R_z = 0.1168 ± 0.0036` bits/byte
-  (`Δ₁ᶻ = +0.312 ± 0.018`), passes Gate G1 (`IWAE K = 64 = 1.3130 ± 0.0002` vs B-det `1.31394`)
-  across all 3 seeds, cures `B-strict` collapse, and with discrete categorical codes (`--z-cat`)
-  achieves `1.3088` bits/byte unconditional prior generation. On 16 KiB `doclex16`, adding
-  `--sf-no-fb-tax` removes the per-segment floor slack from the SF boundary reward, restoring
-  `4.75 B/seg` (`2.3%` forced, Syl F1 `0.406`, `R_z = 0.1199`, `Δ₁ᶻ = +0.289`) and reaching
-  **`IWAE K = 64 = 1.6980`** (new HPGM record on `doclex16`).
-- **Granularity matching in multi-level (`L = 2`) chunk hierarchies:** 1-level `B-det` (`~4 B/chunk`)
-  beats every flat baseline on both 16 KiB `doclex16` and 32 KiB `doclex32` at lower compute,
-  whereas 2-level `B-det` (`4×4 ≈ 16 B/chunk2`) delivers the compute/throughput win (`4.80 MFLOP/B`,
-  faster than `Flat W = 256`) and improves to `1.7095` BPB (`L1` offset-`−1` Syl F1 `0.558`) when
-  paired with `64`-bank L1 `FastMem` (`n42b-d32-bdet2-l1fm64`, `β̄ = 0.115`). Breaking `body_recur_far`
-  (`1.864 → 1.485`) across 8,400 L1 chunks inside single-document training remains an open credit-assignment
-  problem (likely needing an intra-document reset curriculum).
+- **Preventing latent collapse (`R_z > 0`) under learned boundaries — SOLVED on `ambiguous`, `doclex16` (N42), AND real `16 KiB` PG-19 English books (N44):**
+  with `--free-bits-end 0.25 --sf-no-fb-tax --z-cat`, unsupervised HPGM passes Gate G1 on `ambiguous` (`1.3130 ± 0.0002` IWAE), sets a new `doclex16` record (`1.6980` IWAE at `4.75 B/seg`), and **beats both `B-det` (`−0.0609` BPB) and `Flat W = 256` (`−0.0615` BPB) on real `16 KiB` PG-19 books at `4.93 MFLOP/B`** (`84.3%` unsupervised English word-end F1, `R_z = 0.0810`, `Δ₁ᶻ = +0.3053`). Remaining open sub-problems: batch-marginal codebook load-balancing to cure MAP argmax skew (`3/64` codes) and `--target-rate 0.25` for FLOP-matched HPGM on low-entropy Python code.
+- **Granularity matching in multi-level (`L = 2`) chunk hierarchies — CONFIRMED on real `32 KiB` natural books & code (N44):**
+  `L = 2` `B-det` (`~3.2 B/c1`, `~13–15 B/c2`) beats `L = 1` on both real `32 KiB` PG-19 books (`1.6240` vs `1.6345`; beats `Flat W = 1024` on `far_recur` `1.8522` vs `1.8711` at `−31%` FLOPs) and real `32 KiB` Python code (`1.0853` vs `1.1840`, `−0.0987` BPB, beating `Flat W = 256` on both `near` and `far` at `−25%` FLOPs). Remaining open sub-problems: widening `dec_window` (`31 → 128`) to match `Flat W = 1024`'s local `≤ 256 B` code copying, and testing early-annealed + decaying single-doc `FastMem` (since late-LR `10k/12k` `intra_reset` curriculum without decay was cleanly falsified on `doclex32` and `code32`).
 
 ## 9. Reproduction
 

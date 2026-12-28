@@ -431,7 +431,22 @@ pub const RefHpgm = struct {
         }
         self.last = .{ .mend = mend, .lq = lq, .lp = lp, .kl = kl, .logits = logits, .mu_q = mu_q };
         const res: Result = .{
-            .loss = (ce + sched.beta_m * klb + sched.beta_z * klz_eff + sched.rate_mu * qsum) / nf,
+            .loss = (ce + sched.beta_m * klb + sched.beta_z * klz_eff + sched.rate_mu * qsum) / nf + blk_bal: {
+                if (!c.z_cat or sched.z_cat_bal <= 0 or segments == 0) break :blk_bal @as(f64, 0);
+                var marg: [256]f64 = @splat(0);
+                for (0..B) |b| for (0..kcount[b]) |j| {
+                    const i = b * T + starts[b * T + j];
+                    for (0..dz) |f| marg[f] += mu_q[i * dz + f];
+                };
+                const inv_s: f64 = 1.0 / @as(f64, @floatFromInt(segments));
+                const kf: f64 = @floatFromInt(dz);
+                var bal: f64 = 0;
+                for (0..dz) |f| {
+                    const qb = marg[f] * inv_s + 1e-7;
+                    bal += qb * @log(kf * qb);
+                }
+                break :blk_bal @as(f64, sched.z_cat_bal) * @as(f64, @floatFromInt(segments)) * bal / nf;
+            },
             .ce = ce / nf,
             .klb = klb / nf,
             .klz = klz / nf,
@@ -640,6 +655,23 @@ pub const RefHpgm = struct {
                     for (0..dz) |f| dot += y_cat[i * dz + f] * dzhat[i * dz + f];
                     for (0..dz) |f| dQZ[i * dz + f] += (y_cat[i * dz + f] / tau) * (dzhat[i * dz + f] - dot);
                 }
+                if (sched.z_cat_bal > 0 and segments > 0) {
+                    var marg: [256]f64 = @splat(0);
+                    for (0..B) |b| for (0..kcount[b]) |j| {
+                        const i = b * T + starts[b * T + j];
+                        for (0..dz) |f| marg[f] += mu_q[i * dz + f];
+                    };
+                    const inv_s: f64 = 1.0 / @as(f64, @floatFromInt(segments));
+                    const bscale: f64 = @as(f64, sched.z_cat_bal) / nf;
+                    var lg: [256]f64 = @splat(0);
+                    for (0..dz) |f| lg[f] = @log(marg[f] * inv_s + 1e-7);
+                    for (0..B) |b| for (0..kcount[b]) |j| {
+                        const i = b * T + starts[b * T + j];
+                        var dot: f64 = 0;
+                        for (0..dz) |f| dot += mu_q[i * dz + f] * lg[f];
+                        for (0..dz) |f| dQZ[i * dz + f] += bscale * mu_q[i * dz + f] * (lg[f] - dot);
+                    };
+                }
             } else {
                 for (0..N * dz) |k| {
                     dmu_q[k] += dzhat[k];
@@ -818,12 +850,17 @@ test "HPGM reference gradients match finite differences (categorical z_cat, B-st
     try fdCheck(.{ .z_cat = true, .strict = true });
 }
 
+test "HPGM reference gradients match finite differences (categorical z_cat + z_cat_bal)" {
+    try fdCheck(.{ .z_cat = true, .z_cat_bal = 0.6 });
+}
+
 /// Variant switches of the gradient tests.
 pub const Variant = struct {
     strict: bool = false,
     pool_main: bool = false,
     pool_z: bool = false,
     z_cat: bool = false,
+    z_cat_bal: f32 = 0,
     dec_segment: ?u32 = null,
     dec_bytes: bool = true,
     freeze: bool = false,
@@ -861,7 +898,9 @@ fn fdCheck(vr: Variant) !void {
     var eps: [B * 13 * 4]f64 = undefined;
     if (vr.z_cat) testNoiseCat(&rng, &logi, &eps) else testNoise(&rng, &logi, &eps);
     const noise: Noise = .{ .logi = &logi, .eps = &eps };
-    const res = try r.lossAndGrad(params, &inputs, &targets, noise, test_sched, null, grad);
+    var sched = test_sched;
+    sched.z_cat_bal = vr.z_cat_bal;
+    const res = try r.lossAndGrad(params, &inputs, &targets, noise, sched, null, grad);
     try std.testing.expect(res.segments > B + 2 and res.segments < B * T - 2); // non-trivial segmentation
     try std.testing.expect(res.klb > 0 and res.klz > 0);
     const bnd0 = try gpa.dupe(u8, r.last.mend);
@@ -875,10 +914,10 @@ fn fdCheck(vr: Variant) !void {
             const old = params[i];
             const hstep = 1e-6;
             params[i] = old + hstep;
-            const lp = try r.lossAndGrad(params, &inputs, &targets, noise, test_sched, null, null);
+            const lp = try r.lossAndGrad(params, &inputs, &targets, noise, sched, null, null);
             const same_p = std.mem.eql(u8, bnd0, r.last.mend);
             params[i] = old - hstep;
-            const lm = try r.lossAndGrad(params, &inputs, &targets, noise, test_sched, null, null);
+            const lm = try r.lossAndGrad(params, &inputs, &targets, noise, sched, null, null);
             const same_m = std.mem.eql(u8, bnd0, r.last.mend);
             params[i] = old;
             if (!same_p or !same_m) {
