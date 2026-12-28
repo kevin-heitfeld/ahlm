@@ -431,6 +431,13 @@ Full controlled results (22 runs on Colab L4 — 15 N44 + 7 N44b — `--fp16`, `
    - **Python Code `32 KiB` (`n44b-code32-bdet2-dw128-mw64`):** Widening `--dec-window 128 --mid-window 64` drops val BPB **`−0.1148` BPB (`1.0853 → 0.9705`, best `0.9687`; `−0.2135` BPB vs `L = 1` `1.1840`, `−0.1135` BPB vs `Flat W = 256`)**, closing `60%` of the `Flat W = 1024` local copy gap (`near 0.938 → 0.652`, `far 1.604 → 1.555–1.558`) while **simultaneously reducing FLOPs (`5.04 → 4.86 MF/B`, `−35%` vs `Flat W = 1024`) and increasing throughput (`534 → 582 kB/s`)** as chunks grow (`3.19 → 4.03 B/c1`, `15.3 → 18.2 B/c2`).
 3. **Single-document `L1 FastMem` settled:** Late-LR decay-free `intra_reset` (`10k/12k`) was falsified (`1.7129` `doclex32`, `1.1036` `code32`); N44b's early-annealed (`4k/12k`) + `--mem-decay` + warmed-up `write_l1` sets a new `L = 2` `doclex32` record (**`1.7085`**, `far 1.8626`), confirming single-doc `FastMem` gives only `~−0.002` BPB over `L = 2` global attention.
 
+### 4.8 N45a: Causal Segment Mean-Pooling (`--pool-main`) in `B-det` (`L = 1` & `L = 2`)
+
+Full 6-run ablation lives in [persistent_learning_n45.md](persistent_learning_n45.md). Transferring HPGM's strictly causal segment mean-pooling into `B-det` yields two crisp results:
+
+1. **Clean Track 1 vs Track 2 attribution on `16 KiB` corpora:** On `16 KiB` Python code, `--pool-main` slashes `L = 1` `B-det` by **`−0.521` BPB (`1.4523 → 0.9315`, `far_recur 1.9817 → 1.0214`, `gen ref BPB 2.0211 → 1.6619` at `100%` UTF-8)** (adapting to `2.23 B/c1`, `8.37 MF/B`), proving boundary-only gathering (`h[a_j]`) was `B-det`'s main code bottleneck. By contrast, on `16 KiB` PG-19 books, `--pool-main` moves `B-det` by only `−0.002` BPB (`1.6757 → 1.6737`, though improving `gen ref BPB` by `−0.079` to `1.9171`), **proving `97%` of balanced discrete HPGM's `−0.069` BPB (`−0.095` `far_recur`) victory on English prose (`1.6066` at `4.80 MF/B`) comes genuinely from learned semi-Markov boundaries + `64/64` discrete segment latents**.
+2. **All-time `32 KiB` code Pareto frontier (`L = 2`):** On `code32`, `--pool-main` improves `L = 2` by `−0.020` to `−0.022` BPB at every window; **`n45a-code32-bdet2-dw256-mw64-pool`** reaches **`0.9076` (best `0.9058`, `−0.276` vs `L = 1`)** — within `0.013` BPB of `Flat W = 1024` (`0.8934`) while **beating `Flat W = 1024` on `far_recur` (`1.5363` vs `1.5393`; `1.5252` at `dw=128`), using `−33.5%` fewer FLOPs (`4.97` vs `7.47 MF/B`), and running `+7.3%` faster (`587` vs `547 kB/s`)**. On `books32`, dual-level L1+L2 pooling slightly blurs prose (`1.6058 → 1.6134`), pointing to L1-only or gated `pool + h[a_j]` for unified code+prose scaling.
+
 ## 5. Diagnostics
 
 ### 5.1 Learned chunks do not follow the source's segments
