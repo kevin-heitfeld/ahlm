@@ -136,6 +136,24 @@ def _load_enwiki_disjoint(
     return chunked
 
 
+def _hf_parquet_urls_robust(dataset_id: str, split: str = "train") -> list[tuple[str, str]]:
+    """Query HuggingFace Parquet URLs with datasets-server -> hub API fallback."""
+    try:
+        return bw._hf_parquet_urls(dataset_id, split=split)
+    except Exception as e:
+        print(f"  datasets-server lookup for {dataset_id}/{split} failed ({e}); trying hub parquet API...")
+    import urllib.request
+
+    api2 = f"https://huggingface.co/api/datasets/{dataset_id}/parquet"
+    with urllib.request.urlopen(api2, timeout=30) as resp:
+        info = json.loads(resp.read().decode("utf-8"))
+    # info may be {config: {split: [urls]}}
+    for _, splits in info.items():
+        if isinstance(splits, dict) and split in splits and splits[split]:
+            return [(f"{split}_{i:04d}.parquet", u) for i, u in enumerate(splits[split])]
+    raise RuntimeError(f"No parquet URLs found for {dataset_id}/{split}")
+
+
 def _load_ood_disjoint(
     source: str,
     cache_dir: Path,
@@ -173,7 +191,7 @@ def _load_ood_disjoint(
     }[source]
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    pq_list = bw._hf_parquet_urls(cfg["dataset"], split="train")
+    pq_list = _hf_parquet_urls_robust(cfg["dataset"], split="train")
     n_sh = len(pq_list)
     if n_sh <= 1:
         skip_rows = 2000
@@ -328,14 +346,14 @@ def _load_multilingual_disjoint(
 
 def _load_squad_train_worlds(cache_dir: Path, rng: random.Random) -> list[tuple[str, list[bytes]]]:
     """Build `[intro=Title+passage, later=Q&A pairs]` worlds strictly from SQuAD `train`."""
-    articles = qa31.load_squad_split("train", cache_dir)
+    articles = qa31.load_squad_grouped("train", cache_dir)
     worlds: list[tuple[str, list[bytes]]] = []
     for title, paras in articles:
         for ctx, qas in paras:
             if not qas or len(ctx) < 120:
                 continue
             intro_str = f"Title: {title}\n{ctx}\n"
-            # Format 1..4 Q&A pairs as the follow-up document (matches N31/N38 QA format)
+            # Format 1..6 Q&A pairs as the follow-up document (matches N31/N38 QA format)
             qa_lines = [f"Title: {title}\n"]
             for q, a in qas[:6]:
                 qa_lines.append(f"Question: {q}\nAnswer: {a}\n\n")
@@ -369,9 +387,9 @@ def _load_hotpot_train_worlds(cache_dir: Path, rng: random.Random, max_items: in
                 item = mh36._extract_hotpot_pair(row, max_sup_byte=900)
                 if item is None:
                     continue
-                t0, p0_s = item["t0"], item["p0"]
-                t1, p1_s = item["t1"], item["p1"]
-                q, a = item["q"], item["a"]
+                t0, p0_s = item["hop1_title"], item["hop1_text"]
+                t1, p1_s = item["hop2_title"], item["hop2_text"]
+                q, a = item["question"], item["answer"]
                 intro_str = f"Title: {t0}\n{p0_s}\n\nTitle: {t1}\n{p1_s}\n"
                 later_str = f"Question: {q}\nAnswer: {a}\n\nTitle: {t0}\nTitle: {t1}\n"
                 p0 = _pad_or_trim_utf8(intro_str.encode("utf-8", errors="ignore"), PAYLOAD_LEN)

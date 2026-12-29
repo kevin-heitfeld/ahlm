@@ -187,9 +187,17 @@ N46_MOE="--moe-experts 256 --moe-topk 2 --moe-dff 160 --moe-bal 0.01 --moe-bal-e
 if [ ! -f "$DRIVE_RUNS/$M_N46/summary.json" ]; then
     if [ ! -f data/nt-n46-multimix/summary.json ]; then
         echo "building data/nt-n46-multimix ($N46_TRAIN_WINS windows, 10 domains + 6 scripts + QA) $(date +%H:%M:%S)"
-        python3 scripts/build_n46_multimix.py --out data/nt-n46-multimix \
+        if ! python3 scripts/build_n46_multimix.py --out data/nt-n46-multimix \
             --enwiki-cache "$ENWIKI_CACHE" --ood-cache "$OOD_CACHE" \
-            --train-windows "$N46_TRAIN_WINS" --val-pairs 256 --ctx-prob 0.85 --data-seed 46 || exit 1
+            --train-windows "$N46_TRAIN_WINS" --val-pairs 256 --ctx-prob 0.85 --data-seed 46 \
+            > runs/n46-build-data.log 2>&1; then
+            echo "FAIL build_n46_multimix.py:"
+            tail -40 runs/n46-build-data.log
+            cp runs/n46-build-data.log "$DRIVE_RUNS/" 2>/dev/null || true
+            exit 1
+        fi
+        tail -20 runs/n46-build-data.log
+        cp runs/n46-build-data.log "$DRIVE_RUNS/" 2>/dev/null || true
     fi
     run_meta "$M_N46" \
         --data data/nt-n46-multimix \
