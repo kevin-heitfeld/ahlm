@@ -60,9 +60,9 @@ pub const Config = struct {
             (c.context == null or c.context.? >= 1) and (c.layer_window == null or c.layer_window.? >= 1) and c.d_model % 4 == 0;
         if (!ok) return error.InvalidConfig;
         try c.aux.validate();
-        if (c.aux.enabled() and (c.n_layers < 2 or c.d_model > 512)) return error.InvalidConfig;
+        if (c.aux.enabled() and (c.n_layers < 2 or c.d_model > 1024)) return error.InvalidConfig;
         try c.mem.validate();
-        if (c.mem.enabled() and (c.n_layers < 2 or c.d_model > 512 or c.mem.insertAfter(c.n_layers) == 0 or c.mem.insertAfter(c.n_layers) >= c.n_layers)) return error.InvalidConfig;
+        if (c.mem.enabled() and (c.n_layers < 2 or c.d_model > 1024 or c.mem.insertAfter(c.n_layers) == 0 or c.mem.insertAfter(c.n_layers) >= c.n_layers)) return error.InvalidConfig;
     }
 };
 

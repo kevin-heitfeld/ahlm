@@ -2716,3 +2716,126 @@ test "B-det N42: ChunkUtf8Adapter locks ASCII at zero drift, matches KV decode, 
     try testing.expectEqual(@as(u64, 1), ca.step);
     for (0..3) |c0| for (0..3) |c1| try testing.expectEqual(@as(f32, 0.0), ca.bias_h[c0 * 16 + c1]);
 }
+
+test "B-det N46: d_model=768 pool_gate + dec_window matches f64 CPU reference and FP16 FastMem+SlowMoE+KvCache" {
+    // 1. Exact GPU-vs-CPU parity at d_model=768 (exercises new d<=1024 RMSNorm fwd/bwd fast paths + pool_gate + dec_window)
+    const c_ref: bc.BdetConfig = .{
+        .d_model = 768,
+        .n_heads = 12,
+        .d_ff = 1536,
+        .enc_layers = 1,
+        .main_layers = 1,
+        .dec_layers = 1,
+        .enc_window = 5,
+        .dec_window = 11,
+        .n_max = 4,
+        .target_ratio = 3.0,
+        .ratio_weight = 0.03,
+        .pool_gate = true,
+        .seq_len = 16,
+    };
+    try compareWithReference(c_ref);
+
+    // 2. Unified N46 stack (d=768, H=12, pool_gate, dec_window, FastMem, SlowMoE, FP16 TC):
+    //    verify forward/backward/scoped backwardEx + KvCache decode parity + 1536d lo_hi embed extraction.
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setFp16Tc(true);
+
+    const c: bc.BdetConfig = .{
+        .d_model = 768,
+        .n_heads = 12,
+        .d_ff = 1536,
+        .enc_layers = 1,
+        .main_layers = 2,
+        .dec_layers = 1,
+        .enc_window = 5,
+        .dec_window = 11,
+        .n_max = 4,
+        .target_ratio = 3.0,
+        .ratio_weight = 0.03,
+        .pool_gate = true,
+        .seq_len = 16,
+        .mem = .{ .heads = 4, .d_k = 8, .d_v = 4, .topk = 2, .layer = 1 },
+        .moe = .{ .experts = 4, .topk = 2, .d_exp = 32, .topic_ema = 0.2 },
+    };
+    var model = try Model.init(gpa, &dev, c, 2);
+    defer model.deinit();
+    const p = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p);
+    model.initParams(p, 46);
+    // Give pool_g1 non-zero per-channel variation so both pooled and boundary paths are exercised
+    for (0..c.d_model) |fi| p[model.lay.pool_g1.off + fi] = @as(f32, @floatFromInt(@as(i32, @intCast(fi % 7)) - 3)) * 0.25;
+    try model.setParams(p);
+
+    var in_b: [32]i32 = undefined;
+    var tg_b: [32]i32 = undefined;
+    const sample = "def fib(n): return n if n < 2!! ";
+    for (0..2) |b| {
+        in_b[b * 16] = 256;
+        for (0..16) |t_i| {
+            const ch = sample[b * 16 + t_i];
+            tg_b[b * 16 + t_i] = ch;
+            if (t_i + 1 < 16) in_b[b * 16 + t_i + 1] = ch;
+        }
+    }
+
+    // Full forward + backward + scoped .main_moe backward
+    try model.resetMem();
+    model.setShape(2, 16);
+    model.setMemMode(2, 16, true);
+    try model.setBatch(&in_b, &tg_b);
+    try model.forward(true);
+    try model.backward();
+    const grads = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(grads);
+    try model.getGrads(grads);
+    var g_norm_sq: f64 = 0;
+    for (grads) |gv| {
+        try testing.expect(std.math.isFinite(gv));
+        g_norm_sq += @as(f64, gv) * @as(f64, gv);
+    }
+    try testing.expect(g_norm_sq > 1e-6);
+
+    try model.resetMem();
+    try model.forward(true);
+    try model.backwardEx(.main_moe, false);
+
+    // Step-by-step KvCache parity at d=768 (M=0, FP16 TC)
+    try model.resetMem();
+    model.setShape(1, 16);
+    model.setMemMode(1, 16, false);
+    try model.setBatch(in_b[0..16], tg_b[0..16]);
+    try model.forward(false);
+    var logits_full: [16 * 256]f32 = undefined;
+    try dev.download(f32, &logits_full, model.logits.slice(0, 16 * 256));
+
+    var kv = try KvCache.init(gpa, &dev, &model, 1, 16);
+    defer kv.deinit();
+    var logits_step: [256]f32 = undefined;
+    for (0..16) |pos| {
+        var tok = [_]i32{in_b[pos]};
+        try model.forwardDecodeStep(&kv, 1, pos, &tok, false);
+        try dev.download(f32, &logits_step, model.logits.slice(0, 256));
+        for (0..256) |v| {
+            try testing.expectApproxEqAbs(logits_full[pos * 256 + v], logits_step[v], 2e-2);
+        }
+    }
+
+    // 1536d lo_hi embedding extraction + top-chunk embeddings at d=768
+    const emb_lohi = try gpa.alloc(f32, 2 * c.d_model);
+    defer gpa.free(emb_lohi);
+    try model.extractEmbedMode("def fib(n): return n", 2, emb_lohi);
+    var e_norm: f64 = 0;
+    for (emb_lohi) |ev| {
+        try testing.expect(std.math.isFinite(ev));
+        e_norm += @as(f64, ev) * @as(f64, ev);
+    }
+    try testing.expect(e_norm > 1e-4);
+
+    const mv_vecs = try gpa.alloc(f32, 4 * 2 * c.d_model);
+    defer gpa.free(mv_vecs);
+    const k_got = try model.extractTopChunkEmbeds("def fib(n): return n", 2, 4, mv_vecs);
+    try testing.expect(k_got >= 1);
+}

@@ -205,9 +205,9 @@ pub fn refLoss(c: AuxConfig, heads: [max_horizons]Tensor, params: []const f64, g
     if (nh == 0) return 0;
     const w: f64 = c.lossWeight();
     var total: f64 = 0;
-    var pbuf: [512]f64 = undefined;
-    var dp: [512]f64 = undefined;
-    std.debug.assert(d <= 512);
+    var pbuf: [1024]f64 = undefined;
+    var dp: [1024]f64 = undefined;
+    std.debug.assert(d <= 1024);
     for (0..nh) |h| {
         const k: usize = c.horizons[h];
         const W = params[heads[h].off..][0 .. d * d];

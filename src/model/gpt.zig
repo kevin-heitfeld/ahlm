@@ -70,7 +70,7 @@ pub const Model = struct {
 
     pub fn init(gpa: std.mem.Allocator, dev: *Device, c: Config, B: usize) !Model {
         try c.validate();
-        if (c.d_model > 512) return error.InvalidConfig; // rmsnorm_bwd register budget
+        if (c.d_model > 1024) return error.InvalidConfig; // rmsnorm_bwd register/shared budget
         var self: Model = undefined;
         self.gpa = gpa;
         self.dev = dev;

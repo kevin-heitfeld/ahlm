@@ -66,7 +66,7 @@ extern "C" __global__ void embed_bwd(const int* idx, const float* dx, float* dE,
 
 // ---------------------------------------------------------------- RMSNorm
 
-// One warp per row. Register-cached float4 path for d % 4 == 0 && d <= 512 (zero second read of x).
+// One warp per row. Register-cached float4 paths for d % 4 == 0 && d <= 1024 (zero second read of x).
 extern "C" __global__ void rmsnorm_fwd(const float* x, const float* g, float* y, float* rstd, int N, int d, float eps) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
@@ -93,6 +93,35 @@ extern "C" __global__ void rmsnorm_fwd(const float* x, const float* g, float* y,
         float r = rsqrtf(s / (float)d + eps);
 #pragma unroll
         for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = xv[c];
+                float4 gv = g4[idx];
+                y4[idx] = make_float4(v.x * r * gv.x, v.y * r * gv.y, v.z * r * gv.z, v.w * r * gv.w);
+            }
+        }
+        if (lane == 0) rstd[warp] = r;
+        return;
+    } else if ((d & 3) == 0 && d <= 1024) {
+        int d4 = d >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        float4* y4 = reinterpret_cast<float4*>(yr);
+        float4 xv[8];
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = x4[idx];
+                xv[c] = v;
+                s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s = warp_sum(s);
+        float r = rsqrtf(s / (float)d + eps);
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
             int idx = lane + c * 32;
             if (idx < d4) {
                 float4 v = xv[c];
@@ -143,6 +172,39 @@ extern "C" __global__ void rmsnorm_res_fwd(const float* x_res, const float* delt
         float r = rsqrtf(s / (float)d + eps);
 #pragma unroll
         for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = xv[c];
+                float4 gv = g4[idx];
+                y4[idx] = make_float4(v.x * r * gv.x, v.y * r * gv.y, v.z * r * gv.z, v.w * r * gv.w);
+            }
+        }
+        if (lane == 0) rstd[warp] = r;
+        return;
+    } else if ((d & 3) == 0 && d <= 1024) {
+        int d4 = d >> 2;
+        const float4* xr4 = reinterpret_cast<const float4*>(x_res + off);
+        const float4* d4p = reinterpret_cast<const float4*>(delta + off);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        float4* xo4 = reinterpret_cast<float4*>(x_out + off);
+        float4* y4 = reinterpret_cast<float4*>(y + off);
+        float4 xv[8];
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 a = xr4[idx], b = d4p[idx];
+                float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+                xo4[idx] = v;
+                xv[c] = v;
+                s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s = warp_sum(s);
+        float r = rsqrtf(s / (float)d + eps);
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
             int idx = lane + c * 32;
             if (idx < d4) {
                 float4 v = xv[c];
@@ -208,6 +270,38 @@ extern "C" __global__ void rmsnorm_fwd_f16(const float* x, const float* g, unsig
         }
         if (lane == 0) rstd[warp] = r;
         return;
+    } else if ((d & 3) == 0 && d <= 1024) {
+        int d4 = d >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        uint2* y4 = reinterpret_cast<uint2*>(yr);
+        float4 xv[8];
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = x4[idx];
+                xv[c] = v;
+                s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s = warp_sum(s);
+        float r = rsqrtf(s / (float)d + eps);
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = xv[c];
+                float4 gv = g4[idx];
+                uint2 out;
+                out.x = pack_f16x2(v.x * r * gv.x, v.y * r * gv.y);
+                out.y = pack_f16x2(v.z * r * gv.z, v.w * r * gv.w);
+                y4[idx] = out;
+            }
+        }
+        if (lane == 0) rstd[warp] = r;
+        return;
     }
     float s = 0.f;
     for (int i = lane; i < d; i += 32) s += xr[i] * xr[i];
@@ -248,6 +342,42 @@ extern "C" __global__ void rmsnorm_res_fwd_f16(const float* x_res, const float* 
         float r = rsqrtf(s / (float)d + eps);
 #pragma unroll
         for (int c = 0; c < 4; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = xv[c];
+                float4 gv = g4[idx];
+                uint2 out;
+                out.x = pack_f16x2(v.x * r * gv.x, v.y * r * gv.y);
+                out.y = pack_f16x2(v.z * r * gv.z, v.w * r * gv.w);
+                y4[idx] = out;
+            }
+        }
+        if (lane == 0) rstd[warp] = r;
+        return;
+    } else if ((d & 3) == 0 && d <= 1024) {
+        int d4 = d >> 2;
+        const float4* xr4 = reinterpret_cast<const float4*>(x_res + off);
+        const float4* d4p = reinterpret_cast<const float4*>(delta + off);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        float4* xo4 = reinterpret_cast<float4*>(x_out + off);
+        uint2* y4 = reinterpret_cast<uint2*>(y16 + off);
+        float4 xv[8];
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 a = xr4[idx], b = d4p[idx];
+                float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+                xo4[idx] = v;
+                xv[c] = v;
+                s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s = warp_sum(s);
+        float r = rsqrtf(s / (float)d + eps);
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
             int idx = lane + c * 32;
             if (idx < d4) {
                 float4 v = xv[c];
@@ -323,6 +453,45 @@ extern "C" __global__ void rmsnorm_res_fwd_dual(const float* x_res, const float*
         }
         if (lane == 0) rstd[warp] = r;
         return;
+    } else if ((d & 3) == 0 && d <= 1024) {
+        int d4 = d >> 2;
+        const float4* xr4 = reinterpret_cast<const float4*>(x_res + off);
+        const float4* d4p = reinterpret_cast<const float4*>(delta + off);
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        float4* xo4 = reinterpret_cast<float4*>(x_out + off);
+        float4* y4 = reinterpret_cast<float4*>(y + off);
+        uint2* y16_4 = reinterpret_cast<uint2*>(y16 + off);
+        float4 xv[8];
+        float s = 0.f;
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 a = xr4[idx], b = d4p[idx];
+                float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+                xo4[idx] = v;
+                xv[c] = v;
+                s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s = warp_sum(s);
+        float r = rsqrtf(s / (float)d + eps);
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
+            int idx = lane + c * 32;
+            if (idx < d4) {
+                float4 v = xv[c];
+                float4 gv = g4[idx];
+                float4 o = make_float4(v.x * r * gv.x, v.y * r * gv.y, v.z * r * gv.z, v.w * r * gv.w);
+                y4[idx] = o;
+                uint2 o16;
+                o16.x = pack_f16x2(o.x, o.y);
+                o16.y = pack_f16x2(o.z, o.w);
+                y16_4[idx] = o16;
+            }
+        }
+        if (lane == 0) rstd[warp] = r;
+        return;
     }
     const float* xr = x_res + off;
     const float* dr = delta + off;
@@ -345,10 +514,10 @@ extern "C" __global__ void rmsnorm_res_fwd_dual(const float* x_res, const float*
     if (lane == 0) rstd[warp] = r;
 }
 
-// Warps stride over rows; per-lane partial dg in registers (d <= 32 * 16), block-reduced in
+// Warps stride over rows; per-lane partial dg in registers (d <= 32 * 32 = 1024), block-reduced in
 // shared memory, one atomicAdd per block and feature. dx is accumulated (dx += ...).
-// Register-cached float4 path for d % 4 == 0 && d <= 512 loads g once and avoids re-reading x, dy.
-#define RMS_MAXC 16
+// Register-cached float4 paths for d % 4 == 0 && d <= 1024 load g once and vectorize x, dy, dx.
+#define RMS_MAXC 32
 extern "C" __global__ void rmsnorm_bwd(const float* x, const float* g, const float* rstd, const float* dy,
                                        float* dx, float* dg, int N, int d) {
     extern __shared__ float sh[];  // [warps][d]
@@ -405,6 +574,66 @@ extern "C" __global__ void rmsnorm_bwd(const float* x, const float* g, const flo
             float4* sh4 = reinterpret_cast<float4*>(sh + w * d);
 #pragma unroll
             for (int c = 0; c < 4; c++) {
+                int idx = lane + c * 32;
+                if (idx < d4) sh4[idx] = pg4[c];
+            }
+            __syncthreads();
+            for (int i = threadIdx.x; i < d; i += blockDim.x) {
+                float s = 0.f;
+                for (int k = 0; k < nw; k++) s += sh[k * d + i];
+                atomicAdd(&dg[i], s);
+            }
+        }
+        return;
+    } else if ((d & 3) == 0 && d <= 1024) {
+        int d4 = d >> 2;
+        const float4* g4 = reinterpret_cast<const float4*>(g);
+        float4 gv[8];
+        float4 pg4[8];
+#pragma unroll
+        for (int c = 0; c < 8; c++) {
+            int idx = lane + c * 32;
+            gv[c] = idx < d4 ? g4[idx] : make_float4(0.f, 0.f, 0.f, 0.f);
+            pg4[c] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        for (int row = blockIdx.x * nw + w; row < N; row += gridDim.x * nw) {
+            long off = (long)row * d;
+            const float4* x4 = reinterpret_cast<const float4*>(x + off);
+            const float4* dy4 = reinterpret_cast<const float4*>(dy + off);
+            float4* dx4 = reinterpret_cast<float4*>(dx + off);
+            float r = rstd[row];
+            float dot = 0.f;
+#pragma unroll
+            for (int c = 0; c < 8; c++) {
+                int idx = lane + c * 32;
+                if (idx < d4) {
+                    float4 vx = x4[idx], vdy = dy4[idx], vg = gv[c];
+                    dot += vdy.x * vg.x * vx.x + vdy.y * vg.y * vx.y + vdy.z * vg.z * vx.z + vdy.w * vg.w * vx.w;
+                    pg4[c].x += vdy.x * vx.x * r;
+                    pg4[c].y += vdy.y * vx.y * r;
+                    pg4[c].z += vdy.z * vx.z * r;
+                    pg4[c].w += vdy.w * vx.w * r;
+                }
+            }
+            dot = warp_sum(dot);
+            float coef = r * r * r * dot / (float)d;
+#pragma unroll
+            for (int c = 0; c < 8; c++) {
+                int idx = lane + c * 32;
+                if (idx < d4) {
+                    float4 vx = x4[idx], vdy = dy4[idx], vg = gv[c], cur = dx4[idx];
+                    cur.x += r * vdy.x * vg.x - vx.x * coef;
+                    cur.y += r * vdy.y * vg.y - vx.y * coef;
+                    cur.z += r * vdy.z * vg.z - vx.z * coef;
+                    cur.w += r * vdy.w * vg.w - vx.w * coef;
+                    dx4[idx] = cur;
+                }
+            }
+        }
+        if (dg != nullptr) {
+            float4* sh4 = reinterpret_cast<float4*>(sh + w * d);
+#pragma unroll
+            for (int c = 0; c < 8; c++) {
                 int idx = lane + c * 32;
                 if (idx < d4) sh4[idx] = pg4[c];
             }

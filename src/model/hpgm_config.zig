@@ -120,7 +120,7 @@ pub const HpgmConfig = struct {
     pub fn validate(c: HpgmConfig) error{InvalidConfig}!void {
         const D = c.headDim();
         const dz_min: u32 = if (c.z_cat) 2 else 1;
-        const ok = c.n_heads > 0 and c.d_model % c.n_heads == 0 and (D == 32 or D == 64) and c.d_model <= 512 and
+        const ok = c.n_heads > 0 and c.d_model % c.n_heads == 0 and (D == 32 or D == 64) and c.d_model <= 1024 and
             c.enc_layers > 0 and c.post_layers > 0 and c.main_layers > 0 and c.dec_layers > 0 and
             c.enc_layers + c.post_layers + c.main_layers + c.dec_layers <= 64 and
             c.n_max >= 2 and c.n_max <= 256 and c.z_lookahead >= 1 and c.d_z >= dz_min and c.d_z <= 256 and c.d_hazard >= 1 and

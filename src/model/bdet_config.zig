@@ -90,7 +90,7 @@ pub const BdetConfig = struct {
     pub fn validate(c: BdetConfig) error{InvalidConfig}!void {
         const D = c.headDim();
         const total_layers = c.enc_layers + c.enc2_layers + c.main_layers + c.dec2_layers + c.dec_layers;
-        const ok = c.n_heads > 0 and c.d_model % c.n_heads == 0 and (D == 32 or D == 64) and c.d_model <= 512 and
+        const ok = c.n_heads > 0 and c.d_model % c.n_heads == 0 and (D == 32 or D == 64) and c.d_model <= 1024 and
             c.enc_layers > 0 and c.main_layers > 0 and c.dec_layers > 0 and c.n_max >= 1 and c.target_ratio > 1 and
             total_layers <= 64;
         if (!ok) return error.InvalidConfig;
