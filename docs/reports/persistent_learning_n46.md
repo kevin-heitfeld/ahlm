@@ -1,12 +1,12 @@
-# Persistent Learning N46 / N46b / N46c — Unified `460M` Next-Gen Multi-Domain Base (`d = 768`, `--pool-gate`, `--dec-window 128`, `H-MoE-256`)
+# Persistent Learning N46 / N46b / N46c / N46d — Unified `460M` Next-Gen Multi-Domain Base (`d = 768`, `--pool-gate`, `--dec-window 128`, `H-MoE-256`)
 
-> **Date:** 2026-12-30
+> **Date:** 2026-12-30 – 2026-12-31
 > **Base Checkpoints:**
 > - `n46-bdet768-pgate-hmoe256-multimix-144k` — `459.6M` params (`B-det 2/7/2`, `d = 768`, `H = 12`, `ff = 3072`, `--pool-gate`, `--dec-window 128`, `127 KB` routed `FastMem`, `6×256×2×160` hybrid-topic `SlowMoE`), trained `144,000` steps (`0.64` epochs, `2.36 GB` seen, `14.05 h` on 1× NVIDIA L4) on 12-domain / 6-script `nt-n46-multimix` to **`val = 0.98702` BPB**.
 > - `n46-multihop-sft-mix3k` — `3,000`-step elastic-anchored multi-task SFT (`lr = 2.5e-5`, `1,211 s`) to **`val = 0.19995` BPB** with **`+0.0001` BPB** held-out EnWiki drift (`1.1340 → 1.1341`).
-> **Universal Keyers & Controller:** `n46b-keyer-univ-doc/mv` (`1536 → 512 → 128`, `val_xpara R@1 31.6% / 20.0%`, `cal_thresh 0.693 / 0.667`), `n46c-keyer-univ-doc/mv` (`1536 → 384 → 128`), and `n46c-mem-ctrl` (`2,602` params, `~11 KB`, trained in `6.38 s` CPU).
-> **Commits:** `8073d70` (`d_model <= 1024` CUDA/Zig unlock + `build_n46_multimix.py`), `16b770b` (dataset builder QA/HotpotQA API fix), `38584ca` (`1024 → 2048` `keyer.zig` / `episodic.zig` fix for `1536d` `lo_hi` + N46b eval pack), `3affbd6` (N46c parallel `KvCache` prefill `forwardPrefillKv`, SIMD `keyer-train`, `--auto-contradict-surp-rel` & N46c polish pack).
-> **Job scripts:** [colab/jobs-n46-base464m.sh](../../colab/jobs-n46-base464m.sh), [colab/jobs-n46b-eval.sh](../../colab/jobs-n46b-eval.sh), [colab/jobs-n46c-polish.sh](../../colab/jobs-n46c-polish.sh).
+> **Universal Keyers & Controllers:** `n46b-keyer-univ-doc/mv` (`1536 → 512 → 128`, `val_xpara R@1 31.6% / 20.0%`, `cal_thresh 0.693 / 0.667`), `n46c-keyer-univ-doc/mv` (`1536 → 384 → 128`), `n46c-mem-ctrl`, and FP-calibrated **`n46d-mem-ctrl`** (`2,602` params, `~11 KB`, `6.37 s` CPU, `val top1 95.21%`, `ctrl_FP 6.25%`).
+> **Commits:** `8073d70` (`d_model <= 1024` CUDA/Zig unlock + `build_n46_multimix.py`), `16b770b` (dataset builder QA/HotpotQA API fix), `38584ca` (`1024 → 2048` `keyer.zig` / `episodic.zig` fix for `1536d` `lo_hi` + N46b eval pack), `3affbd6` (N46c parallel `KvCache` prefill `forwardPrefillKv`, SIMD `keyer-train`, `--auto-contradict-surp-rel` & N46c polish pack), `357c9f4` (N46d active-expert fused SlowMoE optimizer+clip+zero, FP-calibrated `MemController` fallback & N46d polish pack).
+> **Job scripts:** [colab/jobs-n46-base464m.sh](../../colab/jobs-n46-base464m.sh), [colab/jobs-n46b-eval.sh](../../colab/jobs-n46b-eval.sh), [colab/jobs-n46c-polish.sh](../../colab/jobs-n46c-polish.sh), [colab/jobs-n46d-polish.sh](../../colab/jobs-n46d-polish.sh).
 > **Hardware:** Google Colab NVIDIA L4 (24 GB), `fp16` Tensor Cores.
 
 ---
@@ -142,3 +142,36 @@ N46c shipped three engineering & modeling upgrades and evaluated the unified `n4
 1. **Why Ripple-3 stayed at `45/64` (`low_surp = 19`):** On Ripple-3's unseen synthetic entity intros, `old_surp` averages `2.8–3.2` BPB, so `clamp(0.55 * old_surp, 0.55, 1.50)` clamped right back to `1.50`. Lowering `--auto-contradict-surp 1.05` / `--auto-contradict-surp-rel 0.35` (true duplicates sit at `0.05–0.40` BPB) opens the gate on all 19 missed revisions.
 2. **Why `n46c` keyers underperformed `n46b` keyers & inflated `ctrl_FP` (`52.08%`):** Stacking all four regularizers (`d_hid=384, dropout=0.25, in_dropout=0.15, wd=5e-2, tau=0.08`) over-regularized `n46c-keyer-univ-doc/mv` (`val_xpara R@1 22.4% / 14.5%`, `cal_thresh 0.826 / 0.727` vs `n46b`'s `31.6% / 20.0%`, `0.693 / 0.667`). That weaker separation pushed `n46c-mem-ctrl` to `admit_th = 0.17` (`ctrl_FP = 52.08%`) and `hop_th = 0.15` (SQuAD `1.52` hops). Training `n46d-mem-ctrl` directly on the stronger cached `n46b` keyers with FP-constrained threshold calibration directly targets `< 8%` `ctrl_FP` and clean `~1.05`-hop SQuAD stopping.
 3. **New Dominant `online` Bottleneck (`train = 58–65%`):** With `dream` slashed `3×`, per-phase timings show `train` now dominates (`535.8 / 928.5 s = 57.7%` on HotpotQA; `990.4 / 1524.5 s = 65.0%` on SQuAD `512w`), making `train` step optimization the top target for N46d's optimization pass.
+
+---
+
+## 6. N46d Active-Expert SlowMoE Optimizer Pass & FP-Calibrated `MemController` (`357c9f4`)
+
+N46d targeted all three N46c diagnostic findings directly — zero pretraining, zero SFT, and zero keyer retraining (reusing the stronger cached `n46b` keyers):
+
+1. **Active-Expert Fused SlowMoE Optimizer + Clip + Grad-Zero (`~4×` DRAM reduction on `main-moe` steps):**
+   - Added `moe_sumsq_active` and `moe_adamw_stiff_active` in [kernels.cu](../../src/model/kernels.cu) / [ops.zig](../../src/model/ops.zig), wired into `optimizerStepMoeStiffClipEx` ([bdet.zig](../../src/model/bdet.zig)) and [online.zig](../../src/model/online.zig), plus vectorized `float4` reads in `moe_expert_stiffness`.
+   - Uses `SlowMoE.layers[l].offsets` (`offsets[e] < offsets[e+1]`) to skip 100% of inactive experts across `sumsq`, per-expert stiffened AdamW, fused $L_\infty$ `anchor_clip` around `p0`, `fp16` shadow sync, and in-place active grad zeroing (`zero_g = 1`), letting `moe_grads_dirty` skip the `1.52 GB/step` `dev.zero(G[lay.moe])` pass and eliminating the `5.32 GB/step` `clipMoeParams` pass (`~11.4 GB/step → ~2.6 GB/step`). Verified bit-exact locally on RTX 3050 Ti across strict FP32 multi-step and FP16 shadow parity tests.
+2. **FP-Calibration Bugfix in [controller.zig](../../src/model/controller.zig) & `n46d-mem-ctrl` on `n46b` Keyers:**
+   - Root cause of N46c's `52.08%` `ctrl_FP`: when `ctrl_fp <= target_fp` was infeasible over `[0.15, 0.90]`, `ctrl-train` previously fell back to unconstrained $F_{1.2}$ (`admit_th = 0.17`). Fixed by explicitly weighting `is_ctrl == 1` negatives (`fp_weight * 2.5`), sweeping `[0.15, 0.98]` with an FP-minimizing fallback, and calibrating `hop_th` over `[0.25, 0.94]` ($F_{1.2}$).
+   - Trained `n46d-mem-ctrl` in `6.37 s` CPU on disjoint `n46b`-keyer traces: **Head 1 `top1 = 95.21%`, `admit_th = 0.90`, `P = 97.98%`, `ctrl_FP = 6.25%` (`8.3×` lower!)**, **Head 2 `F1 = 0.985` (`P = 100.00%`, `R = 97.10%`, `hop_th = 0.51`)**, **Head 3 `val ctrl = 0.9220` BPB**, **Head 4 `val F1 = 0.769`**.
+3. **Calibrated Ripple-3 `--auto-contradict-surp 1.05 --auto-contradict-surp-rel 0.35`** (fixing N46c's `0.55 * 2.8 = 1.54 → 1.50` clamp) + `--epi-delta-alpha 0.25` on Mutable QA recall.
+
+### 6.1 Wall-Clock Speedup Proof (`online` `train` & Cumulative N46b → N46d, L4 `fp16`)
+
+| Suite | `train` (N46c → N46d) | `train` Saved | Total `online` (N46b → N46c → **N46d**) | Cumulative Speedup |
+|---|---:|---:|---|---:|
+| **Ripple-3** (`192w`, `+19` extra cycles) | `589.8 s` → **`487.2 s`** | **`−102.6 s` (`−17.4%`)** | `1,210.5 s` → `933.2 s` → **`824.5 s`** | **`1.47×`** |
+| **HotpotQA** (`192w`) | `535.8 s` → **`432.6 s`** | **`−103.2 s` (`−19.3%`)** | `1,311.6 s` → `928.5 s` → **`809.3 s`** | **`1.62×`** |
+| **Mutable QA** (`256w`) | `751.3 s` → **`585.2 s`** | **`−166.1 s` (`−22.1%`)** | `1,465.7 s` → `1,192.9 s` → **`1,004.5 s`** | **`1.46×`** |
+| **SQuAD** (`512w`) | `990.4 s` → **`760.3 s`** | **`−230.1 s` (`−23.2%`)** | `1,822.5 s` → `1,524.5 s` → **`1,263.5 s`** | **`1.44×`** |
+
+### 6.2 N46d Benchmark Results (`n46d-mem-ctrl` + `n46b` Keyers, 100% Tag-Free)
+
+| Benchmark | Previous `n28` SOTA | N46c (`n46c-mem-ctrl`) | **N46d (`n46d-mem-ctrl` + `n46b` keyers)** | Key Metrics & Delta |
+|---|---|---|---|---|
+| **`10,240`-Episode Scale** (`14.85 MB`, IVF `C=256 P=24`) | `21.68%` EM (`bf1 0.8667`, `FP 1.6–6.2%`) | `28.36%` EM (`bf1 0.8343`, `ctrl_FP 21.9%`) | **`29.74%` `CTRL` EM (`3.14×` base!)**, **`bf1 0.8284`**, **`top1 83.08%`** (flat Q1–Q4: `83.3/83.7/83.4/81.8%`), **`0.0%` `xpara` `ctrl_FP` @ `95.1%` P (`2.52 ms/q`)** | **NEW ALL-TIME `10K` RECORD** (`+8.06 pp` EM vs `n28`, **`0.0%` FP**, `IVF build 1.59 s`) |
+| **Mutable QA `256w`** (`--auto-contradict`, `da=0.25`) | `39.31%` EM (`margin +1.005`) | `50.00%` `epi` / `47.66%` `CTRL` (`margin +1.0313`) | **`50.78%` `slow_epi` / `50.73%` `CTRL` / `50.44%` `hybrid` / `50.00%` `epi` EM**, **`128/128` (`100%` P/R)**, **`512/512` (`100%` hit, `1.00` hops)**, **margin `+1.0326`** (`v2 0.6972`, `stable 0.6295`), **`0.0%` `ctrl_FP` @ `99.2%` P** | **NEW ALL-TIME RECORD** (first `> 50%` EM across ALL pathways + Task A **`83.6%` `hybrid` / `82.8%` `slow_epi` / `0%` stale**, `dEnW +0.0025`) |
+| **Ripple-3** (`192w`, 3-hop, `surp=1.05 / rel=0.35`) | `54.51%` EM (`bf1 0.8740`, `64/64` P/R) | `46.18%` `CTRL` (`bf1 0.7253`, `45/64` R=`70.3%`) | **`64/64` (`100.0%` P/R, `0` `low_surp`, `64` ripple unlearns!)**, **`slow_epi 48.78%` / `CTRL 48.61%` EM** (`bf1 0.7500`, `100%` 3-hop, **`LCS 130.6 B`**, **`0.0%` `ctrl_FP`**), **record closed-book `slow 15.10%` EM** | **SOLVED `auto_contradict` (`64/64`)** + all-time closed-book `slow` EM (`slow` override `34.4%`, `full 37.5%`, margin `+0.0083`, `dEnW +0.0027`) |
+| **HotpotQA `192w`** (`cap=192` + `cap=512`) | `43.75%` EM (`bf1 0.5759`, `CTRL_CB 20.83%`) | `59.90%` `epi` / `58.85%` `CTRL` (`bf1 0.4665`, `ctrl_FP 50–69%`) | **Record closed-book `slow`/`full`/`CTRL_CB` `21.35%` EM (`bf1 1.0012`)**, **record bounded `cap=192` `slow_epi 34.90%` / `CTRL 34.38%` (`ctrl_fp 1/16`)**; full `cap=512`: `CTRL 57.81%` (`bf1 0.4909`, `top1 90.31%`, **`hybrid LCS 81.3 B`**, **`0.0%` `xpara` `ctrl_FP`**) | **Clean FP–Recall Pareto frontier:** `ctrl_FP 50% → 0.0%` + record closed-book & `cap=192` (`dEnW +0.0104`), trading `1.04 pp` full EM vs N46c's loose `admit_th 0.17` |
+| **SQuAD `512w`** (`--auto-plasticity`) | `12.6%` EM (`bf1 1.38`) | `CTRL bf1 1.2466` (`11.31%` EM, `ctrl_FP 62.5%`) | **Record `CTRL bf1 1.2450` (`top1 73.93%`) & `CTRL_CB 1.3356`**, `epi 11.51%` / `slow_epi 11.36%` / `CTRL 11.31%` EM, **`ctrl_FP 15.6%` (`4.0×` lower!) @ `95.4%` P** | **Best `CTRL` / `CTRL_CB` BPB** + `4.0×` lower `ctrl_FP` (`dEnW +0.0081`) |
