@@ -171,6 +171,8 @@ pub const Kernels = struct {
     // N19–N22 Per-expert stiffness, topic-router adaptation, delta-lerp & AddonMoE domain bank
     moe_expert_stiffness: Kernel,
     moe_adamw_stiff: Kernel,
+    moe_sumsq_active: Kernel,
+    moe_adamw_stiff_active: Kernel,
     moe_router_free_bwd: Kernel,
     moe_wrt_adamw: Kernel,
     lerp_params: Kernel,

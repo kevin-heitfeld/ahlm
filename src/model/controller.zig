@@ -955,20 +955,22 @@ pub fn trainFromTraces(
                     const z = ctrl.admit_mlp.forwardCache(&row.x, &cache)[0];
                     const p = sigmoid(z);
                     const y: f32 = @floatFromInt(row.y);
-                    const w_ex: f32 = if (row.y == 0) fp_weight else 1.0;
+                    const w_ex: f32 = if (row.is_ctrl == 1) fp_weight * 2.5 else if (row.y == 0) fp_weight else 1.0;
                     var d1 = [1]f32{w_ex * (p - y)};
                     ctrl.admit_mlp.backwardAccum(&cache, &d1, &grad_a);
                 }
                 adam_a.step(&ctrl.admit_mlp, &grad_a, cosLr(lr, st, a_steps), wd, 1.0 / @as(f32, @floatFromInt(bs)));
             }
 
-            // N43b: Calibrate `cal_admit_thresh` on validation split maximizing F_1.2 subject to ctrl_fp <= target_fp
+            // N43b/N46d: Calibrate `cal_admit_thresh` on validation split maximizing F_1.2 subject to ctrl_fp <= target_fp;
+            // if target_fp is infeasible across [0.15, 0.98], fall back to minimizing ctrl_fp (breaking ties by highest F_1.2).
             var best_th: f32 = 0.50;
             var best_fb_ok: f64 = -1.0;
-            var best_fb_any: f64 = -1.0;
-            var best_th_any: f32 = 0.50;
+            var best_min_cfp: f64 = 2.0;
+            var best_fb_min_fp: f64 = -1.0;
+            var best_th_min_fp: f32 = 0.50;
             const beta2_adm: f64 = 1.44; // beta = 1.2
-            for (15..91) |ti| {
+            for (15..99) |ti| {
                 const th: f32 = @as(f32, @floatFromInt(ti)) * 0.01;
                 var tp: usize = 0;
                 var fp: usize = 0;
@@ -991,16 +993,17 @@ pub fn trainFromTraces(
                 const rec_v = if (tp + fn_c > 0) @as(f64, @floatFromInt(tp)) / @as(f64, @floatFromInt(tp + fn_c)) else 0.0;
                 const fb = if (prec + rec_v > 0.0) (1.0 + beta2_adm) * prec * rec_v / (beta2_adm * prec + rec_v) else 0.0;
                 const cfp = if (c_n > 0) @as(f64, @floatFromInt(c_fp)) / @as(f64, @floatFromInt(c_n)) else 0.0;
-                if (fb > best_fb_any) {
-                    best_fb_any = fb;
-                    best_th_any = th;
+                if (cfp < best_min_cfp - 1e-6 or (cfp <= best_min_cfp + 1e-6 and fb > best_fb_min_fp)) {
+                    best_min_cfp = cfp;
+                    best_fb_min_fp = fb;
+                    best_th_min_fp = th;
                 }
                 if (cfp <= @as(f64, target_fp) + 1e-6 and fb > best_fb_ok) {
                     best_fb_ok = fb;
                     best_th = th;
                 }
             }
-            ctrl.cal_admit_thresh = if (best_fb_ok >= 0.0) best_th else best_th_any;
+            ctrl.cal_admit_thresh = if (best_fb_ok >= 0.0) best_th else best_th_min_fp;
             // Final val stats at calibrated threshold
             var tp: usize = 0;
             var fp: usize = 0;
@@ -1140,12 +1143,12 @@ pub fn trainFromTraces(
                 }
             }
 
-            // N43b: Calibrate `cal_hop_thresh` maximizing recall-weighted F_1.5 (missing Hop 2/3 breaks multi-hop!)
+            // N43b/N46d: Calibrate `cal_hop_thresh` over [0.25, 0.94] maximizing F_1.2 (high multi-hop recall without 1-hop over-hopping)
             const eval_idxs = if (va_h.items.len > 0) va_h.items else tr_h.items;
             var best_th: f32 = 0.50;
             var best_fb: f64 = -1.0;
-            const beta2_hop: f64 = 2.25; // beta = 1.5
-            for (15..91) |ti| {
+            const beta2_hop: f64 = 1.44; // beta = 1.2
+            for (25..95) |ti| {
                 const th: f32 = @as(f32, @floatFromInt(ti)) * 0.01;
                 var tp: usize = 0;
                 var fp: usize = 0;
@@ -1720,4 +1723,38 @@ test "controller N43: end-to-end 4-head training, beat-single-pathway blend, and
     try std.testing.expectEqual(@as(usize, 1), ds2.blend.items.len);
     try std.testing.expectEqual(@as(usize, 1), ds2.evict.items.len);
     try std.testing.expectEqual(ds.blend.items[0].probs[0][0], ds2.blend.items[0].probs[0][0]);
+}
+
+test "controller N46d: infeasible target_fp falls back to FP-minimizing threshold instead of unconstrained F1" {
+    const gpa = std.testing.allocator;
+    var rng = Rng.init(4604);
+    var ds = TraceDataset.init(gpa);
+    defer ds.deinit();
+
+    // Construct noisy controls that partially overlap positives so target_fp=0.0 is infeasible,
+    // verifying the N46d fallback picks a high FP-minimizing threshold rather than dumping at 0.15.
+    for (0..200) |i| {
+        const is_ctrl = (i % 5 == 0);
+        const hard_ctrl = is_ctrl and (i % 10 == 0);
+        var rr: RerankAdmitRec = .{
+            .n_cands = 3,
+            .gold_idx = if (is_ctrl) -1 else 0,
+            .is_ctrl = if (is_ctrl) 1 else 0,
+            .dual_agree_top = if (is_ctrl and !hard_ctrl) 0.0 else 1.0,
+            .cands = @splat(@splat(0.0)),
+            .cand_dual = @splat(0.0),
+        };
+        for (0..3) |ci| {
+            const hi = ((!is_ctrl or hard_ctrl) and ci == 0);
+            rr.cands[ci][0] = if (hi) @floatCast(0.70 + 0.08 * rng.uniform()) else @floatCast(0.30 + 0.1 * rng.uniform());
+            rr.cands[ci][2] = if (hi) @floatCast(4.5 + 1.0 * rng.uniform()) else @floatCast(1.0 + 0.5 * rng.uniform());
+            rr.cand_dual[ci] = if (hi) 1.0 else 0.0;
+        }
+        try ds.rerank.append(gpa, rr);
+    }
+
+    var ctrl: MemController = undefined;
+    const rep = try trainFromTraces(gpa, &ds, 200, 5e-3, 1e-3, 1.5, 0.0, 9, &ctrl);
+    try std.testing.expect(ctrl.cal_admit_thresh >= 0.40);
+    try std.testing.expect(rep.admit_val_fp <= 0.55);
 }

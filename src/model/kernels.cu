@@ -5117,15 +5117,34 @@ extern "C" __global__ void moe_expert_stiffness(const float* p_w1, const float* 
     int tid = threadIdx.x;
     __shared__ float sh[8];
     float ss = 0.f;
-    long long base1 = (long long)e * n_w1;
-    for (int i = tid; i < n_w1; i += blockDim.x) {
-        float d = p_w1[base1 + i] - p0_w1[base1 + i];
-        ss += d * d;
-    }
-    long long base2 = (long long)e * n_w2;
-    for (int i = tid; i < n_w2; i += blockDim.x) {
-        float d = p_w2[base2 + i] - p0_w2[base2 + i];
-        ss += d * d;
+    if ((n_w1 & 3) == 0 && (n_w2 & 3) == 0) {
+        int n4_1 = n_w1 >> 2;
+        const float4* pw1 = reinterpret_cast<const float4*>(p_w1 + (long long)e * n_w1);
+        const float4* b01 = reinterpret_cast<const float4*>(p0_w1 + (long long)e * n_w1);
+        for (int i = tid; i < n4_1; i += blockDim.x) {
+            float4 a = pw1[i], b = b01[i];
+            float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z, dw = a.w - b.w;
+            ss += dx * dx + dy * dy + dz * dz + dw * dw;
+        }
+        int n4_2 = n_w2 >> 2;
+        const float4* pw2 = reinterpret_cast<const float4*>(p_w2 + (long long)e * n_w2);
+        const float4* b02 = reinterpret_cast<const float4*>(p0_w2 + (long long)e * n_w2);
+        for (int i = tid; i < n4_2; i += blockDim.x) {
+            float4 a = pw2[i], b = b02[i];
+            float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z, dw = a.w - b.w;
+            ss += dx * dx + dy * dy + dz * dz + dw * dw;
+        }
+    } else {
+        long long base1 = (long long)e * n_w1;
+        for (int i = tid; i < n_w1; i += blockDim.x) {
+            float d = p_w1[base1 + i] - p0_w1[base1 + i];
+            ss += d * d;
+        }
+        long long base2 = (long long)e * n_w2;
+        for (int i = tid; i < n_w2; i += blockDim.x) {
+            float d = p_w2[base2 + i] - p0_w2[base2 + i];
+            ss += d * d;
+        }
     }
     ss = warp_sum(ss);
     if ((tid & 31) == 0) sh[tid >> 5] = ss;
@@ -5234,6 +5253,85 @@ extern "C" __global__ void moe_adamw_stiff(float* p, unsigned short* p16, const 
     adamw_elem_sparse(pv.y, gv.y, mv.y, vv.y, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
     adamw_elem_sparse(pv.z, gv.z, mv.z, vv.z, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
     adamw_elem_sparse(pv.w, gv.w, mv.w, vv.w, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    reinterpret_cast<float4*>(p)[idx] = pv;
+    reinterpret_cast<float4*>(m)[idx] = mv;
+    reinterpret_cast<float4*>(v)[idx] = vv;
+    if (p16 != nullptr) {
+        uint2 out;
+        out.x = pack_f16x2(pv.x, pv.y);
+        out.y = pack_f16x2(pv.z, pv.w);
+        reinterpret_cast<uint2*>(p16)[idx] = out;
+    }
+}
+
+// N46d Active-expert-only sum-of-squares for SlowMoE expert tensor [E, elem_per_exp] (4-aligned).
+// Grid = (blocks_per_exp, E, 1), Block = (256, 1, 1). Inactive experts exit immediately without touching DRAM.
+extern "C" __global__ void moe_sumsq_active(const float* g, const int* offsets, float* out,
+                                            long long elem_per_exp, int E) {
+    int e = blockIdx.y;
+    if (e >= E) return;
+    if (offsets != nullptr && offsets[e] >= offsets[e + 1]) return;
+    long long n4 = elem_per_exp >> 2;
+    const float4* ge = reinterpret_cast<const float4*>(g + (long long)e * elem_per_exp);
+    float s = 0.f;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        float4 v = ge[i];
+        s += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    s = warp_sum(s);
+    __shared__ float sh[8];
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 8) {
+        float tot = sh[threadIdx.x];
+        for (int off = 4; off >= 1; off >>= 1) tot += __shfl_xor_sync(0xffu, tot, off);
+        if (threadIdx.x == 0 && tot != 0.f) atomicAdd(out, tot);
+    }
+}
+
+// N46d Active-expert fused SlowMoE sparse AdamW + per-expert stiffness + L_inf clip around p0 + FP16 shadow sync + grad zero.
+// Grid = ((n4_exp + 255) / 256, E, 1), Block = (256, 1, 1).
+// Inactive experts exit immediately without touching g/p/m/v/p0/p16 DRAM when wd == 0.
+extern "C" __global__ void moe_adamw_stiff_active(float* p, unsigned short* p16, float* g, float* m, float* v,
+                                                  const float* p0, const float* sq_ptr, const float* stiff_scale,
+                                                  const int* offsets, long long elem_per_exp, int E,
+                                                  float lr, float b1, float b2, float eps, float wd,
+                                                  float bc1, float bc2, float gclip, float pclip, int zero_g) {
+    int e = blockIdx.y;
+    if (e >= E) return;
+    bool active = (offsets == nullptr) || (offsets[e] < offsets[e + 1]);
+    if (!active && wd == 0.f) return;
+    long long n4_exp = elem_per_exp >> 2;
+    long long li = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (li >= n4_exp) return;
+    long long idx = (long long)e * n4_exp + li;
+    float4 gv;
+    if (active) {
+        gv = reinterpret_cast<const float4*>(g)[idx];
+        if (zero_g) reinterpret_cast<float4*>(g)[idx] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (gv.x == 0.f && gv.y == 0.f && gv.z == 0.f && gv.w == 0.f && wd == 0.f) return;
+    } else {
+        gv = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    float lr_e = stiff_scale != nullptr ? (lr * stiff_scale[e]) : lr;
+    float norm = sqrtf(sq_ptr[0]);
+    float gscale = (gclip > 0.f && norm > gclip) ? (gclip / norm) : 1.f;
+    float ibc1 = 1.f / bc1, ibc2 = 1.f / bc2;
+    float4 pv = reinterpret_cast<float4*>(p)[idx];
+    float4 mv = reinterpret_cast<float4*>(m)[idx];
+    float4 vv = reinterpret_cast<float4*>(v)[idx];
+    adamw_elem_sparse(pv.x, gv.x, mv.x, vv.x, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.y, gv.y, mv.y, vv.y, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.z, gv.z, mv.z, vv.z, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    adamw_elem_sparse(pv.w, gv.w, mv.w, vv.w, lr_e, b1, b2, eps, wd, ibc1, ibc2, gscale);
+    if (pclip > 0.f && p0 != nullptr) {
+        float4 b0 = reinterpret_cast<const float4*>(p0)[idx];
+        pv.x = fminf(b0.x + pclip, fmaxf(b0.x - pclip, pv.x));
+        pv.y = fminf(b0.y + pclip, fmaxf(b0.y - pclip, pv.y));
+        pv.z = fminf(b0.z + pclip, fmaxf(b0.z - pclip, pv.z));
+        pv.w = fminf(b0.w + pclip, fmaxf(b0.w - pclip, pv.w));
+    }
     reinterpret_cast<float4*>(p)[idx] = pv;
     reinterpret_cast<float4*>(m)[idx] = mv;
     reinterpret_cast<float4*>(v)[idx] = vv;

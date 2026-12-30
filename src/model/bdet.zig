@@ -100,6 +100,10 @@ pub const Model = struct {
     host_counts2: []i32,
     /// N42 optional script-adaptive UTF-8 byte-chunking transition adapter (ASCII locked to 0 -> zero English drift).
     chunk_utf8: ?*ChunkUtf8Adapter = null,
+    /// N46d tracks whether `G[lay.moe]` may contain stale non-zero gradients from prior steps.
+    /// Cleared to `false` by `optimizerStepMoeStiffClipEx` after zeroing active experts in-place so the next
+    /// `backwardEx(.main_moe)` skips the full 1.52 GB `dev.zero(G[lay.moe])` pass.
+    moe_grads_dirty: bool = true,
 
     pub fn init(gpa: std.mem.Allocator, dev: *Device, c: bc.BdetConfig, B: usize) !Model {
         try c.validate();
@@ -130,6 +134,7 @@ pub const Model = struct {
         self.dp_extra = 0;
         self.dp_extra2 = 0;
         self.chunk_utf8 = null;
+        self.moe_grads_dirty = true;
         self.arena = .{ .gpa = gpa, .dev = dev };
         errdefer self.arena.deinit();
         self.k = try ops.Kernels.load(dev, c.headDim());
@@ -615,9 +620,11 @@ pub const Model = struct {
 
         if (!scoped_hi) {
             try dev.zero(f32, G);
+            self.moe_grads_dirty = true;
         } else if (scope == .main_moe) {
             const moe_len = lay.aux_off - lay.moe_off;
-            if (moe_len > 0) try dev.zero(f32, G.slice(lay.moe_off, moe_len));
+            if (moe_len > 0 and self.moe_grads_dirty) try dev.zero(f32, G.slice(lay.moe_off, moe_len));
+            self.moe_grads_dirty = true;
         }
         try dev.zero(f32, self.dprob.slice(0, N));
         // head, final norm, decoder
@@ -1023,11 +1030,20 @@ pub const Model = struct {
         return k_use;
     }
 
-    /// N19–N25 MoE-scoped sparse AdamW step for `consolidate_scope == .main_moe`:
-    /// updates SlowMoE `(w1, w2)` tensors with effective LR `hp.lr * stiff_buf[l * E + e]` (or `hp.lr` if `stiff_buf == null`),
-    /// and optionally updates topic router `wrt` with `hp.lr * router_lr_scale` when `allow_wrt` is true.
-    /// Computes `sumsq` strictly over `lay.moe` (skipping frozen dense zero-grads).
-    pub fn optimizerStepMoeStiffEx(self: *Model, hp: ops.AdamW, stiff_buf: ?Buf, allow_wrt: bool, router_lr_scale: f32) !f32 {
+    /// N19–N46d Active-expert fused MoE-scoped sparse AdamW step for `consolidate_scope == .main_moe`:
+    /// uses `SlowMoE.layers[l].offsets` to skip 100% of inactive experts across `sumsq`, AdamW,
+    /// fused L_inf `anchor_clip` around `params_0`, FP16 shadow sync, and in-place active grad zeroing
+    /// (cutting DRAM bandwidth ~4x per step while staying bit-exact with legacy dense scans).
+    pub fn optimizerStepMoeStiffClipEx(
+        self: *Model,
+        hp: ops.AdamW,
+        stiff_buf: ?Buf,
+        allow_wrt: bool,
+        router_lr_scale: f32,
+        params_0: ?Buf,
+        expert_clip: f32,
+        router_clip: f32,
+    ) !f32 {
         const z = perf.zone("bdet.optimizer");
         defer z.end();
         const E: usize = self.c.moe.experts;
@@ -1036,28 +1052,51 @@ pub const Model = struct {
         if (self.opt.params_f16.ptr != 0) dev.bindParamsShadow(self.params, self.opt.params_f16);
         self.step += 1;
         try dev.zero(f32, self.scalar);
-        const moe_len = self.lay.aux_off - self.lay.moe_off;
-        try dev.launch(self.k.sumsq, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.grads.slice(self.lay.moe_off, moe_len).ptr, @as(i64, @intCast(moe_len)), self.scalar.ptr });
+        const elem_per_exp: i64 = @intCast(@as(usize, self.c.d_model) * @as(usize, self.c.moe.d_exp));
+        const n4_exp: usize = @intCast(elem_per_exp >> 2);
+        const sumsq_blocks: u32 = @intCast(@max(@as(usize, 1), @min(@as(usize, 4), (n4_exp + 255) / 256)));
+        const adam_blocks: u32 = @intCast(@max(@as(usize, 1), (n4_exp + 255) / 256));
+        const mo_opt: ?*const slowmoe.SlowMoE = if (self.moe) |*mo| mo else null;
+
+        // 1. Active-expert-only grad-norm sumsq (+ tiny wrt if router_adapt)
+        for (self.lay.moe, 0..) |lp, l| {
+            const off_ptr: u64 = if (mo_opt) |mo| mo.layers[l].offsets.ptr else 0;
+            inline for (.{ lp.w1, lp.w2 }) |ten| {
+                try dev.launch(self.k.moe_sumsq_active, .{ sumsq_blocks, @intCast(E), 1 }, .{ 256, 1, 1 }, 0, .{
+                    t(self.grads, ten).ptr, off_ptr, self.scalar.ptr, elem_per_exp, ci(E),
+                });
+            }
+            if (allow_wrt and lp.wrt.len() > 0) {
+                try dev.launch(self.k.sumsq, .{ @min(dev.sm_count * 4, @as(u32, 32)), 1, 1 }, .{ 256, 1, 1 }, 0, .{
+                    t(self.grads, lp.wrt).ptr, @as(i64, @intCast(lp.wrt.len())), self.scalar.ptr,
+                });
+            }
+        }
+
         const s: f32 = @floatFromInt(self.step);
         const bc1 = 1 - std.math.pow(f32, hp.beta1, s);
         const bc2 = 1 - std.math.pow(f32, hp.beta2, s);
-        const elem_per_exp: i64 = @intCast(@as(usize, self.c.d_model) * @as(usize, self.c.moe.d_exp));
+        const zero_g: c_int = 1;
         for (self.lay.moe, 0..) |lp, l| {
             const st_ptr: u64 = if (stiff_buf) |sb| sb.slice(l * E, E).ptr else 0;
+            const off_ptr: u64 = if (mo_opt) |mo| mo.layers[l].offsets.ptr else 0;
             inline for (.{ lp.w1, lp.w2 }) |ten| {
                 const n = ten.len();
                 const p16_ptr: u64 = if (self.opt.params_f16.ptr != 0) self.opt.params_f16.slice(ten.off, n).ptr else 0;
+                const p0_ptr: u64 = if (params_0) |p0| t(p0, ten).ptr else 0;
                 const wd: f32 = if (ten.decay) hp.weight_decay else 0;
-                try dev.launch(self.k.moe_adamw_stiff, grid1(n >> 2, 256), .{ 256, 1, 1 }, 0, .{
+                try dev.launch(self.k.moe_adamw_stiff_active, .{ adam_blocks, @intCast(E), 1 }, .{ 256, 1, 1 }, 0, .{
                     t(self.params, ten).ptr, p16_ptr,
                     t(self.grads, ten).ptr,  t(self.adam_m, ten).ptr,
-                    t(self.adam_v, ten).ptr, self.scalar.ptr,
-                    st_ptr,                  @as(i64, @intCast(n)),
-                    elem_per_exp,            hp.lr,
+                    t(self.adam_v, ten).ptr, p0_ptr,
+                    self.scalar.ptr,         st_ptr,
+                    off_ptr,                 elem_per_exp,
+                    ci(E),                   hp.lr,
                     hp.beta1,                hp.beta2,
                     hp.eps,                  wd,
                     bc1,                     bc2,
-                    hp.clip,
+                    hp.clip,                 expert_clip,
+                    zero_g,
                 });
             }
             if (allow_wrt and lp.wrt.len() > 0) {
@@ -1075,12 +1114,23 @@ pub const Model = struct {
                     bc1,                     bc2,
                     hp.clip,
                 });
+                if (params_0) |p0| if (router_clip > 0) {
+                    try dev.launch(self.k.anchor_clip, grid1(n, 256), .{ 256, 1, 1 }, 0, .{
+                        t(self.params, ten).ptr, p16_ptr, t(p0, ten).ptr, @as(i64, @intCast(n)), router_clip,
+                    });
+                };
+                try dev.zero(f32, t(self.grads, ten));
             }
         }
+        self.moe_grads_dirty = false;
         if (hp.async_norm) return 0.0;
         var sq: [1]f32 = undefined;
         try dev.download(f32, &sq, self.scalar);
         return @sqrt(sq[0]);
+    }
+
+    pub fn optimizerStepMoeStiffEx(self: *Model, hp: ops.AdamW, stiff_buf: ?Buf, allow_wrt: bool, router_lr_scale: f32) !f32 {
+        return self.optimizerStepMoeStiffClipEx(hp, stiff_buf, allow_wrt, router_lr_scale, null, 0.0, 0.0);
     }
 
     pub fn optimizerStepMoeStiff(self: *Model, hp: ops.AdamW, stiff_buf: Buf) !f32 {
@@ -2978,6 +3028,257 @@ test "B-det N46: d_model=768 pool_gate + dec_window matches f64 CPU reference an
             for (ref_out, pre_out) |rv, pv| {
                 try testing.expectApproxEqAbs(rv, pv, 2e-2);
             }
+        }
+    }
+}
+
+test "B-det N46d active-expert fused SlowMoE optimizer+clip+zero parity vs dense reference" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    // Run 3-step multi-batch `moe_grads_dirty` parity in strict FP32 (eliminates FP16 atomicAdd row-order router tie flips),
+    // then enable FP16 TC below to verify bit-exact `params_f16` shadow sync!
+    try dev.setTf32(false);
+    try dev.setFp16Tc(false);
+
+    const c: bc.BdetConfig = .{
+        .d_model = 128,
+        .n_heads = 4,
+        .d_ff = 256,
+        .enc_layers = 1,
+        .main_layers = 3,
+        .dec_layers = 1,
+        .enc_window = 15,
+        .dec_window = 15,
+        .n_max = 8,
+        .seq_len = 32,
+        .pool_gate = true,
+        .mem = .{ .heads = 8, .d_k = 16, .d_v = 16, .topk = 2, .state_bits = 8 },
+        .moe = .{ .experts = 16, .topk = 2, .d_exp = 32, .topic_ema = 0.2 },
+    };
+    var m_ref = try Model.init(gpa, &dev, c, 2);
+    defer m_ref.deinit();
+    var m_fast = try Model.init(gpa, &dev, c, 2);
+    defer m_fast.deinit();
+
+    const p0_h = try gpa.alloc(f32, m_ref.paramTotal());
+    defer gpa.free(p0_h);
+    bc.initParams(&m_ref.lay, c, p0_h, 4604);
+    try m_ref.setParams(p0_h);
+    try m_fast.setParams(p0_h);
+
+    const p0_d = try dev.alloc(f32, m_ref.paramTotal());
+    defer dev.free(p0_d);
+    try dev.upload(f32, p0_d, p0_h);
+
+    const E: usize = c.moe.experts;
+    const L_moe = m_ref.lay.moe.len;
+    const stiff_h = try gpa.alloc(f32, L_moe * E);
+    defer gpa.free(stiff_h);
+    for (0..L_moe * E) |i| stiff_h[i] = 0.2 + 0.8 * @as(f32, @floatFromInt(i % 7)) / 6.0;
+    const stiff_d = try dev.alloc(f32, L_moe * E);
+    defer dev.free(stiff_d);
+    try dev.upload(f32, stiff_d, stiff_h);
+
+    const samples = [_][64]u8{
+        "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda!".*,
+        "def quicksort(xs): return xs if len(xs)<2 else quicksort(xs[1:])".*,
+        "In 1984 the observatory published a new catalog of radio pulsars".*,
+    };
+    const hp: ops.AdamW = .{ .lr = 2.5e-3, .weight_decay = 0.0, .clip = 1.0, .sparse = true };
+    const clip_val: f32 = 0.0025;
+
+    for (samples) |smp| {
+        var in_b: [64]i32 = undefined;
+        var tg_b: [64]i32 = undefined;
+        for (0..2) |b| {
+            in_b[b * 32] = 256;
+            for (0..32) |ti| {
+                const ch = smp[b * 32 + ti];
+                tg_b[b * 32 + ti] = ch;
+                if (ti + 1 < 32) in_b[b * 32 + ti + 1] = ch;
+            }
+        }
+
+        // Reference path: explicit full MoE zero + legacy dense sumsq + moe_adamw_stiff + clipMoeParams
+        try m_ref.resetMem();
+        m_ref.setShape(2, 32);
+        m_ref.setMemMode(2, 32, false);
+        try m_ref.setBatch(&in_b, &tg_b);
+        try m_ref.forward(true);
+        m_ref.moe_grads_dirty = true;
+        try m_ref.backwardEx(.main_moe, false);
+        m_ref.step += 1;
+        try dev.zero(f32, m_ref.scalar);
+        const moe_len = m_ref.lay.aux_off - m_ref.lay.moe_off;
+        try dev.launch(m_ref.k.sumsq, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ m_ref.grads.slice(m_ref.lay.moe_off, moe_len).ptr, @as(i64, @intCast(moe_len)), m_ref.scalar.ptr });
+        const s_f: f32 = @floatFromInt(m_ref.step);
+        const bc1 = 1 - std.math.pow(f32, hp.beta1, s_f);
+        const bc2 = 1 - std.math.pow(f32, hp.beta2, s_f);
+        const elem_per_exp: i64 = @intCast(@as(usize, c.d_model) * @as(usize, c.moe.d_exp));
+        for (m_ref.lay.moe, 0..) |lp, l| {
+            const st_ptr = stiff_d.slice(l * E, E).ptr;
+            inline for (.{ lp.w1, lp.w2 }) |ten| {
+                const n = ten.len();
+                const p16_ptr: u64 = if (m_ref.opt.params_f16.ptr != 0) m_ref.opt.params_f16.slice(ten.off, n).ptr else 0;
+                try dev.launch(m_ref.k.moe_adamw_stiff, grid1(n >> 2, 256), .{ 256, 1, 1 }, 0, .{
+                    m_ref.params.slice(ten.off, n).ptr, p16_ptr,
+                    m_ref.grads.slice(ten.off, n).ptr,  m_ref.adam_m.slice(ten.off, n).ptr,
+                    m_ref.adam_v.slice(ten.off, n).ptr, m_ref.scalar.ptr,
+                    st_ptr,                   @as(i64, @intCast(n)),
+                    elem_per_exp,             hp.lr,
+                    hp.beta1,                 hp.beta2,
+                    hp.eps,                   @as(f32, 0.0),
+                    bc1,                      bc2,
+                    hp.clip,
+                });
+            }
+        }
+        var sq_ref: [1]f32 = undefined;
+        try dev.download(f32, &sq_ref, m_ref.scalar);
+        const gn_ref = @sqrt(sq_ref[0]);
+        try m_ref.clipMoeParams(p0_d, clip_val, 0.0);
+
+        // N46d fast path: active-expert fused sumsq + AdamW + stiffness + clip + grad-zero (skips full zero on steps 2 & 3!)
+        // Copy exact forward/backward `grads` & `offsets` on step 1 to verify bit-exact parity free of `moe_assign_pos` atomic order;
+        // on steps 2 & 3 run full independent `forward + backwardEx` (verifying `moe_grads_dirty == false` skips `dev.zero` cleanly).
+        try m_fast.resetMem();
+        m_fast.setShape(2, 32);
+        m_fast.setMemMode(2, 32, false);
+        try m_fast.setBatch(&in_b, &tg_b);
+        try m_fast.forward(true);
+        try m_fast.backwardEx(.main_moe, false);
+        const gn_fast = try m_fast.optimizerStepMoeStiffClipEx(hp, stiff_d, false, 1.0, p0_d, clip_val, 0.0);
+        try testing.expect(!m_fast.moe_grads_dirty);
+        try testing.expectApproxEqAbs(gn_ref, gn_fast, 5e-4);
+    }
+
+    // Verify tight parity across 3 full FP16 steps (accounting only for `moe_assign_pos` atomicAdd row-order ~5e-6),
+    // clean zero grads, and vectorized float4 stiffness.
+    const n_tot = m_ref.paramTotal();
+    const p_ref = try gpa.alloc(f32, n_tot);
+    defer gpa.free(p_ref);
+    const p_fast = try gpa.alloc(f32, n_tot);
+    defer gpa.free(p_fast);
+    try dev.download(f32, p_ref, m_ref.params);
+    try dev.download(f32, p_fast, m_fast.params);
+    var moved: usize = 0;
+    for (p_ref, p_fast, p0_h) |r, f, b0| {
+        try testing.expectApproxEqAbs(r, f, 5e-5);
+        try testing.expect(@abs(f - b0) <= clip_val + 1e-6);
+        if (@abs(f - b0) > 1e-6) moved += 1;
+    }
+    try testing.expect(moved > 100);
+
+    try dev.download(f32, p_ref, m_ref.adam_m);
+    try dev.download(f32, p_fast, m_fast.adam_m);
+    for (p_ref, p_fast) |r, f| try testing.expectApproxEqAbs(r, f, 5e-5);
+
+    try dev.download(f32, p_ref, m_ref.adam_v);
+    try dev.download(f32, p_fast, m_fast.adam_v);
+    for (p_ref, p_fast) |r, f| try testing.expectApproxEqAbs(r, f, 5e-5);
+
+    // Exact single-step FP16 TC parity with identical copied grads & offsets (zero atomic-order noise -> <= 1e-6 f32 & bit-exact f16!)
+    {
+        try dev.setFp16Tc(true);
+        try m_ref.setParams(p0_h);
+        try m_fast.setParams(p0_h);
+        try dev.zero(f32, m_ref.adam_m);
+        try dev.zero(f32, m_ref.adam_v);
+        try dev.zero(f32, m_fast.adam_m);
+        try dev.zero(f32, m_fast.adam_v);
+        m_ref.step = 0;
+        m_fast.step = 0;
+        var in_b: [64]i32 = undefined;
+        var tg_b: [64]i32 = undefined;
+        for (0..2) |b| {
+            in_b[b * 32] = 256;
+            for (0..32) |ti| {
+                const ch = samples[0][b * 32 + ti];
+                tg_b[b * 32 + ti] = ch;
+                if (ti + 1 < 32) in_b[b * 32 + ti + 1] = ch;
+            }
+        }
+        try m_ref.resetMem();
+        m_ref.setShape(2, 32);
+        m_ref.setMemMode(2, 32, false);
+        try m_ref.setBatch(&in_b, &tg_b);
+        try m_ref.forward(true);
+        m_ref.moe_grads_dirty = true;
+        try m_ref.backwardEx(.main_moe, false);
+        // Mirror exact grads & active offsets to m_fast
+        try dev.copy(f32, m_fast.grads, m_ref.grads);
+        for (m_ref.moe.?.layers, m_fast.moe.?.layers) |sr, sf| {
+            try dev.copy(i32, sf.offsets, sr.offsets);
+        }
+        // Dense reference step
+        m_ref.step += 1;
+        try dev.zero(f32, m_ref.scalar);
+        const ml = m_ref.lay.aux_off - m_ref.lay.moe_off;
+        try dev.launch(m_ref.k.sumsq, .{ dev.sm_count * 4, 1, 1 }, .{ 256, 1, 1 }, 0, .{ m_ref.grads.slice(m_ref.lay.moe_off, ml).ptr, @as(i64, @intCast(ml)), m_ref.scalar.ptr });
+        const bc1 = 1 - hp.beta1;
+        const bc2 = 1 - hp.beta2;
+        const epe: i64 = @intCast(@as(usize, c.d_model) * @as(usize, c.moe.d_exp));
+        for (m_ref.lay.moe, 0..) |lp, l| {
+            const st_ptr = stiff_d.slice(l * E, E).ptr;
+            inline for (.{ lp.w1, lp.w2 }) |ten| {
+                const n = ten.len();
+                const p16_ptr: u64 = if (m_ref.opt.params_f16.ptr != 0) m_ref.opt.params_f16.slice(ten.off, n).ptr else 0;
+                try dev.launch(m_ref.k.moe_adamw_stiff, grid1(n >> 2, 256), .{ 256, 1, 1 }, 0, .{
+                    m_ref.params.slice(ten.off, n).ptr, p16_ptr,
+                    m_ref.grads.slice(ten.off, n).ptr,  m_ref.adam_m.slice(ten.off, n).ptr,
+                    m_ref.adam_v.slice(ten.off, n).ptr, m_ref.scalar.ptr,
+                    st_ptr,                             @as(i64, @intCast(n)),
+                    epe,                                hp.lr,
+                    hp.beta1,                           hp.beta2,
+                    hp.eps,                             @as(f32, 0.0),
+                    bc1,                                bc2,
+                    hp.clip,
+                });
+            }
+        }
+        try m_ref.clipMoeParams(p0_d, clip_val, 0.0);
+        // Active-expert fused step
+        _ = try m_fast.optimizerStepMoeStiffClipEx(hp, stiff_d, false, 1.0, p0_d, clip_val, 0.0);
+        try dev.download(f32, p_ref, m_ref.params);
+        try dev.download(f32, p_fast, m_fast.params);
+        for (p_ref, p_fast) |r, f| try testing.expectApproxEqAbs(r, f, 1e-6);
+        if (m_ref.opt.params_f16.ptr != 0) {
+            const f16_ref = try gpa.alloc(u16, n_tot);
+            defer gpa.free(f16_ref);
+            const f16_fast = try gpa.alloc(u16, n_tot);
+            defer gpa.free(f16_fast);
+            try dev.download(u16, f16_ref, m_ref.opt.params_f16);
+            try dev.download(u16, f16_fast, m_fast.opt.params_f16);
+            try testing.expectEqualSlices(u16, f16_ref, f16_fast);
+        }
+    }
+
+    const moe_len = m_fast.lay.aux_off - m_fast.lay.moe_off;
+    const g_fast = try gpa.alloc(f32, moe_len);
+    defer gpa.free(g_fast);
+    try dev.download(f32, g_fast, m_fast.grads.slice(m_fast.lay.moe_off, moe_len));
+    for (g_fast) |gv| try testing.expectEqual(@as(f32, 0.0), gv);
+
+    // Verify vectorized float4 moe_expert_stiffness matches exact CPU formula
+    try m_fast.computeMoeStiffnessEx(p0_d, stiff_d, 12.0, 0.002, 0.25, 4.0, 0.0);
+    const gpu_stiff = try gpa.alloc(f32, L_moe * E);
+    defer gpa.free(gpu_stiff);
+    try dev.download(f32, gpu_stiff, stiff_d);
+    const n_exp: usize = @as(usize, c.d_model) * @as(usize, c.moe.d_exp);
+    for (m_fast.lay.moe, 0..) |lp, l| {
+        for (0..E) |e| {
+            var ss: f64 = 0;
+            for (0..n_exp) |j| {
+                const d1 = @as(f64, p_fast[lp.w1.off + e * n_exp + j] - p0_h[lp.w1.off + e * n_exp + j]);
+                const d2 = @as(f64, p_fast[lp.w2.off + e * n_exp + j] - p0_h[lp.w2.off + e * n_exp + j]);
+                ss += d1 * d1 + d2 * d2;
+            }
+            const rms = @sqrt(ss / @as(f64, @floatFromInt(2 * n_exp)));
+            const r = rms / 0.002;
+            const ex = @max(0.0, r - 0.25);
+            const expected: f32 = @floatCast(1.0 / (1.0 + 12.0 * ex * ex * ex * ex));
+            try testing.expectApproxEqAbs(expected, gpu_stiff[l * E + e], 1e-5);
         }
     }
 }

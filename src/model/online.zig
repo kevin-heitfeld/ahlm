@@ -4730,9 +4730,19 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     if (chunk_utf8) |*ca| try ca.optimizerStep();
                                 }
                             } else {
+                                const fused_moe_clip = (comptime M == bdet.Model) and o.consolidate_scope == .main_moe and params_0 != null and o.anchor_wd == 0.0;
+                                const rc_eff_opt: f32 = if (o.router_adapt) (if (o.router_clip > 0) o.router_clip else o.anchor_clip) else 0.0;
                                 last_gn = if (comptime M == bdet.Model)
                                     (if (o.consolidate_scope == .main_moe)
-                                        try model.optimizerStepMoeStiffEx(hp, moe_stiff_d, o.router_adapt, o.router_lr_scale)
+                                        try model.optimizerStepMoeStiffClipEx(
+                                            hp,
+                                            moe_stiff_d,
+                                            o.router_adapt,
+                                            o.router_lr_scale,
+                                            if (fused_moe_clip) params_0 else null,
+                                            if (fused_moe_clip) o.anchor_clip else 0.0,
+                                            if (fused_moe_clip) rc_eff_opt else 0.0,
+                                        )
                                     else
                                         try model.optimizerStep(hp))
                                 else
@@ -4757,22 +4767,23 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                             });
                                         }
                                     }
-                                    // N14/N21/N25 hard L_inf trust-region projection around θ_0 (MoE-scoped for main_moe).
-                                    if (comptime M == bdet.Model) {
-                                        if (o.consolidate_scope == .main_moe and (o.anchor_clip > 0 or (o.router_adapt and o.router_clip > 0))) {
-                                            const rc_eff: f32 = if (o.router_adapt) (if (o.router_clip > 0) o.router_clip else o.anchor_clip) else 0.0;
-                                            try model.clipMoeParams(p0, o.anchor_clip, rc_eff);
+                                    // N14/N21/N25/N46d hard L_inf trust-region projection around θ_0 (fused into active-expert AdamW for main_moe when anchor_wd == 0).
+                                    if (!fused_moe_clip) {
+                                        if (comptime M == bdet.Model) {
+                                            if (o.consolidate_scope == .main_moe and (o.anchor_clip > 0 or (o.router_adapt and o.router_clip > 0))) {
+                                                try model.clipMoeParams(p0, o.anchor_clip, rc_eff_opt);
+                                            } else if (o.anchor_clip > 0) {
+                                                const n_tot = model.paramTotal();
+                                                try dev.launch(model.k.anchor_clip, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
+                                                    model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), o.anchor_clip,
+                                                });
+                                            }
                                         } else if (o.anchor_clip > 0) {
                                             const n_tot = model.paramTotal();
                                             try dev.launch(model.k.anchor_clip, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
                                                 model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), o.anchor_clip,
                                             });
                                         }
-                                    } else if (o.anchor_clip > 0) {
-                                        const n_tot = model.paramTotal();
-                                        try dev.launch(model.k.anchor_clip, ops.grid1(n_tot, 256), .{ 256, 1, 1 }, 0, .{
-                                            model.params.ptr, model.opt.params_f16.ptr, p0.ptr, @as(i64, @intCast(n_tot)), o.anchor_clip,
-                                        });
                                     }
                                 }
                             }
