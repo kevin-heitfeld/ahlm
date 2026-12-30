@@ -1,12 +1,12 @@
-# Persistent Learning N46 / N46b — Unified `460M` Next-Gen Multi-Domain Base (`d = 768`, `--pool-gate`, `--dec-window 128`, `H-MoE-256`)
+# Persistent Learning N46 / N46b / N46c — Unified `460M` Next-Gen Multi-Domain Base (`d = 768`, `--pool-gate`, `--dec-window 128`, `H-MoE-256`)
 
 > **Date:** 2026-12-30
 > **Base Checkpoints:**
 > - `n46-bdet768-pgate-hmoe256-multimix-144k` — `459.6M` params (`B-det 2/7/2`, `d = 768`, `H = 12`, `ff = 3072`, `--pool-gate`, `--dec-window 128`, `127 KB` routed `FastMem`, `6×256×2×160` hybrid-topic `SlowMoE`), trained `144,000` steps (`0.64` epochs, `2.36 GB` seen, `14.05 h` on 1× NVIDIA L4) on 12-domain / 6-script `nt-n46-multimix` to **`val = 0.98702` BPB**.
 > - `n46-multihop-sft-mix3k` — `3,000`-step elastic-anchored multi-task SFT (`lr = 2.5e-5`, `1,211 s`) to **`val = 0.19995` BPB** with **`+0.0001` BPB** held-out EnWiki drift (`1.1340 → 1.1341`).
-> **Universal Keyers:** `n46b-keyer-univ-doc` (`1536 → 512 → 128`, `853K` params, `--keyer-strip-templates`) & `n46b-keyer-univ-mv` (`K = 6` MaxSim).
-> **Commits:** `8073d70` (`d_model <= 1024` CUDA/Zig unlock + `build_n46_multimix.py`), `16b770b` (dataset builder QA/HotpotQA API fix), `38584ca` (`1024 → 2048` `keyer.zig` / `episodic.zig` fix for `1536d` `lo_hi` + N46b eval pack).
-> **Job scripts:** [colab/jobs-n46-base464m.sh](../../colab/jobs-n46-base464m.sh), [colab/jobs-n46b-eval.sh](../../colab/jobs-n46b-eval.sh).
+> **Universal Keyers & Controller:** `n46b-keyer-univ-doc/mv` (`1536 → 512 → 128`, `val_xpara R@1 31.6% / 20.0%`, `cal_thresh 0.693 / 0.667`), `n46c-keyer-univ-doc/mv` (`1536 → 384 → 128`), and `n46c-mem-ctrl` (`2,602` params, `~11 KB`, trained in `6.38 s` CPU).
+> **Commits:** `8073d70` (`d_model <= 1024` CUDA/Zig unlock + `build_n46_multimix.py`), `16b770b` (dataset builder QA/HotpotQA API fix), `38584ca` (`1024 → 2048` `keyer.zig` / `episodic.zig` fix for `1536d` `lo_hi` + N46b eval pack), `3affbd6` (N46c parallel `KvCache` prefill `forwardPrefillKv`, SIMD `keyer-train`, `--auto-contradict-surp-rel` & N46c polish pack).
+> **Job scripts:** [colab/jobs-n46-base464m.sh](../../colab/jobs-n46-base464m.sh), [colab/jobs-n46b-eval.sh](../../colab/jobs-n46b-eval.sh), [colab/jobs-n46c-polish.sh](../../colab/jobs-n46c-polish.sh).
 > **Hardware:** Google Colab NVIDIA L4 (24 GB), `fp16` Tensor Cores.
 
 ---
@@ -106,4 +106,39 @@ Two concrete scale-calibration findings (`*` in Section 3.4) emerged directly fr
    - Widening `d_in` `1024 → 1536` (`852,608` params at `d_hid = 512`) on `3,687` training worlds caused earlier overfitting (`n46b-keyer-univ-mv` `best_step = 600 / 1200`, `n46b-keyer-univ-doc` `cal_thresh = 0.693`), restricting `mutable256` Task B recall to `217/512` (`42.4%`, though `98.6%` precise when firing) and raising uncalibrated `ctrl_fp` (`32/32` on `mutable256`, `20/32` on `squad512`).
    - **N46c fix:** Regularize the `1536d` keyer (`d_hid = 256`, higher dropout/weight decay, optional input L2 normalization) AND train the unified `~11 KB` N43 `MemController` on disjoint `n46` traces for calibrated `< 5%` FP and end-to-end 5-pathway blending.
 3. **Sleep-synth wall-clock optimization opportunity:**
-   - Profiling `n46b-base-hotpot-zerosft` (`1,256 s`: `dream = 566.6 s`, `45%` of runtime) vs `n46-base-seq10` (`dream = 91.1 s` across `10,280` docs) shows that unbatched `sleep-synth` QA candidate generation (`tried = 1,536` at `B = 1`) dominates multi-hop online time. Batching `sleep-synth` KV-decode across candidate prompts can speed up `online` runs with `--sleep-synth` by `2–4×`.
+   - Profiling `n46b-base-hotpot-zerosft` (`1,256 s`: `dream = 566.6 s`, `45%` of runtime) vs `n46-base-seq10` (`dream = 91.1 s` across `10,280` docs) shows that unbatched `sleep-synth` QA candidate generation (`tried = 1,536` at `B = 1`) dominates multi-hop online time. Parallelizing prompt prefill into `KvCache` (`forwardPrefillKv`) can speed up `online` runs with `--sleep-synth` and `recall` generation by `2–3×`.
+
+---
+
+## 5. N46c Polish & Parallel `KvCache` Prefill Optimization (`3affbd6`)
+
+N46c shipped three engineering & modeling upgrades and evaluated the unified `n46c-mem-ctrl` (`2,602` params, `~11 KB`, trained in `6.38 s` CPU on disjoint `n46` traces) across all 5 continual QA & scale benchmarks — including the **first `10,240`-episode scale test on `n46` `460M`**:
+
+1. **Parallel `KvCache` Prompt Prefill (`forwardPrefillKv`):** Added `kv_prefill_copy`, `bdet_prefill_kv_state`, and `moe_topic_ema_last` in [kernels.cu](../../src/model/kernels.cu), wired into [bdet.zig](../../src/model/bdet.zig) (`forwardPrefillKv`, `mem_bypass`), [slowmoe.zig](../../src/model/slowmoe.zig), [online.zig](../../src/model/online.zig) (`synthesizeContextQa`), and [recall.zig](../../src/model/recall.zig) (Pass A1, Pass A2, Self-Recall). Verified locally on RTX 3050 Ti to match step-by-step `forwardDecodeStep` across `B = 2`, `--pool-gate`, `SlowMoE`, `use_mem = false`, and non-zero `FastMem` `use_mem = true`.
+2. **SIMD `@Vector(8, f32)` CPU `keyer-train` + `--keyer-in-dropout`:** Vectorized dot/axpy inner loops in [keyer.zig](../../src/model/keyer.zig) (`2.8×` faster local keyer tests: `14 s → 5 s`).
+3. **Scale-adaptive `--auto-contradict-surp-rel`:** Added baseline-relative surprisal gating (`clamp(surp_rel * old_surp, 0.55, auto_contradict_surp)`) in [online.zig](../../src/model/online.zig).
+
+### 5.1 Wall-Clock Speedup Proof (`forwardPrefillKv`, L4 `fp16`)
+
+| Suite | `dream` (N46b → N46c) | `dream` Speedup | Total `online` (N46b → N46c) | `recall` (N46b → N46c) |
+|---|---:|---:|---:|---:|
+| **Ripple-3** (`192w`) | `403.6 s` → **`128.4 s`** | **`3.14×`** | `1,210.5 s` → `933.2 s` | `191.0 s` → **`110.8 s`** (`1.72×`) |
+| **HotpotQA** (`192w`) | `599.8 s` → **`205.8 s`** | **`2.91×`** | `1,311.6 s` → `928.5 s` | `198.5 s` → **`106.5 s`** (`1.86×`) |
+| **Mutable QA** (`256w`) | `406.6 s` → **`137.9 s`** | **`2.95×`** | `1,465.7 s` → `1,192.9 s` | `145.4 s` → **`118.9 s`** (`1.22×`) |
+| **SQuAD** (`512w`) | `434.5 s` → **`154.6 s`** | **`2.81×`** | `1,822.5 s` → `1,524.5 s` | `272.2 s` → **`223.4 s`** (`1.22×`) |
+
+### 5.2 N46c `MemController` Benchmark Results (100% Tag-Free, Uniform `--epi-hops 3 --epi-delta-alpha 1.0`)
+
+| Benchmark | Previous `n28` SOTA | N46b (`460M`, `rerank`) | **N46c (`460M` + `n46c-mem-ctrl`)** | Key Metrics & Delta |
+|---|---|---|---|---|
+| **HotpotQA `192w`** (`cap=512`) | `43.75%` EM (`bf1 0.5759`, `79.7%` J2) | `57.81%` EM (`bf1 0.4813`, `78.6%` J2) | **`59.90%` `epi` / `58.85%` `CTRL` EM**, **`bf1 0.4665`**, **`top1 90.82%`**, **`81.8%` J2** (`1.96` hops) | **NEW ALL-TIME RECORD** (`+16.15 pp` vs `n28`); `LCS 79.3 B`, `slow_sr 21.35%` EM, `dEnW +0.0110`; bounded `cap=192`: `evict_accept 114/192`, `CTRL 33.85%`, `slow η_end 0.274` |
+| **Mutable QA `256w`** (`--auto-contradict`) | `39.31%` EM (`slow 1.1449`) | `23.19%` EM (`217/512` hit, `bf1 1.1089`) | **`50.00%` `epi` / `47.66%` `CTRL` EM**, **`bf1 0.7541`** (`hybrid`) / `0.7730` (`CTRL`), **`512/512` (`100%` hit & exact, `1.00` hops)** | **NEW ALL-TIME RECORD** (`+24.5 pp` vs N46b, `+10.7 pp` vs `n28`); `128/128` (`100%` P/R), **record margin `+1.0313`** (`v2 0.7009`, `stable 0.6383`), **record closed-book `slow 1.0965`** (`77.48%` top1), `dEnW +0.0025` |
+| **`10,240`-Episode Scale** (`14.85 MB`, IVF `C=256 P=24`) | `21.68%` `CTRL` EM (`bf1 0.8667`) | *(not run)* | **`28.36%` `CTRL` EM** (`3.0×` base `9.48%`), **`bf1 0.8343`**, **`top1 82.91%`** (flat Q1–Q4: `83.3/83.6/83.2/81.5%`) | **NEW ALL-TIME `10K` RECORD** (`+6.68 pp` vs `n28` N43b!); `IVF build 1.60 s`, `rerank 2.28 ms/q` (`9.4%` FP), `ctrl 2.62 ms/q` (`21.9%` FP), Task B `97.9%` hit (`93.5%` P) |
+| **Ripple-3** (`192w`, 3-hop) | `54.51%` EM (`bf1 0.8740`) | `46.53%` EM (`bf1 0.7455`, `45/64`) | **`CTRL bf1 0.7253` (`top1 86.36%`)**, `slow_epi 0.7345`, `100%` 3-hop (`3.00`), margin **`+0.0069`**, `46.18%` `CTRL` EM (`45/64`) | **Best `bf1` & positive margin** (`dEnW +0.0023`); EM still held back by `19 low_surp` (see Section 5.3) |
+| **SQuAD `512w`** | `12.6%` EM (`bf1 1.38`) | `12.23%` EM (`bf1 1.3189`, `746/1024`) | **`CTRL bf1 1.2466` (`top1 73.91%`)**, `1011/1024` (`98.7%`) hit, `slow 7.81%` EM, **`slow_epi 5.31` hits / `90.6%` any-hit / `LCS 73.5 B`** | **Best `bf1`, `top1`, & generative recall** (`dEnW +0.0082`); `CTRL 11.31%` EM dipped slightly from over-hopping (`1.52` hops) |
+
+### 5.3 Clean Diagnostic Findings & Targets for N46d
+
+1. **Why Ripple-3 stayed at `45/64` (`low_surp = 19`):** On Ripple-3's unseen synthetic entity intros, `old_surp` averages `2.8–3.2` BPB, so `clamp(0.55 * old_surp, 0.55, 1.50)` clamped right back to `1.50`. Lowering `--auto-contradict-surp 1.05` / `--auto-contradict-surp-rel 0.35` (true duplicates sit at `0.05–0.40` BPB) opens the gate on all 19 missed revisions.
+2. **Why `n46c` keyers underperformed `n46b` keyers & inflated `ctrl_FP` (`52.08%`):** Stacking all four regularizers (`d_hid=384, dropout=0.25, in_dropout=0.15, wd=5e-2, tau=0.08`) over-regularized `n46c-keyer-univ-doc/mv` (`val_xpara R@1 22.4% / 14.5%`, `cal_thresh 0.826 / 0.727` vs `n46b`'s `31.6% / 20.0%`, `0.693 / 0.667`). That weaker separation pushed `n46c-mem-ctrl` to `admit_th = 0.17` (`ctrl_FP = 52.08%`) and `hop_th = 0.15` (SQuAD `1.52` hops). Training `n46d-mem-ctrl` directly on the stronger cached `n46b` keyers with FP-constrained threshold calibration directly targets `< 8%` `ctrl_FP` and clean `~1.05`-hop SQuAD stopping.
+3. **New Dominant `online` Bottleneck (`train = 58–65%`):** With `dream` slashed `3×`, per-phase timings show `train` now dominates (`535.8 / 928.5 s = 57.7%` on HotpotQA; `990.4 / 1524.5 s = 65.0%` on SQuAD `512w`), making `train` step optimization the top target for N46d's optimization pass.
