@@ -126,8 +126,8 @@ pub const Keyer = struct {
     /// Project a single raw `d_in`-dim chunk embedding to a unit-norm `d_out`-dim semantic key.
     pub fn project(self: *const Keyer, raw: []const f32, out: []f32) void {
         std.debug.assert(raw.len == self.d_in and out.len == self.d_out);
-        var xn_buf: [1024]f32 = undefined;
-        var h_buf: [1024]f32 = undefined;
+        var xn_buf: [2048]f32 = undefined;
+        var h_buf: [2048]f32 = undefined;
         std.debug.assert(self.d_in <= xn_buf.len and self.d_hid <= h_buf.len);
         const xn = xn_buf[0..self.d_in];
         const h = h_buf[0..self.d_hid];
@@ -191,7 +191,7 @@ pub const Keyer = struct {
         const d_out: usize = std.mem.readInt(u32, raw[16..20], .little);
         const cal_thresh: f32 = @bitCast(std.mem.readInt(u32, raw[20..24], .little));
         const cal_sem_lex: f32 = @bitCast(std.mem.readInt(u32, raw[24..28], .little));
-        if (d_in == 0 or d_hid == 0 or d_out == 0 or d_in > 1024 or d_hid > 1024 or d_out > 1024) return error.BadDataFile;
+        if (d_in == 0 or d_hid == 0 or d_out == 0 or d_in > 2048 or d_hid > 2048 or d_out > 2048) return error.BadDataFile;
         const n_floats = 2 * d_in + d_in * d_hid + d_hid + d_hid * d_out + d_out;
         if (raw.len != 28 + n_floats * @sizeOf(f32)) return error.BadDataFile;
         var k = try Keyer.init(gpa, d_in, d_hid, d_out, 1);
@@ -2253,4 +2253,45 @@ test "keyer N38: template marker stripping removes Title/Part/Question/Answer wi
     const plain = "Plain Wikipedia prose with zero QA template headers.";
     try std.testing.expectEqualStrings(plain, stripTemplateMarkers(plain, &buf));
     try std.testing.expectEqualStrings(qa_full, prepareEmbedText(qa_full, false, &buf));
+}
+
+test "keyer N46b: 1536d lo_hi project and save/load round-trip" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var k = try Keyer.init(gpa, 1536, 512, 128, 46);
+    defer k.deinit();
+    k.embed_mode = @intFromEnum(EmbedMode.lo_hi);
+    k.mv_k = 6;
+    k.strip_templates = true;
+    k.cal_thresh = 0.62;
+    k.cal_sem_lex = 0.62;
+
+    var rng = Rng.init(4646);
+    const raw = try gpa.alloc(f32, 1536);
+    defer gpa.free(raw);
+    for (raw) |*v| v.* = @floatCast(randNormal(&rng));
+
+    var out1: [128]f32 = undefined;
+    k.project(raw, &out1);
+    var nsq: f64 = 0;
+    for (out1) |v| nsq += @as(f64, v) * @as(f64, v);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), @sqrt(nsq), 1e-4);
+
+    const tmp_path = "temp/test_n46b_keyer1536.bin";
+    defer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    try k.save(io, tmp_path);
+
+    var loaded = try Keyer.load(gpa, io, tmp_path);
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 1536), loaded.d_in);
+    try std.testing.expectEqual(@as(usize, 512), loaded.d_hid);
+    try std.testing.expectEqual(@as(usize, 128), loaded.d_out);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(EmbedMode.lo_hi)), loaded.embed_mode);
+    try std.testing.expectEqual(@as(u8, 6), loaded.mv_k);
+    try std.testing.expect(loaded.strip_templates);
+    try std.testing.expectApproxEqAbs(k.cal_thresh, loaded.cal_thresh, 1e-6);
+
+    var out2: [128]f32 = undefined;
+    loaded.project(raw, &out2);
+    for (out1, out2) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-6);
 }

@@ -693,7 +693,7 @@ pub const Store = struct {
                 const min_dist = try self.gpa.alloc(f32, n_seed);
                 defer self.gpa.free(min_dist);
                 @memset(min_dist, 2.0);
-                var tmp_v: [1024]f32 = undefined;
+                var tmp_v: [2048]f32 = undefined;
                 const tv = tmp_v[0..d];
 
                 // First centroid uniformly from seed_slots
@@ -815,7 +815,7 @@ pub const Store = struct {
                 const min_dist = try self.gpa.alloc(f32, n_seed);
                 defer self.gpa.free(min_dist);
                 @memset(min_dist, 2.0);
-                var tmp_v: [1024]f32 = undefined;
+                var tmp_v: [2048]f32 = undefined;
                 const tv = tmp_v[0..d];
 
                 var pick_idx: usize = @intCast(rng.below(n_seed));
@@ -1036,7 +1036,7 @@ pub const Store = struct {
         self.emb_valid[slot] = true;
         self.emb_count += 1;
         if (self.emb_ivf.enabled() and sc > 0.0) {
-            var u_buf: [1024]f32 = undefined;
+            var u_buf: [2048]f32 = undefined;
             self.dequantUnitEmbed(slot, u_buf[0..d]);
             self.emb_ivf.insertUnitVec(slot, u_buf[0..d]);
         }
@@ -1081,7 +1081,7 @@ pub const Store = struct {
         }
         const n_use = @min(n_vecs, K);
         self.mv_count[slot] = @intCast(n_use);
-        var u_buf: [1024]f32 = undefined;
+        var u_buf: [2048]f32 = undefined;
         for (0..n_use) |ki| {
             const src = vecs[ki * d ..][0..d];
             var nsq: f64 = 0;
@@ -1219,8 +1219,8 @@ pub const Store = struct {
         const d = self.emb_dim;
         if (d == 0 or self.emb_count == 0 or q_vec.len != d or s >= self.n or !self.emb_valid[s]) return null;
         const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
-        var mu_buf: [1024]f32 = undefined;
-        var qc_buf: [1024]f32 = undefined;
+        var mu_buf: [2048]f32 = undefined;
+        var qc_buf: [2048]f32 = undefined;
         std.debug.assert(d <= mu_buf.len);
         const mu = mu_buf[0..d];
         const qc = qc_buf[0..d];
@@ -1244,8 +1244,8 @@ pub const Store = struct {
         const d = self.emb_dim;
         if (d == 0 or self.emb_count == 0 or q_vec.len != d) return null;
         const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
-        var mu_buf: [1024]f32 = undefined;
-        var qc_buf: [1024]f32 = undefined;
+        var mu_buf: [2048]f32 = undefined;
+        var qc_buf: [2048]f32 = undefined;
         std.debug.assert(d <= mu_buf.len);
         const mu = mu_buf[0..d];
         const qc = qc_buf[0..d];
@@ -1265,7 +1265,7 @@ pub const Store = struct {
 
         // Sublinear 2-level IVF path (only when precentered unit-sphere geometry matches IVF centroids)
         if (self.emb_precentered and self.emb_ivf.enabled() and self.ivf_nprobe > 0 and self.emb_ivf.n_active > self.ivf_nprobe and self.n >= 128) {
-            var q_unit_buf: [1024]f32 = undefined;
+            var q_unit_buf: [2048]f32 = undefined;
             const q_unit = q_unit_buf[0..d];
             const inv_qn32: f32 = @floatCast(inv_qn);
             for (0..d) |j| q_unit[j] = qc[j] * inv_qn32;
@@ -1382,7 +1382,7 @@ pub const Store = struct {
         const ks: usize = self.mv_count[s];
         if (ks == 0) return 0.0;
         const nq = @min(n_q, 16);
-        var q_buf: [1024]f32 = undefined;
+        var q_buf: [2048]f32 = undefined;
         std.debug.assert(d <= q_buf.len);
         var q_valid: usize = 0;
         var hits: usize = 0;
@@ -1414,8 +1414,8 @@ pub const Store = struct {
         if (s >= self.n or d == 0 or K == 0 or n_q == 0) return null;
         if (self.mv_count[s] == 0) return null;
         const nq = @min(n_q, 16);
-        var q_norm: [16 * 1024]f32 = undefined;
-        std.debug.assert(d <= 1024);
+        var q_norm: [16 * 2048]f32 = undefined;
+        std.debug.assert(d <= 2048);
         var q_valid: usize = 0;
         for (0..nq) |i| {
             const src = q_vecs[i * d ..][0..d];
@@ -1444,8 +1444,8 @@ pub const Store = struct {
         const K = self.mv_k;
         if (self.n == 0 or d == 0 or K == 0 or n_q == 0) return null;
         const nq = @min(n_q, 16);
-        var q_norm: [16 * 1024]f32 = undefined;
-        std.debug.assert(d <= 1024);
+        var q_norm: [16 * 2048]f32 = undefined;
+        std.debug.assert(d <= 2048);
         var q_valid: usize = 0;
         for (0..nq) |i| {
             const src = q_vecs[i * d ..][0..d];
@@ -1562,7 +1562,7 @@ pub const Store = struct {
             // Cross-index recall boost: evaluate up to 128 unvisited slots from top doc-embed IVF clusters
             if (q_vec_opt) |qv_doc| {
                 if (self.emb_precentered and self.emb_ivf.enabled() and self.emb_dim == qv_doc.len and self.emb_ivf.n_active > 0) {
-                    var q_u: [1024]f32 = undefined;
+                    var q_u: [2048]f32 = undefined;
                     var nsq: f64 = 0;
                     for (qv_doc) |v| nsq += @as(f64, v) * @as(f64, v);
                     if (nsq > 1e-12) {
@@ -3741,8 +3741,8 @@ pub const Store = struct {
 
         // Prepare query embedding (mean-centered for raw LM embeddings; unit-norm direct for trained keyer)
         const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
-        var mu_buf: [1024]f32 = undefined;
-        var qc_buf: [1024]f32 = undefined;
+        var mu_buf: [2048]f32 = undefined;
+        var qc_buf: [2048]f32 = undefined;
         const mu = mu_buf[0..d];
         const qc = qc_buf[0..d];
         var q_norm_sq: f64 = 0;
@@ -3962,8 +3962,8 @@ pub const Store = struct {
         // Prepare query embedding if available
         const d = self.emb_dim;
         const has_emb = (d > 0 and self.emb_count > 0 and q_vec != null and q_vec.?.len == d);
-        var mu_buf: [1024]f32 = undefined;
-        var qc_buf: [1024]f32 = undefined;
+        var mu_buf: [2048]f32 = undefined;
+        var qc_buf: [2048]f32 = undefined;
         var inv_qn: f64 = 0;
         if (has_emb) {
             const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(self.emb_count));
@@ -5193,4 +5193,46 @@ test "episodic Store N43: MemController rerank/admit and adaptive hop integratio
     try std.testing.expectEqual(@as(u32, 2), mh_cont.?.tag);
     const mh_stop = st.queryHopNext(d2, "#000000\nQuestion: Where is Harbor Museum?", &e2, null, 0, &e2, null, 0, &.{3}, true);
     try std.testing.expectEqual(@as(?SlotMatch, null), mh_stop);
+}
+
+test "episodic Store N46b: 1536d doc-mean and multi-vector scoring without overflow" {
+    const gpa = std.testing.allocator;
+    const dim: usize = 1536;
+    var st = try Store.init(gpa, 8, 256, .intros, .mv_sem);
+    defer st.deinit();
+    try st.initEmbeddings(dim);
+    try st.initMultiVec(2, dim);
+
+    try st.add("#000001\nTitle: Alpha Station\nAlpha Station sits in orbit.", 1, true);
+    try st.add("#000002\nTitle: Beta Station\nBeta Station sits underwater.", 2, true);
+    try st.add("#000003\nTitle: Gamma Station\nGamma Station sits on Mars.", 3, true);
+
+    const v0 = try gpa.alloc(f32, dim);
+    defer gpa.free(v0);
+    const v1 = try gpa.alloc(f32, dim);
+    defer gpa.free(v1);
+    const v2 = try gpa.alloc(f32, dim);
+    defer gpa.free(v2);
+    @memset(v0, 0);
+    @memset(v1, 0);
+    @memset(v2, 0);
+    // Put signal in high indices (> 1024) specifically to prove full 1536d handling
+    v0[1200] = 1.0;
+    v0[1535] = 0.5;
+    v1[1300] = 1.0;
+    v2[1400] = 1.0;
+    st.setSlotEmbed(0, v0);
+    st.setSlotEmbed(1, v1);
+    st.setSlotEmbed(2, v2);
+    st.setSlotMultiVec(0, v0, 1);
+    st.setSlotMultiVec(1, v1, 1);
+    st.setSlotMultiVec(2, v2, 1);
+
+    const d_emb = st.scoreEmbedDetailed(v0).?;
+    try std.testing.expectEqual(@as(usize, 0), d_emb.slot);
+    try std.testing.expect(d_emb.sim > 0.95);
+
+    const d_mv = st.scoreMultiVecDetailed(v0, 1).?;
+    try std.testing.expectEqual(@as(usize, 0), d_mv.slot);
+    try std.testing.expect(d_mv.sim > 0.95);
 }
