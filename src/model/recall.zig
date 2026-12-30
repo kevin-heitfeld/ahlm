@@ -1984,6 +1984,8 @@ fn runWithModel(
 
     const step_logits_h = try gpa.alloc(f32, b_gen * 256);
     defer gpa.free(step_logits_h);
+    const prefill_toks_h = try gpa.alloc(i32, b_gen * L_kv_max);
+    defer gpa.free(prefill_toks_h);
     const b_probe: usize = @max(@as(usize, 1), @min(@as(usize, 64), @min(max_b_model, model.max_n / N)));
     const inputs_h = try gpa.alloc(i32, @max(B_alloc * T, b_probe * T));
     defer gpa.free(inputs_h);
@@ -2161,7 +2163,20 @@ fn runWithModel(
             var idx0: usize = 0;
             while (idx0 < n_plain) {
                 const bc = @min(b_gen, n_plain - idx0);
-                for (0..L_tot) |pos| {
+                var pos_start_a1: usize = 0;
+                if (comptime M == bdet.Model) {
+                    if (o.cue_bytes > 1 and o.cue_bytes <= model.max_t) {
+                        for (0..bc) |b| {
+                            const wi = if (rc.use_epi) epi_miss_worlds.items[idx0 + b] else (idx0 + b);
+                            const wr = &world_refs[wi];
+                            prefill_toks_h[b * o.cue_bytes] = @intCast(cfgmod.bos);
+                            for (1..o.cue_bytes) |p| prefill_toks_h[b * o.cue_bytes + p] = wr.cue[p - 1];
+                        }
+                        try model.forwardPrefillKv(&kv, bc, o.cue_bytes, prefill_toks_h[0 .. bc * o.cue_bytes], use_mem);
+                        pos_start_a1 = o.cue_bytes;
+                    }
+                }
+                for (pos_start_a1..L_tot) |pos| {
                     for (0..bc) |b| {
                         const wi = if (rc.use_epi) epi_miss_worlds.items[idx0 + b] else (idx0 + b);
                         const wr = &world_refs[wi];
@@ -2244,7 +2259,24 @@ fn runWithModel(
                 var h0: usize = 0;
                 while (h0 < epi_hit_worlds.items.len) {
                     const bc = @min(b_gen_epi, epi_hit_worlds.items.len - h0);
-                    for (0..L_ep_tot) |pos| {
+                    const L_pfx_a2 = ep_len + o.cue_bytes;
+                    var pos_start_a2: usize = 0;
+                    if (comptime M == bdet.Model) {
+                        if (L_pfx_a2 > 1 and L_pfx_a2 <= model.max_t) {
+                            for (0..bc) |b| {
+                                const wi = epi_hit_worlds.items[h0 + b];
+                                const wr = &world_refs[wi];
+                                const ep = world_epi[wi].?;
+                                prefill_toks_h[b * L_pfx_a2] = @intCast(cfgmod.bos);
+                                for (1..L_pfx_a2) |p| {
+                                    prefill_toks_h[b * L_pfx_a2 + p] = if (p <= ep_len) ep[p - 1] else wr.cue[p - ep_len - 1];
+                                }
+                            }
+                            try model.forwardPrefillKv(&kv, bc, L_pfx_a2, prefill_toks_h[0 .. bc * L_pfx_a2], use_mem);
+                            pos_start_a2 = L_pfx_a2;
+                        }
+                    }
+                    for (pos_start_a2..L_ep_tot) |pos| {
                         for (0..bc) |b| {
                             const wi = epi_hit_worlds.items[h0 + b];
                             const wr = &world_refs[wi];
@@ -2738,7 +2770,21 @@ fn runWithModel(
                         const L_dec_sr = @min(L_kv_max, max_p + sr_gen_len);
                         const eff_gen = L_dec_sr -| max_p;
                         if (eff_gen < 16) break;
-                        for (0..L_dec_sr) |pos| {
+                        var pos_start_sr: usize = 0;
+                        if (comptime M == bdet.Model) {
+                            if (max_p > 1 and max_p <= model.max_t) {
+                                for (0..bc) |b| {
+                                    const pad_left = max_p - p_lens[b];
+                                    prefill_toks_h[b * max_p] = @intCast(cfgmod.bos);
+                                    for (1..max_p) |p| {
+                                        prefill_toks_h[b * max_p + p] = if (p <= pad_left) ' ' else p_bufs[b][p - pad_left - 1];
+                                    }
+                                }
+                                try model.forwardPrefillKv(&kv, bc, max_p, prefill_toks_h[0 .. bc * max_p], use_mem_sr);
+                                pos_start_sr = max_p;
+                            }
+                        }
+                        for (pos_start_sr..L_dec_sr) |pos| {
                             for (0..bc) |b| {
                                 const pad_left = max_p - p_lens[b];
                                 step_toks[b] = if (pos == 0)

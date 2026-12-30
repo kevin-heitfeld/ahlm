@@ -451,6 +451,7 @@ const Args = struct {
     auto_contradict_ignore_tag: bool = false,
     auto_contradict_div: f32 = 0.18,
     auto_contradict_surp: f32 = 0.65,
+    auto_contradict_surp_rel: f32 = 0.0,
     auto_plasticity: bool = false,
     auto_kl_target: f32 = 0.004,
     auto_lr_min: f32 = 0.45,
@@ -485,6 +486,7 @@ const Args = struct {
     keyer_out: usize = 128,
     keyer_tau: f32 = 0.07,
     keyer_dropout: f32 = 0.15,
+    keyer_in_dropout: f32 = 0.0,
     target_fp: f32 = 0.03,
     addon_experts: u32 = 0,
     addon_rank: u32 = 64,
@@ -1074,6 +1076,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.auto_contradict_div = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--auto-contradict-surp")) {
             a.auto_contradict_surp = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--auto-contradict-surp-rel")) {
+            a.auto_contradict_surp_rel = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--auto-kl-target")) {
             a.auto_kl_target = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--auto-lr-min")) {
@@ -1124,6 +1128,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.keyer_tau = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--keyer-dropout")) {
             a.keyer_dropout = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--keyer-in-dropout")) {
+            a.keyer_in_dropout = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--target-fp")) {
             a.target_fp = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--addon-experts")) {
@@ -1680,6 +1686,7 @@ pub fn main(init: std.process.Init) !u8 {
             .auto_contradict_ignore_tag = args.auto_contradict_ignore_tag,
             .auto_contradict_div = args.auto_contradict_div,
             .auto_contradict_surp = args.auto_contradict_surp,
+            .auto_contradict_surp_rel = args.auto_contradict_surp_rel,
             .bridge_consolidate = args.bridge_consolidate,
             .bridge_semantic = args.bridge_semantic,
             .epi_keyer = args.epi_keyer,
@@ -1837,6 +1844,7 @@ pub fn main(init: std.process.Init) !u8 {
             .wd = args.wd,
             .tau = args.keyer_tau,
             .dropout = args.keyer_dropout,
+            .in_dropout = args.keyer_in_dropout,
             .target_fp = args.target_fp,
             .seed = args.seed,
             .tf32 = args.tf32,

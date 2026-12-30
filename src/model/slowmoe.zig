@@ -200,6 +200,9 @@ pub const SlowMoE = struct {
     addon: ?*addonmod.AddonMoE = null,
     /// Optional per-layer topic-EMA host capture buffer (used once per live doc by `extractTopicMean`).
     capture_topics: ?[][]f32 = null,
+    /// N46c optional per-layer device destination for parallel KV-cache prefill topic-EMA capture.
+    prefill_kv_topic: ?[]const Buf = null,
+    prefill_kv_b_off: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, arena: *ops.DevArena, dev: *Device, c: MoeConfig, d: usize, max_n: usize, params: []const MoeLayerParams) !SlowMoE {
         const E: usize = c.experts;
@@ -303,6 +306,13 @@ pub const SlowMoE = struct {
             try dev.launch(k.moe_topic_ema_fwd, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
                 h2.ptr, self.s_topic.ptr, ccount_ptr, ci(B_cur), ci(doc_tc), ci(d), self.c.topic_ema,
             });
+            if (self.prefill_kv_topic) |pkv| {
+                if (l < pkv.len) {
+                    try dev.launch(k.moe_topic_ema_last, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
+                        self.s_topic.ptr, ccount_ptr, pkv[l].ptr, ci(B_cur), ci(self.prefill_kv_b_off), ci(doc_tc), ci(d),
+                    });
+                }
+            }
             if (self.c.topic_only) {
                 try dev.gemm(false, false, N, E, d, 1, self.s_topic, t(P, lp.wr), 0, self.r_logits);
             } else {

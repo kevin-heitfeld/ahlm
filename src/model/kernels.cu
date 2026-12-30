@@ -5034,6 +5034,72 @@ extern "C" __global__ void moe_topic_ema_step(const float* h2, float* s_state, f
     s_out[idx] = s;
 }
 
+// N46c Parallel KV-cache prefill helpers: copy RoPE-rotated K/V from [B_chunk, T_src, 3*d] into [B_max, T_max, d] at batch offset b_off.
+extern "C" __global__ void kv_prefill_copy(const float* qkv, float* k_cache, float* v_cache,
+                                           int B_chunk, int b_off, int T_src, int T_max, int d) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long total = (long)B_chunk * T_src * d;
+    if (idx >= total) return;
+    int f = (int)(idx % d);
+    long bt = idx / d;
+    int b = (int)(bt / T_src);
+    int t = (int)(bt % T_src);
+    long src = ((long)b * T_src + t) * (3 * d) + f;
+    long dst = ((long)(b_off + b) * T_max + t) * d + f;
+    k_cache[dst] = qkv[src + d];
+    v_cache[dst] = qkv[src + 2 * d];
+}
+
+// N46c Populate B-det KvCache incremental routing, EMA, and segment-pooling state at end of parallel prefix [0..T_pfx-1].
+// Grid (B_chunk, 1, 1), Block (256, 1, 1).
+extern "C" __global__ void bdet_prefill_kv_state(const float* kr, const float* zs, const float* h,
+                                                 const int* cstart, const int* ccount, const int* inputs,
+                                                 float* k_prev, float* z_prev, int* kv_ccount, int* kv_run_len,
+                                                 int* kv_tok_prev, float* pool_sum, int* pool_cnt,
+                                                 int B_chunk, int b_off, int T_pfx, int Tc, int d, int do_pool) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    if (b >= B_chunk) return;
+    int b_dst = b_off + b;
+    int cc = ccount[b];
+    int last_c = (cc > 0) ? (cc - 1) : 0;
+    int last_cs = cstart[(long)b * T_pfx + last_c];
+    int tail_cnt = (T_pfx - 1) - last_cs;
+    if (tail_cnt < 0) tail_cnt = 0;
+    if (tid == 0) {
+        kv_ccount[b_dst] = cc;
+        kv_run_len[b_dst] = T_pfx - last_cs;
+        kv_tok_prev[b_dst] = inputs[(long)b * T_pfx + (T_pfx - 1)];
+        if (do_pool) pool_cnt[b_dst] = tail_cnt;
+    }
+    long kr_base = ((long)b * T_pfx + (T_pfx - 1)) * d;
+    long zs_base = ((long)b * Tc + last_c) * d;
+    long dst_base = (long)b_dst * d;
+    for (int f = tid; f < d; f += blockDim.x) {
+        k_prev[dst_base + f] = kr[kr_base + f];
+        z_prev[dst_base + f] = zs[zs_base + f];
+        if (do_pool) {
+            float ps = 0.f;
+            for (int t = last_cs + 1; t < T_pfx; t++) {
+                ps += h[((long)b * T_pfx + t) * d + f];
+            }
+            pool_sum[dst_base + f] = ps;
+        }
+    }
+}
+
+// N46c Extract each sequence's final valid chunk topic-EMA vector into kv.s_topic[l] at batch offset b_off.
+extern "C" __global__ void moe_topic_ema_last(const float* s_topic, const int* ccount, float* kv_s_topic,
+                                              int B_chunk, int b_off, int Tc, int d) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)B_chunk * d) return;
+    int b = (int)(idx / d);
+    int f = (int)(idx % d);
+    int last_c = ccount[b] - 1;
+    if (last_c < 0) last_c = 0;
+    kv_s_topic[(long)(b_off + b) * d + f] = s_topic[((long)b * Tc + last_c) * d + f];
+}
+
 // ================================================================ N19 Per-Expert Cumulative-Displacement Stiffness
 
 // One block (256 threads) per SlowMoE expert e in [0, E): computes RMS displacement from θ_0 across

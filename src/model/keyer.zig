@@ -134,16 +134,12 @@ pub const Keyer = struct {
         for (0..self.d_in) |i| xn[i] = (raw[i] - self.mean[i]) * self.inv_std[i];
         @memcpy(h, self.b1);
         for (0..self.d_in) |i| {
-            const xi = xn[i];
-            const row = self.w1[i * self.d_hid ..][0..self.d_hid];
-            for (0..self.d_hid) |j| h[j] += xi * row[j];
+            axpyF32(h, self.w1[i * self.d_hid ..][0..self.d_hid], xn[i]);
         }
         for (0..self.d_hid) |j| h[j] = gelu(h[j]);
         @memcpy(out, self.b2);
         for (0..self.d_hid) |j| {
-            const hj = h[j];
-            const row = self.w2[j * self.d_out ..][0..self.d_out];
-            for (0..self.d_out) |k| out[k] += hj * row[k];
+            axpyF32(out, self.w2[j * self.d_out ..][0..self.d_out], h[j]);
         }
         var nsq: f64 = 0;
         for (out) |v| nsq += @as(f64, v) * @as(f64, v);
@@ -226,6 +222,7 @@ pub const TrainConfig = struct {
     wd: f32 = 1e-2,
     tau: f32 = 0.07,
     dropout: f32 = 0.15,
+    in_dropout: f32 = 0.0,
     target_fp: f32 = 0.03,
     seed: u64 = 1,
 };
@@ -248,10 +245,32 @@ pub const TrainResult = struct {
     cal_thresh: f32,
 };
 
-fn dotF32(a: []const f32, b: []const f32) f32 {
-    var s: f32 = 0;
-    for (a, b) |x, y| s += x * y;
+const V8 = @Vector(8, f32);
+
+inline fn dotF32(a: []const f32, b: []const f32) f32 {
+    const n = a.len;
+    var i: usize = 0;
+    var acc: V8 = @splat(0);
+    while (i + 8 <= n) : (i += 8) {
+        const va: V8 = a[i..][0..8].*;
+        const vb: V8 = b[i..][0..8].*;
+        acc += va * vb;
+    }
+    var s: f32 = @reduce(.Add, acc);
+    while (i < n) : (i += 1) s += a[i] * b[i];
     return s;
+}
+
+inline fn axpyF32(dst: []f32, src: []const f32, alpha: f32) void {
+    const n = dst.len;
+    var i: usize = 0;
+    const va: V8 = @splat(alpha);
+    while (i + 8 <= n) : (i += 8) {
+        const vd: V8 = dst[i..][0..8].*;
+        const vs: V8 = src[i..][0..8].*;
+        dst[i..][0..8].* = vd + va * vs;
+    }
+    while (i < n) : (i += 1) dst[i] += alpha * src[i];
 }
 
 /// Evaluate retrieval accuracy & FP rate of `keyer` on a held-out store `store_raw` (`[M, d_in]`),
@@ -371,6 +390,7 @@ fn infoNceBatchGrad(
     B: usize,
     tau: f32,
     dropout: f32,
+    in_dropout: f32,
     drop_rng: ?*Rng,
     gw1: []f32,
     gb1: []f32,
@@ -385,6 +405,9 @@ fn infoNceBatchGrad(
     const use_drop = (dropout > 0.0 and dropout < 0.99 and drop_rng != null);
     const keep_p: f64 = 1.0 - @as(f64, dropout);
     const drop_scale: f32 = if (use_drop) @floatCast(1.0 / keep_p) else 1.0;
+    const use_in_drop = (in_dropout > 0.0 and in_dropout < 0.99 and drop_rng != null);
+    const in_keep_p: f64 = 1.0 - @as(f64, in_dropout);
+    const in_drop_scale: f32 = if (use_in_drop) @floatCast(1.0 / in_keep_p) else 1.0;
 
     // Helper: forward both sides (side 0 = A, side 1 = P)
     const sides_raw = [2][]const f32{ a_raw, p_raw };
@@ -400,15 +423,17 @@ fn infoNceBatchGrad(
         for (0..B) |b| {
             const r_b = src[b * d_in ..][0..d_in];
             const xn_b = xn[b * d_in ..][0..d_in];
-            for (0..d_in) |i| xn_b[i] = (r_b[i] - keyer.mean[i]) * keyer.inv_std[i];
+            for (0..d_in) |i| {
+                const v = (r_b[i] - keyer.mean[i]) * keyer.inv_std[i];
+                xn_b[i] = if (use_in_drop) (if (drop_rng.?.uniform() < in_keep_p) v * in_drop_scale else 0.0) else v;
+            }
             const pre_b = pre[b * d_hid ..][0..d_hid];
             const h_b = h[b * d_hid ..][0..d_hid];
             const dm_b = dmask[b * d_hid ..][0..d_hid];
             @memcpy(pre_b, keyer.b1);
             for (0..d_in) |i| {
                 const xi = xn_b[i];
-                const wrow = keyer.w1[i * d_hid ..][0..d_hid];
-                for (0..d_hid) |j| pre_b[j] += xi * wrow[j];
+                if (xi != 0.0) axpyF32(pre_b, keyer.w1[i * d_hid ..][0..d_hid], xi);
             }
             for (0..d_hid) |j| {
                 const m: f32 = if (use_drop) (if (drop_rng.?.uniform() < keep_p) drop_scale else 0.0) else 1.0;
@@ -420,8 +445,7 @@ fn infoNceBatchGrad(
             @memcpy(y_b, keyer.b2);
             for (0..d_hid) |j| {
                 const hj = h_b[j];
-                const wrow = keyer.w2[j * d_out ..][0..d_out];
-                for (0..d_out) |k| y_b[k] += hj * wrow[k];
+                if (hj != 0.0) axpyF32(y_b, keyer.w2[j * d_out ..][0..d_out], hj);
             }
             var nsq: f64 = 0;
             for (y_b) |v| nsq += @as(f64, v) * @as(f64, v);
@@ -523,11 +547,8 @@ fn infoNceBatchGrad(
                 const hj = h_b[j];
                 const wrow = keyer.w2[j * d_out ..][0..d_out];
                 const gwrow = gw2[j * d_out ..][0..d_out];
-                var s: f32 = 0;
-                for (0..d_out) |k| {
-                    gwrow[k] += hj * dy[k];
-                    s += wrow[k] * dy[k];
-                }
+                if (hj != 0.0) axpyF32(gwrow, dy, hj);
+                const s = dotF32(wrow, dy);
                 const dpre = s * dm_b[j] * geluDeriv(pre_b[j]);
                 dh[j] = dpre;
                 gb1[j] += dpre;
@@ -535,8 +556,7 @@ fn infoNceBatchGrad(
             const xn_b = xn[b * d_in ..][0..d_in];
             for (0..d_in) |i| {
                 const xi = xn_b[i];
-                const gwrow = gw1[i * d_hid ..][0..d_hid];
-                for (0..d_hid) |j| gwrow[j] += xi * dh[j];
+                if (xi != 0.0) axpyF32(gw1[i * d_hid ..][0..d_hid], dh, xi);
             }
         }
     }
@@ -748,7 +768,7 @@ pub fn trainFromEmbeddings(
         @memset(gb1, 0);
         @memset(gw2, 0);
         @memset(gb2, 0);
-        last_loss = infoNceBatchGrad(keyer, batch_a, batch_p, B, cfg.tau, cfg.dropout, &rng, gw1, gb1, gw2, gb2, &scratch);
+        last_loss = infoNceBatchGrad(keyer, batch_a, batch_p, B, cfg.tau, cfg.dropout, cfg.in_dropout, &rng, gw1, gb1, gw2, gb2, &scratch);
 
         // Cosine LR with linear warmup
         const lr: f32 = if (step <= warmup)
@@ -966,6 +986,7 @@ fn infoNceMaxSimBatchGrad(
     K: usize,
     tau: f32,
     dropout: f32,
+    in_dropout: f32,
     drop_rng: ?*Rng,
     gw1: []f32,
     gb1: []f32,
@@ -981,6 +1002,9 @@ fn infoNceMaxSimBatchGrad(
     const use_drop = (dropout > 0.0 and dropout < 0.99 and drop_rng != null);
     const keep_p: f64 = 1.0 - @as(f64, dropout);
     const drop_scale: f32 = if (use_drop) @floatCast(1.0 / keep_p) else 1.0;
+    const use_in_drop = (in_dropout > 0.0 and in_dropout < 0.99 and drop_rng != null);
+    const in_keep_p: f64 = 1.0 - @as(f64, in_dropout);
+    const in_drop_scale: f32 = if (use_in_drop) @floatCast(1.0 / in_keep_p) else 1.0;
 
     // 1. Project all active chunk vectors on both sides (side 0 = doc/intro, side 1 = query/view)
     const sides_raw = [2][]const f32{ d_raw, q_raw };
@@ -1001,15 +1025,17 @@ fn infoNceMaxSimBatchGrad(
                 const row_i = b * K + ci;
                 const r_b = src[row_i * d_in ..][0..d_in];
                 const xn_b = xn[row_i * d_in ..][0..d_in];
-                for (0..d_in) |i| xn_b[i] = (r_b[i] - keyer.mean[i]) * keyer.inv_std[i];
+                for (0..d_in) |i| {
+                    const v = (r_b[i] - keyer.mean[i]) * keyer.inv_std[i];
+                    xn_b[i] = if (use_in_drop) (if (drop_rng.?.uniform() < in_keep_p) v * in_drop_scale else 0.0) else v;
+                }
                 const pre_b = pre[row_i * d_hid ..][0..d_hid];
                 const h_b = h[row_i * d_hid ..][0..d_hid];
                 const dm_b = dmask[row_i * d_hid ..][0..d_hid];
                 @memcpy(pre_b, keyer.b1);
                 for (0..d_in) |i| {
                     const xi = xn_b[i];
-                    const wrow = keyer.w1[i * d_hid ..][0..d_hid];
-                    for (0..d_hid) |j| pre_b[j] += xi * wrow[j];
+                    if (xi != 0.0) axpyF32(pre_b, keyer.w1[i * d_hid ..][0..d_hid], xi);
                 }
                 for (0..d_hid) |j| {
                     const m: f32 = if (use_drop) (if (drop_rng.?.uniform() < keep_p) drop_scale else 0.0) else 1.0;
@@ -1021,8 +1047,7 @@ fn infoNceMaxSimBatchGrad(
                 @memcpy(y_b, keyer.b2);
                 for (0..d_hid) |j| {
                     const hj = h_b[j];
-                    const wrow = keyer.w2[j * d_out ..][0..d_out];
-                    for (0..d_out) |k| y_b[k] += hj * wrow[k];
+                    if (hj != 0.0) axpyF32(y_b, keyer.w2[j * d_out ..][0..d_out], hj);
                 }
                 var nsq: f64 = 0;
                 for (y_b) |v| nsq += @as(f64, v) * @as(f64, v);
@@ -1151,11 +1176,8 @@ fn infoNceMaxSimBatchGrad(
                     const hj = h_b[j];
                     const wrow = keyer.w2[j * d_out ..][0..d_out];
                     const gwrow = gw2[j * d_out ..][0..d_out];
-                    var s: f32 = 0;
-                    for (0..d_out) |k| {
-                        gwrow[k] += hj * dy[k];
-                        s += wrow[k] * dy[k];
-                    }
+                    if (hj != 0.0) axpyF32(gwrow, dy, hj);
+                    const s = dotF32(wrow, dy);
                     const dpre = s * dm_b[j] * geluDeriv(pre_b[j]);
                     dh[j] = dpre;
                     gb1[j] += dpre;
@@ -1163,8 +1185,7 @@ fn infoNceMaxSimBatchGrad(
                 const xn_b = xn[row_i * d_in ..][0..d_in];
                 for (0..d_in) |i| {
                     const xi = xn_b[i];
-                    const gwrow = gw1[i * d_hid ..][0..d_hid];
-                    for (0..d_hid) |j| gwrow[j] += xi * dh[j];
+                    if (xi != 0.0) axpyF32(gw1[i * d_hid ..][0..d_hid], dh, xi);
                 }
             }
         }
@@ -1324,7 +1345,7 @@ pub fn trainFromMultiVecEmbeddings(
         @memset(gw2, 0);
         @memset(gb2, 0);
         last_loss = infoNceMaxSimBatchGrad(
-            keyer, batch_d, batch_dc, batch_q, batch_qc, B, K, cfg.tau, cfg.dropout, &rng,
+            keyer, batch_d, batch_dc, batch_q, batch_qc, B, K, cfg.tau, cfg.dropout, cfg.in_dropout, &rng,
             gw1, gb1, gw2, gb2, &scratch, best_c_buf,
         );
 
@@ -1399,6 +1420,7 @@ pub const CliOptions = struct {
     wd: f32 = 1e-2,
     tau: f32 = 0.07,
     dropout: f32 = 0.15,
+    in_dropout: f32 = 0.0,
     target_fp: f32 = 0.03,
     seed: u64 = 1,
     tf32: bool = true,
@@ -1863,6 +1885,7 @@ pub fn runCli(gpa: std.mem.Allocator, io: Io, o: CliOptions) !void {
         .wd = o.wd,
         .tau = o.tau,
         .dropout = o.dropout,
+        .in_dropout = o.in_dropout,
         .target_fp = o.target_fp,
         .seed = o.seed,
     };
@@ -1956,7 +1979,7 @@ test "keyer: InfoNCE finite-difference gradient check and synthetic cross-view r
     var gb1: [5]f32 = @splat(0);
     var gw2: [20]f32 = @splat(0);
     var gb2: [4]f32 = @splat(0);
-    _ = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, 0.0, null, &gw1, &gb1, &gw2, &gb2, &sc);
+    _ = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, 0.0, 0.0, null, &gw1, &gb1, &gw2, &gb2, &sc);
 
     const eps: f32 = 1e-3;
     var tmp_g1: [30]f32 = undefined;
@@ -1969,9 +1992,9 @@ test "keyer: InfoNCE finite-difference gradient check and synthetic cross-view r
         for (0..param.len) |idx| {
             const orig = param[idx];
             param[idx] = orig + eps;
-            const lp = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, 0.0, null, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc);
+            const lp = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, 0.0, 0.0, null, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc);
             param[idx] = orig - eps;
-            const lm = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, 0.0, null, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc);
+            const lm = infoNceBatchGrad(&k, &a_raw, &p_raw, B, 0.2, 0.0, 0.0, null, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc);
             param[idx] = orig;
             const fd = (lp - lm) / (2.0 * eps);
             try std.testing.expectApproxEqAbs(fd, @as(f64, grad[idx]), 2e-3);
@@ -2067,7 +2090,7 @@ test "keyer N32: chunk-level MaxSim InfoNCE finite-difference gradient check and
     var gb1: [5]f32 = @splat(0);
     var gw2: [20]f32 = @splat(0);
     var gb2: [4]f32 = @splat(0);
-    _ = infoNceMaxSimBatchGrad(&k, &d_raw, &d_cnt, &q_raw, &q_cnt, B, K, 0.25, 0.0, null, &gw1, &gb1, &gw2, &gb2, &sc, &best_c);
+    _ = infoNceMaxSimBatchGrad(&k, &d_raw, &d_cnt, &q_raw, &q_cnt, B, K, 0.25, 0.0, 0.0, null, &gw1, &gb1, &gw2, &gb2, &sc, &best_c);
 
     const eps: f32 = 1e-3;
     var tmp_g1: [30]f32 = undefined;
@@ -2080,9 +2103,9 @@ test "keyer N32: chunk-level MaxSim InfoNCE finite-difference gradient check and
         for (0..param.len) |idx| {
             const orig = param[idx];
             param[idx] = orig + eps;
-            const lp = infoNceMaxSimBatchGrad(&k, &d_raw, &d_cnt, &q_raw, &q_cnt, B, K, 0.25, 0.0, null, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc, &best_c);
+            const lp = infoNceMaxSimBatchGrad(&k, &d_raw, &d_cnt, &q_raw, &q_cnt, B, K, 0.25, 0.0, 0.0, null, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc, &best_c);
             param[idx] = orig - eps;
-            const lm = infoNceMaxSimBatchGrad(&k, &d_raw, &d_cnt, &q_raw, &q_cnt, B, K, 0.25, 0.0, null, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc, &best_c);
+            const lm = infoNceMaxSimBatchGrad(&k, &d_raw, &d_cnt, &q_raw, &q_cnt, B, K, 0.25, 0.0, 0.0, null, &tmp_g1, &tmp_b1, &tmp_g2, &tmp_b2, &sc, &best_c);
             param[idx] = orig;
             const fd = (lp - lm) / (2.0 * eps);
             try std.testing.expectApproxEqAbs(fd, @as(f64, grad[idx]), 3e-3);

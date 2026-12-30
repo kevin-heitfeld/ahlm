@@ -164,6 +164,10 @@ pub const Kernels = struct {
     bdet_ema_step: Kernel,
     bdet_dechunk_step: Kernel,
     moe_topic_ema_step: Kernel,
+    // N46c Parallel KV-cache prefill
+    kv_prefill_copy: Kernel,
+    bdet_prefill_kv_state: Kernel,
+    moe_topic_ema_last: Kernel,
     // N19–N22 Per-expert stiffness, topic-router adaptation, delta-lerp & AddonMoE domain bank
     moe_expert_stiffness: Kernel,
     moe_adamw_stiff: Kernel,

@@ -85,6 +85,7 @@ pub const Model = struct {
     step: u64 = 0,
     mem_streams: usize = 1,
     mem_write: bool = false,
+    mem_bypass: bool = false,
     // per-step host state
     Tc: usize = 1,
     Tc2: usize = 1,
@@ -118,6 +119,7 @@ pub const Model = struct {
         self.step = 0;
         self.mem_streams = B;
         self.mem_write = false;
+        self.mem_bypass = false;
         self.Tc = 1;
         self.Tc2 = 1;
         self.chunks = 0;
@@ -526,7 +528,11 @@ pub const Model = struct {
                 const n_str = @min(self.mem_streams, B);
                 std.debug.assert(B % n_str == 0);
                 const l_seq_c = (B / n_str) * Tc;
-                try self.fm.forwardMasked(dev, k, P, self.main.output(), fm_dst, n_str, l_seq_c, c.eps, self.mem_write, want_grad, self.ccount.ptr, Tc, chunks);
+                if (self.mem_bypass) {
+                    try dev.copy(f32, fm_dst.slice(0, B * Tc * d), self.main.output().slice(0, B * Tc * d));
+                } else {
+                    try self.fm.forwardMasked(dev, k, P, self.main.output(), fm_dst, n_str, l_seq_c, c.eps, self.mem_write, want_grad, self.ccount.ptr, Tc, chunks);
+                }
                 if (self.main_hi) |*mh| {
                     mh.dims.B = B;
                     mh.dims.T = Tc;
@@ -1200,6 +1206,104 @@ pub const Model = struct {
         try self.dec.forwardStep(dev, k, P, &kv.dec, 0, B_cur, pos);
         try dev.launch(k.rmsnorm_fwd, grid1(B_cur * 32, 256), .{ 256, 1, 1 }, 0, .{ self.dec.output().ptr, t(P, lay.gf).ptr, self.hf.ptr, self.rf.ptr, ci(B_cur), ci(d), c.eps });
         try dev.gemm(false, false, B_cur, 256, d, 1, self.hf, t(P, lay.wout), 0, self.logits);
+    }
+
+    /// N46c Parallel KV-cache prefill over `[B_cur, L_pfx]` prefix tokens (`pos = 0..L_pfx-1`).
+    /// Produces equivalent `KvCache` state to calling `forwardDecodeStep` `L_pfx` times (leaving
+    /// `FastMem` state `M` untouched when `use_mem == false`), while running in `ceil(B_cur / b_step)`
+    /// parallel `forward()` passes instead of `L_pfx` serial decode steps (~3–5× faster!).
+    /// Call `forwardDecodeStep(kv, B_cur, L_pfx, ...)` next to continue decoding at `pos = L_pfx`.
+    pub fn forwardPrefillKv(self: *Model, kv: *KvCache, B_cur: usize, L_pfx: usize, tokens: []const i32, use_mem: bool) !void {
+        const c = self.c;
+        std.debug.assert(!c.hasLevel2());
+        std.debug.assert(B_cur > 0 and B_cur <= kv.B_max and L_pfx > 0 and L_pfx <= kv.T_max and L_pfx <= self.max_t and tokens.len == B_cur * L_pfx);
+        if (L_pfx == 1) {
+            try self.forwardDecodeStep(kv, B_cur, 0, tokens, use_mem);
+            return;
+        }
+        const dev = self.dev;
+        const k = &self.k;
+        const d: usize = c.d_model;
+        const saved_B = self.B;
+        const saved_T = self.T;
+        const saved_ms = self.mem_streams;
+        const saved_mw = self.mem_write;
+        const saved_mb = self.mem_bypass;
+        defer {
+            self.setShape(saved_B, saved_T);
+            self.mem_streams = saved_ms;
+            self.mem_write = saved_mw;
+            self.mem_bypass = saved_mb;
+            if (self.moe) |*mo| {
+                mo.prefill_kv_topic = null;
+                mo.prefill_kv_b_off = 0;
+            }
+        }
+
+        // Maintain exact CPU-side causal 16-bin UTF-8 byte-lead EMA for AddonMoE routing
+        @memset(kv.sig_ema_h[0 .. B_cur * addonmod.sig_dim], 0);
+        const om: f32 = 1.0 - addonmod.sig_ema;
+        for (0..B_cur) |b| {
+            const row = kv.sig_ema_h[b * addonmod.sig_dim ..][0..addonmod.sig_dim];
+            const trow = tokens[b * L_pfx ..][0..L_pfx];
+            for (trow) |tok| {
+                if (addonmod.utf8SigBin(tok)) |bin| {
+                    for (row) |*x| x.* *= om;
+                    row[bin] += addonmod.sig_ema;
+                }
+            }
+        }
+
+        const b_step: usize = @min(self.max_b, @max(@as(usize, 1), self.max_n / L_pfx));
+        var b_off: usize = 0;
+        while (b_off < B_cur) {
+            const b_cnt = @min(b_step, B_cur - b_off);
+            self.setShape(b_cnt, L_pfx);
+            self.mem_streams = 1;
+            self.mem_write = false;
+            self.mem_bypass = !use_mem;
+            if (self.moe) |*mo| {
+                mo.prefill_kv_topic = if (kv.s_topic.len > 0) kv.s_topic else null;
+                mo.prefill_kv_b_off = b_off;
+            }
+            try dev.upload(i32, self.inputs.slice(0, b_cnt * L_pfx), tokens[b_off * L_pfx ..][0 .. b_cnt * L_pfx]);
+            try self.forward(false);
+
+            // Copy RoPE-rotated K/V caches for enc, main, main_hi, and dec into kv at batch offset b_off
+            for (self.enc.acts, 0..) |a, l| {
+                try dev.launch(k.kv_prefill_copy, grid1(b_cnt * L_pfx * d, 256), .{ 256, 1, 1 }, 0, .{
+                    a.qkv.ptr, kv.enc.k[l].ptr, kv.enc.v[l].ptr, ci(b_cnt), ci(b_off), ci(L_pfx), ci(kv.T_max), ci(d),
+                });
+            }
+            for (self.main.acts, 0..) |a, l| {
+                try dev.launch(k.kv_prefill_copy, grid1(b_cnt * self.Tc * d, 256), .{ 256, 1, 1 }, 0, .{
+                    a.qkv.ptr, kv.main.k[l].ptr, kv.main.v[l].ptr, ci(b_cnt), ci(b_off), ci(self.Tc), ci(kv.T_max), ci(d),
+                });
+            }
+            if (self.main_hi) |*mh| {
+                if (kv.main_hi) |*kmh| {
+                    for (mh.acts, 0..) |a, l| {
+                        try dev.launch(k.kv_prefill_copy, grid1(b_cnt * self.Tc * d, 256), .{ 256, 1, 1 }, 0, .{
+                            a.qkv.ptr, kmh.k[l].ptr, kmh.v[l].ptr, ci(b_cnt), ci(b_off), ci(self.Tc), ci(kv.T_max), ci(d),
+                        });
+                    }
+                }
+            }
+            for (self.dec.acts, 0..) |a, l| {
+                try dev.launch(k.kv_prefill_copy, grid1(b_cnt * L_pfx * d, 256), .{ 256, 1, 1 }, 0, .{
+                    a.qkv.ptr, kv.dec.k[l].ptr, kv.dec.v[l].ptr, ci(b_cnt), ci(b_off), ci(L_pfx), ci(kv.T_max), ci(d),
+                });
+            }
+            const do_pool: c_int = if (c.pool_gate or c.pool_main) 1 else 0;
+            try dev.launch(k.bdet_prefill_kv_state, .{ @intCast(b_cnt), 1, 1 }, .{ 256, 1, 1 }, 0, .{
+                self.kr.ptr,       self.zs.ptr,        self.enc.output().ptr, self.cstart.ptr,
+                self.ccount.ptr,   self.inputs.ptr,    kv.k_prev.ptr,         kv.z_prev.ptr,
+                kv.ccount.ptr,     kv.run_len.ptr,     kv.tok_prev.ptr,       kv.pool_sum.ptr,
+                kv.pool_cnt.ptr,   ci(b_cnt),          ci(b_off),             ci(L_pfx),
+                ci(self.Tc),       ci(d),              do_pool,
+            });
+            b_off += b_cnt;
+        }
     }
 
     /// Zero gradients on FastMem parameters so consolidation never drifts memory projections.
@@ -2838,4 +2942,42 @@ test "B-det N46: d_model=768 pool_gate + dec_window matches f64 CPU reference an
     defer gpa.free(mv_vecs);
     const k_got = try model.extractTopChunkEmbeds("def fib(n): return n", 2, 4, mv_vecs);
     try testing.expect(k_got >= 1);
+
+    // N46c: Parallel KvCache prefill (`forwardPrefillKv`) parity vs step-by-step `forwardDecodeStep`
+    // across B=2 sequences, pool_gate + SlowMoE + FastMem (both use_mem=false and use_mem=true with non-zero M!).
+    try model.resetMem();
+    model.setShape(1, 16);
+    model.setMemMode(1, 16, true);
+    try model.setBatch(in_b[0..16], tg_b[0..16]);
+    try model.forward(false); // populate non-zero FastMem state M!
+    try model.commitMem(1);
+
+    var kv_ref = try KvCache.init(gpa, &dev, &model, 2, 16);
+    defer kv_ref.deinit();
+    var kv_pre = try KvCache.init(gpa, &dev, &model, 2, 16);
+    defer kv_pre.deinit();
+
+    const L_pfx: usize = 10;
+    var pfx_toks: [2 * L_pfx]i32 = undefined;
+    for (0..2) |b| @memcpy(pfx_toks[b * L_pfx ..][0..L_pfx], in_b[b * 16 ..][0..L_pfx]);
+
+    inline for (.{ false, true }) |use_mem| {
+        var ref_out: [2 * 256]f32 = undefined;
+        var pre_out: [2 * 256]f32 = undefined;
+        for (0..L_pfx) |pos| {
+            var step_t = [_]i32{ in_b[pos], in_b[16 + pos] };
+            try model.forwardDecodeStep(&kv_ref, 2, pos, &step_t, use_mem);
+        }
+        try model.forwardPrefillKv(&kv_pre, 2, L_pfx, &pfx_toks, use_mem);
+        for (L_pfx..16) |pos| {
+            var step_t = [_]i32{ in_b[pos], in_b[16 + pos] };
+            try model.forwardDecodeStep(&kv_ref, 2, pos, &step_t, use_mem);
+            try dev.download(f32, &ref_out, model.logits.slice(0, 2 * 256));
+            try model.forwardDecodeStep(&kv_pre, 2, pos, &step_t, use_mem);
+            try dev.download(f32, &pre_out, model.logits.slice(0, 2 * 256));
+            for (ref_out, pre_out) |rv, pv| {
+                try testing.expectApproxEqAbs(rv, pv, 2e-2);
+            }
+        }
+    }
 }

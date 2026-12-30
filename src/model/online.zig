@@ -769,6 +769,9 @@ pub const Options = struct {
     auto_contradict_div: f32 = 0.18,
     /// N42 minimum causal in-context top-quartile surprisal `topQ_bpb(new | old; θ_0)` confirming conflict (default `0.65`, `0` = lexical only).
     auto_contradict_surp: f32 = 0.65,
+    /// N46c scale-adaptive relative surprisal fraction (`0` = off): when `> 0`, clamps effective surprisal threshold to
+    /// `clamp(auto_contradict_surp_rel * topQ_bpb(old; θ_0), 0.55, auto_contradict_surp)` so stronger bases don't miss genuine revisions.
+    auto_contradict_surp_rel: f32 = 0.0,
     /// N37 sleep-time parametric bridge-dreaming consolidation & ripple unlearning: during consolidation
     /// with `EpisodicStore`, link `cur` (and superseded `old_ep` on revisions) to tag-free forward-bridged
     /// episodes (`A -> B` and `A -> B -> C`) so `SlowMoE` consolidates & revises multi-hop facts parametrically.
@@ -2038,7 +2041,19 @@ fn Driver(comptime M: type) type {
             var done: [2]bool = .{ false, false };
             var gen_lens: [2]usize = .{ L_gen, L_gen };
             var step_toks: [2]i32 = undefined;
-            for (0..L_dec) |pos| {
+            var pos_start: usize = 0;
+            if (comptime M == bdet.Model) {
+                if (L_pfx > 1 and L_pfx <= self.model.max_t) {
+                    var pfx_toks: [2 * 1024]i32 = undefined;
+                    for (0..K_syn) |k| {
+                        pfx_toks[k * L_pfx] = @intCast(cfgmod.bos);
+                        for (1..L_pfx) |p| pfx_toks[k * L_pfx + p] = dec_buf[k * L_dec + p - 1];
+                    }
+                    try self.model.forwardPrefillKv(kv, K_syn, L_pfx, pfx_toks[0 .. K_syn * L_pfx], false);
+                    pos_start = L_pfx;
+                }
+            }
+            for (pos_start..L_dec) |pos| {
                 for (0..K_syn) |k| {
                     step_toks[k] = if (pos == 0) @intCast(cfgmod.bos) else dec_buf[k * L_dec + pos - 1];
                 }
@@ -3006,8 +3021,11 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     if (epi_store) |*es| try log.print(", EpisodicStore(cap={d}x{d}B {s}/{s}{s}{s} moe={d:.2} da={d:.2}, {d} B)", .{ es.cap, es.epi_bytes, @tagName(es.policy), @tagName(es.key_mode), if (o.epi_gate_fm) "+gateFM" else "", if (o.epi_copy_anchor) "+copyAnc" else "", o.epi_moe_scale, o.epi_delta_alpha, es.storedBytes() });
     if (o.router_adapt) try log.print(", RouterAdapt(free_reg={d:.3} lr_sc={d:.2} clip={d:.4})", .{ o.router_free_reg, o.router_lr_scale, if (o.router_clip > 0) o.router_clip else o.anchor_clip });
     if (o.revision_unstiff > 0 or o.revision_unlearn > 0) try log.print(", Rev(unstiff={d:.2}, unlearn={d:.2})", .{ o.revision_unstiff, o.revision_unlearn });
-    if (o.auto_contradict) try log.print(", AutoContradict(div>={d:.2}, surp>={d:.2}{s})", .{
-        o.auto_contradict_div, o.auto_contradict_surp, if (o.auto_contradict_ignore_tag) ", ignore-tag" else "",
+    if (o.auto_contradict) try log.print(", AutoContradict(div>={d:.2}, surp>={d:.2}{s}{s})", .{
+        o.auto_contradict_div,
+        o.auto_contradict_surp,
+        if (o.auto_contradict_surp_rel > 0.0) " rel" else "",
+        if (o.auto_contradict_ignore_tag) ", ignore-tag" else "",
     });
     if (o.bridge_consolidate) try log.print(", BridgeConsolidate{s}", .{if (o.bridge_semantic) "+Semantic" else ""});
     if (o.evict_consolidate) try log.print(", EvictConsolidate(topQ_surp>={d:.2}, batch={d}, min_hits={d}, unstiff={d:.2})", .{ o.evict_surp_thresh, o.evict_batch, o.evict_min_hits, o.evict_unstiff });
@@ -3330,6 +3348,12 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     model.setMemMode(1, L_cc, false);
                                     inputs[0] = @intCast(cfgmod.bos);
                                     const new_off = cap_old + 2;
+                                    var old_score_start: usize = 0;
+                                    if (std.mem.startsWith(u8, old_body[0..cap_old], "Title:")) {
+                                        if (std.mem.indexOfScalar(u8, old_body[0..cap_old], '\n')) |nl| {
+                                            if (nl + 8 < cap_old) old_score_start = nl + 1;
+                                        }
+                                    }
                                     var score_start: usize = new_off;
                                     if (std.mem.startsWith(u8, new_body[0..cap_new], "Title:")) {
                                         if (std.mem.indexOfScalar(u8, new_body[0..cap_new], '\n')) |nl| {
@@ -3343,14 +3367,21 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                             '\n'
                                         else
                                             new_body[t - new_off];
-                                        targets[t] = if (t >= score_start) ch else -1;
+                                        targets[t] = if (t >= score_start or (o.auto_contradict_surp_rel > 0.0 and t >= old_score_start and t < cap_old)) ch else -1;
                                         if (t + 1 < L_cc) inputs[t + 1] = ch;
                                     }
                                     try model.setBatch(inputs[0..L_cc], targets[0..L_cc]);
                                     try model.forward(false);
                                     try model.getLosses(losses[0..L_cc]);
                                     conf_surp = computeTopQuartileBpb(losses[score_start..L_cc]);
-                                    if (conf_surp < o.auto_contradict_surp) conflict_ok = false;
+                                    var eff_surp_thr: f32 = o.auto_contradict_surp;
+                                    if (o.auto_contradict_surp_rel > 0.0 and cap_old > old_score_start + 8) {
+                                        const old_surp = computeTopQuartileBpb(losses[old_score_start..cap_old]);
+                                        if (old_surp > 0.1) {
+                                            eff_surp_thr = std.math.clamp(o.auto_contradict_surp_rel * old_surp, 0.55, o.auto_contradict_surp);
+                                        }
+                                    }
+                                    if (conf_surp < eff_surp_thr) conflict_ok = false;
                                 }
                             }
                             if (conflict_ok) {
