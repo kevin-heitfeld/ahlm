@@ -828,8 +828,11 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                 const hp_m: usize = model.c.mem.projHeads();
                 const beta_host = try gpa.alloc(f32, s_eval * N * hp_m);
                 defer gpa.free(beta_host);
-                const cstart_host = if (comptime @TypeOf(model.*) == bdet.Model) try gpa.alloc(i32, s_eval * N) else &[_]i32{};
-                defer if (comptime @TypeOf(model.*) == bdet.Model) gpa.free(cstart_host);
+                const is_chunked_mem = comptime (@TypeOf(model.*) == bdet.Model or @TypeOf(model.*) == hpgm.Model);
+                const cstart_host = if (comptime is_chunked_mem) try gpa.alloc(i32, s_eval * N) else &[_]i32{};
+                defer if (comptime is_chunked_mem) gpa.free(cstart_host);
+                const cstart2_host = if (comptime @TypeOf(model.*) == bdet.Model) try gpa.alloc(i32, s_eval * N) else &[_]i32{};
+                defer if (comptime @TypeOf(model.*) == bdet.Model) gpa.free(cstart2_host);
                 var idx: usize = 0;
                 while (idx < ctx_list.items.len) {
                     const n = @min(s_eval, ctx_list.items.len - idx);
@@ -842,24 +845,38 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                     model.setShape(n, N);
                     model.setMemMode(n, N, true);
                     try model.setBatch(inputs[0 .. n * N], targets[0 .. n * N]);
+                    if (comptime has_rates) model.setNoiseSeed(evalNoiseSeed(idx + 0x10000));
                     try model.forward(false);
                     // Measure header vs body write-gate selectivity on intro(w)
-                    if (comptime @TypeOf(model.*) == bdet.Model) {
-                        const Tc = model.Tc;
-                        const nb_len = n * Tc * hp_m;
+                    if (comptime is_chunked_mem) {
+                        const is_l2_cls = if (comptime @TypeOf(model.*) == bdet.Model) model.c.hasL2MainCls() else false;
+                        const Tc_mem = if (comptime @TypeOf(model.*) == bdet.Model) (if (is_l2_cls) model.Tc2 else model.Tc) else model.Tc;
+                        const nb_len = n * Tc_mem * hp_m;
                         try model.dev.download(f32, beta_host[0..nb_len], model.fm.beta.slice(0, nb_len));
                         try model.dev.download(i32, cstart_host[0 .. n * N], model.cstart.slice(0, n * N));
+                        if (comptime @TypeOf(model.*) == bdet.Model) {
+                            if (is_l2_cls) try model.dev.download(i32, cstart2_host[0 .. n * model.Tc], model.cstart2.slice(0, n * model.Tc));
+                        }
                         for (0..n) |b| {
                             const base = ctx_list.items[idx + b] * T;
-                            const cnt: usize = @intCast(model.host_counts[b]);
+                            const cnt: usize = if (comptime @TypeOf(model.*) == bdet.Model)
+                                @intCast(if (is_l2_cls) model.host_counts2[b] else model.host_counts[b])
+                            else
+                                @intCast(model.host_counts[b]);
                             for (0..cnt) |j| {
-                                const pos: usize = @intCast(cstart_host[b * N + j]);
+                                const pos: usize = if (comptime @TypeOf(model.*) == bdet.Model) blk_pos: {
+                                    if (is_l2_cls) {
+                                        const c1: usize = @intCast(cstart2_host[b * model.Tc + j]);
+                                        break :blk_pos @intCast(cstart_host[b * N + c1]);
+                                    }
+                                    break :blk_pos @intCast(cstart_host[b * N + j]);
+                                } else @intCast(cstart_host[b * N + j]);
                                 const wc = cl.cls[base + pos] % ws.n_classes;
                                 const is_hdr = wc == @intFromEnum(ws.Class.header_world) or wc == @intFromEnum(ws.Class.header_known);
                                 const is_body = wc == @intFromEnum(ws.Class.body_shared) or wc == @intFromEnum(ws.Class.body_first) or wc == @intFromEnum(ws.Class.body_recur);
                                 if (!is_hdr and !is_body) continue;
                                 var bs: f64 = 0;
-                                for (0..hp_m) |h| bs += beta_host[(b * Tc + j) * hp_m + h];
+                                for (0..hp_m) |h| bs += beta_host[(b * Tc_mem + j) * hp_m + h];
                                 bs /= @floatFromInt(hp_m);
                                 if (is_hdr) {
                                     b_hdr_sum += bs;
@@ -900,6 +917,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                     }
                     model.setMemMode(n, N, false);
                     try model.setBatch(inputs[0 .. n * N], targets[0 .. n * N]);
+                    if (comptime has_rates) model.setNoiseSeed(evalNoiseSeed(idx + 0x20000));
                     try model.forward(false);
                     try model.getLosses(losses[0 .. n * N]);
                     for (0..n) |b| {
@@ -908,6 +926,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                     }
                     // 2. Same later(w) with M = 0 read-only (exact single-doc baseline)
                     try model.resetMem();
+                    if (comptime has_rates) model.setNoiseSeed(evalNoiseSeed(idx + 0x20000));
                     try model.forward(false);
                     try model.getLosses(losses[0 .. n * N]);
                     for (0..n) |b| {
@@ -964,6 +983,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                             }
                             model.setMemMode(ng, N, true);
                             try model.setBatch(inputs[0 .. ng * N], targets[0 .. ng * N]);
+                            if (comptime has_rates) model.setNoiseSeed(evalNoiseSeed(g * K + j + 0x30000));
                             try model.forward(false);
                             try model.commitMem(ng);
                         }
@@ -996,6 +1016,7 @@ fn evaluate(gpa: std.mem.Allocator, model: anytype, data: Data, T: usize, near: 
                                 }
                             }
                             try model.setBatch(inputs[0 .. s_read * N], targets[0 .. s_read * N]);
+                            if (comptime has_rates) model.setNoiseSeed(evalNoiseSeed(g * K + j + 0x40000));
                             try model.forward(false);
                             try model.getLosses(losses[0 .. s_read * N]);
                             for (0..ng) |b| {
@@ -1070,9 +1091,29 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
         try log.writeAll("\n");
     } else if (@TypeOf(cfg) == hc.HpgmConfig) {
         const c = cfg;
-        try log.print("model: HPGM (L=1, {s}, {s}), d={d} H={d} ff={d} layers enc/post/main/dec {d}/{d}/{d}/{d}, windows {d}/{d}/{d}, d_z {d}, n_max {d}, lookahead {d}, z lookahead {d}, {d} params\n", .{
+        try log.print("model: HPGM (L=1, {s}, {s}), d={d} H={d} ff={d} layers enc/post/main/dec {d}/{d}/{d}/{d}, windows {d}/{d}/{d}, d_z {d}, n_max {d}, lookahead {d}, z lookahead {d}, {d} params", .{
             if (c.strict) "B-strict" else "B-res", if (c.z_cat) "cat" else "gauss", c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.post_layers, c.main_layers, c.dec_layers, c.enc_window, c.post_window, c.dec_window, c.d_z, c.n_max, c.lookahead, c.z_lookahead, n_params,
         });
+        if (c.mem.enabled()) {
+            try log.print(", FastMem({s} main-L={d} H={d} dk={d} dv={d} topk={d} bb={d:.1} wl1={d:.3} {d}b S={d} B{s}{s})", .{
+                if (c.mem.isRouted()) "routed" else "dense",
+                c.mem.insertAfter(c.main_layers),
+                c.mem.heads,
+                c.mem.d_k,
+                c.mem.d_v,
+                c.mem.topk,
+                c.mem.beta_bias_init,
+                c.mem.write_l1,
+                c.mem.effectiveStateBits(),
+                c.mem.storedBytes(),
+                if (c.mem.soft_norm) " sn" else "",
+                if (c.mem.decay) " decay" else "",
+            });
+        }
+        if (c.moe.enabled()) {
+            try log.print(", SlowMoE(E={d} k={d} dff={d} bal={d:.3})", .{ c.moe.experts, c.moe.topk, c.moe.d_exp, c.moe.balance_weight });
+        }
+        try log.writeAll("\n");
     } else {
         const c = cfg;
         if (c.hasLevel2()) {
@@ -1298,7 +1339,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         cursor += 1;
     };
 
-    const has_mem = comptime (M == gpt.Model or M == bdet.Model);
+    const has_mem = comptime (M == gpt.Model or M == bdet.Model or M == hpgm.Model);
     const mem_on = if (comptime has_mem) c.mem.enabled() else false;
     var mem_stream: ?WsMiniStream = null;
     defer if (mem_stream) |*ms| ms.deinit(gpa);
@@ -1766,6 +1807,38 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldInt("posterior_params", model.lay.countPosterior());
         try j.key("context");
         try j.str("full");
+        if (c.mem.enabled()) {
+            try j.key("mem");
+            try j.beginObject();
+            try j.fieldInt("heads", c.mem.heads);
+            try j.fieldInt("d_k", c.mem.d_k);
+            try j.fieldInt("d_v", c.mem.d_v);
+            try j.fieldInt("topk", c.mem.topk);
+            try j.fieldBool("fp16_state", c.mem.effectiveStateBits() == 16);
+            try j.fieldInt("state_bits", c.mem.effectiveStateBits());
+            try j.fieldBool("decay", c.mem.decay);
+            try j.fieldFloat("balance_weight", c.mem.balance_weight);
+            try j.fieldFloat("bal_ema", c.mem.bal_ema);
+            try j.fieldFloat("write_l1", c.mem.write_l1);
+            try j.fieldBool("soft_norm", c.mem.soft_norm);
+            try j.fieldInt("layer", c.mem.layer);
+            try j.fieldFloat("beta_bias_init", c.mem.beta_bias_init);
+            try j.fieldFloat("gamma_bias_init", c.mem.gamma_bias_init);
+            try j.fieldInt("stored_bytes", c.mem.storedBytes());
+            try j.endObject();
+        }
+        if (c.moe.enabled()) {
+            try j.key("moe");
+            try j.beginObject();
+            try j.fieldInt("experts", c.moe.experts);
+            try j.fieldInt("topk", c.moe.topk);
+            try j.fieldInt("d_exp", c.moe.d_exp);
+            try j.fieldFloat("balance_weight", c.moe.balance_weight);
+            try j.fieldFloat("bal_ema", c.moe.bal_ema);
+            try j.fieldFloat("topic_ema", c.moe.topic_ema);
+            try j.fieldBool("topic_only", c.moe.topic_only);
+            try j.endObject();
+        }
     } else if (comptime !is_bdet_type(M)) {
         try j.fieldStr("arch", "flat");
         try j.fieldInt("d_model", c.d_model);

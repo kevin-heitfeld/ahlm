@@ -79,6 +79,13 @@ pub const BdetConfig = struct {
         return c.enc2_layers > 0 or c.dec2_layers > 0;
     }
 
+    /// N47 Unified L2 Phrase-Level CLS: when both L2 hierarchy and SlowMoE are enabled,
+    /// FastMem + SlowMoE sit inside the L2 `main` trunk (`main_lo -> FastMem -> main_hi(+SlowMoE)`),
+    /// preserving N42's L1-FastMem placement when `hasLevel2() and !moe.enabled()`.
+    pub fn hasL2MainCls(c: BdetConfig) bool {
+        return c.hasLevel2() and c.mem.enabled() and c.moe.enabled();
+    }
+
     pub fn effectiveDec2Window(c: BdetConfig) u32 {
         return if (c.dec2_window > 0) c.dec2_window else c.mid_window;
     }
@@ -96,12 +103,11 @@ pub const BdetConfig = struct {
         if (!ok) return error.InvalidConfig;
         if (c.hasLevel2()) {
             if (c.enc2_layers == 0 or c.dec2_layers == 0 or c.n_max2 < 1 or c.target_ratio2 <= 1) return error.InvalidConfig;
-            if (c.moe.enabled()) return error.InvalidConfig;
         }
         try c.aux.validate();
         try c.mem.validate();
         try c.moe.validate();
-        if (c.mem.enabled() and !c.hasLevel2()) {
+        if (c.mem.enabled() and (!c.hasLevel2() or c.moe.enabled())) {
             const mid = c.mem.insertAfter(c.main_layers);
             if (mid == 0 or mid > c.main_layers) return error.InvalidConfig;
         }
@@ -294,9 +300,12 @@ pub fn forwardFlopsPerByte2(c: BdetConfig, bytes_per_chunk: f64, chunks1_per_chu
             @as(f64, @floatFromInt(c.dec2_layers)) *
                 (layer_mat + 4 * d * @min(w_d2 + 1, Tc1 / 2))) / bytes_per_chunk;
         const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc2 + 1) / 2) / (bytes_per_chunk * chunks1_per_chunk2);
-        const mem_f = c.mem.flopsPerByte(c.d_model) / bytes_per_chunk;
+        const mem_div = if (c.hasL2MainCls()) (bytes_per_chunk * chunks1_per_chunk2) else bytes_per_chunk;
+        const mem_f = c.mem.flopsPerByte(c.d_model) / mem_div;
+        const n_hi: f64 = if (c.moe.enabled()) @floatFromInt(c.main_layers - c.mem.insertAfter(c.main_layers)) else 0;
+        const moe_f = n_hi * c.moe.flopsPerChunk(c.d_model) / (bytes_per_chunk * chunks1_per_chunk2);
         const route2 = (2 * 2 * d * d) / bytes_per_chunk;
-        return local1 + local2 + main + mem_f + route2 + 2 * 2 * d * d + 2 * d * 256;
+        return local1 + local2 + main + mem_f + moe_f + route2 + 2 * 2 * d * d + 2 * d * 256;
     }
     const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc1 + 1) / 2) / bytes_per_chunk;
     const mem_f = c.mem.flopsPerByte(c.d_model) / bytes_per_chunk;

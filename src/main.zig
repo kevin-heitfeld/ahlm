@@ -1424,6 +1424,16 @@ pub fn main(init: std.process.Init) !u8 {
                 .z_cat = args.z_cat,
                 .dec_segment = args.dec_segment,
                 .dec_bytes = args.dec_bytes,
+                .mem = mem_cfg,
+                .moe = .{
+                    .experts = args.moe_experts,
+                    .topk = args.moe_topk,
+                    .d_exp = args.moe_dff,
+                    .balance_weight = args.moe_bal,
+                    .bal_ema = args.moe_bal_ema,
+                    .topic_ema = args.moe_topic_ema,
+                    .topic_only = args.moe_topic_only,
+                },
             } } else if (std.mem.eql(u8, args.arch, "flat")) .{ .flat = .{
                 .d_model = args.d_model,
                 .n_layers = args.layers,

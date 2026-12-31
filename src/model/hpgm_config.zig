@@ -53,6 +53,8 @@
 
 const std = @import("std");
 const cfgmod = @import("config.zig");
+const fastmem = @import("fastmem.zig");
+const slowmoe = @import("slowmoe.zig");
 const Tensor = cfgmod.Tensor;
 const LayerParams = cfgmod.LayerParams;
 
@@ -108,6 +110,10 @@ pub const HpgmConfig = struct {
     eps: f32 = 1e-5,
     /// CPU reference only: relaxed forward pass (see the file comment).
     relaxed: bool = false,
+    /// Optional segment-level associative FastMem inserted after `main_layers / 2` (or `mem.layer`).
+    mem: fastmem.MemConfig = .{},
+    /// Optional sparse SlowMoE replacing the FFN of upper main layers (`main[mid..main_layers]`).
+    moe: slowmoe.MoeConfig = .{},
 
     pub fn zParamDim(c: HpgmConfig) u32 {
         return if (c.z_cat) c.d_z else 2 * c.d_z;
@@ -126,6 +132,12 @@ pub const HpgmConfig = struct {
             c.n_max >= 2 and c.n_max <= 256 and c.z_lookahead >= 1 and c.d_z >= dz_min and c.d_z <= 256 and c.d_hazard >= 1 and
             c.init_boundary_prob > 0 and c.init_boundary_prob < 1;
         if (!ok) return error.InvalidConfig;
+        try c.mem.validate();
+        try c.moe.validate();
+        if (c.moe.enabled()) {
+            if (!c.mem.enabled()) return error.InvalidConfig;
+            if (c.mem.insertAfter(c.main_layers) >= c.main_layers) return error.InvalidConfig;
+        }
     }
 };
 
@@ -192,6 +204,9 @@ pub const Layout = struct {
     b_q: Tensor, // [n_max]
     w_qz: Tensor, // [d, 2 d_z]
     b_qz: Tensor, // [2 d_z]
+    mem: fastmem.MemParams,
+    moe_off: usize,
+    moe: []slowmoe.MoeLayerParams,
     total: usize,
     tensors: []Tensor,
 
@@ -251,6 +266,17 @@ pub const Layout = struct {
         self.b_q = try T.t(&off, &list, gpa, 1, c.n_max, false);
         self.w_qz = try T.t(&off, &list, gpa, d, zpd, true);
         self.b_qz = try T.t(&off, &list, gpa, 1, zpd, false);
+        self.mem = fastmem.MemParams.init(&off, d, c.mem);
+        const MemCtx = struct { l: *std.ArrayList(Tensor), a: std.mem.Allocator };
+        try self.mem.forEach(MemCtx{ .l = &list, .a = gpa }, struct {
+            fn add(ctx: MemCtx, tensor: Tensor) !void {
+                try ctx.l.append(ctx.a, tensor);
+            }
+        }.add);
+        self.moe_off = off;
+        const n_hi: usize = if (c.moe.enabled()) c.main_layers - c.mem.insertAfter(c.main_layers) else 0;
+        self.moe = try slowmoe.initLayout(gpa, &off, &list, n_hi, d, c.moe);
+        errdefer if (self.moe.len > 0) gpa.free(self.moe);
         self.total = off;
         self.tensors = try list.toOwnedSlice(gpa);
         return self;
@@ -261,6 +287,7 @@ pub const Layout = struct {
         gpa.free(self.main);
         gpa.free(self.dec);
         gpa.free(self.post);
+        if (self.moe.len > 0) gpa.free(self.moe);
         gpa.free(self.tensors);
     }
 
@@ -312,6 +339,8 @@ pub fn initParams(lay: *const Layout, c: HpgmConfig, params: []f32, seed: u64) v
             }
         }
     }
+    lay.mem.initSpecial(c.mem, params, rs);
+    if (lay.moe.len > 0) slowmoe.scaleInitParams(lay.moe, params, rs);
 }
 
 fn layerMat(c: HpgmConfig) f64 {
@@ -336,10 +365,13 @@ pub fn generativeFlopsPerByte(c: HpgmConfig, bytes_per_segment: f64) f64 {
     const T: f64 = @floatFromInt(c.seq_len);
     const K = T / bytes_per_segment;
     const per_seg = @as(f64, @floatFromInt(c.main_layers)) * (layerMat(c) + 4 * d * (K + 1) / 2) + 2 * dz * d + 2 * d * zpd;
+    const mem_f = c.mem.flopsPerByte(c.d_model) / bytes_per_segment;
+    const n_hi: f64 = if (c.moe.enabled()) @floatFromInt(c.main_layers - c.mem.insertAfter(c.main_layers)) else 0;
+    const moe_f = n_hi * c.moe.flopsPerChunk(c.d_model) / bytes_per_segment;
     const per_byte = localStack(c, c.enc_layers, c.enc_window) + localStack(c, c.dec_layers, c.dec_window) +
         2 * d * 256 + 2 * dz * d + // head, W_zd
         2 * dz * d + 2 * d * dh + 2 * dh; // hazard
-    return per_byte + per_seg / bytes_per_segment;
+    return per_byte + per_seg / bytes_per_segment + mem_f + moe_f;
 }
 
 /// Forward FLOPs per byte in training: generative model plus the posterior.

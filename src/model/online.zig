@@ -2494,16 +2494,24 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
             seq_len: u32,
             context: std.json.Value,
             enc_layers: u32 = 1,
+            enc2_layers: u32 = 0,
             main_layers: u32 = 2,
+            dec2_layers: u32 = 0,
             dec_layers: u32 = 1,
             enc_window: u32 = 31,
+            mid_window: u32 = 31,
+            dec2_window: u32 = 0,
             dec_window: u32 = 31,
             n_max: u32 = 16,
+            n_max2: u32 = 16,
             target_ratio: f32 = 4,
+            target_ratio2: f32 = 4,
             ratio_weight: f32 = 0.03,
+            ratio_weight2: f32 = 0.03,
             pool_main: bool = false,
             pool_gate: bool = false,
             bytes_per_chunk: f64 = 4,
+            chunks1_per_chunk2: f64 = 4,
             aux: ?auxmod.SummaryAux = null,
             mem: ?fastmem.SummaryMem = null,
             moe: ?slowmoe.SummaryMoe = null,
@@ -2529,13 +2537,20 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
             .n_heads = m.n_heads,
             .d_ff = m.d_ff,
             .enc_layers = m.enc_layers,
+            .enc2_layers = m.enc2_layers,
             .main_layers = m.main_layers,
+            .dec2_layers = m.dec2_layers,
             .dec_layers = m.dec_layers,
             .enc_window = m.enc_window,
+            .mid_window = m.mid_window,
+            .dec2_window = m.dec2_window,
             .dec_window = m.dec_window,
             .n_max = m.n_max,
+            .n_max2 = m.n_max2,
             .target_ratio = m.target_ratio,
+            .target_ratio2 = m.target_ratio2,
             .ratio_weight = m.ratio_weight,
+            .ratio_weight2 = m.ratio_weight2,
             .pool_main = m.pool_main,
             .pool_gate = m.pool_gate,
             .seq_len = m.seq_len,
@@ -2545,7 +2560,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, o: Options, log: *Io.Writer) !void {
         };
         try c.validate();
         const bpc = if (m.bytes_per_chunk > 1.0) m.bytes_per_chunk else @as(f64, c.target_ratio);
-        try runWithModel(bdet.Model, c, bdet_cfg.forwardFlopsPerByte(c, bpc), c.main_layers, gpa, io, o, data, log);
+        const c1c2 = if (m.chunks1_per_chunk2 > 1.0) m.chunks1_per_chunk2 else @as(f64, c.target_ratio2);
+        try runWithModel(bdet.Model, c, bdet_cfg.forwardFlopsPerByte2(c, bpc, c1c2), c.main_layers, gpa, io, o, data, log);
     } else return error.NotFlat;
 }
 
@@ -2971,6 +2987,7 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
     const tok_banks_h = try arena.alloc(i32, if (sel_active) R_rep * L_rep * topk_u else 0);
     const tok_weights_h = try arena.alloc(f32, if (sel_active) R_rep * L_rep * topk_u else 0);
     const tmp_cid_h = try arena.alloc(i32, if (sel_active and comptime M == bdet.Model) b_step_max * L_rep else 0);
+    const tmp_cid2_h = try arena.alloc(i32, if (sel_active and comptime M == bdet.Model) b_step_max * L_rep else 0);
     const tmp_idx_h = try arena.alloc(i32, if (sel_active and comptime M == bdet.Model) b_step_max * L_rep * topk_u else 0);
     const tmp_w_h = try arena.alloc(f32, if (sel_active and comptime M == bdet.Model) b_step_max * L_rep * topk_u else 0);
     var con_cycles: u64 = 0;
@@ -4304,14 +4321,17 @@ fn runWithModel(comptime M: type, c: anytype, fwd: f64, mem_stack_layers: u32, g
                                     try dev.download(i32, tok_banks_h[s0 * L_rep * topk_u ..][0 .. bn * L_rep * topk_u], model.fm.topk_idx.slice(0, bn * L_rep * topk_u));
                                     try dev.download(f32, tok_weights_h[s0 * L_rep * topk_u ..][0 .. bn * L_rep * topk_u], model.fm.topk_w.slice(0, bn * L_rep * topk_u));
                                 } else {
-                                    const Tc = model.Tc;
+                                    const is_l2_cls = model.c.hasL2MainCls();
+                                    const Tc_m = if (is_l2_cls) model.Tc2 else model.Tc;
                                     try dev.download(i32, tmp_cid_h[0 .. bn * L_rep], model.cid.slice(0, bn * L_rep));
-                                    try dev.download(i32, tmp_idx_h[0 .. bn * Tc * topk_u], model.fm.topk_idx.slice(0, bn * Tc * topk_u));
-                                    try dev.download(f32, tmp_w_h[0 .. bn * Tc * topk_u], model.fm.topk_w.slice(0, bn * Tc * topk_u));
+                                    if (is_l2_cls) try dev.download(i32, tmp_cid2_h[0 .. bn * model.Tc], model.cid2.slice(0, bn * model.Tc));
+                                    try dev.download(i32, tmp_idx_h[0 .. bn * Tc_m * topk_u], model.fm.topk_idx.slice(0, bn * Tc_m * topk_u));
+                                    try dev.download(f32, tmp_w_h[0 .. bn * Tc_m * topk_u], model.fm.topk_w.slice(0, bn * Tc_m * topk_u));
                                     for (0..bn) |b| for (0..L_rep) |t| {
-                                        const c_id: usize = @intCast(tmp_cid_h[b * L_rep + t]);
+                                        const c1_id: usize = @intCast(tmp_cid_h[b * L_rep + t]);
+                                        const c_id: usize = if (is_l2_cls) @intCast(tmp_cid2_h[b * model.Tc + c1_id]) else c1_id;
                                         const dst_tok = (s0 + b) * L_rep + t;
-                                        const src_tok = b * Tc + c_id;
+                                        const src_tok = b * Tc_m + c_id;
                                         for (0..topk_u) |a| {
                                             tok_banks_h[dst_tok * topk_u + a] = tmp_idx_h[src_tok * topk_u + a];
                                             tok_weights_h[dst_tok * topk_u + a] = tmp_w_h[src_tok * topk_u + a];

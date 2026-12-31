@@ -170,7 +170,7 @@ pub const Model = struct {
         }
         errdefer if (self.enc2) |*e2| e2.deinit(gpa);
         errdefer if (self.dec2) |*d2| d2.deinit(gpa);
-        if (c.mem.enabled() and c.hasLevel2()) {
+        if (c.mem.enabled() and c.hasLevel2() and !c.moe.enabled()) {
             // N42 Hybrid L1+L2 B-det: global attention at L2 (`main`) + O(Tc1) L1 associative FastMem before `dec2`.
             self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main, w_main[0..c.main_layers]);
             self.main_hi = null;
@@ -178,6 +178,7 @@ pub const Model = struct {
             self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, N, max_b_alloc, self.lay.mem);
             self.moe = null;
         } else if (c.mem.enabled()) {
+            // L1 CLS OR N47 Unified L2 Phrase-Level CLS (`main_lo -> FastMem -> main_hi(+SlowMoE)`).
             const mid = c.mem.insertAfter(c.main_layers);
             self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main[0..mid], w_main[0..mid]);
             if (mid < c.main_layers) {
@@ -503,12 +504,44 @@ pub const Model = struct {
                 try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.main.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
             }
             try self.main.forward(dev, k, P);
-            const zhat2 = self.main.output();
+            const zhat2 = if (c.hasL2MainCls()) blk_l2cls: {
+                const mh = &self.main_hi.?;
+                const n_str = @min(self.mem_streams, B);
+                std.debug.assert(B % n_str == 0);
+                const l_seq_c2 = (B / n_str) * Tc2;
+                if (self.mem_bypass) {
+                    try dev.copy(f32, mh.input().slice(0, B * Tc2 * d), self.main.output().slice(0, B * Tc2 * d));
+                } else {
+                    try self.fm.forwardMasked(dev, k, P, self.main.output(), mh.input(), n_str, l_seq_c2, c.eps, self.mem_write, want_grad, self.ccount2.ptr, Tc2, chunks2);
+                }
+                mh.dims.B = B;
+                mh.dims.T = Tc2;
+                mh.dims.ccount_ptr = self.ccount2.ptr;
+                mh.dims.n_valid = chunks2;
+                mh.dims.want_grad = want_grad;
+                mh.moe = if (self.moe) |*mo| mo else null;
+                if (self.moe) |*mo| if (mo.addon) |ad| {
+                    if (ad.active and ad.n_claimed > 0 and ad.c.sig_power > 0.0) {
+                        try dev.launch(k.addon_byte_sig_chunks_l2, .{ @intCast(B), 1, 1 }, .{ 16, 1, 1 }, 0, .{
+                            self.inputs.ptr, self.cstart.ptr, self.cstart2.ptr, self.ccount2.ptr, ad.sig_cur_d.ptr,
+                            ci(B),           ci(T),           ci(Tc),           ci(Tc2),          addonmod.sig_ema,
+                        });
+                        ad.sig_ready = true;
+                    } else {
+                        ad.sig_ready = false;
+                    }
+                };
+                defer if (self.moe) |*mo| if (mo.addon) |ad| {
+                    ad.sig_ready = false;
+                };
+                try mh.forward(dev, k, P);
+                break :blk_l2cls mh.output();
+            } else self.main.output();
             if (self.aux.nh > 0) try self.aux.forward(dev, k, P, zhat2, self.main.input(), self.ccount2, self.host_counts2[0..B], B, Tc2, want_grad);
             try dev.launch(k.ema_fwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ zhat2.ptr, self.prob2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.zs2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
             d2.dims.B = B;
             d2.dims.T = Tc;
-            if (c.mem.enabled()) {
+            if (c.mem.enabled() and !c.hasL2MainCls()) {
                 try dev.launch(k.dechunk_fwd_var, grid1(N1 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.zs2.ptr, self.cid2.ptr, self.fm_out.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
                 const n_str = @min(self.mem_streams, B);
                 std.debug.assert(B % n_str == 0);
@@ -664,15 +697,30 @@ pub const Model = struct {
             const e2 = &self.enc2.?;
             const d2 = &self.dec2.?;
             const h2 = e2.output();
-            try d2.backward(dev, k, P, G, self.ws, dmain);
-            if (c.mem.enabled()) try self.fm.backward(dev, k, P, G, self.fm_out, dmain);
+            if (scoped_hi) {
+                try d2.backwardEx(dev, k, P, G, self.ws, dmain, true, false, false, true, false);
+            } else {
+                try d2.backward(dev, k, P, G, self.ws, dmain);
+            }
+            if (c.mem.enabled() and !c.hasL2MainCls()) try self.fm.backward(dev, k, P, G, self.fm_out, dmain);
             try dev.zero(f32, self.dprob2.slice(0, N1));
             try dev.zero(f32, self.dzs2.slice(0, B * Tc2 * d));
             try dev.launch(k.dechunk_bwd_var, grid1(N1 * 32, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.zs2.ptr, self.cid2.ptr, self.bnd2.ptr, self.dzs2.ptr, self.dprob2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
-            try dev.copy(f32, self.dh2.slice(0, N1 * d), dmain);
+            if (!scoped_hi) try dev.copy(f32, self.dh2.slice(0, N1 * d), dmain);
             const dmain2 = self.dx.slice(0, B * Tc2 * d);
-            try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ self.main.output().ptr, self.zs2.ptr, self.prob2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.dzs2.ptr, dmain2.ptr, self.dprob2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
-            if (self.aux.nh > 0) try self.aux.backward(dev, P, G, self.main.output(), dmain2, B * Tc2);
+            const zhat2_out = if (c.hasL2MainCls()) self.main_hi.?.output() else self.main.output();
+            try dev.launch(k.ema_bwd, grid1(B * d, 128), .{ 128, 1, 1 }, 0, .{ zhat2_out.ptr, self.zs2.ptr, self.prob2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.dzs2.ptr, dmain2.ptr, self.dprob2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
+            if (!scoped_hi and self.aux.nh > 0) try self.aux.backward(dev, P, G, zhat2_out, dmain2, B * Tc2);
+            if (c.hasL2MainCls()) {
+                const mh = &self.main_hi.?;
+                mh.moe = if (self.moe) |*mo| mo else null;
+                if (scoped_hi) {
+                    try mh.backwardEx(dev, k, P, G, self.ws, dmain2, true, scope == .addon_only, true, scope == .main_moe and allow_wrt, true);
+                    return;
+                }
+                try mh.backward(dev, k, P, G, self.ws, dmain2);
+                try self.fm.backward(dev, k, P, G, self.main.output(), dmain2);
+            }
             try self.main.backward(dev, k, P, G, self.ws, dmain2);
             if (c.pool_gate) {
                 try dev.launch(k.pool_gate_rows_bwd, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ dmain2.ptr, h2.ptr, self.cstart2.ptr, self.ccount2.ptr, t(P, lay.pool_g2).ptr, self.dh2.ptr, t(G, lay.pool_g2).ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
@@ -883,23 +931,55 @@ pub const Model = struct {
         try dev.launch(k.segment_scan, grid1(1, 64), .{ 64, 1, 1 }, 0, .{ self.prob.ptr, self.bnd.ptr, self.cid.ptr, self.cstart.ptr, self.ccount.ptr, ci(1), ci(L), ci(self.c.n_max) });
         try dev.download(i32, self.host_counts[0..1], self.ccount.slice(0, 1));
         const Tc: usize = @max(@as(usize, 1), @as(usize, @intCast(self.host_counts[0])));
-        self.main.dims.B = 1;
-        self.main.dims.T = Tc;
-        if (self.c.pool_gate) {
-            try dev.launch(k.pool_gate_rows_fwd, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, t(P, self.lay.pool_g1).ptr, self.main.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+        var T_main: usize = Tc;
+        var cc_main_ptr: u64 = self.ccount.ptr;
+        if (self.c.hasLevel2()) {
+            const e2 = &self.enc2.?;
+            e2.dims.B = 1;
+            e2.dims.T = Tc;
+            if (self.c.pool_gate) {
+                try dev.launch(k.pool_gate_rows_fwd, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, t(P, self.lay.pool_g1).ptr, e2.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+            } else {
+                try dev.launch(if (self.c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, e2.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+            }
+            try e2.forward(dev, k, P);
+            const h2 = e2.output();
+            try dev.gemm(false, false, Tc, d, d, 1, h2, t(P, self.lay.wq2), 0, self.qr2);
+            try dev.gemm(false, false, Tc, d, d, 1, h2, t(P, self.lay.wk2), 0, self.kr2);
+            try dev.launch(k.route_fwd, grid1(Tc * 32, 256), .{ 256, 1, 1 }, 0, .{ self.qr2.ptr, self.kr2.ptr, self.prob2.ptr, ci(1), ci(Tc), ci(d) });
+            try dev.launch(k.segment_scan_var, grid1(1, 64), .{ 64, 1, 1 }, 0, .{
+                self.prob2.ptr, self.ccount.ptr, self.bnd2.ptr, self.cid2.ptr, self.cstart2.ptr, self.ccount2.ptr,
+                @as(u64, 0),    ci(1),           ci(Tc),         ci(self.c.n_max2),
+            });
+            try dev.download(i32, self.host_counts2[0..1], self.ccount2.slice(0, 1));
+            T_main = @max(@as(usize, 1), @as(usize, @intCast(self.host_counts2[0])));
+            cc_main_ptr = self.ccount2.ptr;
+            self.main.dims.B = 1;
+            self.main.dims.T = T_main;
+            if (self.c.pool_gate) {
+                try dev.launch(k.pool_gate_rows_fwd, grid1(T_main * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.cstart2.ptr, self.ccount2.ptr, t(P, self.lay.pool_g2).ptr, self.main.input().ptr, ci(1), ci(Tc), ci(T_main), ci(d) });
+            } else {
+                try dev.launch(if (self.c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(T_main * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.main.input().ptr, ci(1), ci(Tc), ci(T_main), ci(d) });
+            }
         } else {
-            try dev.launch(if (self.c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+            self.main.dims.B = 1;
+            self.main.dims.T = Tc;
+            if (self.c.pool_gate) {
+                try dev.launch(k.pool_gate_rows_fwd, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, t(P, self.lay.pool_g1).ptr, self.main.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+            } else {
+                try dev.launch(if (self.c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h.ptr, self.cstart.ptr, self.ccount.ptr, self.main.input().ptr, ci(1), ci(L), ci(Tc), ci(d) });
+            }
         }
         try self.main.forward(dev, k, P);
 
-        const tmp = try self.gpa.alloc(f32, Tc * d);
+        const tmp = try self.gpa.alloc(f32, T_main * d);
         defer self.gpa.free(tmp);
-        const c0: usize = if (Tc > 1) 1 else 0;
-        const inv: f32 = 1.0 / @as(f32, @floatFromInt(Tc - c0));
+        const c0: usize = if (T_main > 1) 1 else 0;
+        const inv: f32 = 1.0 / @as(f32, @floatFromInt(T_main - c0));
 
         if (embed_mode == 0 or !need_hi or embed_mode == 2) {
-            try dev.download(f32, tmp, self.main.output().slice(0, Tc * d));
-            for (c0..Tc) |ci_i| {
+            try dev.download(f32, tmp, self.main.output().slice(0, T_main * d));
+            for (c0..T_main) |ci_i| {
                 const row = tmp[ci_i * d ..][0..d];
                 for (0..d) |f_i| out_embed[f_i] += row[f_i];
             }
@@ -911,17 +991,17 @@ pub const Model = struct {
             defer self.setAddonActive(prev_ad);
             try self.resetMem();
             const mh = &self.main_hi.?;
-            try self.fm.forwardMasked(dev, k, P, self.main.output(), mh.input(), 1, Tc, self.c.eps, false, false, self.ccount.ptr, Tc, Tc);
+            try self.fm.forwardMasked(dev, k, P, self.main.output(), mh.input(), 1, T_main, self.c.eps, false, false, cc_main_ptr, T_main, T_main);
             mh.dims.B = 1;
-            mh.dims.T = Tc;
-            mh.dims.ccount_ptr = self.ccount.ptr;
-            mh.dims.n_valid = Tc;
+            mh.dims.T = T_main;
+            mh.dims.ccount_ptr = cc_main_ptr;
+            mh.dims.n_valid = T_main;
             mh.dims.want_grad = false;
             mh.moe = if (self.moe) |*mo| mo else null;
             try mh.forward(dev, k, P);
-            try dev.download(f32, tmp, mh.output().slice(0, Tc * d));
+            try dev.download(f32, tmp, mh.output().slice(0, T_main * d));
             const dst = if (embed_mode == 2) out_embed[d .. 2 * d] else out_embed[0..d];
-            for (c0..Tc) |ci_i| {
+            for (c0..T_main) |ci_i| {
                 const row = tmp[ci_i * d ..][0..d];
                 for (0..d) |f_i| dst[f_i] += row[f_i];
             }
@@ -969,23 +1049,31 @@ pub const Model = struct {
         try self.setBatch(in_h[0..L], tg_h[0..L]);
         try self.forward(false);
 
-        const Tc = self.Tc;
-        if (Tc == 0) return 0;
-        const c0: usize = if (Tc > 1) 1 else 0;
-        const avail = Tc - c0;
+        const T_main: usize = if (self.c.hasLevel2()) self.Tc2 else self.Tc;
+        if (T_main == 0) return 0;
+        const c0: usize = if (T_main > 1) 1 else 0;
+        const avail = T_main - c0;
         if (avail == 0) return 0;
 
         var cstart_h: [513]i32 = undefined;
+        var cstart2_h: [513]i32 = undefined;
         var loss_h: [513]f32 = undefined;
-        try self.dev.download(i32, cstart_h[0..Tc], self.cstart.slice(0, Tc));
+        try self.dev.download(i32, cstart_h[0..self.Tc], self.cstart.slice(0, self.Tc));
+        if (self.c.hasLevel2()) try self.dev.download(i32, cstart2_h[0..self.Tc2], self.cstart2.slice(0, self.Tc2));
         try self.dev.download(f32, loss_h[0..L], self.loss_tok.slice(0, L));
 
         const ChunkScore = struct { ci: usize, surp: f32 };
         var scored: [513]ChunkScore = undefined;
         var ns: usize = 0;
-        for (c0..Tc) |ci_i| {
-            const b0: usize = @intCast(@max(@as(i32, 0), cstart_h[ci_i]));
-            const b1: usize = if (ci_i + 1 < Tc) @intCast(@max(cstart_h[ci_i], cstart_h[ci_i + 1])) else L;
+        for (c0..T_main) |ci_i| {
+            const b0: usize = if (self.c.hasLevel2())
+                @intCast(@max(@as(i32, 0), cstart_h[@intCast(@max(@as(i32, 0), cstart2_h[ci_i]))]))
+            else
+                @intCast(@max(@as(i32, 0), cstart_h[ci_i]));
+            const b1: usize = if (ci_i + 1 < T_main) (if (self.c.hasLevel2())
+                @intCast(@max(@as(i32, 0), cstart_h[@intCast(@max(@as(i32, 0), cstart2_h[ci_i + 1]))]))
+            else
+                @intCast(@max(cstart_h[ci_i], cstart_h[ci_i + 1]))) else L;
             var s_sum: f32 = 0;
             var cnt: usize = 0;
             var bi = b0;
@@ -1004,15 +1092,15 @@ pub const Model = struct {
         }.gt);
         const k_use = @min(k_max, ns);
 
-        const tmp_lo = try self.gpa.alloc(f32, Tc * d);
+        const tmp_lo = try self.gpa.alloc(f32, T_main * d);
         defer self.gpa.free(tmp_lo);
-        const tmp_hi: []f32 = if (need_hi) try self.gpa.alloc(f32, Tc * d) else &.{};
+        const tmp_hi: []f32 = if (need_hi) try self.gpa.alloc(f32, T_main * d) else &.{};
         defer if (need_hi) self.gpa.free(tmp_hi);
         if (embed_mode == 0 or !need_hi or embed_mode == 2) {
-            try self.dev.download(f32, tmp_lo, self.main.output().slice(0, Tc * d));
+            try self.dev.download(f32, tmp_lo, self.main.output().slice(0, T_main * d));
         }
         if (need_hi) {
-            try self.dev.download(f32, tmp_hi, self.main_hi.?.output().slice(0, Tc * d));
+            try self.dev.download(f32, tmp_hi, self.main_hi.?.output().slice(0, T_main * d));
         }
 
         for (0..k_use) |j| {
@@ -1193,56 +1281,157 @@ pub const Model = struct {
         const n_act: usize = @intCast(n_act_h[0]);
 
         if (n_act > 0) {
-            if (c.pool_gate or c.pool_main) {
-                const gate_ptr: u64 = if (c.pool_gate) t(P, lay.pool_g1).ptr else 0;
-                try dev.launch(k.bdet_pool_gather_act, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
-                    h.ptr, kv.act_seq.ptr, kv.pool_sum.ptr, kv.pool_cnt.ptr, gate_ptr, self.main.input().ptr, ci(n_act), ci(pos), ci(d),
+            if (c.hasLevel2()) {
+                const e2 = &self.enc2.?;
+                const d2 = &self.dec2.?;
+                if (c.pool_gate or c.pool_main) {
+                    const gate_ptr: u64 = if (c.pool_gate) t(P, lay.pool_g1).ptr else 0;
+                    try dev.launch(k.bdet_pool_gather_act, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                        h.ptr, kv.act_seq.ptr, kv.pool_sum.ptr, kv.pool_cnt.ptr, gate_ptr, e2.input().ptr, ci(n_act), ci(pos), ci(d),
+                    });
+                } else {
+                    try dev.launch(k.bdet_gather_act, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                        h.ptr, kv.act_seq.ptr, e2.input().ptr, ci(n_act), ci(d),
+                    });
+                }
+                try e2.forwardStepVar(dev, k, P, &kv.enc2.?, 0, n_act, kv.act_seq, kv.act_cpos, null);
+                const h2 = e2.output();
+                try dev.gemm(false, false, n_act, d, d, 1, h2.slice(0, n_act * d), t(P, lay.wq2), 0, self.qr2.slice(0, n_act * d));
+                try dev.gemm(false, false, n_act, d, d, 1, h2.slice(0, n_act * d), t(P, lay.wk2), 0, self.kr2.slice(0, n_act * d));
+                try dev.launch(k.bdet_route_step_var, .{ @intCast(n_act), 1, 1 }, .{ 32, 1, 1 }, 0, .{
+                    self.qr2.ptr,      self.kr2.ptr,       kv.k_prev2.ptr,    kv.act_seq.ptr,
+                    kv.act_cpos.ptr,   kv.p_step2.ptr,     kv.bnd_step2.ptr,  kv.cpos_step2.ptr,
+                    kv.ccount2.ptr,    kv.run_len2.ptr,    ci(n_act),         ci(d),
+                    ci(c.n_max2),
+                });
+                try dev.launch(k.bdet_pack_active_var, .{ 1, 1, 1 }, .{ 1, 1, 1 }, 0, .{
+                    kv.act_seq.ptr,   kv.act_cpos.ptr, kv.bnd_step2.ptr, kv.cpos_step2.ptr, kv.p_step2.ptr,
+                    kv.act_seq2.ptr,  kv.act_idx2.ptr, kv.act_cpos2.ptr, kv.act_p2.ptr,     kv.act_pos1.ptr,
+                    kv.n_act2.ptr,    ci(n_act),
+                });
+                var n_act2_h: [1]i32 = undefined;
+                try dev.download(i32, &n_act2_h, kv.n_act2);
+                const n_act2: usize = @intCast(n_act2_h[0]);
+                if (n_act2 > 0) {
+                    const gate2_ptr: u64 = if (c.pool_gate) t(P, lay.pool_g2).ptr else 0;
+                    const do_pool2: c_int = if (c.pool_gate or c.pool_main) 1 else 0;
+                    try dev.launch(k.bdet_pool_gather_act_var, grid1(n_act2 * d, 256), .{ 256, 1, 1 }, 0, .{
+                        h2.ptr, kv.act_seq2.ptr, kv.act_idx2.ptr, kv.act_pos1.ptr, kv.pool_sum2.ptr,
+                        kv.pool_cnt2.ptr, gate2_ptr, self.main.input().ptr, ci(n_act2), ci(d), do_pool2,
+                    });
+                    try self.main.forwardStepVar(dev, k, P, &kv.main, 0, n_act2, kv.act_seq2, kv.act_cpos2, null);
+                    const main_out2 = if (c.hasL2MainCls()) blk2: {
+                        const mh = &self.main_hi.?;
+                        if (use_mem) {
+                            try self.fm.forward(dev, k, P, self.main.output(), mh.input(), 1, n_act2, c.eps, false, false);
+                        } else {
+                            try dev.copy(f32, mh.input().slice(0, n_act2 * d), self.main.output().slice(0, n_act2 * d));
+                        }
+                        mh.moe = if (self.moe) |*mo| mo else null;
+                        if (self.moe) |*mo| if (mo.addon) |ad| {
+                            if (ad.active and ad.n_claimed > 0 and ad.c.sig_power > 0.0) {
+                                try dev.download(i32, kv.act_seq_h[0..n_act2], kv.act_seq2.slice(0, n_act2));
+                                for (0..n_act2) |ai| {
+                                    const b_id: usize = @intCast(kv.act_seq_h[ai]);
+                                    const src = kv.sig_ema_h[b_id * addonmod.sig_dim ..][0..addonmod.sig_dim];
+                                    const dst = kv.sig_act_h[ai * addonmod.sig_dim ..][0..addonmod.sig_dim];
+                                    var nsq: f32 = 0;
+                                    for (src) |v| nsq += v * v;
+                                    const inv: f32 = if (nsq > 1e-12) 1.0 / @sqrt(nsq) else 0.0;
+                                    for (0..addonmod.sig_dim) |bi| dst[bi] = src[bi] * inv;
+                                }
+                                try dev.upload(f32, ad.sig_cur_d.slice(0, n_act2 * addonmod.sig_dim), kv.sig_act_h[0 .. n_act2 * addonmod.sig_dim]);
+                                ad.sig_ready = true;
+                            } else {
+                                ad.sig_ready = false;
+                            }
+                        };
+                        defer if (self.moe) |*mo| if (mo.addon) |ad| {
+                            ad.sig_ready = false;
+                        };
+                        const st_kv: ?[]const Buf = if (kv.s_topic.len > 0) kv.s_topic else null;
+                        try mh.forwardStepVar(dev, k, P, &kv.main_hi.?, 0, n_act2, kv.act_seq2, kv.act_cpos2, st_kv);
+                        break :blk2 mh.output();
+                    } else self.main.output();
+                    try dev.launch(k.bdet_ema_step, grid1(n_act2 * d, 256), .{ 256, 1, 1 }, 0, .{
+                        main_out2.ptr, kv.act_seq2.ptr, kv.act_cpos2.ptr, kv.act_p2.ptr, kv.z_prev2.ptr, ci(n_act2), ci(d),
+                    });
+                }
+                if (c.pool_gate or c.pool_main) {
+                    try dev.launch(k.bdet_pool_update_step_var, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                        h2.ptr, kv.act_seq.ptr, kv.act_cpos.ptr, kv.bnd_step2.ptr, kv.pool_sum2.ptr, kv.pool_cnt2.ptr, ci(n_act), ci(d),
+                    });
+                }
+                if (c.mem.enabled() and !c.hasL2MainCls()) {
+                    try dev.launch(k.bdet_dechunk_step_var, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                        h2.ptr, kv.act_seq.ptr, kv.z_prev2.ptr, self.fm_out.ptr, ci(n_act), ci(d),
+                    });
+                    if (use_mem) {
+                        try self.fm.forward(dev, k, P, self.fm_out, d2.input(), 1, n_act, c.eps, false, false);
+                    } else {
+                        try dev.copy(f32, d2.input().slice(0, n_act * d), self.fm_out.slice(0, n_act * d));
+                    }
+                } else {
+                    try dev.launch(k.bdet_dechunk_step_var, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                        h2.ptr, kv.act_seq.ptr, kv.z_prev2.ptr, d2.input().ptr, ci(n_act), ci(d),
+                    });
+                }
+                try d2.forwardStepVar(dev, k, P, &kv.dec2.?, 0, n_act, kv.act_seq, kv.act_cpos, null);
+                try dev.launch(k.bdet_ema_step, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                    d2.output().ptr, kv.act_seq.ptr, kv.act_cpos.ptr, kv.act_p.ptr, kv.z_prev.ptr, ci(n_act), ci(d),
                 });
             } else {
-                try dev.launch(k.bdet_gather_act, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
-                    h.ptr, kv.act_seq.ptr, self.main.input().ptr, ci(n_act), ci(d),
+                if (c.pool_gate or c.pool_main) {
+                    const gate_ptr: u64 = if (c.pool_gate) t(P, lay.pool_g1).ptr else 0;
+                    try dev.launch(k.bdet_pool_gather_act, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                        h.ptr, kv.act_seq.ptr, kv.pool_sum.ptr, kv.pool_cnt.ptr, gate_ptr, self.main.input().ptr, ci(n_act), ci(pos), ci(d),
+                    });
+                } else {
+                    try dev.launch(k.bdet_gather_act, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                        h.ptr, kv.act_seq.ptr, self.main.input().ptr, ci(n_act), ci(d),
+                    });
+                }
+                try self.main.forwardStepVar(dev, k, P, &kv.main, 0, n_act, kv.act_seq, kv.act_cpos, null);
+                const main_out = if (c.mem.enabled()) blk: {
+                    const fm_dst = if (self.main_hi) |*mh| mh.input() else self.fm_out;
+                    if (use_mem) {
+                        try self.fm.forward(dev, k, P, self.main.output(), fm_dst, 1, n_act, c.eps, false, false);
+                    } else {
+                        try dev.copy(f32, fm_dst.slice(0, n_act * d), self.main.output().slice(0, n_act * d));
+                    }
+                    if (self.main_hi) |*mh| {
+                        mh.moe = if (self.moe) |*mo| mo else null;
+                        if (self.moe) |*mo| if (mo.addon) |ad| {
+                            if (ad.active and ad.n_claimed > 0 and ad.c.sig_power > 0.0) {
+                                try dev.download(i32, kv.act_seq_h[0..n_act], kv.act_seq.slice(0, n_act));
+                                for (0..n_act) |ai| {
+                                    const b_id: usize = @intCast(kv.act_seq_h[ai]);
+                                    const src = kv.sig_ema_h[b_id * addonmod.sig_dim ..][0..addonmod.sig_dim];
+                                    const dst = kv.sig_act_h[ai * addonmod.sig_dim ..][0..addonmod.sig_dim];
+                                    var nsq: f32 = 0;
+                                    for (src) |v| nsq += v * v;
+                                    const inv: f32 = if (nsq > 1e-12) 1.0 / @sqrt(nsq) else 0.0;
+                                    for (0..addonmod.sig_dim) |bi| dst[bi] = src[bi] * inv;
+                                }
+                                try dev.upload(f32, ad.sig_cur_d.slice(0, n_act * addonmod.sig_dim), kv.sig_act_h[0 .. n_act * addonmod.sig_dim]);
+                                ad.sig_ready = true;
+                            } else {
+                                ad.sig_ready = false;
+                            }
+                        };
+                        defer if (self.moe) |*mo| if (mo.addon) |ad| {
+                            ad.sig_ready = false;
+                        };
+                        const st_kv: ?[]const Buf = if (kv.s_topic.len > 0) kv.s_topic else null;
+                        try mh.forwardStepVar(dev, k, P, &kv.main_hi.?, 0, n_act, kv.act_seq, kv.act_cpos, st_kv);
+                        break :blk mh.output();
+                    }
+                    break :blk self.fm_out;
+                } else self.main.output();
+                try dev.launch(k.bdet_ema_step, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
+                    main_out.ptr, kv.act_seq.ptr, kv.act_cpos.ptr, kv.act_p.ptr, kv.z_prev.ptr, ci(n_act), ci(d),
                 });
             }
-            try self.main.forwardStepVar(dev, k, P, &kv.main, 0, n_act, kv.act_seq, kv.act_cpos, null);
-            const main_out = if (c.mem.enabled()) blk: {
-                const fm_dst = if (self.main_hi) |*mh| mh.input() else self.fm_out;
-                if (use_mem) {
-                    try self.fm.forward(dev, k, P, self.main.output(), fm_dst, 1, n_act, c.eps, false, false);
-                } else {
-                    try dev.copy(f32, fm_dst.slice(0, n_act * d), self.main.output().slice(0, n_act * d));
-                }
-                if (self.main_hi) |*mh| {
-                    mh.moe = if (self.moe) |*mo| mo else null;
-                    if (self.moe) |*mo| if (mo.addon) |ad| {
-                        if (ad.active and ad.n_claimed > 0 and ad.c.sig_power > 0.0) {
-                            try dev.download(i32, kv.act_seq_h[0..n_act], kv.act_seq.slice(0, n_act));
-                            for (0..n_act) |ai| {
-                                const b_id: usize = @intCast(kv.act_seq_h[ai]);
-                                const src = kv.sig_ema_h[b_id * addonmod.sig_dim ..][0..addonmod.sig_dim];
-                                const dst = kv.sig_act_h[ai * addonmod.sig_dim ..][0..addonmod.sig_dim];
-                                var nsq: f32 = 0;
-                                for (src) |v| nsq += v * v;
-                                const inv: f32 = if (nsq > 1e-12) 1.0 / @sqrt(nsq) else 0.0;
-                                for (0..addonmod.sig_dim) |bi| dst[bi] = src[bi] * inv;
-                            }
-                            try dev.upload(f32, ad.sig_cur_d.slice(0, n_act * addonmod.sig_dim), kv.sig_act_h[0 .. n_act * addonmod.sig_dim]);
-                            ad.sig_ready = true;
-                        } else {
-                            ad.sig_ready = false;
-                        }
-                    };
-                    defer if (self.moe) |*mo| if (mo.addon) |ad| {
-                        ad.sig_ready = false;
-                    };
-                    const st_kv: ?[]const Buf = if (kv.s_topic.len > 0) kv.s_topic else null;
-                    try mh.forwardStepVar(dev, k, P, &kv.main_hi.?, 0, n_act, kv.act_seq, kv.act_cpos, st_kv);
-                    break :blk mh.output();
-                }
-                break :blk self.fm_out;
-            } else self.main.output();
-            try dev.launch(k.bdet_ema_step, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
-                main_out.ptr, kv.act_seq.ptr, kv.act_cpos.ptr, kv.act_p.ptr, kv.z_prev.ptr, ci(n_act), ci(d),
-            });
         }
         if (c.pool_gate or c.pool_main) {
             try dev.launch(k.bdet_pool_update_step, grid1(B_cur * d, 256), .{ 256, 1, 1 }, 0, .{
@@ -1265,8 +1454,16 @@ pub const Model = struct {
     /// Call `forwardDecodeStep(kv, B_cur, L_pfx, ...)` next to continue decoding at `pos = L_pfx`.
     pub fn forwardPrefillKv(self: *Model, kv: *KvCache, B_cur: usize, L_pfx: usize, tokens: []const i32, use_mem: bool) !void {
         const c = self.c;
-        std.debug.assert(!c.hasLevel2());
         std.debug.assert(B_cur > 0 and B_cur <= kv.B_max and L_pfx > 0 and L_pfx <= kv.T_max and L_pfx <= self.max_t and tokens.len == B_cur * L_pfx);
+        if (c.hasLevel2()) {
+            const step_toks = try self.gpa.alloc(i32, B_cur);
+            defer self.gpa.free(step_toks);
+            for (0..L_pfx) |p| {
+                for (0..B_cur) |b| step_toks[b] = tokens[b * L_pfx + p];
+                try self.forwardDecodeStep(kv, B_cur, p, step_toks, use_mem);
+            }
+            return;
+        }
         if (L_pfx == 1) {
             try self.forwardDecodeStep(kv, B_cur, 0, tokens, use_mem);
             return;
@@ -1409,8 +1606,9 @@ pub const Model = struct {
     /// Parameter offset where layers strictly above FastMem begin (0 if FastMem is disabled).
     pub fn lowerParamEnd(self: *const Model) usize {
         if (!self.c.mem.enabled()) return 0;
+        if (self.c.hasLevel2() and !self.c.hasL2MainCls()) return self.lay.dec2[0].g1.off;
         const mid = self.c.mem.insertAfter(self.c.main_layers);
-        return if (mid < self.c.main_layers) self.lay.main[mid].g1.off else self.lay.dec[0].g1.off;
+        return if (mid < self.c.main_layers) self.lay.main[mid].g1.off else if (self.lay.dec2.len > 0) self.lay.dec2[0].g1.off else self.lay.dec[0].g1.off;
     }
 
     /// Zero gradients on all layers at or below FastMem (emb, enc, router, main[0..mid], FastMem),
@@ -1591,8 +1789,10 @@ pub const KvCache = struct {
     B_max: usize,
     T_max: usize,
     enc: stackmod.KvCache,
+    enc2: ?stackmod.KvCache,
     main: stackmod.KvCache,
     main_hi: ?stackmod.KvCache,
+    dec2: ?stackmod.KvCache,
     dec: stackmod.KvCache,
     arena: ops.DevArena,
     k_prev: Buf,
@@ -1606,6 +1806,22 @@ pub const KvCache = struct {
     act_cpos: IBuf,
     act_p: Buf,
     n_act: IBuf,
+    // Optional L2 KV-decode state
+    k_prev2: Buf,
+    z_prev2: Buf,
+    ccount2: IBuf,
+    run_len2: IBuf,
+    p_step2: Buf,
+    bnd_step2: IBuf,
+    cpos_step2: IBuf,
+    act_seq2: IBuf,
+    act_idx2: IBuf,
+    act_cpos2: IBuf,
+    act_p2: Buf,
+    act_pos1: IBuf,
+    n_act2: IBuf,
+    pool_sum2: Buf,
+    pool_cnt2: IBuf,
     tok_prev: IBuf,
     pool_sum: Buf,
     pool_cnt: IBuf,
@@ -1619,10 +1835,14 @@ pub const KvCache = struct {
         const d: usize = m.c.d_model;
         var enc = try stackmod.KvCache.init(gpa, dev, m.enc.layers.len, B_max, T_max, d);
         errdefer enc.deinit();
+        var enc2: ?stackmod.KvCache = if (m.enc2) |e2| try stackmod.KvCache.init(gpa, dev, e2.layers.len, B_max, T_max, d) else null;
+        errdefer if (enc2) |*e2| e2.deinit();
         var main = try stackmod.KvCache.init(gpa, dev, m.main.layers.len, B_max, T_max, d);
         errdefer main.deinit();
         var main_hi: ?stackmod.KvCache = if (m.main_hi) |mh| try stackmod.KvCache.init(gpa, dev, mh.layers.len, B_max, T_max, d) else null;
         errdefer if (main_hi) |*mh| mh.deinit();
+        var dec2: ?stackmod.KvCache = if (m.dec2) |d2| try stackmod.KvCache.init(gpa, dev, d2.layers.len, B_max, T_max, d) else null;
+        errdefer if (dec2) |*d2| d2.deinit();
         var dec = try stackmod.KvCache.init(gpa, dev, m.dec.layers.len, B_max, T_max, d);
         errdefer dec.deinit();
 
@@ -1644,6 +1864,26 @@ pub const KvCache = struct {
         const act_cpos = try arena.i32s(B_max);
         const act_p = try arena.f32s(B_max);
         const n_act = try arena.i32s(1);
+        const has_l2 = m.c.hasLevel2();
+        const k_prev2: Buf = if (has_l2) try arena.f32s(B_max * d) else .{};
+        const z_prev2: Buf = if (has_l2) try arena.f32s(B_max * d) else .{};
+        const ccount2: IBuf = if (has_l2) try arena.i32s(B_max) else .{};
+        const run_len2: IBuf = if (has_l2) try arena.i32s(B_max) else .{};
+        const p_step2: Buf = if (has_l2) try arena.f32s(B_max) else .{};
+        const bnd_step2: IBuf = if (has_l2) try arena.i32s(B_max) else .{};
+        const cpos_step2: IBuf = if (has_l2) try arena.i32s(B_max) else .{};
+        const act_seq2: IBuf = if (has_l2) try arena.i32s(B_max) else .{};
+        const act_idx2: IBuf = if (has_l2) try arena.i32s(B_max) else .{};
+        const act_cpos2: IBuf = if (has_l2) try arena.i32s(B_max) else .{};
+        const act_p2: Buf = if (has_l2) try arena.f32s(B_max) else .{};
+        const act_pos1: IBuf = if (has_l2) try arena.i32s(B_max) else .{};
+        const n_act2: IBuf = if (has_l2) try arena.i32s(1) else .{};
+        const pool_sum2: Buf = if (has_l2) try arena.f32s(B_max * d) else .{};
+        const pool_cnt2: IBuf = if (has_l2) try arena.i32s(B_max) else .{};
+        if (has_l2) {
+            try dev.zero(f32, pool_sum2);
+            try dev.zero(i32, pool_cnt2);
+        }
         const tok_prev = try arena.i32s(B_max);
         try dev.zero(i32, tok_prev);
         const pool_sum = try arena.f32s(B_max * d);
@@ -1665,8 +1905,10 @@ pub const KvCache = struct {
             .B_max = B_max,
             .T_max = T_max,
             .enc = enc,
+            .enc2 = enc2,
             .main = main,
             .main_hi = main_hi,
+            .dec2 = dec2,
             .dec = dec,
             .arena = arena,
             .k_prev = k_prev,
@@ -1680,6 +1922,21 @@ pub const KvCache = struct {
             .act_cpos = act_cpos,
             .act_p = act_p,
             .n_act = n_act,
+            .k_prev2 = k_prev2,
+            .z_prev2 = z_prev2,
+            .ccount2 = ccount2,
+            .run_len2 = run_len2,
+            .p_step2 = p_step2,
+            .bnd_step2 = bnd_step2,
+            .cpos_step2 = cpos_step2,
+            .act_seq2 = act_seq2,
+            .act_idx2 = act_idx2,
+            .act_cpos2 = act_cpos2,
+            .act_p2 = act_p2,
+            .act_pos1 = act_pos1,
+            .n_act2 = n_act2,
+            .pool_sum2 = pool_sum2,
+            .pool_cnt2 = pool_cnt2,
             .tok_prev = tok_prev,
             .pool_sum = pool_sum,
             .pool_cnt = pool_cnt,
@@ -1697,8 +1954,10 @@ pub const KvCache = struct {
         self.gpa.free(self.s_topic);
         self.arena.deinit();
         self.dec.deinit();
+        if (self.dec2) |*d2| d2.deinit();
         if (self.main_hi) |*mh| mh.deinit();
         self.main.deinit();
+        if (self.enc2) |*e2| e2.deinit();
         self.enc.deinit();
     }
 };
@@ -3279,6 +3538,192 @@ test "B-det N46d active-expert fused SlowMoE optimizer+clip+zero parity vs dense
             const ex = @max(0.0, r - 0.25);
             const expected: f32 = @floatCast(1.0 / (1.0 + 12.0 * ex * ex * ex * ex));
             try testing.expectApproxEqAbs(expected, gpu_stiff[l * E + e], 1e-5);
+        }
+    }
+}
+
+test "B-det N47: L2 pool_gate + FastMem + SlowMoE gradients, scoped backwardEx, and KvCache decode parity" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const c: bc.BdetConfig = .{
+        .d_model = 64,
+        .n_heads = 2,
+        .d_ff = 128,
+        .enc_layers = 1,
+        .enc2_layers = 1,
+        .main_layers = 2,
+        .dec2_layers = 1,
+        .dec_layers = 1,
+        .enc_window = 7,
+        .mid_window = 7,
+        .dec2_window = 7,
+        .dec_window = 7,
+        .n_max = 4,
+        .n_max2 = 4,
+        .target_ratio = 2.0,
+        .target_ratio2 = 2.0,
+        .ratio_weight = 0.0,
+        .ratio_weight2 = 0.0,
+        .pool_gate = true,
+        .seq_len = 24,
+        .mem = .{
+            .heads = 4,
+            .d_k = 16,
+            .d_v = 16,
+            .topk = 2,
+            .layer = 1,
+            .beta_bias_init = 0.0,
+            .gamma_bias_init = 0.0,
+            .balance_weight = 0.0,
+            .write_l1 = 0.0,
+            .soft_norm = true,
+            .decay = true,
+        },
+        .moe = .{
+            .experts = 8,
+            .topk = 2,
+            .d_exp = 32,
+            .balance_weight = 0.0,
+            .topic_ema = 0.25,
+        },
+    };
+    try testing.expect(c.hasL2MainCls());
+    const B: usize = 2;
+    const T: usize = 24;
+    const N = B * T;
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+
+    const p0 = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p0);
+    model.initParams(p0, 47);
+    // Give pool_gate non-zero logits so gradients through alpha1 & alpha2 are exercised too
+    for (p0[model.lay.pool_g1.off..][0..model.lay.pool_g1.len()], 0..) |*x, i| x.* = 0.2 * @sin(@as(f32, @floatFromInt(i + 1)));
+    for (p0[model.lay.pool_g2.off..][0..model.lay.pool_g2.len()], 0..) |*x, i| x.* = -0.15 * @cos(@as(f32, @floatFromInt(i + 1)));
+
+    var in_h: [N]i32 = undefined;
+    var tg_h: [N]i32 = undefined;
+    var rng = Rng.init(4701);
+    for (0..B) |b| {
+        in_h[b * T] = 256;
+        for (0..T) |t_i| {
+            const ch: i32 = @intCast(32 + rng.below(60));
+            tg_h[b * T + t_i] = ch;
+            if (t_i + 1 < T) in_h[b * T + t_i + 1] = ch;
+        }
+    }
+
+    // 1. Finite-difference gradient check across FastMem, SlowMoE, pool_g2, and main_hi
+    try model.setParams(p0);
+    try model.resetMem();
+    model.setShape(B, T);
+    model.setMemMode(B, T, true);
+    try model.setBatch(&in_h, &tg_h);
+    try model.forward(true);
+    try model.backward();
+    const g = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g);
+    try model.getGrads(g);
+
+    // Scoped backwardEx(.main_moe) must match full backward() on SlowMoE expert weights!
+    const g_moe = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g_moe);
+    try model.resetMem();
+    try model.forward(true);
+    try model.backwardEx(.main_moe, false);
+    try model.getGrads(g_moe);
+    for (model.lay.moe) |lp| {
+        inline for (.{ lp.w1, lp.w2 }) |ten| {
+            for (g[ten.off..][0..ten.len()], g_moe[ten.off..][0..ten.len()]) |a, b| {
+                try testing.expectApproxEqAbs(a, b, 5e-5);
+            }
+        }
+    }
+
+    // Finite-difference spot checks on largest-gradient entry in pool_g2, FastMem, and active SlowMoE experts
+    const p_tmp = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p_tmp);
+    const losses = try gpa.alloc(f32, N);
+    defer gpa.free(losses);
+    const eps_fd: f32 = 1e-3;
+    const tensors_to_check = [_]Tensor{
+        model.lay.pool_g2,
+        model.lay.mem.wk,
+        model.lay.mem.wv,
+        model.lay.mem.wb,
+        model.lay.mem.wo,
+        model.lay.moe[0].w1,
+        model.lay.moe[0].w2,
+    };
+    var n_nonzero: usize = 0;
+    for (tensors_to_check) |ten| {
+        var best_off = ten.off;
+        var best_abs: f32 = -1.0;
+        for (0..ten.len()) |j| {
+            const av = @abs(g[ten.off + j]);
+            if (av > best_abs) {
+                best_abs = av;
+                best_off = ten.off + j;
+            }
+        }
+        @memcpy(p_tmp, p0);
+        p_tmp[best_off] = p0[best_off] + eps_fd;
+        try model.setParams(p_tmp);
+        try model.resetMem();
+        try model.forward(false);
+        try model.getLosses(losses);
+        var lp: f64 = 0;
+        for (losses) |v| lp += v;
+        lp /= @as(f64, @floatFromInt(N));
+
+        p_tmp[best_off] = p0[best_off] - eps_fd;
+        try model.setParams(p_tmp);
+        try model.resetMem();
+        try model.forward(false);
+        try model.getLosses(losses);
+        var lm: f64 = 0;
+        for (losses) |v| lm += v;
+        lm /= @as(f64, @floatFromInt(N));
+
+        const fd: f64 = (lp - lm) / (2.0 * @as(f64, eps_fd));
+        if (@abs(fd) > 1e-5) n_nonzero += 1;
+        try testing.expectApproxEqAbs(fd, @as(f64, g[best_off]), 2e-3 * @max(@as(f64, 1.0), @abs(fd)));
+    }
+    try testing.expect(n_nonzero >= 6);
+
+    // 2. KvCache forwardDecodeStep parity against batch forward(false) (M=0 read-only & M!=0 committed)
+    try model.setParams(p0);
+    // Write a 12-byte intro into FastMem (stream 0) and commit it so M != 0 is exercised during L2 decode too!
+    try model.resetMem();
+    model.setShape(1, 12);
+    model.setMemMode(1, 12, true);
+    try model.setBatch(in_h[0..12], tg_h[0..12]);
+    try model.forward(false);
+    try model.commitMem(1);
+
+    model.setShape(B, T);
+    model.setMemMode(1, B * T, false);
+    try model.setBatch(&in_h, &tg_h);
+    try model.forward(false);
+    const ref_logits = try gpa.alloc(f32, N * 256);
+    defer gpa.free(ref_logits);
+    try dev.download(f32, ref_logits, model.logits.slice(0, N * 256));
+
+    var kv = try model.initKvCache(B, T);
+    defer kv.deinit();
+    var step_toks: [B]i32 = undefined;
+    var got_logits: [B * 256]f32 = undefined;
+    for (0..T) |pos| {
+        for (0..B) |b| step_toks[b] = in_h[b * T + pos];
+        try model.forwardDecodeStep(&kv, B, pos, &step_toks, true);
+        try dev.download(f32, &got_logits, model.logits.slice(0, B * 256));
+        for (0..B) |b| {
+            for (0..256) |v| {
+                try testing.expectApproxEqAbs(ref_logits[(b * T + pos) * 256 + v], got_logits[b * 256 + v], 2e-4);
+            }
         }
     }
 }

@@ -54,6 +54,8 @@ const RunSummary = struct {
         z_cat: bool = false,
         dec_segment: ?u32 = null,
         dec_bytes: bool = true,
+        mem: ?@import("fastmem.zig").SummaryMem = null,
+        moe: ?@import("slowmoe.zig").SummaryMoe = null,
     },
     training: struct {
         oracle_level: u8 = 0,
@@ -162,6 +164,8 @@ pub fn loadWithLen(self: *Loaded, gpa: std.mem.Allocator, io: Io, run_name: []co
         .dec_segment = m.dec_segment,
         .dec_bytes = m.dec_bytes,
         .seq_len = @intCast(T),
+        .mem = @import("fastmem.zig").SummaryMem.toConfig(m.mem),
+        .moe = @import("slowmoe.zig").SummaryMoe.toConfig(m.moe),
     };
     try self.c.validate();
     self.bytes = try readFile(gpa, io, "{s}/val.bytes", .{self.parsed.value.data_dir});

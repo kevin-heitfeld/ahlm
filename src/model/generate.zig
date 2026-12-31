@@ -178,6 +178,8 @@ pub fn run(gpa: std.mem.Allocator, io: Io, run_name: []const u8, docs: usize, do
             .dec_segment = m.dec_segment,
             .dec_bytes = m.dec_bytes,
             .seq_len = @intCast(T),
+            .mem = @import("fastmem.zig").SummaryMem.toConfig(m.mem),
+            .moe = @import("slowmoe.zig").SummaryMoe.toConfig(m.moe),
         };
         try c.validate();
         var model = try hpgm.Model.init(gpa, &dev, c, B);
@@ -236,11 +238,138 @@ fn genDet(gpa: std.mem.Allocator, dev: *gpu.Device, model: anytype, docs: usize,
     }
 }
 
-/// Exact autoregressive sampling from the HPGM generative prior p(b, m, z):
-/// at each segment start a_j, sample z_j ~ N(mu_p(u_j), sigma_p(u_j));
-/// at each byte t, sample b_t ~ Dec(h_t, u_j, z_j, c_t);
-/// then sample m_t ~ Bern(lambda_t(h_{t+1}, u_j, z_j, c_t)) (forced at c_t = n_max).
+/// Exact O(T) KV-cached autoregressive sampling from the HPGM generative prior p(b, m, z)
+/// (falls back to full-sequence genHpgmPriorSlow only when dec_segment != null).
 fn genHpgmPrior(gpa: std.mem.Allocator, dev: *gpu.Device, model: *hpgm.Model, docs: usize, T: usize, out_bytes: []u8, rng: *Rng) !usize {
+    if (model.c.dec_segment != null) return genHpgmPriorSlow(gpa, dev, model, docs, T, out_bytes, rng);
+    const B = model.B;
+    const dz: usize = model.c.d_z;
+    const zpd: usize = model.c.zParamDim();
+    const n_max: usize = model.c.n_max;
+    var kv = try model.initKvCache(B, T);
+    defer kv.deinit();
+
+    const params = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(params);
+    try model.getParams(params);
+    const bpz = params[model.lay.b_pz.off..][0..zpd];
+    const bp = params[model.lay.b_p.off..][0..n_max];
+
+    const tok_cur = try gpa.alloc(i32, B);
+    defer gpa.free(tok_cur);
+    const seg_len_prev = try gpa.alloc(i32, B);
+    defer gpa.free(seg_len_prev);
+    const seg_len_cur = try gpa.alloc(i32, B);
+    defer gpa.free(seg_len_cur);
+    const bnd_h = try gpa.alloc(i32, B);
+    defer gpa.free(bnd_h);
+    const cpos_h = try gpa.alloc(i32, B);
+    defer gpa.free(cpos_h);
+    const act_seq = try gpa.alloc(i32, B);
+    defer gpa.free(act_seq);
+    const act_cpos = try gpa.alloc(i32, B);
+    defer gpa.free(act_cpos);
+    const lp_raw = try gpa.alloc(f32, B);
+    defer gpa.free(lp_raw);
+    const pz_act = try gpa.alloc(f32, B * zpd);
+    defer gpa.free(pz_act);
+    const z_cur_h = try gpa.alloc(f32, B * dz);
+    defer gpa.free(z_cur_h);
+    const logits = try gpa.alloc(f32, B * 256);
+    defer gpa.free(logits);
+
+    var total_segs: usize = 0;
+    var doc: usize = 0;
+    while (doc < docs) {
+        const n = @min(B, docs - doc);
+        @memset(tok_cur, @intCast(cfgmod.bos));
+        @memset(seg_len_cur, 0);
+        @memset(cpos_h, 0);
+        @memset(z_cur_h, 0);
+        for (0..T) |t| {
+            if (t > 0) {
+                for (0..B) |b| seg_len_prev[b] = seg_len_cur[b];
+            }
+            try model.priorEncodeAndHazard(&kv, B, t, tok_cur, seg_len_prev, lp_raw);
+            var n_act: usize = 0;
+            if (t == 0) {
+                for (0..B) |b| {
+                    act_seq[n_act] = @intCast(b);
+                    act_cpos[n_act] = 0;
+                    cpos_h[b] = 1;
+                    seg_len_cur[b] = 0;
+                    bnd_h[b] = 1;
+                    n_act += 1;
+                }
+            } else {
+                for (0..B) |b| {
+                    const c_completed: usize = @intCast(seg_len_cur[b] + 1);
+                    const forced = c_completed >= n_max;
+                    const m: i32 = if (forced) 1 else blk: {
+                        const l = lp_raw[b] + bp[c_completed - 1];
+                        const p = 1.0 / (1.0 + @exp(-@as(f64, l)));
+                        break :blk @intFromBool(rng.uniform() < p);
+                    };
+                    bnd_h[b] = m;
+                    if (m == 1) {
+                        act_seq[n_act] = @intCast(b);
+                        act_cpos[n_act] = cpos_h[b];
+                        cpos_h[b] += 1;
+                        seg_len_cur[b] = 0;
+                        n_act += 1;
+                        if (b < n) total_segs += 1;
+                    } else {
+                        seg_len_cur[b] = @intCast(c_completed);
+                    }
+                }
+            }
+            if (n_act > 0) {
+                try model.priorAdvanceMain(&kv, B, t, act_seq[0..n_act], act_cpos[0..n_act], pz_act[0 .. n_act * zpd]);
+                for (0..n_act) |ai| {
+                    const b: usize = @intCast(act_seq[ai]);
+                    const base = ai * zpd;
+                    const dst = b * dz;
+                    if (model.c.z_cat) {
+                        var mx: f32 = -std.math.inf(f32);
+                        for (0..dz) |f| mx = @max(mx, pz_act[base + f] + bpz[f]);
+                        var sum_p: f64 = 0;
+                        for (0..dz) |f| sum_p += @exp(@as(f64, pz_act[base + f] + bpz[f] - mx));
+                        var u = rng.uniform() * sum_p;
+                        var pick: usize = dz - 1;
+                        for (0..dz) |f| {
+                            u -= @exp(@as(f64, pz_act[base + f] + bpz[f] - mx));
+                            if (u <= 0) {
+                                pick = f;
+                                break;
+                            }
+                        }
+                        for (0..dz) |f| z_cur_h[dst + f] = if (f == pick) 1.0 else 0.0;
+                    } else {
+                        for (0..dz) |f| {
+                            const mu = pz_act[base + f] + bpz[f];
+                            const raw = pz_act[base + dz + f] + bpz[dz + f];
+                            const lsig: f32 = 4.0 * std.math.tanh(raw / 4.0);
+                            z_cur_h[dst + f] = mu + @exp(lsig) * randNormal(rng);
+                        }
+                    }
+                }
+            }
+            try model.priorDecodeLogits(&kv, B, t, z_cur_h, n_act > 0, bnd_h, seg_len_cur, logits);
+            for (0..n) |b| {
+                const byte = sampleCategorical(logits[b * 256 ..][0..256], rng);
+                out_bytes[(doc + b) * T + t] = byte;
+                tok_cur[b] = byte;
+            }
+            for (n..B) |b| tok_cur[b] = 0;
+        }
+        total_segs += n;
+        doc += n;
+    }
+    return total_segs;
+}
+
+/// Exact reference autoregressive sampling from the HPGM generative prior p(b, m, z) (fallback for dec_segment != null).
+fn genHpgmPriorSlow(gpa: std.mem.Allocator, dev: *gpu.Device, model: *hpgm.Model, docs: usize, T: usize, out_bytes: []u8, rng: *Rng) !usize {
     const B = model.B;
     const N = B * T;
     const dz: usize = model.c.d_z;

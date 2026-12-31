@@ -2540,35 +2540,54 @@ extern "C" __global__ void hpgm_zhat_fwd(const float* QZ, const float* bqz, cons
     zhat[i] = mu + __expf(lq) * eps[i];
 }
 
-// zbar[t] = start ? zhat[t] : zbar[t-1]; zprev[t] = zbar[t-1] (0 at t = 0). One thread per (b, f).
-extern "C" __global__ void hpgm_zbar_fwd(const float* zhat, const int* start, float* zbar, float* zprev, int B, int T, int dz) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= B * dz) return;
-    int b = i / dz, f = i % dz;
-    float cur = 0.f;
-    for (int t = 0; t < T; t++) {
-        long n = (long)b * T + t;
-        zprev[n * dz + f] = cur;
-        if (start[n]) cur = zhat[n * dz + f];
-        zbar[n * dz + f] = cur;
+// zbar[b, t] = zhat[b, cstart[b, kid[b, t]]];
+// zprev[b, t] = (t == 0) ? 0 : zhat[b, cstart[b, kid[b, t - 1]]].
+// N47: O(1) per element, 100% parallel across B * T * dz (bit-exact with serial recursion).
+extern "C" __global__ void hpgm_zbar_fwd(const float* zhat, const int* kid, const int* cstart,
+                                         float* zbar, float* zprev, int B, int T, int dz) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long total = (long)B * T * dz;
+    if (i >= total) return;
+    int f = (int)(i % dz);
+    long n = i / dz;
+    int t = (int)(n % T);
+    int b = (int)(n / T);
+    int j = kid[n];
+    int a = cstart[(long)b * T + j];
+    zbar[i] = zhat[((long)b * T + a) * dz + f];
+    if (t == 0) {
+        zprev[i] = 0.f;
+    } else {
+        int jp = kid[n - 1];
+        int ap = cstart[(long)b * T + jp];
+        zprev[i] = zhat[((long)b * T + ap) * dz + f];
     }
 }
 
 // Reverse pass of the copy/update recursion zbar_t = s_t zhat_t + (1 - s_t) zbar_{t-1}, with the
 // gradient of zbar_t from the decoder/hazard (dzb) and of zprev_{t+1} = zbar_t from the main input
 // (dzprev). dzhat_t = s_t G_t (written); dys_t += <G_t, zhat_t - zbar_{t-1}> (straight-through
-// start gradient, t >= 1). One warp per sequence, lanes over features (dz <= 256).
-extern "C" __global__ void hpgm_zbar_bwd(const float* dzb, const float* dzprev, const float* zhat, const float* zbar, const int* start,
-                                         float* dzhat, float* dys, int B, int T, int dz) {
-    int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+// start gradient, t >= 1).
+// N47: 100% segment-parallel (one warp per segment (b, j), lanes over features dz <= 256):
+// because carry resets to 0 at every segment start, segments [t0, t1) are independent (~250x faster).
+extern "C" __global__ void hpgm_zbar_bwd(const float* dzb, const float* dzprev, const float* zhat, const float* zbar,
+                                         const int* cstart, const int* ccount, float* dzhat, float* dys,
+                                         int B, int T, int Tc, int dz) {
+    int seg = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
-    if (b >= B) return;
+    if (seg >= B * Tc) return;
+    int b = seg / Tc;
+    int j = seg % Tc;
+    int K = ccount[b];
+    if (j >= K) return;
+    int t0 = cstart[(long)b * T + j];
+    int t1 = (j + 1 < K) ? cstart[(long)b * T + j + 1] : T;
     float carry[8];
 #pragma unroll
     for (int k = 0; k < 8; k++) carry[k] = 0.f;
-    for (int t = T - 1; t >= 0; t--) {
+    for (int t = t1 - 1; t >= t0; t--) {
         long n = (long)b * T + t;
-        int s = start[n];
+        int s = (t == t0);
         float dot = 0.f;
 #pragma unroll
         for (int k = 0; k < 8; k++) {
@@ -2966,15 +2985,21 @@ extern "C" __global__ void hpgm_pos_add(float* dst, const float* table, const in
     dst[i] += table[(long)(cnt[n] - 1) * d + f];
 }
 
-// dtable[c - 1] += sum of dsrc over positions with cnt == c. Grid (n_max, ceil(d / blockDim.x)).
+// dtable[c - 1] += sum of dsrc over positions with cnt == c.
+// N47: split along N via gridDim.z for full SM occupancy + atomicAdd.
 extern "C" __global__ void hpgm_pos_bwd(const float* dsrc, const int* cnt, float* dtable, int N, int d) {
     int c = blockIdx.x + 1;
     int f = blockIdx.y * blockDim.x + threadIdx.x;
     if (f >= d) return;
+    int splits = gridDim.z;
+    int sid = blockIdx.z;
+    int chunk = (N + splits - 1) / splits;
+    int n0 = sid * chunk;
+    int n1 = min(N, n0 + chunk);
     float acc = 0.f;
-    for (int n = 0; n < N; n++)
+    for (int n = n0; n < n1; n++)
         if (cnt[n] == c) acc += dsrc[(long)n * d + f];
-    dtable[(long)(c - 1) * d + f] += acc;
+    if (acc != 0.f) atomicAdd(&dtable[(long)(c - 1) * d + f], acc);
 }
 
 // Oracle phase with imitation: dlq = scale (sigmoid(own) - fixed) on free positions (the gradient
@@ -3157,6 +3182,637 @@ extern "C" __global__ void hpgm_mix_grad(const float* lq_own, const int* fixed, 
     float g = alpha * dlq[n];
     if (valid[n]) g += (1.f - alpha) * scale * (1.f / (1.f + __expf(-lq_own[n])) - (float)fixed[n]);
     dlq[n] = g;
+}
+
+// ================================================================ N47 Fast HPGM Kernels
+// Parallel chunked semi-Markov boundary scan (n_max <= 32, BLK = 256):
+// Phase 1: 1 warp per (b, blk), lane c0 in [0..n_max) simulates the BLK bytes starting from run-length c0.
+extern "C" __global__ void hpgm_scan_blocks(const float* lq_raw, const float* logi, const float* bq,
+                                            const int* fixed, float mix, int* end_c, int* end_segs,
+                                            int B, int T, int n_max, int n_blks) {
+    int bid = blockIdx.x;
+    if (bid >= B * n_blks) return;
+    int b = bid / n_blks;
+    int blk = bid % n_blks;
+    int c0 = threadIdx.x;
+    __shared__ float sbq[32];
+    if (c0 < n_max) sbq[c0] = bq[c0];
+    __syncthreads();
+    if (c0 >= n_max) return;
+    int t0 = blk * 256;
+    int t1 = min(T, t0 + 256);
+    int c = c0;
+    int segs = 0;
+    for (int t = t0; t < t1; t++) {
+        int i = b * T + t;
+        int forced = (t == T - 1) || (c + 1 >= n_max);
+        int m;
+        if (forced) {
+            m = 1;
+        } else {
+            float own = lq_raw[i] + sbq[c];
+            float l = fixed != nullptr ? (1.f - mix) * (fixed[i] ? 12.f : -12.f) + mix * own : own;
+            m = (l + logi[i]) > 0.f;
+        }
+        if (m) {
+            segs++;
+            c = 0;
+        } else {
+            c++;
+        }
+    }
+    int out_idx = bid * 32 + c0;
+    end_c[out_idx] = c;
+    end_segs[out_idx] = segs;
+}
+
+// Phase 2: 1 thread per sequence b composes block transition tables (n_blks iterations instead of T).
+extern "C" __global__ void hpgm_scan_prefix(const int* end_c, const int* end_segs, int* init_c, int* init_seg,
+                                            int* ccount, int B, int n_blks) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    int c = 0;
+    int seg = 0;
+    for (int blk = 0; blk < n_blks; blk++) {
+        int pos = b * n_blks + blk;
+        init_c[pos] = c;
+        init_seg[pos] = seg;
+        int base = pos * 32 + c;
+        seg += end_segs[base];
+        c = end_c[base];
+    }
+    ccount[b] = seg;
+}
+
+// Phase 3: 1 thread per (b, blk) emits exact segmentation arrays in parallel across all chunks.
+extern "C" __global__ void hpgm_scan_emit(const float* lq_raw, const float* logi, const float* bq,
+                                          const int* init_c, const int* init_seg, float* lq, int* cnt, int* valid,
+                                          float* y, int* mend, int* start, int* kid, int* cstart, int B, int T,
+                                          int n_max, int n_blks, float tau, int* lo, int lo_w, const int* fixed,
+                                          float* lq_own, float mix, int compute_y) {
+    int bid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bid >= B * n_blks) return;
+    int b = bid / n_blks;
+    int blk = bid % n_blks;
+    int t0 = blk * 256;
+    int t1 = min(T, t0 + 256);
+    int c = init_c[bid];
+    int prev_end = (c == 0) ? 1 : 0;
+    int j = init_seg[bid] - prev_end;
+    int seg0 = t0 - c;
+    for (int t = t0; t < t1; t++) {
+        int i = b * T + t;
+        start[i] = prev_end;
+        if (prev_end) {
+            j++;
+            cstart[(long)b * T + j] = t;
+            seg0 = t;
+        }
+        kid[i] = j;
+        if (lo_w >= 0) lo[i] = max(0, seg0 - lo_w);
+        c++;
+        cnt[i] = c;
+        int forced = (t == T - 1) || (c >= n_max);
+        valid[i] = !forced;
+        float own = lq_raw[i] + bq[c - 1];
+        lq_own[i] = own;
+        float l = fixed != nullptr ? (1.f - mix) * (fixed[i] ? 12.f : -12.f) + mix * own : own;
+        lq[i] = l;
+        int m;
+        float yy;
+        if (forced) {
+            m = 1;
+            yy = 1.f;
+        } else {
+            float v = l + logi[i];
+            m = v > 0.f;
+            yy = compute_y ? (1.f / (1.f + __expf(-v / tau))) : (m ? 1.f : 0.f);
+        }
+        y[i] = yy;
+        mend[i] = m;
+        prev_end = m;
+        if (m) c = 0;
+    }
+}
+
+// Segment-packed shift gather: dst[b, j, f] = (j < ccount[b]) ? src[b, min(cstart[b, j] + k, T - 1), f] : 0.
+extern "C" __global__ void hpgm_gather_shift_fwd(const float* src, const int* cstart, const int* ccount,
+                                                 float* dst, int B, int T, int Tc, int d, int k) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j >= ccount[b]) {
+        dst[i] = 0.f;
+        return;
+    }
+    int r = min(cstart[(long)b * T + j] + k, T - 1);
+    dst[i] = src[((long)b * T + r) * d + f];
+}
+
+extern "C" __global__ void hpgm_gather_shift_bwd(const float* ddst, const int* cstart, const int* ccount,
+                                                 float* dsrc, int B, int T, int Tc, int d, int k) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j >= ccount[b]) return;
+    int r = min(cstart[(long)b * T + j] + k, T - 1);
+    atomicAdd(&dsrc[((long)b * T + r) * d + f], ddst[i]);
+}
+
+// Segment-packed pool_z: writes directly into [B, Tc, d] instead of [B, T, d].
+extern "C" __global__ void hpgm_pool_z_seg_fwd(const float* xin, const int* cstart, const int* ccount,
+                                               float* xz_seg, int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    int K = ccount[b];
+    if (j >= K) {
+        xz_seg[i] = 0.f;
+        return;
+    }
+    int a0 = cstart[(long)b * T + j];
+    int e0 = (j + 1 < K ? cstart[(long)b * T + j + 1] : T) - 1;
+    float s = 0.f;
+    for (int u = a0; u <= e0; u++) {
+        int src_t = u + 1 < T ? u + 1 : T - 1;
+        s += xin[((long)b * T + src_t) * d + f];
+    }
+    xz_seg[i] = s / (float)(e0 - a0 + 1);
+}
+
+extern "C" __global__ void hpgm_pool_z_seg_bwd(const float* dxz_seg, const int* cstart, const int* ccount,
+                                               float* dxin, int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    int K = ccount[b];
+    if (j >= K) return;
+    int a0 = cstart[(long)b * T + j];
+    int e0 = (j + 1 < K ? cstart[(long)b * T + j + 1] : T) - 1;
+    float gs = dxz_seg[i] / (float)(e0 - a0 + 1);
+    for (int u = a0; u <= e0; u++) {
+        int src_t = u + 1 < T ? u + 1 : T - 1;
+        atomicAdd(&dxin[((long)b * T + src_t) * d + f], gs);
+    }
+}
+
+// Segment-packed Gaussian zhat using eps at exact segment-start index cstart[b, j] (bit-exact RNG).
+extern "C" __global__ void hpgm_zhat_seg_fwd(const float* QZ, const float* bqz, const float* eps,
+                                             const int* cstart, const int* ccount, float* z_seg,
+                                             int B, int T, int Tc, int dz) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * dz) return;
+    int f = (int)(i % dz);
+    long row = i / dz;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j >= ccount[b]) {
+        z_seg[i] = 0.f;
+        return;
+    }
+    int a = cstart[(long)b * T + j];
+    const float* r = QZ + row * 2 * dz;
+    float mu = r[f] + bqz[f];
+    float lq = hpgm_bound(r[dz + f] + bqz[dz + f]);
+    z_seg[i] = mu + __expf(lq) * eps[((long)b * T + a) * dz + f];
+}
+
+extern "C" __global__ void hpgm_zhat_seg_bwd(const float* QZ, const float* bqz, const float* eps,
+                                             const int* cstart, const int* ccount, const float* dz_seg,
+                                             float* dQZ, int B, int T, int Tc, int dz) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * dz) return;
+    int f = (int)(i % dz);
+    long row = i / dz;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j >= ccount[b]) return;
+    int a = cstart[(long)b * T + j];
+    float lq = hpgm_bound(QZ[row * 2 * dz + dz + f] + bqz[dz + f]);
+    float g = dz_seg[i];
+    dQZ[row * 2 * dz + f] += g;
+    dQZ[row * 2 * dz + dz + f] += g * __expf(lq) * eps[((long)b * T + a) * dz + f] * (1.f - 0.0625f * lq * lq);
+}
+
+// Segment-packed Categorical zhat using gumbel at exact segment-start index cstart[b, j] (one warp per segment).
+extern "C" __global__ void hpgm_zhat_cat_seg_fwd(const float* QZ, const float* bqz, const float* gumbel,
+                                                 const int* cstart, const int* ccount, float* z_seg,
+                                                 int B, int T, int Tc, int dz) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (row >= B * Tc) return;
+    int j = row % Tc, b = row / Tc;
+    float* z = z_seg + (long)row * dz;
+    if (j >= ccount[b]) {
+        for (int f = lane; f < dz; f += 32) z[f] = 0.f;
+        return;
+    }
+    int a = cstart[(long)b * T + j];
+    const float* q = QZ + (long)row * dz;
+    const float* g = gumbel + ((long)b * T + a) * dz;
+    float best = NEG_INF;
+    int best_k = 0;
+    for (int f = lane; f < dz; f += 32) {
+        float v = q[f] + bqz[f] + g[f];
+        if (v > best) { best = v; best_k = f; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ob = __shfl_down_sync(0xffffffffu, best, off);
+        int ok = __shfl_down_sync(0xffffffffu, best_k, off);
+        if (ob > best || (ob == best && ok < best_k)) { best = ob; best_k = ok; }
+    }
+    best_k = __shfl_sync(0xffffffffu, best_k, 0);
+    for (int f = lane; f < dz; f += 32) z[f] = (f == best_k) ? 1.f : 0.f;
+}
+
+extern "C" __global__ void hpgm_zhat_cat_seg_bwd(const float* QZ, const float* bqz, const float* gumbel,
+                                                 const int* cstart, const int* ccount, const float* dz_seg,
+                                                 float inv_tau, float* dQZ, int B, int T, int Tc, int dz) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (row >= B * Tc) return;
+    int j = row % Tc, b = row / Tc;
+    if (j >= ccount[b]) return;
+    int a = cstart[(long)b * T + j];
+    const float* q = QZ + (long)row * dz;
+    const float* g = gumbel + ((long)b * T + a) * dz;
+    const float* dzh = dz_seg + (long)row * dz;
+    float* gq = dQZ + (long)row * dz;
+    float mv = NEG_INF;
+    for (int f = lane; f < dz; f += 32) mv = fmaxf(mv, (q[f] + bqz[f] + g[f]) * inv_tau);
+    mv = warp_max(mv);
+    float sv = 0.f;
+    for (int f = lane; f < dz; f += 32) sv += __expf((q[f] + bqz[f] + g[f]) * inv_tau - mv);
+    float lse = mv + logf(warp_sum(sv));
+    float dot = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        float yk = __expf((q[f] + bqz[f] + g[f]) * inv_tau - lse);
+        dot += yk * dzh[f];
+    }
+    dot = warp_sum(dot);
+    for (int f = lane; f < dz; f += 32) {
+        float yk = __expf((q[f] + bqz[f] + g[f]) * inv_tau - lse);
+        gq[f] += yk * inv_tau * (dzh[f] - dot);
+    }
+}
+
+// Segment-packed zprev_seg[b, j] = (j == 0 || j >= K) ? 0 : z_seg[b, j - 1].
+extern "C" __global__ void hpgm_zprev_seg_fwd(const float* z_seg, const int* ccount, float* zprev_seg,
+                                              int B, int Tc, int dz) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * dz) return;
+    int f = (int)(i % dz);
+    long row = i / dz;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    zprev_seg[i] = (j > 0 && j < ccount[b]) ? z_seg[(row - 1) * dz + f] : 0.f;
+}
+
+extern "C" __global__ void hpgm_zprev_seg_bwd(const float* dzprev_seg, const int* ccount, float* dz_seg,
+                                              int B, int Tc, int dz) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * dz) return;
+    int f = (int)(i % dz);
+    long row = i / dz;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j + 1 < ccount[b]) dz_seg[i] += dzprev_seg[(row + 1) * dz + f];
+}
+
+// Add gathered encoder rows directly into dst[b, j] += src[b, cstart[b, j]].
+extern "C" __global__ void hpgm_gather_add_rows(const float* src, const int* cstart, const int* ccount,
+                                                float* dst, int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * d) return;
+    int f = (int)(i % d);
+    long row = i / d;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j < ccount[b]) dst[i] += src[((long)b * T + cstart[(long)b * T + j]) * d + f];
+}
+
+// Scatter segment rows [B, Tc, cols] into full-sequence buffer [B, T, cols] at cstart[b, j] (eval compatibility).
+extern "C" __global__ void hpgm_scatter_seg_rows(const float* src_seg, const int* cstart, const int* ccount,
+                                                 float* dst_full, int B, int T, int Tc, int cols) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * Tc * cols) return;
+    int f = (int)(i % cols);
+    long row = i / cols;
+    int j = (int)(row % Tc), b = (int)(row / Tc);
+    if (j < ccount[b]) dst_full[((long)b * T + cstart[(long)b * T + j]) * cols + f] = src_seg[i];
+}
+
+// Segment-packed Gaussian KL forward (one warp per segment), scattering kl & lwz to full [B, T] at cstart[b, j].
+extern "C" __global__ void hpgm_kl_seg_fwd(const float* QZ, const float* PZ, const float* bqz, const float* bpz,
+                                           const float* eps, const float* z_seg, const int* cstart, const int* ccount,
+                                           float* kl_seg, float* kl_full, float* lwz_full, int B, int T, int Tc, int dz) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (row >= B * Tc) return;
+    int j = row % Tc, b = row / Tc;
+    if (j >= ccount[b]) {
+        if (lane == 0) kl_seg[row] = 0.f;
+        return;
+    }
+    int a = cstart[(long)b * T + j];
+    const float* q = QZ + (long)row * 2 * dz;
+    const float* p = PZ + (long)row * 2 * dz;
+    float s = 0.f, lw = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        float mq = q[f] + bqz[f], lq = hpgm_bound(q[dz + f] + bqz[dz + f]);
+        float mp = p[f] + bpz[f], lp = hpgm_bound(p[dz + f] + bpz[dz + f]);
+        float ip = __expf(-2.f * lp), diff = mq - mp;
+        s += lp - lq + (__expf(2.f * lq) + diff * diff) * ip * 0.5f - 0.5f;
+        float e = eps[((long)b * T + a) * dz + f];
+        float zp = z_seg[(long)row * dz + f] - mp;
+        lw += (-lp - 0.5f * zp * zp * ip) - (-lq - 0.5f * e * e);
+    }
+    s = warp_sum(s);
+    lw = warp_sum(lw);
+    if (lane == 0) {
+        kl_seg[row] = s;
+        kl_full[(long)b * T + a] = s;
+        lwz_full[(long)b * T + a] = lw;
+    }
+}
+
+extern "C" __global__ void hpgm_kl_seg_bwd(const float* QZ, const float* PZ, const float* bqz, const float* bpz,
+                                           const float* kl_seg, const int* ccount, float scale, float fb,
+                                           float* dQZ, float* dPZ, int B, int Tc, int dz) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (row >= B * Tc) return;
+    int j = row % Tc, b = row / Tc;
+    float* gq = dQZ + (long)row * 2 * dz;
+    float* gp = dPZ + (long)row * 2 * dz;
+    float k = kl_seg[row];
+    float w = (j >= ccount[b] || (fb > 0.f && k < fb)) ? 0.f : scale;
+    if (w == 0.f) {
+        for (int f = lane; f < dz; f += 32) {
+            gq[f] = 0.f; gq[dz + f] = 0.f;
+            gp[f] = 0.f; gp[dz + f] = 0.f;
+        }
+        return;
+    }
+    const float* q = QZ + (long)row * 2 * dz;
+    const float* p = PZ + (long)row * 2 * dz;
+    for (int f = lane; f < dz; f += 32) {
+        float mq = q[f] + bqz[f], lq = hpgm_bound(q[dz + f] + bqz[dz + f]);
+        float mp = p[f] + bpz[f], lp = hpgm_bound(p[dz + f] + bpz[dz + f]);
+        float e = __expf(-2.f * lp), diff = mq - mp;
+        gq[f] = w * diff * e;
+        gq[dz + f] = w * (-1.f + __expf(2.f * (lq - lp))) * (1.f - 0.0625f * lq * lq);
+        gp[f] = -w * diff * e;
+        gp[dz + f] = w * (1.f - (__expf(2.f * lq) + diff * diff) * e) * (1.f - 0.0625f * lp * lp);
+    }
+}
+
+// Segment-packed Categorical KL forward (one warp per segment).
+extern "C" __global__ void hpgm_kl_cat_seg_fwd(const float* QZ, const float* PZ, const float* bqz, const float* bpz,
+                                               const float* z_seg, const int* cstart, const int* ccount,
+                                               float* kl_seg, float* kl_full, float* lwz_full, int B, int T, int Tc, int dz) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (row >= B * Tc) return;
+    int j = row % Tc, b = row / Tc;
+    if (j >= ccount[b]) {
+        if (lane == 0) kl_seg[row] = 0.f;
+        return;
+    }
+    int a = cstart[(long)b * T + j];
+    const float* q = QZ + (long)row * dz;
+    const float* p = PZ + (long)row * dz;
+    const float* z = z_seg + (long)row * dz;
+    float mq = NEG_INF, mp = NEG_INF, best_z = NEG_INF;
+    int kstar = 0;
+    for (int f = lane; f < dz; f += 32) {
+        mq = fmaxf(mq, q[f] + bqz[f]);
+        mp = fmaxf(mp, p[f] + bpz[f]);
+        if (z[f] > best_z) { best_z = z[f]; kstar = f; }
+    }
+    mq = warp_max(mq);
+    mp = warp_max(mp);
+    for (int off = 16; off > 0; off >>= 1) {
+        float oz = __shfl_down_sync(0xffffffffu, best_z, off);
+        int ok = __shfl_down_sync(0xffffffffu, kstar, off);
+        if (oz > best_z || (oz == best_z && ok < kstar)) { best_z = oz; kstar = ok; }
+    }
+    kstar = __shfl_sync(0xffffffffu, kstar, 0);
+    float sq = 0.f, sp = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        sq += __expf(q[f] + bqz[f] - mq);
+        sp += __expf(p[f] + bpz[f] - mp);
+    }
+    float lseq = mq + logf(warp_sum(sq));
+    float lsep = mp + logf(warp_sum(sp));
+    float s = 0.f, lw = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        float lq = q[f] + bqz[f] - lseq;
+        float lp = p[f] + bpz[f] - lsep;
+        s += __expf(lq) * (lq - lp);
+        if (f == kstar) lw = lp - lq;
+    }
+    s = warp_sum(s);
+    lw = warp_sum(lw);
+    if (lane == 0) {
+        float ks = (s < 0.f) ? 0.f : s;
+        kl_seg[row] = ks;
+        kl_full[(long)b * T + a] = ks;
+        lwz_full[(long)b * T + a] = lw;
+    }
+}
+
+extern "C" __global__ void hpgm_kl_cat_seg_bwd(const float* QZ, const float* PZ, const float* bqz, const float* bpz,
+                                               const float* kl_seg, const int* ccount, float scale, float fb,
+                                               float* dQZ, float* dPZ, int B, int Tc, int dz) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (row >= B * Tc) return;
+    int j = row % Tc, b = row / Tc;
+    float* gq = dQZ + (long)row * dz;
+    float* gp = dPZ + (long)row * dz;
+    float k_val = kl_seg[row];
+    float w = (j >= ccount[b] || (fb > 0.f && k_val < fb)) ? 0.f : scale;
+    if (w == 0.f) {
+        for (int f = lane; f < dz; f += 32) { gq[f] = 0.f; gp[f] = 0.f; }
+        return;
+    }
+    const float* q = QZ + (long)row * dz;
+    const float* p = PZ + (long)row * dz;
+    float mq = NEG_INF, mp = NEG_INF;
+    for (int f = lane; f < dz; f += 32) {
+        mq = fmaxf(mq, q[f] + bqz[f]);
+        mp = fmaxf(mp, p[f] + bpz[f]);
+    }
+    mq = warp_max(mq);
+    mp = warp_max(mp);
+    float sq = 0.f, sp = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        sq += __expf(q[f] + bqz[f] - mq);
+        sp += __expf(p[f] + bpz[f] - mp);
+    }
+    float lseq = mq + logf(warp_sum(sq));
+    float lsep = mp + logf(warp_sum(sp));
+    float kl_exact = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        float lq = q[f] + bqz[f] - lseq;
+        float lp = p[f] + bpz[f] - lsep;
+        kl_exact += __expf(lq) * (lq - lp);
+    }
+    kl_exact = warp_sum(kl_exact);
+    for (int f = lane; f < dz; f += 32) {
+        float lq = q[f] + bqz[f] - lseq;
+        float lp = p[f] + bpz[f] - lsep;
+        float qk = __expf(lq);
+        float pk = __expf(lp);
+        gq[f] = w * qk * ((lq - lp) - kl_exact);
+        gp[f] = w * (pk - qk);
+    }
+}
+
+extern "C" __global__ void hpgm_zcat_marg_seg(const float* QZ, const float* bqz, const int* ccount,
+                                              float* marg, int B, int Tc, int dz) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (row >= B * Tc) return;
+    int j = row % Tc, b = row / Tc;
+    if (j >= ccount[b]) return;
+    const float* q = QZ + (long)row * dz;
+    float mq = NEG_INF;
+    for (int f = lane; f < dz; f += 32) mq = fmaxf(mq, q[f] + bqz[f]);
+    mq = warp_max(mq);
+    float sq = 0.f;
+    for (int f = lane; f < dz; f += 32) sq += __expf(q[f] + bqz[f] - mq);
+    float lseq = mq + logf(warp_sum(sq));
+    for (int f = lane; f < dz; f += 32) atomicAdd(&marg[f], __expf(q[f] + bqz[f] - lseq));
+}
+
+extern "C" __global__ void hpgm_zcat_bal_seg_bwd(const float* QZ, const float* bqz, const int* ccount,
+                                                 const float* marg, float inv_segs, float scale, float* dQZ,
+                                                 int B, int Tc, int dz) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (row >= B * Tc) return;
+    int j = row % Tc, b = row / Tc;
+    if (j >= ccount[b]) return;
+    const float* q = QZ + (long)row * dz;
+    float* gq = dQZ + (long)row * dz;
+    float mq = NEG_INF;
+    for (int f = lane; f < dz; f += 32) mq = fmaxf(mq, q[f] + bqz[f]);
+    mq = warp_max(mq);
+    float sq = 0.f;
+    for (int f = lane; f < dz; f += 32) sq += __expf(q[f] + bqz[f] - mq);
+    float lseq = mq + logf(warp_sum(sq));
+    float dot = 0.f;
+    for (int f = lane; f < dz; f += 32) {
+        float qk = __expf(q[f] + bqz[f] - lseq);
+        float lg = logf(marg[f] * inv_segs + 1e-7f);
+        dot += qk * lg;
+    }
+    dot = warp_sum(dot);
+    for (int f = lane; f < dz; f += 32) {
+        float qk = __expf(q[f] + bqz[f] - lseq);
+        float lg = logf(marg[f] * inv_segs + 1e-7f);
+        gq[f] += scale * qk * (lg - dot);
+    }
+}
+
+// Fused decoder input: dst[b, t, f] = (dec_bytes ? h[b, t, f] : 0) + uz_dec[b, kid[n], f] + e_dpos[cnt[n]-1, f].
+extern "C" __global__ void hpgm_dec_in_fwd(const float* h, const float* uz_dec, const float* e_dpos,
+                                           const int* kid, const int* cnt, float* dst,
+                                           int B, int T, int Tc, int d, int dec_bytes) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * T * d) return;
+    int f = (int)(i % d);
+    long n = i / d;
+    int b = (int)(n / T);
+    float v = uz_dec[((long)b * Tc + kid[n]) * d + f] + e_dpos[(long)(cnt[n] - 1) * d + f];
+    if (dec_bytes) v += h[i];
+    dst[i] = v;
+}
+
+// Fused hazard input: dst[b, t, f] = h[b, min(t+1, T-1), f] + uz_haz[b, kid[n], f] + e_hpos[cnt[n]-1, f].
+extern "C" __global__ void hpgm_haz_in_fwd(const float* h, const float* uz_haz, const float* e_hpos,
+                                           const int* kid, const int* cnt, float* dst,
+                                           int B, int T, int Tc, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * T * d) return;
+    int f = (int)(i % d);
+    long n = i / d;
+    int t = (int)(n % T);
+    int b = (int)(n / T);
+    int tn = min(t + 1, T - 1);
+    dst[i] = h[((long)b * T + tn) * d + f] + uz_haz[((long)b * Tc + kid[n]) * d + f] + e_hpos[(long)(cnt[n] - 1) * d + f];
+}
+
+// GPU reduction for expectedRate: out[0] += sum_n (valid[n] ? sigmoid(lq[n]) : 1.0f).
+extern "C" __global__ void hpgm_expected_rate(const float* lq, const int* valid, float* out, int N) {
+    __shared__ float sh[32];
+    float s = 0.f;
+    for (int n = blockIdx.x * blockDim.x + threadIdx.x; n < N; n += gridDim.x * blockDim.x) {
+        s += valid[n] ? (1.f / (1.f + __expf(-lq[n]))) : 1.f;
+    }
+    s = warp_sum(s);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : 0.f;
+        s = warp_sum(s);
+        if (threadIdx.x == 0) atomicAdd(out, s);
+    }
+}
+
+// N47 O(T) KV-cached HPGM prior decode helpers:
+extern "C" __global__ void hpgm_kv_dec_in(const float* h, const float* u_cur, const float* z_zd,
+                                          const float* e_dpos, const int* seg_len, float* dst,
+                                          int B, int d, int dec_bytes) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * d) return;
+    int b = (int)(i / d), f = (int)(i % d);
+    int c = seg_len[b];
+    float v = u_cur[i] + z_zd[i] + e_dpos[(long)c * d + f];
+    if (dec_bytes) v += h[i];
+    dst[i] = v;
+}
+
+extern "C" __global__ void hpgm_kv_haz_in(const float* h, const float* u_cur, const float* z_zh,
+                                          const float* e_hpos, const int* seg_len, float* dst, int B, int d) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)B * d) return;
+    int b = (int)(i / d), f = (int)(i % d);
+    int c = seg_len[b]; // 0-indexed count of completed bytes in segment - 1
+    dst[i] = h[i] + u_cur[i] + z_zh[i] + e_hpos[(long)c * d + f];
+}
+
+extern "C" __global__ void hpgm_kv_gather_main_in(const float* h, const float* pool_sum, const int* pool_cnt,
+                                                  const float* z_zm, const int* act_seq, float* dst,
+                                                  int n_act, int pos, int d, int strict, int pool_main) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)n_act * d) return;
+    int ai = (int)(i / d), f = (int)(i % d);
+    int b = act_seq[ai];
+    long off = (long)b * d + f;
+    float v = (pos == 0) ? 0.f : z_zm[off];
+    if (!strict) {
+        if (pool_main && pos > 0) {
+            v += (pool_sum[off] + h[off]) / (float)(pool_cnt[b] + 1);
+        } else {
+            v += h[off];
+        }
+    }
+    dst[i] = v;
+}
+
+extern "C" __global__ void hpgm_kv_scatter_rows(const float* src_act, const int* act_seq, float* dst_full,
+                                                int n_act, int cols) {
+    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)n_act * cols) return;
+    int ai = (int)(i / cols), f = (int)(i % cols);
+    int b = act_seq[ai];
+    dst_full[(long)b * cols + f] = src_act[i];
 }
 
 // Auxiliary latent prediction (Architecture A / C probes, auxpred.zig). P [B, Tn, d] holds the
@@ -5017,6 +5673,168 @@ extern "C" __global__ void bdet_dechunk_step(const float* h, const float* z_prev
     long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (long)B * d) return;
     dec_in[idx] = h[idx] + z_prev[idx];
+}
+
+// N47 L2 B-det KV-decode helpers (operating on `n_act` active L1 sequences `act_seq_in[0..n_act]`):
+// One warp per active L1 sequence `i in 0..n_act`.
+extern "C" __global__ void bdet_route_step_var(const float* qr, const float* kr, float* k_prev,
+                                               const int* act_seq_in, const int* act_cpos_in,
+                                               float* p_step, int* bnd_step, int* cpos_step,
+                                               int* ccount, int* run_len, int n_act, int d, int n_max) {
+    int i = blockIdx.x;
+    int lane = threadIdx.x;
+    if (i >= n_act) return;
+    int b = act_seq_in[i];
+    int pos1 = act_cpos_in[i];
+    const float* q = qr + (long)i * d;
+    const float* k_cur = kr + (long)i * d;
+    float* kp = k_prev + (long)b * d;
+    float p = 1.f;
+    if (pos1 > 0) {
+        float dot = 0.f, nq = 0.f, nk = 0.f;
+        for (int f = lane; f < d; f += 32) {
+            float qv = q[f], kv = kp[f];
+            dot += qv * kv;
+            nq += qv * qv;
+            nk += kv * kv;
+        }
+        dot = warp_sum(dot);
+        nq = warp_sum(nq);
+        nk = warp_sum(nk);
+        float denom = sqrtf(nq * nk);
+        float cosv = denom > 1e-12f ? dot / denom : 0.f;
+        p = 0.5f * (1.f - cosv);
+        if (p < 0.f) p = 0.f;
+        if (p > 1.f) p = 1.f;
+    }
+    for (int f = lane; f < d; f += 32) kp[f] = k_cur[f];
+    if (lane == 0) {
+        int r = (pos1 == 0) ? 0 : run_len[b];
+        int cc = (pos1 == 0) ? 0 : ccount[b];
+        int is_bnd = (pos1 == 0) || (p >= 0.5f) || (r >= n_max);
+        p_step[i] = p;
+        bnd_step[i] = is_bnd;
+        if (is_bnd) {
+            cpos_step[i] = cc;
+            ccount[b] = cc + 1;
+            run_len[b] = 1;
+        } else {
+            cpos_step[i] = cc - 1;
+            run_len[b] = r + 1;
+        }
+    }
+}
+
+extern "C" __global__ void bdet_pack_active_var(const int* act_seq_in, const int* act_cpos_in,
+                                                const int* bnd_step, const int* cpos_step, const float* p_step,
+                                                int* act_seq2, int* act_idx2, int* act_cpos2, float* act_p2,
+                                                int* act_pos1, int* n_act2, int n_act) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int k = 0;
+    for (int i = 0; i < n_act; i++) {
+        if (bnd_step[i]) {
+            act_seq2[k] = act_seq_in[i];
+            act_idx2[k] = i;
+            act_cpos2[k] = cpos_step[i];
+            act_p2[k] = p_step[i];
+            act_pos1[k] = act_cpos_in[i];
+            k++;
+        }
+    }
+    n_act2[0] = k;
+}
+
+extern "C" __global__ void bdet_pool_gather_act_var(const float* h_in, const int* act_seq2, const int* act_idx2,
+                                                    const int* act_pos1, const float* pool_sum, const int* pool_cnt,
+                                                    const float* gate, float* dst, int n_act2, int d, int do_pool) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)n_act2 * d) return;
+    int k = (int)(idx / d), f = (int)(idx % d);
+    int b = act_seq2[k];
+    int i = act_idx2[k];
+    int pos1 = act_pos1[k];
+    float hb = h_in[(long)i * d + f];
+    if (!do_pool || pos1 == 0) {
+        dst[idx] = hb;
+        return;
+    }
+    long off = (long)b * d + f;
+    float m = (pool_sum[off] + hb) / (float)(pool_cnt[b] + 1);
+    if (gate != nullptr) {
+        float a = 1.f / (1.f + expf(-gate[f]));
+        dst[idx] = a * m + (1.f - a) * hb;
+    } else {
+        dst[idx] = m;
+    }
+}
+
+extern "C" __global__ void bdet_pool_update_step_var(const float* h_in, const int* act_seq_in, const int* act_cpos_in,
+                                                     const int* bnd_step, float* pool_sum, int* pool_cnt,
+                                                     int n_act, int d) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)n_act * d) return;
+    int i = (int)(idx / d), f = (int)(idx % d);
+    int b = act_seq_in[i];
+    long off = (long)b * d + f;
+    if (act_cpos_in[i] == 0 || bnd_step[i] != 0) {
+        pool_sum[off] = 0.f;
+        if (f == 0) pool_cnt[b] = 0;
+    } else {
+        pool_sum[off] += h_in[idx];
+        if (f == 0) pool_cnt[b] += 1;
+    }
+}
+
+extern "C" __global__ void bdet_dechunk_step_var(const float* h_in, const int* act_seq_in, const float* z_prev,
+                                                 float* dec_in, int n_act, int d) {
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long)n_act * d) return;
+    int i = (int)(idx / d), f = (int)(idx % d);
+    int b = act_seq_in[i];
+    dec_in[idx] = h_in[idx] + z_prev[(long)b * d + f];
+}
+
+// N47 L2 UTF-8 byte-lead signature EMA over L2 super-chunks (maps cstart2 -> cstart1 -> raw bytes).
+extern "C" __global__ void addon_byte_sig_chunks_l2(const int* inputs, const int* cstart1, const int* cstart2,
+                                                    const int* ccount2, float* sig_out,
+                                                    int B, int T, int Tc1, int Tc2, float lam) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    if (b >= B || tid >= 16) return;
+    int K2 = ccount2[b];
+    const int* inp = inputs + (long)b * T;
+    const int* cs1 = cstart1 + (long)b * T;
+    const int* cs2 = cstart2 + (long)b * Tc1;
+    __shared__ float s[16];
+    s[tid] = 0.f;
+    __syncthreads();
+    int t_prev = 0;
+    for (int j2 = 0; j2 < K2; j2++) {
+        int t_end = cs1[cs2[j2]];
+        if (tid == 0) {
+            for (int t = t_prev; t <= t_end; t++) {
+                int v = inp[t];
+                int bin = -1;
+                if (v >= 0 && v < 128) bin = (v < 64) ? 0 : 1;
+                else if (v >= 192 && v < 256) bin = 2 + ((v - 192) >> 2);
+                if (bin >= 0) {
+                    if (bin > 15) bin = 15;
+                    for (int k = 0; k < 16; k++) s[k] *= (1.f - lam);
+                    s[bin] += lam;
+                }
+            }
+        }
+        __syncthreads();
+        t_prev = t_end + 1;
+        float val = s[tid];
+        float sq = val * val;
+        for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFu, sq, off);
+        float inv = (sq > 1e-12f) ? rsqrtf(sq) : 0.f;
+        sig_out[((long)b * Tc2 + j2) * 16 + tid] = val * inv;
+    }
+    for (int j2 = K2; j2 < Tc2; j2++) {
+        sig_out[((long)b * Tc2 + j2) * 16 + tid] = 0.f;
+    }
 }
 
 // Incremental causal per-sequence topic-EMA update for KV-cached SlowMoE decode step.
