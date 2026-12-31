@@ -229,6 +229,11 @@ pub const Kernels = struct {
     sparse_attn_fwd: Kernel,
     sparse_attn_bwd_routed: Kernel,
     sparse_attn_decode_step_var: Kernel,
+    // N48b Per-L1-Query Compressed-Key Routing (NSA-style)
+    l1_kcmp_pool: Kernel,
+    l1_route_topk: Kernel,
+    l1_kcmp_update_step: Kernel,
+    sparse_attn_decode_step_var_l1: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);

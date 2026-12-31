@@ -134,17 +134,22 @@ pub const SparseRoute = struct {
     cstart2: ops.IBuf,
     ccount: ops.IBuf,
     ccount2: ops.IBuf,
-    route_l2: ops.IBuf,
+    route_l2: ops.IBuf = .{},
+    route_l1: []const ops.IBuf = &.{},
+    k_cmp: Buf = .{},
     Tc2: usize,
     K: u32,
+    per_l1: bool = false,
 };
 
 pub const SparseRouteStep = struct {
-    route_l2_kv: ops.IBuf,
+    route_l2_kv: ops.IBuf = .{},
+    k_cmp_kv: []const Buf = &.{},
     cstart2_kv: ops.IBuf,
     cend2_kv: ops.IBuf,
     cur_mq_kv: ops.IBuf,
     K: u32,
+    per_l1: bool = false,
 };
 
 pub const Stack = struct {
@@ -243,12 +248,25 @@ pub const Stack = struct {
             }
             try dev.launch(k.rope, grid1(N * d / 2, 256), .{ 256, 1, 1 }, 0, .{ a.qkv.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, 1) });
             if (self.sparse) |sp| {
+                const route_ptr: u64 = if (sp.per_l1) blk_r: {
+                    try dev.launch(k.l1_kcmp_pool, .{ @intCast(sp.Tc2), @intCast(dm.B), 1 }, .{ 256, 1, 1 }, 0, .{
+                        a.qkv.ptr, sp.cstart2.ptr, sp.ccount.ptr, sp.ccount2.ptr,
+                        sp.k_cmp.ptr, ci(dm.B), ci(dm.T), ci(sp.Tc2), ci(d),
+                    });
+                    const rt_grid = [3]u32{ @intCast((dm.T + 31) / 32), @intCast(H), @intCast(dm.B) };
+                    try dev.launch(k.l1_route_topk, rt_grid, .{ 32, 1, 1 }, 0, .{
+                        a.qkv.ptr, sp.k_cmp.ptr, sp.cid2.ptr, sp.cstart2.ptr,
+                        sp.ccount.ptr, sp.ccount2.ptr, sp.route_l1[l].ptr,
+                        ci(dm.T), ci(sp.Tc2), ci(H), ci(D), self.windows[l], ci(sp.K),
+                    });
+                    break :blk_r sp.route_l1[l].ptr;
+                } else sp.route_l2.ptr;
                 const sp_grid = [3]u32{ @intCast((dm.T + 3) / 4), @intCast(H), @intCast(dm.B) };
                 try dev.launch(k.sparse_attn_fwd, sp_grid, .{ 32, 4, 1 }, 0, .{
                     a.qkv.ptr,       a.o.ptr,         a.lse.ptr,        sp.cid2.ptr,
-                    sp.cstart2.ptr,  sp.ccount.ptr,   sp.ccount2.ptr,   sp.route_l2.ptr,
+                    sp.cstart2.ptr,  sp.ccount.ptr,   sp.ccount2.ptr,   route_ptr,
                     ci(dm.T),        ci(sp.Tc2),      ci(H),            ci(D),
-                    self.windows[l], ci(sp.K),
+                    self.windows[l], ci(sp.K),        ci(@as(u32, if (sp.per_l1) 1 else 0)),
                 });
             } else if (dev.tf32)
                 try dev.launch(k.attn_fwd_tc, att_grid, .{ 128, 1, 1 }, 0, .{ a.qkv.ptr, a.o.ptr, a.lse.ptr, ci(dm.T), ci(H), self.windows[l], loPtr(dm) })
@@ -392,13 +410,23 @@ pub const Stack = struct {
             const kl = kv.k[layer_off + l];
             const vl = kv.v[layer_off + l];
             if (self.sparse_step) |sp| {
-                try dev.launch(k.sparse_attn_decode_step_var, .{ @intCast(H), @intCast(n_act), 1 }, .{ 32, 1, 1 }, 0, .{
-                    a.qkv.ptr,        kl.ptr,           vl.ptr,            a.o.ptr,
-                    seq_ids.ptr,      pos_arr.ptr,      sp.route_l2_kv.ptr, sp.cstart2_kv.ptr,
-                    sp.cend2_kv.ptr,  sp.cur_mq_kv.ptr, ci(n_act),          ci(kv.T_max),
-                    ci(H),            ci(D),            dm.rope_base,       self.windows[l],
-                    ci(sp.K),
-                });
+                if (sp.per_l1) {
+                    try dev.launch(k.sparse_attn_decode_step_var_l1, .{ @intCast(H), @intCast(n_act), 1 }, .{ 32, 1, 1 }, 0, .{
+                        a.qkv.ptr,         kl.ptr,           vl.ptr,            a.o.ptr,
+                        seq_ids.ptr,       pos_arr.ptr,      sp.k_cmp_kv[l].ptr, sp.cstart2_kv.ptr,
+                        sp.cend2_kv.ptr,   sp.cur_mq_kv.ptr, ci(n_act),          ci(kv.T_max),
+                        ci(H),             ci(D),            dm.rope_base,       self.windows[l],
+                        ci(sp.K),
+                    });
+                } else {
+                    try dev.launch(k.sparse_attn_decode_step_var, .{ @intCast(H), @intCast(n_act), 1 }, .{ 32, 1, 1 }, 0, .{
+                        a.qkv.ptr,        kl.ptr,           vl.ptr,            a.o.ptr,
+                        seq_ids.ptr,      pos_arr.ptr,      sp.route_l2_kv.ptr, sp.cstart2_kv.ptr,
+                        sp.cend2_kv.ptr,  sp.cur_mq_kv.ptr, ci(n_act),          ci(kv.T_max),
+                        ci(H),            ci(D),            dm.rope_base,       self.windows[l],
+                        ci(sp.K),
+                    });
+                }
             } else {
                 try dev.launch(k.attn_decode_step_var, .{ @intCast(H), @intCast(n_act), 1 }, .{ 32, 1, 1 }, 0, .{
                     a.qkv.ptr, kl.ptr, vl.ptr, a.o.ptr, seq_ids.ptr, pos_arr.ptr, ci(n_act), ci(kv.T_max), ci(H), ci(D), dm.rope_base, self.windows[l],
@@ -511,12 +539,14 @@ pub const Stack = struct {
                 try dev.launch(k.attn_bwd_dkv, att_grid, .{ 64, 1, 1 }, 0, bwd_args);
             }
             if (self.sparse) |sp| {
+                const route_ptr: u64 = if (sp.per_l1) sp.route_l1[l].ptr else sp.route_l2.ptr;
                 const sp_grid = [3]u32{ @intCast((dm.T + 3) / 4), @intCast(H), @intCast(dm.B) };
                 try dev.launch(k.sparse_attn_bwd_routed, sp_grid, .{ 32, 4, 1 }, 0, .{
                     a.qkv.ptr,       ws.dO.ptr,      a.lse.ptr,        ws.dvec.ptr,
                     ws.dqkv.ptr,     sp.cid2.ptr,    sp.cstart2.ptr,   sp.ccount.ptr,
-                    sp.ccount2.ptr,  sp.route_l2.ptr, ci(dm.T),        ci(sp.Tc2),
-                    ci(H),           ci(D),           self.windows[l], ci(sp.K),
+                    sp.ccount2.ptr,  route_ptr,      ci(dm.T),         ci(sp.Tc2),
+                    ci(H),           ci(D),          self.windows[l],  ci(sp.K),
+                    ci(@as(u32, if (sp.per_l1) 1 else 0)),
                 });
             }
             if (f16_acts) {

@@ -6999,12 +6999,14 @@ extern "C" __global__ void l2_route_topk_step(const float* qkv_last, const float
 }
 
 // Unified local-window + L2-routed sparse L1 causal attention forward.
+// per_l1 == 0: route_tbl is [B, Tc2, K] (N48 shared per L2 query mq).
+// per_l1 == 1: route_tbl is [B, H, Tc, K] (N48b per-head per-L1-query i).
 // Grid (ceil(Tc/4), H, B), Block (32, 4, 1). Supports D = 32 or 64.
 extern "C" __global__ void sparse_attn_fwd(const float* qkv, float* o, float* lse,
                                            const int* cid2, const int* cstart2,
                                            const int* ccount, const int* ccount2,
-                                           const int* route_l2,
-                                           int Tc, int Tc2, int H, int D, int window, int K) {
+                                           const int* route_tbl,
+                                           int Tc, int Tc2, int H, int D, int window, int K, int per_l1) {
     int i = blockIdx.x * 4 + threadIdx.y;
     int h = blockIdx.y;
     int b = blockIdx.z;
@@ -7041,7 +7043,9 @@ extern "C" __global__ void sparse_attn_fwd(const float* qkv, float* o, float* ls
     if (i < n1 && local_lo > 0 && K > 0) {
         int mq = cid2[(long long)b * Tc + i];
         int n2 = ccount2[b];
-        const int* rrow = route_l2 + ((long long)b * Tc2 + mq) * K;
+        const int* rrow = per_l1
+            ? (route_tbl + (((long long)b * H + h) * Tc + i) * K)
+            : (route_tbl + ((long long)b * Tc2 + mq) * K);
         for (int r = 0; r < K; r++) {
             int mk = rrow[r];
             if (mk < 0) break;
@@ -7080,8 +7084,8 @@ extern "C" __global__ void sparse_attn_bwd_routed(const float* qkv, const float*
                                                   const float* lse, const float* Dv, float* dqkv,
                                                   const int* cid2, const int* cstart2,
                                                   const int* ccount, const int* ccount2,
-                                                  const int* route_l2,
-                                                  int Tc, int Tc2, int H, int D, int window, int K) {
+                                                  const int* route_tbl,
+                                                  int Tc, int Tc2, int H, int D, int window, int K, int per_l1) {
     int i = blockIdx.x * 4 + threadIdx.y;
     int h = blockIdx.y;
     int b = blockIdx.z;
@@ -7091,7 +7095,9 @@ extern "C" __global__ void sparse_attn_bwd_routed(const float* qkv, const float*
     int local_lo = i - window;
     if (i >= n1 || local_lo <= 0) return;
     int mq = cid2[(long long)b * Tc + i];
-    const int* rrow = route_l2 + ((long long)b * Tc2 + mq) * K;
+    const int* rrow = per_l1
+        ? (route_tbl + (((long long)b * H + h) * Tc + i) * K)
+        : (route_tbl + ((long long)b * Tc2 + mq) * K);
     if (rrow[0] < 0) return;
 
     int d = H * D;
@@ -7218,6 +7224,333 @@ extern "C" __global__ void sparse_attn_decode_step_var(const float* qkv, float* 
             int mk = rrow[r];
             if (mk < 0) break;
             int js = cstart2_kv[(long long)b_slot * T_max + mk];
+            int je = cend2_kv[(long long)b_slot * T_max + mk];
+            if (je > local_lo) je = local_lo;
+            for (int j = js; j < je; j++) {
+                const float* kj = kc_b + (long long)j * d;
+                const float* vj = vc_b + (long long)j * d;
+                float dot = 0.f;
+                if (lane < D) dot += q_sh[lane] * kj[lane];
+                if (lane + 32 < D) dot += q_sh[lane + 32] * kj[lane + 32];
+                float s = warp_sum(dot) * scale;
+                float mn = fmaxf(m, s);
+                float c_old = __expf(m - mn);
+                float p = __expf(s - mn);
+                l = l * c_old + p;
+                m = mn;
+                if (lane < D) acc0 = acc0 * c_old + p * vj[lane];
+                if (lane + 32 < D) acc1 = acc1 * c_old + p * vj[lane + 32];
+            }
+        }
+    }
+
+    float inv_l = 1.f / l;
+    float* ob = o + (long long)idx * d + h * D;
+    if (lane < D) ob[lane] = acc0 * inv_l;
+    if (lane + 32 < D) ob[lane + 32] = acc1 * inv_l;
+}
+
+// ================================================================ N48b Per-L1-Query Compressed-Key Routing (NSA-style)
+
+// Pool RoPE-rotated L1 keys of a dec2 layer into block-mean L2 compressed keys:
+// k_cmp[b, mk, c] = mean_{j in [cstart2[b, mk], cend2[b, mk])} qkv[b, j, d + c].
+// Grid (Tc2, B, 1), Block (256, 1, 1).
+extern "C" __global__ void l1_kcmp_pool(const float* qkv, const int* cstart2,
+                                        const int* ccount, const int* ccount2,
+                                        float* k_cmp, int B, int Tc, int Tc2, int d) {
+    int mk = blockIdx.x;
+    int b = blockIdx.y;
+    if (mk >= Tc2 || b >= B) return;
+    int n2 = ccount2[b];
+    if (mk >= n2) return;
+    int n1 = ccount[b];
+    int js = cstart2[(long long)b * Tc + mk];
+    int je = (mk + 1 < n2) ? cstart2[(long long)b * Tc + mk + 1] : n1;
+    int len = je - js;
+    if (len <= 0) return;
+    float inv = 1.f / (float)len;
+    long long stride3 = 3LL * d;
+    const float* kbase = qkv + (long long)b * Tc * stride3 + d;
+    float* dst = k_cmp + ((long long)b * Tc2 + mk) * d;
+    for (int c = threadIdx.x; c < d; c += blockDim.x) {
+        float s = 0.f;
+        for (int j = js; j < je; j++) s += kbase[(long long)j * stride3 + c];
+        dst[c] = s * inv;
+    }
+}
+
+// Per-head per-L1-query top-K L2 block selection using live RoPE-rotated Q_L1[b, i, h] against
+// block-mean compressed keys k_cmp[b, mk, h] (zero L2-boundary lag!).
+// Eligible blocks: mk < cid2[b, i] AND cstart2[b, mk] < i - window.
+// Grid (ceil(Tc/32), H, B), Block (32, 1, 1) — 32 queries share 64-block Ks tiles in shared memory.
+extern "C" __global__ void l1_route_topk(const float* qkv, const float* k_cmp,
+                                         const int* cid2, const int* cstart2,
+                                         const int* ccount, const int* ccount2,
+                                         int* route_l1, int Tc, int Tc2, int H, int D,
+                                         int window, int K) {
+    int tid = threadIdx.x;
+    int q0 = blockIdx.x * 32;
+    int i = q0 + tid;
+    int h = blockIdx.y;
+    int b = blockIdx.z;
+    int d = H * D;
+    int n1 = ccount[b];
+    int n2 = ccount2[b];
+
+    bool in_bounds = (i < Tc);
+    int elig_lim = i - window;
+    int mq = (in_bounds && i < n1) ? cid2[(long long)b * Tc + i] : 0;
+    bool active = in_bounds && (i < n1) && (elig_lim > 0) && (mq > 0) && (K > 0);
+
+    int max_mq = warp_max(active ? mq : 0);
+    int max_elig = warp_max(active ? elig_lim : 0);
+    if (max_mq <= 0 || max_elig <= 0 || K <= 0) {
+        if (in_bounds && K > 0) {
+            int* dst = route_l1 + (((long long)b * H + h) * Tc + i) * K;
+            for (int r = 0; r < K; r++) dst[r] = -1;
+        }
+        return;
+    }
+
+    __shared__ float Ks[64][65];
+    __shared__ int Cs[64];
+    __shared__ float top_s[32][32];
+    __shared__ int top_idx[32][32];
+
+    float q[64];
+    if (active) {
+        const float* qr = qkv + ((long long)b * Tc + i) * 3 * d + h * D;
+        for (int c = 0; c < D; c++) q[c] = qr[c];
+        for (int r = 0; r < K; r++) {
+            top_s[tid][r] = NEG_INF;
+            top_idx[tid][r] = -1;
+        }
+    }
+
+    float min_s = NEG_INF;
+    int min_idx = -1;
+    int min_pos = 0;
+
+    const float* kcmp_b = k_cmp + (long long)b * Tc2 * d + h * D;
+    const int* cs_b = cstart2 + (long long)b * Tc;
+
+    for (int m0 = 0; m0 < max_mq; m0 += 64) {
+        if (m0 >= n2 || cs_b[m0] >= max_elig) break;
+        int tile_n = max_mq - m0;
+        if (tile_n > 64) tile_n = 64;
+        if (m0 + tile_n > n2) tile_n = n2 - m0;
+        for (int r = tid; r < tile_n; r += 32) Cs[r] = cs_b[m0 + r];
+        int total_e = tile_n * D;
+        for (int e = tid; e < total_e; e += 32) {
+            int r = e / D;
+            int c = e % D;
+            Ks[r][c] = kcmp_b[(long long)(m0 + r) * d + c];
+        }
+        __syncwarp();
+
+        if (active) {
+            for (int r = 0; r < tile_n; r++) {
+                int mk = m0 + r;
+                if (mk >= mq || Cs[r] >= elig_lim) break;
+                float dot = 0.f;
+                for (int c = 0; c < D; c++) dot += q[c] * Ks[r][c];
+                if (min_idx < 0 || dot > min_s || (dot == min_s && mk < min_idx)) {
+                    top_s[tid][min_pos] = dot;
+                    top_idx[tid][min_pos] = mk;
+                    float ns = top_s[tid][0];
+                    int ni = top_idx[tid][0];
+                    int np = 0;
+                    for (int k = 1; k < K; k++) {
+                        float rs = top_s[tid][k];
+                        int ri = top_idx[tid][k];
+                        if (ni >= 0 && ri < 0) {
+                            ns = rs; ni = ri; np = k;
+                        } else if (ri >= 0 && ni >= 0 && (rs < ns || (rs == ns && ri > ni))) {
+                            ns = rs; ni = ri; np = k;
+                        }
+                    }
+                    min_s = ns;
+                    min_idx = ni;
+                    min_pos = np;
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+    if (in_bounds) {
+        int* dst = route_l1 + (((long long)b * H + h) * Tc + i) * K;
+        if (!active) {
+            for (int r = 0; r < K; r++) dst[r] = -1;
+        } else {
+            int n_valid = 0;
+            for (int r = 0; r < K; r++) {
+                if (top_idx[tid][r] >= 0) top_idx[tid][n_valid++] = top_idx[tid][r];
+            }
+            for (int a = 1; a < n_valid; a++) {
+                int key = top_idx[tid][a];
+                int j = a - 1;
+                while (j >= 0 && top_idx[tid][j] > key) {
+                    top_idx[tid][j + 1] = top_idx[tid][j];
+                    j--;
+                }
+                top_idx[tid][j + 1] = key;
+            }
+            for (int r = 0; r < n_valid; r++) dst[r] = top_idx[tid][r];
+            for (int r = n_valid; r < K; r++) dst[r] = -1;
+        }
+    }
+}
+
+// Streaming KV-decode compressed-key update: whenever a new L2 super-chunk mq > 0 starts,
+// finalize k_cmp_kv[b_slot, mq - 1] = mean_{j in [cstart2, cend2)} k_cache[b_slot, j].
+// Grid (n_act2, 1, 1), Block (256, 1, 1).
+extern "C" __global__ void l1_kcmp_update_step(const float* k_cache, const int* act_seq2,
+                                               const int* act_cpos2, const int* cstart2_kv,
+                                               const int* cend2_kv, float* k_cmp_kv,
+                                               int n_act2, int T_max, int d) {
+    int ai = blockIdx.x;
+    if (ai >= n_act2) return;
+    int mq = act_cpos2[ai];
+    if (mq <= 0) return;
+    int b_slot = act_seq2[ai];
+    int mk = mq - 1;
+    int js = cstart2_kv[(long long)b_slot * T_max + mk];
+    int je = cend2_kv[(long long)b_slot * T_max + mk];
+    int len = je - js;
+    if (len <= 0) return;
+    float inv = 1.f / (float)len;
+    const float* kc_b = k_cache + (long long)b_slot * T_max * d;
+    float* dst = k_cmp_kv + ((long long)b_slot * T_max + mk) * d;
+    for (int c = threadIdx.x; c < d; c += blockDim.x) {
+        float s = 0.f;
+        for (int j = js; j < je; j++) s += kc_b[(long long)j * d + c];
+        dst[c] = s * inv;
+    }
+}
+
+// Streaming KV-decode mirror of l1_route_topk + sparse_attn_fwd (per-head per-L1-query routing).
+// Grid (H, n_act, 1), Block (32, 1, 1).
+extern "C" __global__ void sparse_attn_decode_step_var_l1(const float* qkv, float* k_cache, float* v_cache, float* o,
+                                                          const int* seq_ids, const int* pos_arr,
+                                                          const float* k_cmp_kv, const int* cstart2_kv,
+                                                          const int* cend2_kv, const int* cur_mq_kv,
+                                                          int n_act, int T_max, int H, int D, float rope_base,
+                                                          int window, int K) {
+    int h = blockIdx.x;
+    int idx = blockIdx.y;
+    int lane = threadIdx.x;
+    if (h >= H || idx >= n_act) return;
+    int b_slot = seq_ids[idx];
+    int pos = pos_arr[idx];
+    int d = H * D;
+    int half = D >> 1;
+    __shared__ float q_sh[64];
+    __shared__ float top_s[32];
+    __shared__ int top_idx[32];
+    const float* qb = qkv + (long long)idx * 3 * d + h * D;
+    const float* kb = qb + d;
+    const float* vb = kb + d;
+    long long cache_base = ((long long)b_slot * T_max + pos) * d + h * D;
+    float* kdst = k_cache + cache_base;
+    float* vdst = v_cache + cache_base;
+    if (lane < half) {
+        float freq = __expf((-2.0f * (float)lane / (float)D) * __logf(rope_base));
+        float s, c;
+        __sincosf((float)pos * freq, &s, &c);
+        float aq = qb[lane], bq = qb[lane + half];
+        q_sh[lane] = aq * c - bq * s;
+        q_sh[lane + half] = aq * s + bq * c;
+        float ak = kb[lane], bk = kb[lane + half];
+        kdst[lane] = ak * c - bk * s;
+        kdst[lane + half] = ak * s + bk * c;
+    }
+    for (int i = lane; i < D; i += 32) vdst[i] = vb[i];
+    __syncwarp();
+
+    float scale = rsqrtf((float)D);
+    float m = NEG_INF, l = 0.f, acc0 = 0.f, acc1 = 0.f;
+    int local_lo = pos - window;
+    int lo = local_lo > 0 ? local_lo : 0;
+    const float* kc_b = k_cache + (long long)b_slot * T_max * d + h * D;
+    const float* vc_b = v_cache + (long long)b_slot * T_max * d + h * D;
+    for (int j = lo; j <= pos; j++) {
+        const float* kj = kc_b + (long long)j * d;
+        const float* vj = vc_b + (long long)j * d;
+        float dot = 0.f;
+        if (lane < D) dot += q_sh[lane] * kj[lane];
+        if (lane + 32 < D) dot += q_sh[lane + 32] * kj[lane + 32];
+        float s = warp_sum(dot) * scale;
+        float mn = fmaxf(m, s);
+        float c_old = __expf(m - mn);
+        float p = __expf(s - mn);
+        l = l * c_old + p;
+        m = mn;
+        if (lane < D) acc0 = acc0 * c_old + p * vj[lane];
+        if (lane + 32 < D) acc1 = acc1 * c_old + p * vj[lane + 32];
+    }
+
+    int mq = cur_mq_kv[b_slot];
+    if (local_lo > 0 && mq > 0 && K > 0) {
+        if (lane < K) {
+            top_s[lane] = NEG_INF;
+            top_idx[lane] = -1;
+        }
+        __syncwarp();
+        float min_s = NEG_INF;
+        int min_idx = -1;
+        int min_pos = 0;
+        const float* kcmp_b = k_cmp_kv + (long long)b_slot * T_max * d + h * D;
+        const int* cs_b = cstart2_kv + (long long)b_slot * T_max;
+        for (int mk = 0; mk < mq; mk++) {
+            if (cs_b[mk] >= local_lo) break;
+            const float* km = kcmp_b + (long long)mk * d;
+            float dot = 0.f;
+            if (lane < D) dot += q_sh[lane] * km[lane];
+            if (lane + 32 < D) dot += q_sh[lane + 32] * km[lane + 32];
+            dot = warp_sum(dot);
+            if (lane == 0 && (min_idx < 0 || dot > min_s || (dot == min_s && mk < min_idx))) {
+                top_s[min_pos] = dot;
+                top_idx[min_pos] = mk;
+                float ns = top_s[0];
+                int ni = top_idx[0];
+                int np = 0;
+                for (int r = 1; r < K; r++) {
+                    float rs = top_s[r];
+                    int ri = top_idx[r];
+                    if (ni >= 0 && ri < 0) {
+                        ns = rs; ni = ri; np = r;
+                    } else if (ri >= 0 && ni >= 0 && (rs < ns || (rs == ns && ri > ni))) {
+                        ns = rs; ni = ri; np = r;
+                    }
+                }
+                min_s = ns;
+                min_idx = ni;
+                min_pos = np;
+            }
+            __syncwarp();
+        }
+        if (lane == 0) {
+            int n_valid = 0;
+            for (int r = 0; r < K; r++) {
+                if (top_idx[r] >= 0) top_idx[n_valid++] = top_idx[r];
+            }
+            for (int a = 1; a < n_valid; a++) {
+                int key = top_idx[a];
+                int j = a - 1;
+                while (j >= 0 && top_idx[j] > key) {
+                    top_idx[j + 1] = top_idx[j];
+                    j--;
+                }
+                top_idx[j + 1] = key;
+            }
+            for (int r = n_valid; r < K; r++) top_idx[r] = -1;
+        }
+        __syncwarp();
+        for (int r = 0; r < K; r++) {
+            int mk = top_idx[r];
+            if (mk < 0) break;
+            int js = cs_b[mk];
             int je = cend2_kv[(long long)b_slot * T_max + mk];
             if (je > local_lo) je = local_lo;
             for (int j = js; j < je; j++) {

@@ -79,6 +79,10 @@ pub const BdetConfig = struct {
     /// uses `main`'s global L2 attention weights to select the top-`l2_route_k` earlier L2 phrases per
     /// L2 position, and lets `dec2` attend directly to their verbatim L1 word chunks outside `dec2_window`.
     l2_route_k: u32 = 0,
+    /// N48b Per-L1-Query Compressed-Key Routing (NSA-style): when true (with `l2_route_k > 0`), each
+    /// `(dec2 layer, head, L1 query i)` selects its own top-`l2_route_k` earlier L2 phrases by querying
+    /// block-mean RoPE-rotated L1 keys `k_cmp[m_k]` directly with its live `Q_L1[i]` (zero L2-boundary lag).
+    l2_route_l1: bool = false,
     /// Optional persistent fast-memory layer inserted inside the chunk-level `main` stack (N4).
     mem: fastmem.MemConfig = .{},
     /// Optional sparse routed residual FFN experts attached to `main_hi` (or `dec2` when `l1_cls`) strictly above FastMem (N7).
@@ -121,6 +125,7 @@ pub const BdetConfig = struct {
             return error.InvalidConfig;
         }
         if (c.l2_route_k > 32) return error.InvalidConfig;
+        if (c.l2_route_l1 and c.l2_route_k == 0) return error.InvalidConfig;
         try c.aux.validate();
         try c.mem.validate();
         try c.moe.validate();
@@ -318,10 +323,11 @@ pub fn forwardFlopsPerByte2(c: BdetConfig, bytes_per_chunk: f64, chunks1_per_chu
             @min(@as(f64, @floatFromInt(c.l2_route_k)) * chunks1_per_chunk2, @max(0.0, Tc1 / 2 - d2_local))
         else
             0.0;
+        const d2_route = if (c.l2_route_l1) 2 * d * (Tc2 / 2) else 0.0;
         const local2 = (@as(f64, @floatFromInt(c.enc2_layers)) *
             (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.mid_window)) + 1, Tc1 / 2)) +
             @as(f64, @floatFromInt(c.dec2_layers)) *
-                (layer_mat + 4 * d * (d2_local + d2_sparse))) / bytes_per_chunk;
+                (layer_mat + 4 * d * (d2_local + d2_sparse) + d2_route)) / bytes_per_chunk;
         const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc2 + 1) / 2) / (bytes_per_chunk * chunks1_per_chunk2);
         const mem_div = if (c.hasL2MainCls()) (bytes_per_chunk * chunks1_per_chunk2) else bytes_per_chunk;
         const mem_f = c.mem.flopsPerByte(c.d_model) / mem_div;
