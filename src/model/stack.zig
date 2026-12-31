@@ -129,6 +129,24 @@ pub const KvCache = struct {
     }
 };
 
+pub const SparseRoute = struct {
+    cid2: ops.IBuf,
+    cstart2: ops.IBuf,
+    ccount: ops.IBuf,
+    ccount2: ops.IBuf,
+    route_l2: ops.IBuf,
+    Tc2: usize,
+    K: u32,
+};
+
+pub const SparseRouteStep = struct {
+    route_l2_kv: ops.IBuf,
+    cstart2_kv: ops.IBuf,
+    cend2_kv: ops.IBuf,
+    cur_mq_kv: ops.IBuf,
+    K: u32,
+};
+
 pub const Stack = struct {
     dims: Dims,
     layers: []const LayerParams,
@@ -136,6 +154,8 @@ pub const Stack = struct {
     xs: []Buf,
     acts: []LayerActs,
     moe: ?*slowmoe.SlowMoE = null,
+    sparse: ?SparseRoute = null,
+    sparse_step: ?SparseRouteStep = null,
 
     /// `window_of(l)` gives the attention window of layer l (maxInt = unlimited).
     pub fn init(gpa: std.mem.Allocator, arena: *ops.DevArena, dims: Dims, layers: []const LayerParams, windows: []const u32) !Stack {
@@ -222,7 +242,15 @@ pub const Stack = struct {
                 try dev.gemm(false, false, N, 3 * d, d, 1, a.h1, t(P, lp.wqkv), 0, a.qkv);
             }
             try dev.launch(k.rope, grid1(N * d / 2, 256), .{ 256, 1, 1 }, 0, .{ a.qkv.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, 1) });
-            if (dev.tf32)
+            if (self.sparse) |sp| {
+                const sp_grid = [3]u32{ @intCast((dm.T + 3) / 4), @intCast(H), @intCast(dm.B) };
+                try dev.launch(k.sparse_attn_fwd, sp_grid, .{ 32, 4, 1 }, 0, .{
+                    a.qkv.ptr,       a.o.ptr,         a.lse.ptr,        sp.cid2.ptr,
+                    sp.cstart2.ptr,  sp.ccount.ptr,   sp.ccount2.ptr,   sp.route_l2.ptr,
+                    ci(dm.T),        ci(sp.Tc2),      ci(H),            ci(D),
+                    self.windows[l], ci(sp.K),
+                });
+            } else if (dev.tf32)
                 try dev.launch(k.attn_fwd_tc, att_grid, .{ 128, 1, 1 }, 0, .{ a.qkv.ptr, a.o.ptr, a.lse.ptr, ci(dm.T), ci(H), self.windows[l], loPtr(dm) })
             else if (dev.fp16_tc)
                 try dev.launch(k.attn_fwd_f16, att_grid, .{ 128, 1, 1 }, 0, .{ a.qkv.ptr, a.o.ptr, a.lse.ptr, ci(dm.T), ci(H), self.windows[l], loPtr(dm) })
@@ -363,9 +391,19 @@ pub const Stack = struct {
             }
             const kl = kv.k[layer_off + l];
             const vl = kv.v[layer_off + l];
-            try dev.launch(k.attn_decode_step_var, .{ @intCast(H), @intCast(n_act), 1 }, .{ 32, 1, 1 }, 0, .{
-                a.qkv.ptr, kl.ptr, vl.ptr, a.o.ptr, seq_ids.ptr, pos_arr.ptr, ci(n_act), ci(kv.T_max), ci(H), ci(D), dm.rope_base, self.windows[l],
-            });
+            if (self.sparse_step) |sp| {
+                try dev.launch(k.sparse_attn_decode_step_var, .{ @intCast(H), @intCast(n_act), 1 }, .{ 32, 1, 1 }, 0, .{
+                    a.qkv.ptr,        kl.ptr,           vl.ptr,            a.o.ptr,
+                    seq_ids.ptr,      pos_arr.ptr,      sp.route_l2_kv.ptr, sp.cstart2_kv.ptr,
+                    sp.cend2_kv.ptr,  sp.cur_mq_kv.ptr, ci(n_act),          ci(kv.T_max),
+                    ci(H),            ci(D),            dm.rope_base,       self.windows[l],
+                    ci(sp.K),
+                });
+            } else {
+                try dev.launch(k.attn_decode_step_var, .{ @intCast(H), @intCast(n_act), 1 }, .{ 32, 1, 1 }, 0, .{
+                    a.qkv.ptr, kl.ptr, vl.ptr, a.o.ptr, seq_ids.ptr, pos_arr.ptr, ci(n_act), ci(kv.T_max), ci(H), ci(D), dm.rope_base, self.windows[l],
+                });
+            }
             try dev.gemm(false, false, N, d, d, 1, a.o, t(P, lp.wo), 0, a.x_mid);
             const x_out = self.xs[l + 1];
             if (f16_acts) {
@@ -471,6 +509,15 @@ pub const Stack = struct {
             } else {
                 try dev.launch(k.attn_bwd_dq, att_grid, .{ 64, 1, 1 }, 0, bwd_args);
                 try dev.launch(k.attn_bwd_dkv, att_grid, .{ 64, 1, 1 }, 0, bwd_args);
+            }
+            if (self.sparse) |sp| {
+                const sp_grid = [3]u32{ @intCast((dm.T + 3) / 4), @intCast(H), @intCast(dm.B) };
+                try dev.launch(k.sparse_attn_bwd_routed, sp_grid, .{ 32, 4, 1 }, 0, .{
+                    a.qkv.ptr,       ws.dO.ptr,      a.lse.ptr,        ws.dvec.ptr,
+                    ws.dqkv.ptr,     sp.cid2.ptr,    sp.cstart2.ptr,   sp.ccount.ptr,
+                    sp.ccount2.ptr,  sp.route_l2.ptr, ci(dm.T),        ci(sp.Tc2),
+                    ci(H),           ci(D),           self.windows[l], ci(sp.K),
+                });
             }
             if (f16_acts) {
                 try dev.launch(k.rope_bwd_f16, grid1(N * d / 2, 256), .{ 256, 1, 1 }, 0, .{ ws.dqkv.ptr, ws.dqkv_f16.ptr, ci(N), ci(dm.T), ci(H), ci(D), dm.rope_base, @as(f32, 512.0) });

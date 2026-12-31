@@ -211,6 +211,7 @@ const usage =
     \\         --pool-main (v0.2 Section 2.5: segment-pooled encoder summary into the main network)
     \\         --pool-gate (B-det N45b: learned per-channel sigmoid gate blending pooled summary and boundary state)
     \\         --l1-cls (B-det N47b: place FastMem+SlowMoE at L1 dec2 while keeping L2 global attention in main)
+    \\         --l2-route-k K (B-det N48: L2-routed top-K L1 sparse global attention in dec2, 0..32, default 0)
     \\         --pool-z (v0.2 Eq. 7 & Section 3.2: segment-pooled q(z) with sampled boundary log-ratio)
     \\         --dec-window W (decoder window, default: --window)
     \\         --no-dec-bytes (decoder input without byte content: bytes of a segment are
@@ -312,6 +313,7 @@ const Args = struct {
     pool_main: bool = false,
     pool_gate: bool = false,
     l1_cls: bool = false,
+    l2_route_k: u32 = 0,
     pool_z: bool = false,
     target_rate: f32 = 0,
     rate_lr: f32 = 0.02,
@@ -781,6 +783,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.heads = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--d-ff")) {
             a.d_ff = try parseInt(u32, opt, val);
+        } else if (std.mem.eql(u8, opt, "--l2-route-k")) {
+            a.l2_route_k = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--context")) {
             a.context = try parseInt(u32, opt, val);
         } else if (std.mem.eql(u8, opt, "--layer-window")) {
@@ -1401,6 +1405,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .pool_main = args.pool_main,
                 .pool_gate = args.pool_gate,
                 .l1_cls = args.l1_cls,
+                .l2_route_k = args.l2_route_k,
                 .aux = aux_cfg,
                 .mem = mem_cfg,
                 .moe = .{

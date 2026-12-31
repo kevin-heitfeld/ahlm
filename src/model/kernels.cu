@@ -5530,7 +5530,7 @@ extern "C" __global__ void attn_decode_step_var(const float* qkv, float* k_cache
 }
 
 // Per-byte B-det boundary routing step for KV-cached decoding.
-// Grid (B, 1, 1), Block (32, 1, 1) — one warp per sequence.
+// Grid (B, 1, 1), Block (32, 1, 1) â€” one warp per sequence.
 extern "C" __global__ void bdet_route_step(const float* qr, const float* kr, float* k_prev,
                                            float* p_step, int* bnd_step, int* cpos_step,
                                            int* ccount, int* run_len, const float* utf8_bias,
@@ -5920,7 +5920,7 @@ extern "C" __global__ void moe_topic_ema_last(const float* s_topic, const int* c
 
 // ================================================================ N19 Per-Expert Cumulative-Displacement Stiffness
 
-// One block (256 threads) per SlowMoE expert e in [0, E): computes RMS displacement from θ_0 across
+// One block (256 threads) per SlowMoE expert e in [0, E): computes RMS displacement from Î¸_0 across
 // (w1, w2) and outputs an EWC-lite per-expert LR multiplier (N19/N20):
 //   r_e = rms_e / ref_scale, d_e = max(0, r_e - thresh)
 //   stiff_scale[e] = 1 / (1 + stiff * d_e^power)
@@ -5986,7 +5986,7 @@ extern "C" __global__ void moe_expert_stiffness(const float* p_w1, const float* 
 
 // N21 Stiffness-aware free-expert steering gradient on router logits (1 warp per token):
 // Exact gradient of L_free = (reg_scale / n_live) * sum_{seq < n_live_seqs} sum_g probs[t,g] * (1 - stiff[g]).
-// Only touches the first `n_live_seqs` sequences in the batch (so θ_0 and θ_self anchor sequences stay untouched).
+// Only touches the first `n_live_seqs` sequences in the batch (so Î¸_0 and Î¸_self anchor sequences stay untouched).
 extern "C" __global__ void moe_router_free_bwd(const float* probs, const float* stiff_scale, float* dlogits,
                                                int N, int E, float reg_scale, int n_live_seqs,
                                                const int* ccount, int doc_tc) {
@@ -6652,4 +6652,594 @@ extern "C" __global__ void moe_decode_w2_combine_f32(const float* u_perm, const 
                 + red[4][lane] + red[5][lane] + red[6][lane] + red[7][lane];
         x_out[(long long)n * d + c] += s;
     }
+}
+
+// ================================================================ N48 L2-Routed L1 Sparse Global Attention
+
+// Select top-K strictly earlier L2 super-chunks (mk < mq with cstart2[b, mk] < cstart2[b, mq] - window)
+// for each L2 query position (b, mq), scored by max attention probability across all heads of main's last
+// layer (and optionally second-to-last layer when qkv_prev != nullptr).
+// Grid (Tc2, B, 1), Block (32, 1, 1). Outputs sorted valid indices in route_l2[B, Tc2, K] (padded with -1).
+extern "C" __global__ void l2_route_topk(const float* qkv_last, const float* lse_last,
+                                         const float* qkv_prev, const float* lse_prev,
+                                         const int* cstart2, const int* ccount2, int* route_l2,
+                                         int B, int Tc, int Tc2, int H, int D, int window, int K) {
+    int mq = blockIdx.x;
+    int b = blockIdx.y;
+    int lane = threadIdx.x;
+    if (mq >= Tc2 || b >= B) return;
+    int* dst = route_l2 + ((long long)b * Tc2 + mq) * K;
+    int n2 = ccount2[b];
+    if (mq >= n2 || mq <= 0 || K <= 0) {
+        if (lane < K) dst[lane] = -1;
+        return;
+    }
+    int sq = cstart2[(long long)b * Tc + mq];
+    int elig_lim = sq - window;
+    if (elig_lim <= 0) {
+        if (lane < K) dst[lane] = -1;
+        return;
+    }
+
+    int d = H * D;
+    float scale = rsqrtf((float)D);
+    __shared__ float q0_sh[1024];
+    __shared__ float q1_sh[1024];
+    __shared__ float lse0_sh[32];
+    __shared__ float lse1_sh[32];
+    __shared__ float top_s[32];
+    __shared__ int top_idx[32];
+    __shared__ float cand_s[32];
+    __shared__ int cand_idx[32];
+
+    const float* q0_src = qkv_last + ((long long)b * Tc2 + mq) * 3 * d;
+    for (int i = lane; i < d; i += 32) q0_sh[i] = q0_src[i];
+    if (lane < H) lse0_sh[lane] = lse_last[((long long)b * H + lane) * Tc2 + mq];
+    if (qkv_prev != nullptr) {
+        const float* q1_src = qkv_prev + ((long long)b * Tc2 + mq) * 3 * d;
+        for (int i = lane; i < d; i += 32) q1_sh[i] = q1_src[i];
+        if (lane < H) lse1_sh[lane] = lse_prev[((long long)b * H + lane) * Tc2 + mq];
+    }
+    if (lane < K) {
+        top_s[lane] = -1.f;
+        top_idx[lane] = -1;
+    }
+    __syncwarp();
+
+    float min_s = -1.f;
+    int min_idx = -1;
+    int min_pos = 0;
+
+    for (int m0 = 0; m0 < mq; m0 += 32) {
+        if (cstart2[(long long)b * Tc + m0] >= elig_lim) break;
+        int mk = m0 + lane;
+        float sc = -1.f;
+        if (mk < mq && cstart2[(long long)b * Tc + mk] < elig_lim) {
+            const float* k0 = qkv_last + ((long long)b * Tc2 + mk) * 3 * d + d;
+            float best = 0.f;
+            for (int h = 0; h < H; h++) {
+                const float* qh = q0_sh + h * D;
+                const float* kh = k0 + h * D;
+                float dot = 0.f;
+                for (int c = 0; c < D; c++) dot += qh[c] * kh[c];
+                float p = __expf(dot * scale - lse0_sh[h]);
+                if (p > best) best = p;
+            }
+            if (qkv_prev != nullptr) {
+                const float* k1 = qkv_prev + ((long long)b * Tc2 + mk) * 3 * d + d;
+                for (int h = 0; h < H; h++) {
+                    const float* qh = q1_sh + h * D;
+                    const float* kh = k1 + h * D;
+                    float dot = 0.f;
+                    for (int c = 0; c < D; c++) dot += qh[c] * kh[c];
+                    float p = __expf(dot * scale - lse1_sh[h]);
+                    if (p > best) best = p;
+                }
+            }
+            sc = best;
+        }
+        bool better = (sc >= 0.f) && (sc > min_s || (sc == min_s && (min_idx < 0 || mk < min_idx)));
+        if (__any_sync(0xffffffff, better)) {
+            cand_s[lane] = sc;
+            cand_idx[lane] = mk;
+            __syncwarp();
+            if (lane == 0) {
+                for (int t = 0; t < 32; t++) {
+                    float cs = cand_s[t];
+                    int ci = cand_idx[t];
+                    if (cs < 0.f) continue;
+                    if (cs > min_s || (cs == min_s && (min_idx < 0 || ci < min_idx))) {
+                        top_s[min_pos] = cs;
+                        top_idx[min_pos] = ci;
+                        float ns = top_s[0];
+                        int ni = top_idx[0];
+                        int np = 0;
+                        for (int r = 1; r < K; r++) {
+                            float rs = top_s[r];
+                            int ri = top_idx[r];
+                            if (rs < ns || (rs == ns && ((ri < 0 && ni >= 0) || (ri >= 0 && ni >= 0 && ri > ni)))) {
+                                ns = rs;
+                                ni = ri;
+                                np = r;
+                            }
+                        }
+                        min_s = ns;
+                        min_idx = ni;
+                        min_pos = np;
+                    }
+                }
+            }
+            min_s = __shfl_sync(0xffffffff, min_s, 0);
+            min_idx = __shfl_sync(0xffffffff, min_idx, 0);
+            __syncwarp();
+        }
+    }
+
+    // Compact valid entries and sort ascending by mk so sparse attention scans L1 keys monotonically.
+    if (lane == 0) {
+        int n_valid = 0;
+        for (int r = 0; r < K; r++) {
+            if (top_idx[r] >= 0) top_idx[n_valid++] = top_idx[r];
+        }
+        for (int i = 1; i < n_valid; i++) {
+            int key = top_idx[i];
+            int j = i - 1;
+            while (j >= 0 && top_idx[j] > key) {
+                top_idx[j + 1] = top_idx[j];
+                j--;
+            }
+            top_idx[j + 1] = key;
+        }
+        for (int r = n_valid; r < K; r++) top_idx[r] = -1;
+    }
+    __syncwarp();
+    if (lane < K) dst[lane] = top_idx[lane];
+}
+
+// Record L2 super-chunk start/end L1 indices and current L2 id during KV-cached streaming decode.
+// Grid (ceil(n_act2/64), 1, 1), Block (64, 1, 1).
+extern "C" __global__ void l2_span_step(const int* act_seq2, const int* act_cpos2, const int* act_pos1,
+                                        int* cstart2_kv, int* cend2_kv, int* cur_mq_kv,
+                                        int n_act2, int T_max) {
+    int ai = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ai >= n_act2) return;
+    int b_slot = act_seq2[ai];
+    int mq = act_cpos2[ai];
+    int pos1 = act_pos1[ai];
+    cstart2_kv[(long long)b_slot * T_max + mq] = pos1;
+    if (mq > 0) cend2_kv[(long long)b_slot * T_max + (mq - 1)] = pos1;
+    cur_mq_kv[b_slot] = mq;
+}
+
+// Streaming KV-decode mirror of l2_route_topk for n_act2 newly created L2 chunks.
+// Reads un-RoPE'd Q from main's qkv buffers and already-RoPE'd K from kv.main.k caches.
+// Grid (n_act2, 1, 1), Block (32, 1, 1).
+extern "C" __global__ void l2_route_topk_step(const float* qkv_last, const float* kcache_last,
+                                              const float* qkv_prev, const float* kcache_prev,
+                                              const int* act_seq2, const int* act_cpos2, const int* cstart2_kv,
+                                              int* route_l2_kv, int n_act2, int T_max, int H, int D,
+                                              float rope_base, int window, int K) {
+    int ai = blockIdx.x;
+    int lane = threadIdx.x;
+    if (ai >= n_act2) return;
+    int b_slot = act_seq2[ai];
+    int mq = act_cpos2[ai];
+    int* dst = route_l2_kv + ((long long)b_slot * T_max + mq) * K;
+    if (mq <= 0 || K <= 0) {
+        if (lane < K) dst[lane] = -1;
+        return;
+    }
+    int sq = cstart2_kv[(long long)b_slot * T_max + mq];
+    int elig_lim = sq - window;
+    if (elig_lim <= 0) {
+        if (lane < K) dst[lane] = -1;
+        return;
+    }
+
+    int d = H * D;
+    int half = D >> 1;
+    float scale = rsqrtf((float)D);
+    __shared__ float q0_sh[1024];
+    __shared__ float q1_sh[1024];
+    __shared__ float lse0_sh[32];
+    __shared__ float lse1_sh[32];
+    __shared__ float top_s[32];
+    __shared__ int top_idx[32];
+    __shared__ float cand_s[32];
+    __shared__ int cand_idx[32];
+
+    // Apply RoPE at position mq to raw Q of last (and optional prev) main layer.
+    const float* q0_raw = qkv_last + (long long)ai * 3 * d;
+    for (int h = 0; h < H; h++) {
+        if (lane < half) {
+            float freq = __expf((-2.0f * (float)lane / (float)D) * __logf(rope_base));
+            float s, c;
+            __sincosf((float)mq * freq, &s, &c);
+            float aq = q0_raw[h * D + lane];
+            float bq = q0_raw[h * D + lane + half];
+            q0_sh[h * D + lane] = aq * c - bq * s;
+            q0_sh[h * D + lane + half] = aq * s + bq * c;
+            if (qkv_prev != nullptr) {
+                const float* q1_raw = qkv_prev + (long long)ai * 3 * d;
+                float aq1 = q1_raw[h * D + lane];
+                float bq1 = q1_raw[h * D + lane + half];
+                q1_sh[h * D + lane] = aq1 * c - bq1 * s;
+                q1_sh[h * D + lane + half] = aq1 * s + bq1 * c;
+            }
+        }
+    }
+    __syncwarp();
+
+    // Pass 1: exact per-head LSE over mk = 0..mq (matching attn_fwd).
+    const float* kc0_b = kcache_last + (long long)b_slot * T_max * d;
+    const float* kc1_b = (kcache_prev != nullptr) ? (kcache_prev + (long long)b_slot * T_max * d) : nullptr;
+    for (int h = 0; h < H; h++) {
+        float m0 = NEG_INF, l0 = 0.f;
+        float m1 = NEG_INF, l1 = 0.f;
+        const float* qh0 = q0_sh + h * D;
+        const float* qh1 = q1_sh + h * D;
+        for (int mk = 0; mk <= mq; mk++) {
+            const float* kh0 = kc0_b + (long long)mk * d + h * D;
+            float dot0 = 0.f;
+            if (lane < D) dot0 += qh0[lane] * kh0[lane];
+            if (lane + 32 < D) dot0 += qh0[lane + 32] * kh0[lane + 32];
+            float s0 = warp_sum(dot0) * scale;
+            float mn0 = fmaxf(m0, s0);
+            l0 = l0 * __expf(m0 - mn0) + __expf(s0 - mn0);
+            m0 = mn0;
+            if (kc1_b != nullptr) {
+                const float* kh1 = kc1_b + (long long)mk * d + h * D;
+                float dot1 = 0.f;
+                if (lane < D) dot1 += qh1[lane] * kh1[lane];
+                if (lane + 32 < D) dot1 += qh1[lane + 32] * kh1[lane + 32];
+                float s1 = warp_sum(dot1) * scale;
+                float mn1 = fmaxf(m1, s1);
+                l1 = l1 * __expf(m1 - mn1) + __expf(s1 - mn1);
+                m1 = mn1;
+            }
+        }
+        if (lane == 0) {
+            lse0_sh[h] = m0 + logf(l0);
+            if (kc1_b != nullptr) lse1_sh[h] = m1 + logf(l1);
+        }
+    }
+    if (lane < K) {
+        top_s[lane] = -1.f;
+        top_idx[lane] = -1;
+    }
+    __syncwarp();
+
+    // Pass 2: exact top-K selection over eligible mk < mq.
+    float min_s = -1.f;
+    int min_idx = -1;
+    int min_pos = 0;
+    for (int m0 = 0; m0 < mq; m0 += 32) {
+        if (cstart2_kv[(long long)b_slot * T_max + m0] >= elig_lim) break;
+        int mk = m0 + lane;
+        float sc = -1.f;
+        if (mk < mq && cstart2_kv[(long long)b_slot * T_max + mk] < elig_lim) {
+            const float* k0 = kc0_b + (long long)mk * d;
+            float best = 0.f;
+            for (int h = 0; h < H; h++) {
+                const float* qh = q0_sh + h * D;
+                const float* kh = k0 + h * D;
+                float dot = 0.f;
+                for (int c = 0; c < D; c++) dot += qh[c] * kh[c];
+                float p = __expf(dot * scale - lse0_sh[h]);
+                if (p > best) best = p;
+            }
+            if (kc1_b != nullptr) {
+                const float* k1 = kc1_b + (long long)mk * d;
+                for (int h = 0; h < H; h++) {
+                    const float* qh = q1_sh + h * D;
+                    const float* kh = k1 + h * D;
+                    float dot = 0.f;
+                    for (int c = 0; c < D; c++) dot += qh[c] * kh[c];
+                    float p = __expf(dot * scale - lse1_sh[h]);
+                    if (p > best) best = p;
+                }
+            }
+            sc = best;
+        }
+        bool better = (sc >= 0.f) && (sc > min_s || (sc == min_s && (min_idx < 0 || mk < min_idx)));
+        if (__any_sync(0xffffffff, better)) {
+            cand_s[lane] = sc;
+            cand_idx[lane] = mk;
+            __syncwarp();
+            if (lane == 0) {
+                for (int t = 0; t < 32; t++) {
+                    float cs = cand_s[t];
+                    int ci = cand_idx[t];
+                    if (cs < 0.f) continue;
+                    if (cs > min_s || (cs == min_s && (min_idx < 0 || ci < min_idx))) {
+                        top_s[min_pos] = cs;
+                        top_idx[min_pos] = ci;
+                        float ns = top_s[0];
+                        int ni = top_idx[0];
+                        int np = 0;
+                        for (int r = 1; r < K; r++) {
+                            float rs = top_s[r];
+                            int ri = top_idx[r];
+                            if (rs < ns || (rs == ns && ((ri < 0 && ni >= 0) || (ri >= 0 && ni >= 0 && ri > ni)))) {
+                                ns = rs;
+                                ni = ri;
+                                np = r;
+                            }
+                        }
+                        min_s = ns;
+                        min_idx = ni;
+                        min_pos = np;
+                    }
+                }
+            }
+            min_s = __shfl_sync(0xffffffff, min_s, 0);
+            min_idx = __shfl_sync(0xffffffff, min_idx, 0);
+            __syncwarp();
+        }
+    }
+
+    if (lane == 0) {
+        int n_valid = 0;
+        for (int r = 0; r < K; r++) {
+            if (top_idx[r] >= 0) top_idx[n_valid++] = top_idx[r];
+        }
+        for (int i = 1; i < n_valid; i++) {
+            int key = top_idx[i];
+            int j = i - 1;
+            while (j >= 0 && top_idx[j] > key) {
+                top_idx[j + 1] = top_idx[j];
+                j--;
+            }
+            top_idx[j + 1] = key;
+        }
+        for (int r = n_valid; r < K; r++) top_idx[r] = -1;
+    }
+    __syncwarp();
+    if (lane < K) dst[lane] = top_idx[lane];
+}
+
+// Unified local-window + L2-routed sparse L1 causal attention forward.
+// Grid (ceil(Tc/4), H, B), Block (32, 4, 1). Supports D = 32 or 64.
+extern "C" __global__ void sparse_attn_fwd(const float* qkv, float* o, float* lse,
+                                           const int* cid2, const int* cstart2,
+                                           const int* ccount, const int* ccount2,
+                                           const int* route_l2,
+                                           int Tc, int Tc2, int H, int D, int window, int K) {
+    int i = blockIdx.x * 4 + threadIdx.y;
+    int h = blockIdx.y;
+    int b = blockIdx.z;
+    int lane = threadIdx.x;
+    if (i >= Tc) return;
+    int d = H * D;
+    long long stride3 = 3LL * d;
+    const float* base = qkv + (long long)b * Tc * stride3 + h * D;
+    const float* qrow = base + (long long)i * stride3;
+    float scale = rsqrtf((float)D);
+    float q0 = (lane < D) ? qrow[lane] : 0.f;
+    float q1 = (lane + 32 < D) ? qrow[lane + 32] : 0.f;
+    float m = NEG_INF, l = 0.f, acc0 = 0.f, acc1 = 0.f;
+
+    int local_lo = i - window;
+    int j0 = local_lo > 0 ? local_lo : 0;
+    for (int j = j0; j <= i; j++) {
+        const float* kj = base + (long long)j * stride3 + d;
+        const float* vj = kj + d;
+        float dot = 0.f;
+        if (lane < D) dot += q0 * kj[lane];
+        if (lane + 32 < D) dot += q1 * kj[lane + 32];
+        float s = warp_sum(dot) * scale;
+        float mn = fmaxf(m, s);
+        float co = __expf(m - mn);
+        float p = __expf(s - mn);
+        l = l * co + p;
+        m = mn;
+        if (lane < D) acc0 = acc0 * co + p * vj[lane];
+        if (lane + 32 < D) acc1 = acc1 * co + p * vj[lane + 32];
+    }
+
+    int n1 = ccount[b];
+    if (i < n1 && local_lo > 0 && K > 0) {
+        int mq = cid2[(long long)b * Tc + i];
+        int n2 = ccount2[b];
+        const int* rrow = route_l2 + ((long long)b * Tc2 + mq) * K;
+        for (int r = 0; r < K; r++) {
+            int mk = rrow[r];
+            if (mk < 0) break;
+            int js = cstart2[(long long)b * Tc + mk];
+            int je = (mk + 1 < n2) ? cstart2[(long long)b * Tc + mk + 1] : n1;
+            if (je > local_lo) je = local_lo;
+            for (int j = js; j < je; j++) {
+                const float* kj = base + (long long)j * stride3 + d;
+                const float* vj = kj + d;
+                float dot = 0.f;
+                if (lane < D) dot += q0 * kj[lane];
+                if (lane + 32 < D) dot += q1 * kj[lane + 32];
+                float s = warp_sum(dot) * scale;
+                float mn = fmaxf(m, s);
+                float co = __expf(m - mn);
+                float p = __expf(s - mn);
+                l = l * co + p;
+                m = mn;
+                if (lane < D) acc0 = acc0 * co + p * vj[lane];
+                if (lane + 32 < D) acc1 = acc1 * co + p * vj[lane + 32];
+            }
+        }
+    }
+
+    float inv = 1.f / l;
+    float* orow = o + ((long long)b * Tc + i) * d + h * D;
+    if (lane < D) orow[lane] = acc0 * inv;
+    if (lane + 32 < D) orow[lane + 32] = acc1 * inv;
+    if (lane == 0) lse[((long long)b * H + h) * Tc + i] = m + logf(l);
+}
+
+// Sparse routed-key backward pass: accumulates routed (j < i - window) dQ, dK, dV into dqkv
+// AFTER dense local-window attn_bwd_dq + attn_bwd_dkv have written local contributions using joint lse/Dv.
+// Grid (ceil(Tc/4), H, B), Block (32, 4, 1). Supports D = 32 or 64.
+extern "C" __global__ void sparse_attn_bwd_routed(const float* qkv, const float* dO,
+                                                  const float* lse, const float* Dv, float* dqkv,
+                                                  const int* cid2, const int* cstart2,
+                                                  const int* ccount, const int* ccount2,
+                                                  const int* route_l2,
+                                                  int Tc, int Tc2, int H, int D, int window, int K) {
+    int i = blockIdx.x * 4 + threadIdx.y;
+    int h = blockIdx.y;
+    int b = blockIdx.z;
+    int lane = threadIdx.x;
+    if (i >= Tc || K <= 0) return;
+    int n1 = ccount[b];
+    int local_lo = i - window;
+    if (i >= n1 || local_lo <= 0) return;
+    int mq = cid2[(long long)b * Tc + i];
+    const int* rrow = route_l2 + ((long long)b * Tc2 + mq) * K;
+    if (rrow[0] < 0) return;
+
+    int d = H * D;
+    long long stride3 = 3LL * d;
+    const float* base = qkv + (long long)b * Tc * stride3 + h * D;
+    float* dbase = dqkv + (long long)b * Tc * stride3 + h * D;
+    const float* qrow = base + (long long)i * stride3;
+    const float* dorow = dO + ((long long)b * Tc + i) * d + h * D;
+    float scale = rsqrtf((float)D);
+    float q0 = (lane < D) ? qrow[lane] : 0.f;
+    float q1 = (lane + 32 < D) ? qrow[lane + 32] : 0.f;
+    float do0 = (lane < D) ? dorow[lane] : 0.f;
+    float do1 = (lane + 32 < D) ? dorow[lane + 32] : 0.f;
+    long long hb = ((long long)b * H + h) * Tc + i;
+    float lse_i = lse[hb];
+    float dv_i = Dv[hb];
+    float dq0 = 0.f, dq1 = 0.f;
+
+    int n2 = ccount2[b];
+    for (int r = 0; r < K; r++) {
+        int mk = rrow[r];
+        if (mk < 0) break;
+        int js = cstart2[(long long)b * Tc + mk];
+        int je = (mk + 1 < n2) ? cstart2[(long long)b * Tc + mk + 1] : n1;
+        if (je > local_lo) je = local_lo;
+        for (int j = js; j < je; j++) {
+            const float* kj = base + (long long)j * stride3 + d;
+            const float* vj = kj + d;
+            float k0 = (lane < D) ? kj[lane] : 0.f;
+            float k1 = (lane + 32 < D) ? kj[lane + 32] : 0.f;
+            float v0 = (lane < D) ? vj[lane] : 0.f;
+            float v1 = (lane + 32 < D) ? vj[lane + 32] : 0.f;
+            float dot = 0.f;
+            if (lane < D) dot += q0 * k0;
+            if (lane + 32 < D) dot += q1 * k1;
+            float p = __expf(warp_sum(dot) * scale - lse_i);
+            float dp_dot = 0.f;
+            if (lane < D) dp_dot += do0 * v0;
+            if (lane + 32 < D) dp_dot += do1 * v1;
+            float ds = p * (warp_sum(dp_dot) - dv_i) * scale;
+            dq0 += ds * k0;
+            dq1 += ds * k1;
+            float* dkj = dbase + (long long)j * stride3 + d;
+            float* dvj = dkj + d;
+            if (lane < D) {
+                atomicAdd(dkj + lane, ds * q0);
+                atomicAdd(dvj + lane, p * do0);
+            }
+            if (lane + 32 < D) {
+                atomicAdd(dkj + lane + 32, ds * q1);
+                atomicAdd(dvj + lane + 32, p * do1);
+            }
+        }
+    }
+
+    float* dqrow = dbase + (long long)i * stride3;
+    if (lane < D) dqrow[lane] += dq0;
+    if (lane + 32 < D) dqrow[lane + 32] += dq1;
+}
+
+// Streaming KV-decode mirror of sparse_attn_fwd for variable per-sequence slots/positions.
+// Grid (H, n_act, 1), Block (32, 1, 1).
+extern "C" __global__ void sparse_attn_decode_step_var(const float* qkv, float* k_cache, float* v_cache, float* o,
+                                                       const int* seq_ids, const int* pos_arr,
+                                                       const int* route_l2_kv, const int* cstart2_kv,
+                                                       const int* cend2_kv, const int* cur_mq_kv,
+                                                       int n_act, int T_max, int H, int D, float rope_base,
+                                                       int window, int K) {
+    int h = blockIdx.x;
+    int idx = blockIdx.y;
+    int lane = threadIdx.x;
+    if (h >= H || idx >= n_act) return;
+    int b_slot = seq_ids[idx];
+    int pos = pos_arr[idx];
+    int d = H * D;
+    int half = D >> 1;
+    __shared__ float q_sh[64];
+    const float* qb = qkv + (long long)idx * 3 * d + h * D;
+    const float* kb = qb + d;
+    const float* vb = kb + d;
+    long long cache_base = ((long long)b_slot * T_max + pos) * d + h * D;
+    float* kdst = k_cache + cache_base;
+    float* vdst = v_cache + cache_base;
+    if (lane < half) {
+        float freq = __expf((-2.0f * (float)lane / (float)D) * __logf(rope_base));
+        float s, c;
+        __sincosf((float)pos * freq, &s, &c);
+        float aq = qb[lane], bq = qb[lane + half];
+        q_sh[lane] = aq * c - bq * s;
+        q_sh[lane + half] = aq * s + bq * c;
+        float ak = kb[lane], bk = kb[lane + half];
+        kdst[lane] = ak * c - bk * s;
+        kdst[lane + half] = ak * s + bk * c;
+    }
+    for (int i = lane; i < D; i += 32) vdst[i] = vb[i];
+    __syncwarp();
+
+    float scale = rsqrtf((float)D);
+    float m = NEG_INF, l = 0.f, acc0 = 0.f, acc1 = 0.f;
+    int local_lo = pos - window;
+    int lo = local_lo > 0 ? local_lo : 0;
+    const float* kc_b = k_cache + (long long)b_slot * T_max * d + h * D;
+    const float* vc_b = v_cache + (long long)b_slot * T_max * d + h * D;
+    for (int j = lo; j <= pos; j++) {
+        const float* kj = kc_b + (long long)j * d;
+        const float* vj = vc_b + (long long)j * d;
+        float dot = 0.f;
+        if (lane < D) dot += q_sh[lane] * kj[lane];
+        if (lane + 32 < D) dot += q_sh[lane + 32] * kj[lane + 32];
+        float s = warp_sum(dot) * scale;
+        float mn = fmaxf(m, s);
+        float c_old = __expf(m - mn);
+        float p = __expf(s - mn);
+        l = l * c_old + p;
+        m = mn;
+        if (lane < D) acc0 = acc0 * c_old + p * vj[lane];
+        if (lane + 32 < D) acc1 = acc1 * c_old + p * vj[lane + 32];
+    }
+
+    if (local_lo > 0 && K > 0) {
+        int mq = cur_mq_kv[b_slot];
+        const int* rrow = route_l2_kv + ((long long)b_slot * T_max + mq) * K;
+        for (int r = 0; r < K; r++) {
+            int mk = rrow[r];
+            if (mk < 0) break;
+            int js = cstart2_kv[(long long)b_slot * T_max + mk];
+            int je = cend2_kv[(long long)b_slot * T_max + mk];
+            if (je > local_lo) je = local_lo;
+            for (int j = js; j < je; j++) {
+                const float* kj = kc_b + (long long)j * d;
+                const float* vj = vc_b + (long long)j * d;
+                float dot = 0.f;
+                if (lane < D) dot += q_sh[lane] * kj[lane];
+                if (lane + 32 < D) dot += q_sh[lane + 32] * kj[lane + 32];
+                float s = warp_sum(dot) * scale;
+                float mn = fmaxf(m, s);
+                float c_old = __expf(m - mn);
+                float p = __expf(s - mn);
+                l = l * c_old + p;
+                m = mn;
+                if (lane < D) acc0 = acc0 * c_old + p * vj[lane];
+                if (lane + 32 < D) acc1 = acc1 * c_old + p * vj[lane + 32];
+            }
+        }
+    }
+
+    float inv_l = 1.f / l;
+    float* ob = o + (long long)idx * d + h * D;
+    if (lane < D) ob[lane] = acc0 * inv_l;
+    if (lane + 32 < D) ob[lane + 32] = acc1 * inv_l;
 }

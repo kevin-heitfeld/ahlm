@@ -74,6 +74,8 @@ pub const Model = struct {
     zs2: Buf,
     dzs2: Buf,
     dh2: Buf,
+    // N48 L2-routed L1 sparse attention table [B, Tc2, K] (allocated only when c.l2_route_k > 0)
+    route_l2: IBuf,
     hf: Buf,
     rf: Buf,
     logits: Buf,
@@ -231,6 +233,7 @@ pub const Model = struct {
             self.zs2 = try a.f32s(N * d);
             self.dzs2 = try a.f32s(N * d);
             self.dh2 = try a.f32s(N * d);
+            self.route_l2 = if (c.l2_route_k > 0) try a.i32s(N * c.l2_route_k) else .{};
         } else {
             self.qr2 = .{};
             self.kr2 = .{};
@@ -243,6 +246,7 @@ pub const Model = struct {
             self.zs2 = .{};
             self.dzs2 = .{};
             self.dh2 = .{};
+            self.route_l2 = .{};
         }
         self.hf = try a.f32s(N * d);
         self.rf = try a.f32s(N);
@@ -508,6 +512,28 @@ pub const Model = struct {
                 try dev.launch(if (c.pool_main) k.pool_rows_fwd else k.gather_rows, grid1(B * Tc2 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.main.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
             }
             try self.main.forward(dev, k, P);
+            if (c.l2_route_k > 0) {
+                const m_last = self.main.acts.len - 1;
+                const a_last = self.main.acts[m_last];
+                const qkv_prev_ptr: u64 = if (m_last > 0) self.main.acts[m_last - 1].qkv.ptr else 0;
+                const lse_prev_ptr: u64 = if (m_last > 0) self.main.acts[m_last - 1].lse.ptr else 0;
+                try dev.launch(k.l2_route_topk, .{ @intCast(Tc2), @intCast(B), 1 }, .{ 32, 1, 1 }, 0, .{
+                    a_last.qkv.ptr, a_last.lse.ptr, qkv_prev_ptr, lse_prev_ptr,
+                    self.cstart2.ptr, self.ccount2.ptr, self.route_l2.ptr,
+                    ci(B), ci(Tc), ci(Tc2), ci(c.n_heads), ci(c.headDim()), d2.windows[0], ci(c.l2_route_k),
+                });
+                d2.sparse = .{
+                    .cid2 = self.cid2,
+                    .cstart2 = self.cstart2,
+                    .ccount = self.ccount,
+                    .ccount2 = self.ccount2,
+                    .route_l2 = self.route_l2,
+                    .Tc2 = Tc2,
+                    .K = c.l2_route_k,
+                };
+            } else {
+                d2.sparse = null;
+            }
             const zhat2 = if (c.hasL2MainCls()) blk_l2cls: {
                 const mh = &self.main_hi.?;
                 const n_str = @min(self.mem_streams, B);
@@ -1015,6 +1041,28 @@ pub const Model = struct {
         if (self.c.hasL2HybridCls()) {
             const d2 = &self.dec2.?;
             const h2 = self.enc2.?.output();
+            if (self.c.l2_route_k > 0) {
+                const m_last = self.main.acts.len - 1;
+                const a_last = self.main.acts[m_last];
+                const qkv_prev_ptr: u64 = if (m_last > 0) self.main.acts[m_last - 1].qkv.ptr else 0;
+                const lse_prev_ptr: u64 = if (m_last > 0) self.main.acts[m_last - 1].lse.ptr else 0;
+                try dev.launch(k.l2_route_topk, .{ @intCast(T_main), 1, 1 }, .{ 32, 1, 1 }, 0, .{
+                    a_last.qkv.ptr, a_last.lse.ptr, qkv_prev_ptr, lse_prev_ptr,
+                    self.cstart2.ptr, self.ccount2.ptr, self.route_l2.ptr,
+                    ci(1), ci(Tc), ci(T_main), ci(self.c.n_heads), ci(self.c.headDim()), d2.windows[0], ci(self.c.l2_route_k),
+                });
+                d2.sparse = .{
+                    .cid2 = self.cid2,
+                    .cstart2 = self.cstart2,
+                    .ccount = self.ccount,
+                    .ccount2 = self.ccount2,
+                    .route_l2 = self.route_l2,
+                    .Tc2 = T_main,
+                    .K = self.c.l2_route_k,
+                };
+            } else {
+                d2.sparse = null;
+            }
             try dev.launch(k.ema_fwd, grid1(d, 128), .{ 128, 1, 1 }, 0, .{ self.main.output().ptr, self.prob2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.zs2.ptr, ci(1), ci(Tc), ci(T_main), ci(d) });
             try dev.launch(k.dechunk_fwd_var, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.zs2.ptr, self.cid2.ptr, self.fm_out.ptr, ci(1), ci(Tc), ci(T_main), ci(d) });
             const tmp1 = try self.gpa.alloc(f32, Tc * d);
@@ -1403,7 +1451,29 @@ pub const Model = struct {
                         h2.ptr, kv.act_seq2.ptr, kv.act_idx2.ptr, kv.act_pos1.ptr, kv.pool_sum2.ptr,
                         kv.pool_cnt2.ptr, gate2_ptr, self.main.input().ptr, ci(n_act2), ci(d), do_pool2,
                     });
+                    if (c.l2_route_k > 0) {
+                        try dev.launch(k.l2_span_step, grid1(n_act2, 64), .{ 64, 1, 1 }, 0, .{
+                            kv.act_seq2.ptr, kv.act_cpos2.ptr, kv.act_pos1.ptr,
+                            kv.cstart2_kv.ptr, kv.cend2_kv.ptr, kv.cur_mq_kv.ptr,
+                            ci(n_act2), ci(kv.T_max),
+                        });
+                    }
                     try self.main.forwardStepVar(dev, k, P, &kv.main, 0, n_act2, kv.act_seq2, kv.act_cpos2, null);
+                    if (c.l2_route_k > 0) {
+                        const m_last = self.main.acts.len - 1;
+                        const qkv_prev_ptr: u64 = if (m_last > 0) self.main.acts[m_last - 1].qkv.ptr else 0;
+                        const kc_prev_ptr: u64 = if (m_last > 0) kv.main.k[m_last - 1].ptr else 0;
+                        try dev.launch(k.l2_route_topk_step, .{ @intCast(n_act2), 1, 1 }, .{ 32, 1, 1 }, 0, .{
+                            self.main.acts[m_last].qkv.ptr, kv.main.k[m_last].ptr,
+                            qkv_prev_ptr,                   kc_prev_ptr,
+                            kv.act_seq2.ptr,                kv.act_cpos2.ptr,
+                            kv.cstart2_kv.ptr,              kv.route_l2_kv.ptr,
+                            ci(n_act2),                     ci(kv.T_max),
+                            ci(c.n_heads),                  ci(c.headDim()),
+                            c.rope_base,                    d2.windows[0],
+                            ci(c.l2_route_k),
+                        });
+                    }
                     const main_out2 = if (c.hasL2MainCls()) blk2: {
                         const mh = &self.main_hi.?;
                         if (use_mem) {
@@ -1487,6 +1557,16 @@ pub const Model = struct {
                     };
                 };
                 const st_kv2: ?[]const Buf = if (c.hasL2HybridCls() and kv.s_topic.len > 0) kv.s_topic else null;
+                if (c.l2_route_k > 0) {
+                    d2.sparse_step = .{
+                        .route_l2_kv = kv.route_l2_kv,
+                        .cstart2_kv = kv.cstart2_kv,
+                        .cend2_kv = kv.cend2_kv,
+                        .cur_mq_kv = kv.cur_mq_kv,
+                        .K = c.l2_route_k,
+                    };
+                }
+                defer d2.sparse_step = null;
                 try d2.forwardStepVar(dev, k, P, &kv.dec2.?, 0, n_act, kv.act_seq, kv.act_cpos, st_kv2);
                 try dev.launch(k.bdet_ema_step, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
                     d2.output().ptr, kv.act_seq.ptr, kv.act_cpos.ptr, kv.act_p.ptr, kv.z_prev.ptr, ci(n_act), ci(d),
@@ -1940,6 +2020,11 @@ pub const KvCache = struct {
     n_act2: IBuf,
     pool_sum2: Buf,
     pool_cnt2: IBuf,
+    // N48 L2-routed L1 sparse attention KV-decode state
+    cstart2_kv: IBuf,
+    cend2_kv: IBuf,
+    route_l2_kv: IBuf,
+    cur_mq_kv: IBuf,
     tok_prev: IBuf,
     pool_sum: Buf,
     pool_cnt: IBuf,
@@ -1998,9 +2083,19 @@ pub const KvCache = struct {
         const n_act2: IBuf = if (has_l2) try arena.i32s(1) else .{};
         const pool_sum2: Buf = if (has_l2) try arena.f32s(B_max * d) else .{};
         const pool_cnt2: IBuf = if (has_l2) try arena.i32s(B_max) else .{};
+        const has_l2r = has_l2 and m.c.l2_route_k > 0;
+        const cstart2_kv: IBuf = if (has_l2r) try arena.i32s(B_max * T_max) else .{};
+        const cend2_kv: IBuf = if (has_l2r) try arena.i32s(B_max * T_max) else .{};
+        const route_l2_kv: IBuf = if (has_l2r) try arena.i32s(B_max * T_max * m.c.l2_route_k) else .{};
+        const cur_mq_kv: IBuf = if (has_l2r) try arena.i32s(B_max) else .{};
         if (has_l2) {
             try dev.zero(f32, pool_sum2);
             try dev.zero(i32, pool_cnt2);
+        }
+        if (has_l2r) {
+            try dev.zero(i32, cstart2_kv);
+            try dev.zero(i32, cend2_kv);
+            try dev.zero(i32, cur_mq_kv);
         }
         const tok_prev = try arena.i32s(B_max);
         try dev.zero(i32, tok_prev);
@@ -2055,6 +2150,10 @@ pub const KvCache = struct {
             .n_act2 = n_act2,
             .pool_sum2 = pool_sum2,
             .pool_cnt2 = pool_cnt2,
+            .cstart2_kv = cstart2_kv,
+            .cend2_kv = cend2_kv,
+            .route_l2_kv = route_l2_kv,
+            .cur_mq_kv = cur_mq_kv,
             .tok_prev = tok_prev,
             .pool_sum = pool_sum,
             .pool_cnt = pool_cnt,
@@ -4005,6 +4104,203 @@ test "B-det N47b: Hybrid L1-CLS (FastMem+SlowMoE in dec2) + L2-Global gradients,
     model.setShape(1, 12);
     model.setMemMode(1, 12, true);
     try model.setBatch(in_h[0..12], tg_h[0..12]);
+    try model.forward(false);
+    try model.commitMem(1);
+
+    model.setShape(B, T);
+    model.setMemMode(1, B * T, false);
+    try model.setBatch(&in_h, &tg_h);
+    try model.forward(false);
+    const ref_logits = try gpa.alloc(f32, N * 256);
+    defer gpa.free(ref_logits);
+    try dev.download(f32, ref_logits, model.logits.slice(0, N * 256));
+
+    var kv = try model.initKvCache(B, T);
+    defer kv.deinit();
+    var step_toks: [B]i32 = undefined;
+    var got_logits: [B * 256]f32 = undefined;
+    for (0..T) |pos| {
+        for (0..B) |b| step_toks[b] = in_h[b * T + pos];
+        try model.forwardDecodeStep(&kv, B, pos, &step_toks, true);
+        try dev.download(f32, &got_logits, model.logits.slice(0, B * 256));
+        for (0..B) |b| {
+            for (0..256) |v| {
+                try testing.expectApproxEqAbs(ref_logits[(b * T + pos) * 256 + v], got_logits[b * 256 + v], 2e-4);
+            }
+        }
+    }
+}
+
+test "B-det N48: L2-Routed L1 Sparse Global Attention gradients, scoped backwardEx, and KvCache decode parity" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const B: usize = 2;
+    const T: usize = 64;
+    const N: usize = B * T;
+    const c: bc.BdetConfig = .{
+        .d_model = 64,
+        .n_heads = 2,
+        .d_ff = 128,
+        .enc_layers = 1,
+        .enc2_layers = 1,
+        .main_layers = 2,
+        .dec2_layers = 2,
+        .dec_layers = 1,
+        .enc_window = 7,
+        .mid_window = 4,
+        .dec2_window = 2,
+        .dec_window = 7,
+        .n_max = 3,
+        .n_max2 = 3,
+        .target_ratio = 2.0,
+        .target_ratio2 = 2.0,
+        .ratio_weight = 0.0,
+        .ratio_weight2 = 0.0,
+        .pool_gate = true,
+        .l1_cls = true,
+        .l2_route_k = 3,
+        .seq_len = T,
+        .mem = .{
+            .heads = 4,
+            .d_k = 16,
+            .d_v = 16,
+            .topk = 2,
+            .layer = 1,
+            .beta_bias_init = -0.5,
+            .balance_weight = 0.0,
+            .write_l1 = 0.0,
+        },
+        .moe = .{
+            .experts = 4,
+            .topk = 2,
+            .d_exp = 32,
+            .balance_weight = 0.0,
+            .topic_ema = 0.1,
+        },
+    };
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+    const p0 = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p0);
+    model.initParams(p0, 4801);
+    for (model.lay.moe) |lp| {
+        for (p0[lp.w2.off..][0..lp.w2.len()], 0..) |*v, idx| {
+            v.* = 0.04 * @sin(@as(f32, @floatFromInt(idx + 1)));
+        }
+    }
+
+    var in_h: [N]i32 = undefined;
+    var tg_h: [N]i32 = undefined;
+    var rng = Rng.init(4802);
+    for (0..B) |b| {
+        in_h[b * T] = @intCast(@import("config.zig").bos);
+        for (0..T) |t_i| {
+            const ch: i32 = @intCast(32 + (rng.next() % 90));
+            tg_h[b * T + t_i] = ch;
+            if (t_i + 1 < T) in_h[b * T + t_i + 1] = ch;
+        }
+    }
+
+    // 1. Forward + verify L2 routing actually selected non-empty earlier L2 chunks outside dec2_window
+    try model.setParams(p0);
+    try model.resetMem();
+    model.setShape(B, T);
+    model.setMemMode(B, T, true);
+    try model.setBatch(&in_h, &tg_h);
+    try model.forward(true);
+    try testing.expect(model.Tc >= 12 and model.Tc2 >= 4);
+    const route_h = try gpa.alloc(i32, B * model.Tc2 * c.l2_route_k);
+    defer gpa.free(route_h);
+    try dev.download(i32, route_h, model.route_l2.slice(0, route_h.len));
+    var n_routed: usize = 0;
+    for (route_h) |v| {
+        if (v >= 0) n_routed += 1;
+    }
+    try testing.expect(n_routed >= 6);
+
+    // 2. Full backward + scoped backwardEx(.main_moe) exact parity
+    try model.backward();
+    const g = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g);
+    try model.getGrads(g);
+
+    const g_moe = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g_moe);
+    try model.resetMem();
+    try model.forward(true);
+    try model.backwardEx(.main_moe, false);
+    try model.getGrads(g_moe);
+    for (model.lay.moe) |lp| {
+        inline for (.{ lp.w1, lp.w2 }) |ten| {
+            for (g[ten.off..][0..ten.len()], g_moe[ten.off..][0..ten.len()]) |a, b| {
+                try testing.expectApproxEqAbs(a, b, 5e-5);
+            }
+        }
+    }
+
+    // 3. Finite-difference gradient check specifically covering dec2 sparse attention (wqkv, wo), FastMem, and SlowMoE
+    const p_tmp = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p_tmp);
+    const losses = try gpa.alloc(f32, N);
+    defer gpa.free(losses);
+    const eps_fd: f32 = 2e-4;
+    const tensors_to_check = [_]Tensor{
+        model.lay.dec2[0].wqkv,
+        model.lay.dec2[0].wo,
+        model.lay.dec2[1].wqkv,
+        model.lay.dec2[1].wo,
+        model.lay.mem.wk,
+        model.lay.moe[0].w1,
+        model.lay.moe[1].w2,
+    };
+    var n_nonzero: usize = 0;
+    for (tensors_to_check, 0..) |ten, ti| {
+        var best_off = ten.off;
+        var best_abs: f32 = -1.0;
+        for (0..ten.len()) |j| {
+            const av = @abs(g[ten.off + j]);
+            if (av > best_abs) {
+                best_abs = av;
+                best_off = ten.off + j;
+            }
+        }
+        @memcpy(p_tmp, p0);
+        p_tmp[best_off] = p0[best_off] + eps_fd;
+        try model.setParams(p_tmp);
+        try model.resetMem();
+        try model.forward(false);
+        try model.getLosses(losses);
+        var lp_sum: f64 = 0;
+        for (losses) |v| lp_sum += v;
+        lp_sum /= @as(f64, @floatFromInt(N));
+
+        p_tmp[best_off] = p0[best_off] - eps_fd;
+        try model.setParams(p_tmp);
+        try model.resetMem();
+        try model.forward(false);
+        try model.getLosses(losses);
+        var lm_sum: f64 = 0;
+        for (losses) |v| lm_sum += v;
+        lm_sum /= @as(f64, @floatFromInt(N));
+
+        const fd: f64 = (lp_sum - lm_sum) / (2.0 * @as(f64, eps_fd));
+        if (@abs(fd) > 1e-5) n_nonzero += 1;
+        if (@abs(fd - @as(f64, g[best_off])) > 2e-3 * @max(@as(f64, 1.0), @abs(fd))) {
+            std.debug.print("N48 FD mismatch tensor[{d}] off={d}: fd={d:.8} g={d:.8}\n", .{ ti, best_off - ten.off, fd, g[best_off] });
+        }
+        try testing.expectApproxEqAbs(fd, @as(f64, g[best_off]), 2e-3 * @max(@as(f64, 1.0), @abs(fd)));
+    }
+    try testing.expect(n_nonzero >= 6);
+
+    // 4. Bit-exact KvCache forwardDecodeStep parity (l2_route_topk_step + sparse_attn_decode_step_var)
+    try model.setParams(p0);
+    try model.resetMem();
+    model.setShape(1, 16);
+    model.setMemMode(1, 16, true);
+    try model.setBatch(in_h[0..16], tg_h[0..16]);
     try model.forward(false);
     try model.commitMem(1);
 

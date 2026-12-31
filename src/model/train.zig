@@ -1121,9 +1121,13 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
     } else {
         const c = cfg;
         if (c.hasLevel2()) {
-            try log.print("model: B-det (L=2{s}{s}), d={d} H={d} ff={d} layers {d}/{d}/{d}/{d}/{d} (enc1/enc2/main/dec2/dec1), windows {d}/{d}/{d}, n_max {d}/{d}, target {d}x{d} (w {d}/{d}), {d} params", .{
+            try log.print("model: B-det (L=2{s}{s}{s}", .{
                 if (c.pool_gate) ", pool-gate" else if (c.pool_main) ", pool" else "",
                 if (c.hasL2HybridCls()) ", L1-CLS" else "",
+                if (c.l2_route_k > 0) ", L2-route" else "",
+            });
+            if (c.l2_route_k > 0) try log.print(" K={d}", .{c.l2_route_k});
+            try log.print("), d={d} H={d} ff={d} layers {d}/{d}/{d}/{d}/{d} (enc1/enc2/main/dec2/dec1), windows {d}/{d}/{d}, n_max {d}/{d}, target {d}x{d} (w {d}/{d}), {d} params", .{
                 c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.enc2_layers, c.main_layers, c.dec2_layers, c.dec_layers,
                 c.enc_window, c.mid_window, c.dec_window, c.n_max, c.n_max2, c.target_ratio, c.target_ratio2, c.ratio_weight, c.ratio_weight2, n_params,
             });
@@ -1913,6 +1917,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         if (c.hasLevel2()) try j.fieldFloat("ratio_weight2", c.ratio_weight2);
         if (c.pool_main) try j.fieldBool("pool_main", true);
         if (c.l1_cls) try j.fieldBool("l1_cls", true);
+        if (c.l2_route_k > 0) try j.fieldInt("l2_route_k", c.l2_route_k);
         if (c.pool_gate) {
             try j.fieldBool("pool_gate", true);
             if (try model.poolGateStats()) |pg| {

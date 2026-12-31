@@ -75,6 +75,10 @@ pub const BdetConfig = struct {
     /// attaches to `dec2` layers (also L1!), and `main` provides global attention at L2 phrases —
     /// avoiding the L2 entity-copying bottleneck while keeping L2 global context cheap at 16–32 KiB.
     l1_cls: bool = false,
+    /// N48 L2-Routed L1 Sparse Global Attention (`0` = disabled; `1..32`, e.g. `16`):
+    /// uses `main`'s global L2 attention weights to select the top-`l2_route_k` earlier L2 phrases per
+    /// L2 position, and lets `dec2` attend directly to their verbatim L1 word chunks outside `dec2_window`.
+    l2_route_k: u32 = 0,
     /// Optional persistent fast-memory layer inserted inside the chunk-level `main` stack (N4).
     mem: fastmem.MemConfig = .{},
     /// Optional sparse routed residual FFN experts attached to `main_hi` (or `dec2` when `l1_cls`) strictly above FastMem (N7).
@@ -113,7 +117,10 @@ pub const BdetConfig = struct {
         if (!ok) return error.InvalidConfig;
         if (c.hasLevel2()) {
             if (c.enc2_layers == 0 or c.dec2_layers == 0 or c.n_max2 < 1 or c.target_ratio2 <= 1) return error.InvalidConfig;
+        } else if (c.l2_route_k > 0) {
+            return error.InvalidConfig;
         }
+        if (c.l2_route_k > 32) return error.InvalidConfig;
         try c.aux.validate();
         try c.mem.validate();
         try c.moe.validate();
@@ -306,10 +313,15 @@ pub fn forwardFlopsPerByte2(c: BdetConfig, bytes_per_chunk: f64, chunks1_per_chu
     if (c.hasLevel2()) {
         const Tc2 = Tc1 / chunks1_per_chunk2;
         const w_d2: f64 = @floatFromInt(c.effectiveDec2Window());
+        const d2_local = @min(w_d2 + 1, Tc1 / 2);
+        const d2_sparse = if (c.l2_route_k > 0)
+            @min(@as(f64, @floatFromInt(c.l2_route_k)) * chunks1_per_chunk2, @max(0.0, Tc1 / 2 - d2_local))
+        else
+            0.0;
         const local2 = (@as(f64, @floatFromInt(c.enc2_layers)) *
             (layer_mat + 4 * d * @min(@as(f64, @floatFromInt(c.mid_window)) + 1, Tc1 / 2)) +
             @as(f64, @floatFromInt(c.dec2_layers)) *
-                (layer_mat + 4 * d * @min(w_d2 + 1, Tc1 / 2))) / bytes_per_chunk;
+                (layer_mat + 4 * d * (d2_local + d2_sparse))) / bytes_per_chunk;
         const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc2 + 1) / 2) / (bytes_per_chunk * chunks1_per_chunk2);
         const mem_div = if (c.hasL2MainCls()) (bytes_per_chunk * chunks1_per_chunk2) else bytes_per_chunk;
         const mem_f = c.mem.flopsPerByte(c.d_model) / mem_div;

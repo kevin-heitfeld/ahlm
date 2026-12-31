@@ -222,6 +222,13 @@ pub const Kernels = struct {
     moe_decode_w2_combine_f16: Kernel,
     moe_decode_w1_gelu_f32: Kernel,
     moe_decode_w2_combine_f32: Kernel,
+    // N48 L2-Routed L1 Sparse Global Attention
+    l2_route_topk: Kernel,
+    l2_span_step: Kernel,
+    l2_route_topk_step: Kernel,
+    sparse_attn_fwd: Kernel,
+    sparse_attn_bwd_routed: Kernel,
+    sparse_attn_decode_step_var: Kernel,
 
     pub fn load(dev: *Device, head_dim: u32) !Kernels {
         const m = try dev.compile("models", kernels_src);
