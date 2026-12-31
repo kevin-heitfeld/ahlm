@@ -156,6 +156,7 @@ pub const Model = struct {
     step: u64 = 0,
     // per-step host state
     sched: hc.Schedule = .{},
+    eff_rate_mu: f32 = 0,
     noise_mode: NoiseMode = .sample,
     /// Oracle segmentation (diagnostic): the posterior boundaries are the uploaded ends.
     use_fixed: bool = false,
@@ -187,6 +188,7 @@ pub const Model = struct {
         self.mem_bypass = false;
         self.step = 0;
         self.sched = .{};
+        self.eff_rate_mu = 0;
         self.noise_mode = .sample;
         self.use_fixed = false;
         self.use_override_z = false;
@@ -788,7 +790,15 @@ pub const Model = struct {
         try dev.launch(k.gelu_fwd, grid1(((N * dh) >> 2) + ((N * dh) & 3), 256), .{ 256, 1, 1 }, 0, .{ self.ha.ptr, self.hg.ptr, @as(i64, @intCast(N * dh)) });
         try dev.gemm(false, false, N, 1, dh, 1, self.hg, t(P, lay.w_h2), 0, self.lp_raw);
         const bscale: f32 = if (want_grad) self.sched.beta_m / nf else 0;
-        const rscale: f32 = if (want_grad) self.sched.rate_mu / nf else 0;
+        var eff_mu: f32 = self.sched.rate_mu;
+        if (want_grad and !self.sched.freeze_boundaries and self.sched.rate_weight > 0 and self.sched.target_rate > 0 and self.sched.target_rate < 1) {
+            const g_rate = try self.expectedRate();
+            const r_star: f64 = self.sched.target_rate;
+            const mu_p = @as(f64, self.sched.rate_weight) * (g_rate - r_star) / (r_star * (1.0 - r_star));
+            eff_mu = std.math.clamp(@as(f32, @floatCast(@as(f64, self.sched.rate_mu) + mu_p)), -2.0, 2.0);
+        }
+        self.eff_rate_mu = eff_mu;
+        const rscale: f32 = if (want_grad) eff_mu / nf else 0;
         const sampled_kl: c_int = if (c.pool_z) 1 else 0;
         try dev.launch(k.hpgm_boundary, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
             self.lq.ptr,  self.lp_raw.ptr, t(P, lay.b_p).ptr, self.cnt.ptr, self.valid.ptr, self.mend.ptr,
@@ -906,13 +916,13 @@ pub const Model = struct {
                 const s = self.sched;
                 const sf_fb: f32 = if (s.sf_no_fb_tax) 0.0 else s.free_bits;
                 try dev.launch(k.hpgm_train_cost, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
-                    self.loss_tok.ptr, self.klb.ptr, self.kl.ptr, self.lq.ptr, self.start.ptr, self.valid.ptr,
-                    s.beta_m,          s.beta_z,     sf_fb,       s.rate_mu,   self.sf_cost.ptr, ci(N),
+                    self.loss_tok.ptr, self.klb.ptr, self.kl.ptr, self.lq.ptr,      self.start.ptr, self.valid.ptr,
+                    s.beta_m,          s.beta_z,     sf_fb,       self.eff_rate_mu, self.sf_cost.ptr, ci(N),
                 });
                 try dev.launch(k.hpgm_sf_reward, grid1(N, 256), .{ 256, 1, 1 }, 0, .{
-                    self.sf_cost.ptr, self.lq.ptr,  self.mend.ptr, self.valid.ptr, self.cstart.ptr, self.kid.ptr,
-                    s.beta_m,         s.rate_mu,    @as(c_int, if (c.pool_z) 1 else 0),
-                    self.sf_r.ptr,    ci(B),        ci(T),         ci(s.sf_horizon),
+                    self.sf_cost.ptr, self.lq.ptr,      self.mend.ptr, self.valid.ptr, self.cstart.ptr, self.kid.ptr,
+                    s.beta_m,         self.eff_rate_mu, @as(c_int, if (c.pool_z) 1 else 0),
+                    self.sf_r.ptr,    ci(B),            ci(T),         ci(s.sf_horizon),
                 });
                 try dev.launch(k.hpgm_sf_baseline, .{ c.n_max, 1, 1 }, .{ 256, 1, 1 }, 0, .{ self.sf_r.ptr, self.cnt.ptr, self.valid.ptr, self.sf_base.ptr, ci(N) });
                 try dev.launch(k.hpgm_sf_apply, grid1(N, 256), .{ 256, 1, 1 }, 0, .{ self.sf_r.ptr, self.sf_base.ptr, self.lq.ptr, self.mend.ptr, self.cnt.ptr, self.valid.ptr, 1.0 / nf, self.dlq.ptr, ci(N) });
@@ -2321,4 +2331,108 @@ test "HPGM GPU N47: discrete z_cat + FastMem + SlowMoE gradients, setShape/commi
             }
         }
     }
+}
+
+test "HPGM GPU N47b: smooth quadratic rate_weight gradient matches finite differences" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const B: usize = 2;
+    const T: usize = 16;
+    const N = B * T;
+    const dz: usize = 4;
+    const c: hc.HpgmConfig = .{
+        .d_model = 64,
+        .n_heads = 2,
+        .d_ff = 128,
+        .enc_layers = 1,
+        .post_layers = 1,
+        .main_layers = 1,
+        .dec_layers = 1,
+        .enc_window = 7,
+        .post_window = 7,
+        .dec_window = 7,
+        .d_z = dz,
+        .z_cat = false,
+        .d_hazard = 32,
+        .n_max = 6,
+        .lookahead = 1,
+        .z_lookahead = 2,
+        .seq_len = T,
+    };
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+
+    const p0 = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p0);
+    model.initParams(p0, 4710);
+
+    var inputs: [N]i32 = undefined;
+    var targets: [N]i32 = undefined;
+    var rng = Rng.init(4711);
+    for (0..B) |b| {
+        inputs[b * T] = 256;
+        for (0..T) |t_i| {
+            const ch: i32 = @intCast(32 + rng.below(40));
+            targets[b * T + t_i] = ch;
+            if (t_i + 1 < T) inputs[b * T + t_i + 1] = ch;
+        }
+    }
+    var logi: [N]f32 = undefined;
+    var eps: [N * dz]f32 = undefined;
+    for (&logi) |*x| x.* = @floatCast(rng.uniform() * 2.0 - 1.0);
+    for (&eps) |*x| x.* = @floatCast(rng.uniform() * 0.5 - 0.25);
+
+    const target_r: f32 = 0.20;
+    const rate_w: f32 = 0.5;
+    // Isolate the smooth quadratic rate loss on b_q (beta_m = 0, sf_horizon = 16 -> only rate term moves b_q with fixed hard boundaries?
+    // Even cleaner: set beta_m = 0, beta_z = 0, and use ST with fixed hard segmentation — wait: just compare analytical grad with rate_w=0.5 minus rate_w=0.0 against finite diff of 0.5 * rate_w * (G - target_r)^2 / (target_r*(1-target_r))!)
+    try model.setParams(p0);
+    try model.setBatch(&inputs, &targets);
+    try model.setNoise(&logi, &eps);
+
+    model.setSchedule(.{ .beta_m = 1.0, .beta_z = 1.0, .tau = 0.7, .sf_horizon = 0, .target_rate = target_r, .rate_weight = 0.0 });
+    try model.forward(true);
+    try model.backward();
+    const g0 = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g0);
+    try model.getGrads(g0);
+
+    model.setSchedule(.{ .beta_m = 1.0, .beta_z = 1.0, .tau = 0.7, .sf_horizon = 0, .target_rate = target_r, .rate_weight = rate_w });
+    try model.forward(true);
+    try model.backward();
+    const g1 = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g1);
+    try model.getGrads(g1);
+    try testing.expect(@abs(model.eff_rate_mu) > 1e-4);
+
+    // Analytical difference g1 - g0 on b_q must equal exact finite-difference derivative of L_rate(G) w.r.t. b_q!
+    const p_tmp = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p_tmp);
+    const eps_fd: f32 = 1e-3;
+    const denom: f64 = @as(f64, target_r) * (1.0 - @as(f64, target_r));
+    var checked: usize = 0;
+    for (0..c.n_max - 1) |ci_i| {
+        const off = model.lay.b_q.off + ci_i;
+        @memcpy(p_tmp, p0);
+        p_tmp[off] = p0[off] + eps_fd;
+        try model.setParams(p_tmp);
+        try model.forward(false);
+        const gp = try model.expectedRate();
+        const lp = 0.5 * @as(f64, rate_w) * (gp - target_r) * (gp - target_r) / denom;
+
+        p_tmp[off] = p0[off] - eps_fd;
+        try model.setParams(p_tmp);
+        try model.forward(false);
+        const gm = try model.expectedRate();
+        const lm = 0.5 * @as(f64, rate_w) * (gm - target_r) * (gm - target_r) / denom;
+
+        const fd = (lp - lm) / (2.0 * @as(f64, eps_fd));
+        const ana: f64 = @as(f64, g1[off] - g0[off]);
+        try testing.expectApproxEqAbs(fd, ana, 2e-3 * @max(@as(f64, 1.0), @abs(fd)));
+        if (@abs(fd) > 1e-4) checked += 1;
+    }
+    try testing.expect(checked >= 2);
 }

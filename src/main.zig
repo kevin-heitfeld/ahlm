@@ -210,6 +210,7 @@ const usage =
     \\         --strict (B-strict: the main network sees the past only through the latents)
     \\         --pool-main (v0.2 Section 2.5: segment-pooled encoder summary into the main network)
     \\         --pool-gate (B-det N45b: learned per-channel sigmoid gate blending pooled summary and boundary state)
+    \\         --l1-cls (B-det N47b: place FastMem+SlowMoE at L1 dec2 while keeping L2 global attention in main)
     \\         --pool-z (v0.2 Eq. 7 & Section 3.2: segment-pooled q(z) with sampled boundary log-ratio)
     \\         --dec-window W (decoder window, default: --window)
     \\         --no-dec-bytes (decoder input without byte content: bytes of a segment are
@@ -222,7 +223,7 @@ const usage =
     \\           e.g. from `entropy`: unsupervised warm start with --oracle-until F)
     \\         --release-over R (with --oracle-until F: move q from the oracle to its own logits
     \\           linearly over the fraction R of the steps after F, instead of at once)
-    \\         --target-rate R (segment ends per byte, signed rate constraint, 0 = off) --rate-lr X (0.02)
+    \\         --target-rate R (segment ends per byte, signed rate constraint, 0 = off) --rate-lr X (0.02) --rate-weight W (N47b smooth quadratic penalty, 0 = off)
     \\
 ;
 
@@ -310,9 +311,11 @@ const Args = struct {
     strict: bool = false,
     pool_main: bool = false,
     pool_gate: bool = false,
+    l1_cls: bool = false,
     pool_z: bool = false,
     target_rate: f32 = 0,
     rate_lr: f32 = 0.02,
+    rate_weight: f32 = 0,
     dec_segment: ?u32 = null,
     dec_window: ?u32 = null,
     dec_bytes: bool = true,
@@ -563,6 +566,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         if (std.mem.eql(u8, opt, "--pool-gate")) {
             a.pool_gate = true;
+            continue;
+        }
+        if (std.mem.eql(u8, opt, "--l1-cls")) {
+            a.l1_cls = true;
             continue;
         }
         if (std.mem.eql(u8, opt, "--pool-z")) {
@@ -897,6 +904,8 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
             a.target_rate = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--rate-lr")) {
             a.rate_lr = try parseFloat(opt, val);
+        } else if (std.mem.eql(u8, opt, "--rate-weight")) {
+            a.rate_weight = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--boundary-freeze")) {
             a.boundary_freeze = try parseFloat(opt, val);
         } else if (std.mem.eql(u8, opt, "--contexts")) {
@@ -1391,6 +1400,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .ratio_weight2 = args.ratio_weight2,
                 .pool_main = args.pool_main,
                 .pool_gate = args.pool_gate,
+                .l1_cls = args.l1_cls,
                 .aux = aux_cfg,
                 .mem = mem_cfg,
                 .moe = .{
@@ -1479,6 +1489,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .boundary_freeze = args.boundary_freeze,
                 .target_rate = args.target_rate,
                 .rate_lr = args.rate_lr,
+                .rate_weight = args.rate_weight,
                 .oracle_level = args.oracle_level,
                 .oracle_until = args.oracle_until,
                 .ends_from = args.ends_from,

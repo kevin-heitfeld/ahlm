@@ -153,6 +153,12 @@ pub const Schedule = struct {
     /// Multiplier of the segment-rate term mu * (1/N) sum_{t free} q(m_t = 1) added to the
     /// training loss (0 = off). The trainer adapts it by dual ascent towards a target rate.
     rate_mu: f32 = 0,
+    /// N47b smooth quadratic target-rate penalty: adds
+    ///   `0.5 * rate_weight * (G - target_rate)^2 / (target_rate * (1 - target_rate))`
+    /// where `G` is the batch expected boundary rate (`expectedRate()`). Provides an instantaneous,
+    /// bounded, zero-windup proportional restoring force on `lq` (eliminating dual-ascent limit cycles).
+    target_rate: f32 = 0,
+    rate_weight: f32 = 0,
     /// Warm start: no gradient into the posterior boundary logits (they stay at their initial
     /// near-constant rate) while the rest of the model adapts.
     freeze_boundaries: bool = false,

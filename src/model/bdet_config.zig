@@ -70,20 +70,30 @@ pub const BdetConfig = struct {
     /// Auxiliary latent prediction (Architecture A / C probes, auxpred.zig): the main network
     /// output of chunk j predicts the main network input of chunk j + k.
     aux: auxmod.AuxConfig = .{},
+    /// N47b Hybrid L1-CLS + L2-Global placement: when L2 hierarchy, FastMem, and SlowMoE are all
+    /// enabled and `l1_cls` is true, `FastMem` sits at L1 word granularity (before `dec2`), `SlowMoE`
+    /// attaches to `dec2` layers (also L1!), and `main` provides global attention at L2 phrases —
+    /// avoiding the L2 entity-copying bottleneck while keeping L2 global context cheap at 16–32 KiB.
+    l1_cls: bool = false,
     /// Optional persistent fast-memory layer inserted inside the chunk-level `main` stack (N4).
     mem: fastmem.MemConfig = .{},
-    /// Optional sparse routed residual FFN experts attached to `main_hi` layers strictly above FastMem (N7).
+    /// Optional sparse routed residual FFN experts attached to `main_hi` (or `dec2` when `l1_cls`) strictly above FastMem (N7).
     moe: slowmoe.MoeConfig = .{},
 
     pub fn hasLevel2(c: BdetConfig) bool {
         return c.enc2_layers > 0 or c.dec2_layers > 0;
     }
 
-    /// N47 Unified L2 Phrase-Level CLS: when both L2 hierarchy and SlowMoE are enabled,
+    /// N47b Hybrid L1-CLS + L2-Global: L2 global attention in `main`, L1 `FastMem` before `dec2`, L1 `SlowMoE` in `dec2`.
+    pub fn hasL2HybridCls(c: BdetConfig) bool {
+        return c.hasLevel2() and c.mem.enabled() and c.moe.enabled() and c.l1_cls;
+    }
+
+    /// N47 Unified L2 Phrase-Level CLS: when both L2 hierarchy and SlowMoE are enabled (without `l1_cls`),
     /// FastMem + SlowMoE sit inside the L2 `main` trunk (`main_lo -> FastMem -> main_hi(+SlowMoE)`),
     /// preserving N42's L1-FastMem placement when `hasLevel2() and !moe.enabled()`.
     pub fn hasL2MainCls(c: BdetConfig) bool {
-        return c.hasLevel2() and c.mem.enabled() and c.moe.enabled();
+        return c.hasLevel2() and c.mem.enabled() and c.moe.enabled() and !c.l1_cls;
     }
 
     pub fn effectiveDec2Window(c: BdetConfig) u32 {
@@ -107,12 +117,13 @@ pub const BdetConfig = struct {
         try c.aux.validate();
         try c.mem.validate();
         try c.moe.validate();
-        if (c.mem.enabled() and (!c.hasLevel2() or c.moe.enabled())) {
+        if (c.mem.enabled() and (!c.hasLevel2() or c.hasL2MainCls())) {
             const mid = c.mem.insertAfter(c.main_layers);
             if (mid == 0 or mid > c.main_layers) return error.InvalidConfig;
         }
         if (c.moe.enabled()) {
-            if (!c.mem.enabled() or c.mem.insertAfter(c.main_layers) >= c.main_layers) return error.InvalidConfig;
+            if (!c.mem.enabled()) return error.InvalidConfig;
+            if (!c.hasL2HybridCls() and c.mem.insertAfter(c.main_layers) >= c.main_layers) return error.InvalidConfig;
         }
     }
 };
@@ -214,7 +225,7 @@ pub const Layout = struct {
             }
         }.add);
         self.moe_off = off;
-        const n_hi: usize = if (c.moe.enabled()) c.main_layers - c.mem.insertAfter(c.main_layers) else 0;
+        const n_hi: usize = if (!c.moe.enabled()) 0 else if (c.hasL2HybridCls()) c.dec2_layers else c.main_layers - c.mem.insertAfter(c.main_layers);
         self.moe = try slowmoe.initLayout(gpa, &off, &list, n_hi, d, c.moe);
         errdefer if (self.moe.len > 0) gpa.free(self.moe);
         self.aux_off = off;
@@ -302,8 +313,10 @@ pub fn forwardFlopsPerByte2(c: BdetConfig, bytes_per_chunk: f64, chunks1_per_chu
         const main = @as(f64, @floatFromInt(c.main_layers)) * (layer_mat + 4 * d * (Tc2 + 1) / 2) / (bytes_per_chunk * chunks1_per_chunk2);
         const mem_div = if (c.hasL2MainCls()) (bytes_per_chunk * chunks1_per_chunk2) else bytes_per_chunk;
         const mem_f = c.mem.flopsPerByte(c.d_model) / mem_div;
-        const n_hi: f64 = if (c.moe.enabled()) @floatFromInt(c.main_layers - c.mem.insertAfter(c.main_layers)) else 0;
-        const moe_f = n_hi * c.moe.flopsPerChunk(c.d_model) / (bytes_per_chunk * chunks1_per_chunk2);
+        const moe_f: f64 = if (!c.moe.enabled()) 0 else if (c.hasL2HybridCls())
+            @as(f64, @floatFromInt(c.dec2_layers)) * c.moe.flopsPerChunk(c.d_model) / bytes_per_chunk
+        else
+            @as(f64, @floatFromInt(c.main_layers - c.mem.insertAfter(c.main_layers))) * c.moe.flopsPerChunk(c.d_model) / (bytes_per_chunk * chunks1_per_chunk2);
         const route2 = (2 * 2 * d * d) / bytes_per_chunk;
         return local1 + local2 + main + mem_f + moe_f + route2 + 2 * 2 * d * d + 2 * d * 256;
     }

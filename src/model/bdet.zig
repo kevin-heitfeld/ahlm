@@ -163,20 +163,24 @@ pub const Model = struct {
         errdefer self.enc.deinit(gpa);
         if (c.hasLevel2()) {
             self.enc2 = try stackmod.Stack.init(gpa, a, dims, self.lay.enc2, w_mid[0..c.enc2_layers]);
-            self.dec2 = try stackmod.Stack.init(gpa, a, dims, self.lay.dec2, w_dec2[0..c.dec2_layers]);
+            var dims_d2 = dims;
+            dims_d2.has_moe = c.hasL2HybridCls();
+            self.dec2 = try stackmod.Stack.init(gpa, a, dims_d2, self.lay.dec2, w_dec2[0..c.dec2_layers]);
         } else {
             self.enc2 = null;
             self.dec2 = null;
         }
         errdefer if (self.enc2) |*e2| e2.deinit(gpa);
         errdefer if (self.dec2) |*d2| d2.deinit(gpa);
-        if (c.mem.enabled() and c.hasLevel2() and !c.moe.enabled()) {
-            // N42 Hybrid L1+L2 B-det: global attention at L2 (`main`) + O(Tc1) L1 associative FastMem before `dec2`.
+        if (c.mem.enabled() and c.hasLevel2() and !c.hasL2MainCls()) {
+            // N42 / N47b Hybrid L1-CLS + L2-Global B-det:
+            // Global attention at L2 (`main`), O(Tc1) L1 associative FastMem before `dec2`,
+            // and (when `l1_cls`) L1 SlowMoE inside `dec2` — word-level exact entity memory + L2 global context.
             self.main = try stackmod.Stack.init(gpa, a, dims, self.lay.main, w_main[0..c.main_layers]);
             self.main_hi = null;
             self.fm_out = try a.f32s(N * d);
             self.fm = try fastmem.FastMem.init(a, dev, c.mem, d, N, max_b_alloc, self.lay.mem);
-            self.moe = null;
+            self.moe = if (c.moe.enabled()) try slowmoe.SlowMoE.init(gpa, a, dev, c.moe, d, N, self.lay.moe) else null;
         } else if (c.mem.enabled()) {
             // L1 CLS OR N47 Unified L2 Phrase-Level CLS (`main_lo -> FastMem -> main_hi(+SlowMoE)`).
             const mid = c.mem.insertAfter(c.main_layers);
@@ -546,10 +550,36 @@ pub const Model = struct {
                 const n_str = @min(self.mem_streams, B);
                 std.debug.assert(B % n_str == 0);
                 const l_seq_c = (B / n_str) * Tc;
-                try self.fm.forwardMasked(dev, k, P, self.fm_out, d2.input(), n_str, l_seq_c, c.eps, self.mem_write, want_grad, self.ccount.ptr, Tc, chunks);
+                if (self.mem_bypass) {
+                    try dev.copy(f32, d2.input().slice(0, N1 * d), self.fm_out.slice(0, N1 * d));
+                } else {
+                    try self.fm.forwardMasked(dev, k, P, self.fm_out, d2.input(), n_str, l_seq_c, c.eps, self.mem_write, want_grad, self.ccount.ptr, Tc, chunks);
+                }
             } else {
                 try dev.launch(k.dechunk_fwd_var, grid1(N1 * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.zs2.ptr, self.cid2.ptr, d2.input().ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
             }
+            if (c.hasL2HybridCls()) {
+                d2.dims.ccount_ptr = self.ccount.ptr;
+                d2.dims.n_valid = chunks;
+                d2.dims.want_grad = want_grad;
+                d2.moe = if (self.moe) |*mo| mo else null;
+                if (self.moe) |*mo| if (mo.addon) |ad| {
+                    if (ad.active and ad.n_claimed > 0 and ad.c.sig_power > 0.0) {
+                        try dev.launch(k.addon_byte_sig_chunks, .{ @intCast(B), 1, 1 }, .{ 16, 1, 1 }, 0, .{
+                            self.inputs.ptr, self.cstart.ptr, self.ccount.ptr, ad.sig_cur_d.ptr,
+                            ci(B),           ci(T),           ci(Tc),          addonmod.sig_ema,
+                        });
+                        ad.sig_ready = true;
+                    } else {
+                        ad.sig_ready = false;
+                    }
+                };
+            }
+            defer if (c.hasL2HybridCls()) {
+                if (self.moe) |*mo| if (mo.addon) |ad| {
+                    ad.sig_ready = false;
+                };
+            };
             try d2.forward(dev, k, P);
             break :blk_l2 d2.output();
         } else blk_l1: {
@@ -649,7 +679,7 @@ pub const Model = struct {
         const rms_blocks: u32 = @intCast(@min((N + 7) / 8, @as(usize, dev.sm_count) * 8));
         const rms_shared: u32 = @intCast(8 * d * @sizeOf(f32));
         const h = self.enc.output();
-        const scoped_hi = (scope == .main_moe or scope == .addon_only) and c.mem.enabled() and self.main_hi != null;
+        const scoped_hi = (scope == .main_moe or scope == .addon_only) and c.mem.enabled() and (self.main_hi != null or c.hasL2HybridCls());
 
         if (!scoped_hi) {
             try dev.zero(f32, G);
@@ -697,12 +727,22 @@ pub const Model = struct {
             const e2 = &self.enc2.?;
             const d2 = &self.dec2.?;
             const h2 = e2.output();
-            if (scoped_hi) {
-                try d2.backwardEx(dev, k, P, G, self.ws, dmain, true, false, false, true, false);
-            } else {
+            if (c.hasL2HybridCls()) {
+                d2.moe = if (self.moe) |*mo| mo else null;
+                if (scoped_hi) {
+                    try d2.backwardEx(dev, k, P, G, self.ws, dmain, true, scope == .addon_only, true, scope == .main_moe and allow_wrt, true);
+                    return;
+                }
                 try d2.backward(dev, k, P, G, self.ws, dmain);
+                if (!self.mem_bypass) try self.fm.backward(dev, k, P, G, self.fm_out, dmain);
+            } else {
+                if (scoped_hi) {
+                    try d2.backwardEx(dev, k, P, G, self.ws, dmain, true, false, false, true, false);
+                } else {
+                    try d2.backward(dev, k, P, G, self.ws, dmain);
+                }
+                if (c.mem.enabled() and !c.hasL2MainCls() and !self.mem_bypass) try self.fm.backward(dev, k, P, G, self.fm_out, dmain);
             }
-            if (c.mem.enabled() and !c.hasL2MainCls()) try self.fm.backward(dev, k, P, G, self.fm_out, dmain);
             try dev.zero(f32, self.dprob2.slice(0, N1));
             try dev.zero(f32, self.dzs2.slice(0, B * Tc2 * d));
             try dev.launch(k.dechunk_bwd_var, grid1(N1 * 32, 256), .{ 256, 1, 1 }, 0, .{ dmain.ptr, self.zs2.ptr, self.cid2.ptr, self.bnd2.ptr, self.dzs2.ptr, self.dprob2.ptr, ci(B), ci(Tc), ci(Tc2), ci(d) });
@@ -904,7 +944,7 @@ pub const Model = struct {
     ///   - `embed_mode == 2` (`lo_hi`) : concatenation `[main_lo_mean, main_hi_mean]` (`2 * d_model`)
     pub fn extractEmbedMode(self: *Model, body_bytes: []const u8, embed_mode: u8, out_embed: []f32) !void {
         const d: usize = self.c.d_model;
-        const need_hi = (embed_mode == 1 or embed_mode == 2) and self.main_hi != null and self.c.mem.enabled();
+        const need_hi = (embed_mode == 1 or embed_mode == 2) and (self.main_hi != null or self.c.hasL2HybridCls()) and self.c.mem.enabled();
         const want_len: usize = if (embed_mode == 2 and need_hi) 2 * d else d;
         std.debug.assert(out_embed.len == want_len);
         @memset(out_embed, 0);
@@ -972,6 +1012,47 @@ pub const Model = struct {
         }
         try self.main.forward(dev, k, P);
 
+        if (self.c.hasL2HybridCls()) {
+            const d2 = &self.dec2.?;
+            const h2 = self.enc2.?.output();
+            try dev.launch(k.ema_fwd, grid1(d, 128), .{ 128, 1, 1 }, 0, .{ self.main.output().ptr, self.prob2.ptr, self.cstart2.ptr, self.ccount2.ptr, self.zs2.ptr, ci(1), ci(Tc), ci(T_main), ci(d) });
+            try dev.launch(k.dechunk_fwd_var, grid1(Tc * d, 256), .{ 256, 1, 1 }, 0, .{ h2.ptr, self.zs2.ptr, self.cid2.ptr, self.fm_out.ptr, ci(1), ci(Tc), ci(T_main), ci(d) });
+            const tmp1 = try self.gpa.alloc(f32, Tc * d);
+            defer self.gpa.free(tmp1);
+            const c0_1: usize = if (Tc > 1) 1 else 0;
+            const inv1: f32 = 1.0 / @as(f32, @floatFromInt(Tc - c0_1));
+            if (embed_mode == 0 or !need_hi or embed_mode == 2) {
+                try dev.download(f32, tmp1, self.fm_out.slice(0, Tc * d));
+                for (c0_1..Tc) |ci_i| {
+                    const row = tmp1[ci_i * d ..][0..d];
+                    for (0..d) |f_i| out_embed[f_i] += row[f_i];
+                }
+                for (0..d) |f_i| out_embed[f_i] *= inv1;
+            }
+            if (need_hi) {
+                const prev_ad = if (self.moe) |*mo| (if (mo.addon) |ad| ad.active else false) else false;
+                self.setAddonActive(false);
+                defer self.setAddonActive(prev_ad);
+                try self.resetMem();
+                try self.fm.forwardMasked(dev, k, P, self.fm_out, d2.input(), 1, Tc, self.c.eps, false, false, self.ccount.ptr, Tc, Tc);
+                d2.dims.B = 1;
+                d2.dims.T = Tc;
+                d2.dims.ccount_ptr = self.ccount.ptr;
+                d2.dims.n_valid = Tc;
+                d2.dims.want_grad = false;
+                d2.moe = if (self.moe) |*mo| mo else null;
+                try d2.forward(dev, k, P);
+                try dev.download(f32, tmp1, d2.output().slice(0, Tc * d));
+                const dst = if (embed_mode == 2) out_embed[d .. 2 * d] else out_embed[0..d];
+                for (c0_1..Tc) |ci_i| {
+                    const row = tmp1[ci_i * d ..][0..d];
+                    for (0..d) |f_i| dst[f_i] += row[f_i];
+                }
+                for (0..d) |f_i| dst[f_i] *= inv1;
+            }
+            return;
+        }
+
         const tmp = try self.gpa.alloc(f32, T_main * d);
         defer self.gpa.free(tmp);
         const c0: usize = if (T_main > 1) 1 else 0;
@@ -1020,7 +1101,7 @@ pub const Model = struct {
     /// `embed_mode == 2`, else `d`) into `out_vecs[0 .. k_use * want_len]`. Returns `k_use`.
     pub fn extractTopChunkEmbeds(self: *Model, body_bytes: []const u8, embed_mode: u8, k_max: usize, out_vecs: []f32) !usize {
         const d: usize = self.c.d_model;
-        const need_hi = (embed_mode == 1 or embed_mode == 2) and self.main_hi != null and self.c.mem.enabled();
+        const need_hi = (embed_mode == 1 or embed_mode == 2) and (self.main_hi != null or self.c.hasL2HybridCls()) and self.c.mem.enabled();
         const want_len: usize = if (embed_mode == 2 and need_hi) 2 * d else d;
         std.debug.assert(out_vecs.len >= k_max * want_len);
         if (body_bytes.len == 0 or k_max == 0) return 0;
@@ -1049,7 +1130,8 @@ pub const Model = struct {
         try self.setBatch(in_h[0..L], tg_h[0..L]);
         try self.forward(false);
 
-        const T_main: usize = if (self.c.hasLevel2()) self.Tc2 else self.Tc;
+        const use_l2_emb = self.c.hasLevel2() and !self.c.hasL2HybridCls();
+        const T_main: usize = if (use_l2_emb) self.Tc2 else self.Tc;
         if (T_main == 0) return 0;
         const c0: usize = if (T_main > 1) 1 else 0;
         const avail = T_main - c0;
@@ -1059,18 +1141,18 @@ pub const Model = struct {
         var cstart2_h: [513]i32 = undefined;
         var loss_h: [513]f32 = undefined;
         try self.dev.download(i32, cstart_h[0..self.Tc], self.cstart.slice(0, self.Tc));
-        if (self.c.hasLevel2()) try self.dev.download(i32, cstart2_h[0..self.Tc2], self.cstart2.slice(0, self.Tc2));
+        if (use_l2_emb) try self.dev.download(i32, cstart2_h[0..self.Tc2], self.cstart2.slice(0, self.Tc2));
         try self.dev.download(f32, loss_h[0..L], self.loss_tok.slice(0, L));
 
         const ChunkScore = struct { ci: usize, surp: f32 };
         var scored: [513]ChunkScore = undefined;
         var ns: usize = 0;
         for (c0..T_main) |ci_i| {
-            const b0: usize = if (self.c.hasLevel2())
+            const b0: usize = if (use_l2_emb)
                 @intCast(@max(@as(i32, 0), cstart_h[@intCast(@max(@as(i32, 0), cstart2_h[ci_i]))]))
             else
                 @intCast(@max(@as(i32, 0), cstart_h[ci_i]));
-            const b1: usize = if (ci_i + 1 < T_main) (if (self.c.hasLevel2())
+            const b1: usize = if (ci_i + 1 < T_main) (if (use_l2_emb)
                 @intCast(@max(@as(i32, 0), cstart_h[@intCast(@max(@as(i32, 0), cstart2_h[ci_i + 1]))]))
             else
                 @intCast(@max(cstart_h[ci_i], cstart_h[ci_i + 1]))) else L;
@@ -1096,11 +1178,13 @@ pub const Model = struct {
         defer self.gpa.free(tmp_lo);
         const tmp_hi: []f32 = if (need_hi) try self.gpa.alloc(f32, T_main * d) else &.{};
         defer if (need_hi) self.gpa.free(tmp_hi);
+        const lo_buf = if (self.c.hasL2HybridCls()) self.fm_out else self.main.output();
+        const hi_buf = if (self.c.hasL2HybridCls()) self.dec2.?.output() else if (self.main_hi) |*mh| mh.output() else self.main.output();
         if (embed_mode == 0 or !need_hi or embed_mode == 2) {
-            try self.dev.download(f32, tmp_lo, self.main.output().slice(0, T_main * d));
+            try self.dev.download(f32, tmp_lo, lo_buf.slice(0, T_main * d));
         }
         if (need_hi) {
-            try self.dev.download(f32, tmp_hi, self.main_hi.?.output().slice(0, T_main * d));
+            try self.dev.download(f32, tmp_hi, hi_buf.slice(0, T_main * d));
         }
 
         for (0..k_use) |j| {
@@ -1376,7 +1460,34 @@ pub const Model = struct {
                         h2.ptr, kv.act_seq.ptr, kv.z_prev2.ptr, d2.input().ptr, ci(n_act), ci(d),
                     });
                 }
-                try d2.forwardStepVar(dev, k, P, &kv.dec2.?, 0, n_act, kv.act_seq, kv.act_cpos, null);
+                if (c.hasL2HybridCls()) {
+                    d2.moe = if (self.moe) |*mo| mo else null;
+                    if (self.moe) |*mo| if (mo.addon) |ad| {
+                        if (ad.active and ad.n_claimed > 0 and ad.c.sig_power > 0.0) {
+                            try dev.download(i32, kv.act_seq_h[0..n_act], kv.act_seq.slice(0, n_act));
+                            for (0..n_act) |ai| {
+                                const b_id: usize = @intCast(kv.act_seq_h[ai]);
+                                const src = kv.sig_ema_h[b_id * addonmod.sig_dim ..][0..addonmod.sig_dim];
+                                const dst = kv.sig_act_h[ai * addonmod.sig_dim ..][0..addonmod.sig_dim];
+                                var nsq: f32 = 0;
+                                for (src) |v| nsq += v * v;
+                                const inv: f32 = if (nsq > 1e-12) 1.0 / @sqrt(nsq) else 0.0;
+                                for (0..addonmod.sig_dim) |bi| dst[bi] = src[bi] * inv;
+                            }
+                            try dev.upload(f32, ad.sig_cur_d.slice(0, n_act * addonmod.sig_dim), kv.sig_act_h[0 .. n_act * addonmod.sig_dim]);
+                            ad.sig_ready = true;
+                        } else {
+                            ad.sig_ready = false;
+                        }
+                    };
+                }
+                defer if (c.hasL2HybridCls()) {
+                    if (self.moe) |*mo| if (mo.addon) |ad| {
+                        ad.sig_ready = false;
+                    };
+                };
+                const st_kv2: ?[]const Buf = if (c.hasL2HybridCls() and kv.s_topic.len > 0) kv.s_topic else null;
+                try d2.forwardStepVar(dev, k, P, &kv.dec2.?, 0, n_act, kv.act_seq, kv.act_cpos, st_kv2);
                 try dev.launch(k.bdet_ema_step, grid1(n_act * d, 256), .{ 256, 1, 1 }, 0, .{
                     d2.output().ptr, kv.act_seq.ptr, kv.act_cpos.ptr, kv.act_p.ptr, kv.z_prev.ptr, ci(n_act), ci(d),
                 });
@@ -1627,11 +1738,18 @@ pub const Model = struct {
     pub fn zeroUpperNonFfnGrads(self: *Model, include_dec: bool) !void {
         if (!self.c.mem.enabled()) return;
         try self.zeroLowerGrads();
-        const mid = self.c.mem.insertAfter(self.c.main_layers);
-        for (self.lay.main[mid..self.c.main_layers]) |lp| {
-            // In Layout, each layer is laid out contiguously as: g1, wqkv, wo, g2, w1, w2.
-            const attn_len = lp.g2.off - lp.g1.off;
-            try self.dev.zero(f32, self.grads.slice(lp.g1.off, attn_len));
+        if (self.c.hasLevel2() and !self.c.hasL2MainCls()) {
+            for (self.lay.dec2) |lp| {
+                const attn_len = lp.g2.off - lp.g1.off;
+                try self.dev.zero(f32, self.grads.slice(lp.g1.off, attn_len));
+            }
+        } else {
+            const mid = self.c.mem.insertAfter(self.c.main_layers);
+            for (self.lay.main[mid..self.c.main_layers]) |lp| {
+                // In Layout, each layer is laid out contiguously as: g1, wqkv, wo, g2, w1, w2.
+                const attn_len = lp.g2.off - lp.g1.off;
+                try self.dev.zero(f32, self.grads.slice(lp.g1.off, attn_len));
+            }
         }
         if (include_dec) {
             for (self.lay.dec) |lp| {
@@ -3697,6 +3815,192 @@ test "B-det N47: L2 pool_gate + FastMem + SlowMoE gradients, scoped backwardEx, 
     // 2. KvCache forwardDecodeStep parity against batch forward(false) (M=0 read-only & M!=0 committed)
     try model.setParams(p0);
     // Write a 12-byte intro into FastMem (stream 0) and commit it so M != 0 is exercised during L2 decode too!
+    try model.resetMem();
+    model.setShape(1, 12);
+    model.setMemMode(1, 12, true);
+    try model.setBatch(in_h[0..12], tg_h[0..12]);
+    try model.forward(false);
+    try model.commitMem(1);
+
+    model.setShape(B, T);
+    model.setMemMode(1, B * T, false);
+    try model.setBatch(&in_h, &tg_h);
+    try model.forward(false);
+    const ref_logits = try gpa.alloc(f32, N * 256);
+    defer gpa.free(ref_logits);
+    try dev.download(f32, ref_logits, model.logits.slice(0, N * 256));
+
+    var kv = try model.initKvCache(B, T);
+    defer kv.deinit();
+    var step_toks: [B]i32 = undefined;
+    var got_logits: [B * 256]f32 = undefined;
+    for (0..T) |pos| {
+        for (0..B) |b| step_toks[b] = in_h[b * T + pos];
+        try model.forwardDecodeStep(&kv, B, pos, &step_toks, true);
+        try dev.download(f32, &got_logits, model.logits.slice(0, B * 256));
+        for (0..B) |b| {
+            for (0..256) |v| {
+                try testing.expectApproxEqAbs(ref_logits[(b * T + pos) * 256 + v], got_logits[b * 256 + v], 2e-4);
+            }
+        }
+    }
+}
+
+test "B-det N47b: Hybrid L1-CLS (FastMem+SlowMoE in dec2) + L2-Global gradients, scoped backwardEx, and KvCache decode parity" {
+    const gpa = testing.allocator;
+    var dev = try gpu.testDevice();
+    defer dev.deinit();
+    try dev.setTf32(false);
+
+    const c: bc.BdetConfig = .{
+        .d_model = 64,
+        .n_heads = 2,
+        .d_ff = 128,
+        .enc_layers = 1,
+        .enc2_layers = 1,
+        .main_layers = 1,
+        .dec2_layers = 2,
+        .dec_layers = 1,
+        .enc_window = 7,
+        .mid_window = 7,
+        .dec2_window = 7,
+        .dec_window = 7,
+        .n_max = 4,
+        .n_max2 = 4,
+        .target_ratio = 2.0,
+        .target_ratio2 = 2.0,
+        .ratio_weight = 0.0,
+        .ratio_weight2 = 0.0,
+        .pool_gate = true,
+        .l1_cls = true,
+        .seq_len = 24,
+        .mem = .{
+            .heads = 4,
+            .d_k = 16,
+            .d_v = 16,
+            .topk = 2,
+            .layer = 1,
+            .beta_bias_init = 0.0,
+            .gamma_bias_init = 0.0,
+            .balance_weight = 0.0,
+            .write_l1 = 0.0,
+            .soft_norm = true,
+            .decay = true,
+        },
+        .moe = .{
+            .experts = 8,
+            .topk = 2,
+            .d_exp = 32,
+            .balance_weight = 0.0,
+            .topic_ema = 0.25,
+        },
+    };
+    try testing.expect(c.hasL2HybridCls());
+    try testing.expect(!c.hasL2MainCls());
+    const B: usize = 2;
+    const T: usize = 24;
+    const N = B * T;
+    var model = try Model.init(gpa, &dev, c, B);
+    defer model.deinit();
+    try testing.expectEqual(@as(usize, 2), model.lay.moe.len);
+
+    const p0 = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p0);
+    model.initParams(p0, 4720);
+    for (p0[model.lay.pool_g1.off..][0..model.lay.pool_g1.len()], 0..) |*x, i| x.* = 0.2 * @sin(@as(f32, @floatFromInt(i + 1)));
+    for (p0[model.lay.pool_g2.off..][0..model.lay.pool_g2.len()], 0..) |*x, i| x.* = -0.15 * @cos(@as(f32, @floatFromInt(i + 1)));
+
+    var in_h: [N]i32 = undefined;
+    var tg_h: [N]i32 = undefined;
+    var rng = Rng.init(4721);
+    for (0..B) |b| {
+        in_h[b * T] = 256;
+        for (0..T) |t_i| {
+            const ch: i32 = @intCast(32 + rng.below(60));
+            tg_h[b * T + t_i] = ch;
+            if (t_i + 1 < T) in_h[b * T + t_i + 1] = ch;
+        }
+    }
+
+    // 1. Full backward + scoped backwardEx(.main_moe) parity across both dec2 SlowMoE layers
+    try model.setParams(p0);
+    try model.resetMem();
+    model.setShape(B, T);
+    model.setMemMode(B, T, true);
+    try model.setBatch(&in_h, &tg_h);
+    try model.forward(true);
+    try model.backward();
+    const g = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g);
+    try model.getGrads(g);
+
+    const g_moe = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(g_moe);
+    try model.resetMem();
+    try model.forward(true);
+    try model.backwardEx(.main_moe, false);
+    try model.getGrads(g_moe);
+    for (model.lay.moe) |lp| {
+        inline for (.{ lp.w1, lp.w2 }) |ten| {
+            for (g[ten.off..][0..ten.len()], g_moe[ten.off..][0..ten.len()]) |a, b| {
+                try testing.expectApproxEqAbs(a, b, 5e-5);
+            }
+        }
+    }
+
+    // 2. Finite-difference gradient check across pool_g2, L1 FastMem, and both L1 SlowMoE layers
+    const p_tmp = try gpa.alloc(f32, model.paramTotal());
+    defer gpa.free(p_tmp);
+    const losses = try gpa.alloc(f32, N);
+    defer gpa.free(losses);
+    const eps_fd: f32 = 1e-3;
+    const tensors_to_check = [_]Tensor{
+        model.lay.pool_g2,
+        model.lay.mem.wk,
+        model.lay.mem.wv,
+        model.lay.mem.wb,
+        model.lay.mem.wo,
+        model.lay.moe[0].w1,
+        model.lay.moe[1].w2,
+    };
+    var n_nonzero: usize = 0;
+    for (tensors_to_check) |ten| {
+        var best_off = ten.off;
+        var best_abs: f32 = -1.0;
+        for (0..ten.len()) |j| {
+            const av = @abs(g[ten.off + j]);
+            if (av > best_abs) {
+                best_abs = av;
+                best_off = ten.off + j;
+            }
+        }
+        @memcpy(p_tmp, p0);
+        p_tmp[best_off] = p0[best_off] + eps_fd;
+        try model.setParams(p_tmp);
+        try model.resetMem();
+        try model.forward(false);
+        try model.getLosses(losses);
+        var lp: f64 = 0;
+        for (losses) |v| lp += v;
+        lp /= @as(f64, @floatFromInt(N));
+
+        p_tmp[best_off] = p0[best_off] - eps_fd;
+        try model.setParams(p_tmp);
+        try model.resetMem();
+        try model.forward(false);
+        try model.getLosses(losses);
+        var lm: f64 = 0;
+        for (losses) |v| lm += v;
+        lm /= @as(f64, @floatFromInt(N));
+
+        const fd: f64 = (lp - lm) / (2.0 * @as(f64, eps_fd));
+        if (@abs(fd) > 1e-5) n_nonzero += 1;
+        try testing.expectApproxEqAbs(fd, @as(f64, g[best_off]), 2e-3 * @max(@as(f64, 1.0), @abs(fd)));
+    }
+    try testing.expect(n_nonzero >= 6);
+
+    // 3. KvCache forwardDecodeStep parity with committed M != 0 + L1 SlowMoE topic EMA
+    try model.setParams(p0);
     try model.resetMem();
     model.setShape(1, 12);
     model.setMemMode(1, 12, true);

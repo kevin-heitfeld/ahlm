@@ -65,6 +65,8 @@ pub const HpgmTraining = struct {
     /// mu <- mu + rate_lr (rate - target), starting when the boundary freeze ends.
     target_rate: f32 = 0,
     rate_lr: f32 = 0.02,
+    /// N47b smooth quadratic proportional target-rate penalty weight (0 = off; e.g. 0.5 eliminates dual-ascent oscillation).
+    rate_weight: f32 = 0,
     /// Diagnostic: fix the posterior boundaries to the true ends of this source level
     /// (1 syllable, 2 motif, 3 regime; 0 = off). Needs <data>/{train,val}.labels.
     oracle_level: u8 = 0,
@@ -105,6 +107,8 @@ pub const HpgmTraining = struct {
             .tau = h.tau_start * std.math.pow(f32, h.tau_end / h.tau_start, prog),
             .sf_no_fb_tax = h.sf_no_fb_tax,
             .z_cat_bal = h.z_cat_bal,
+            .target_rate = h.target_rate,
+            .rate_weight = h.rate_weight,
         };
     }
 };
@@ -1117,8 +1121,9 @@ fn describeModel(cfg: anytype, n_params: usize, gpa: std.mem.Allocator, log: *Io
     } else {
         const c = cfg;
         if (c.hasLevel2()) {
-            try log.print("model: B-det (L=2{s}), d={d} H={d} ff={d} layers {d}/{d}/{d}/{d}/{d} (enc1/enc2/main/dec2/dec1), windows {d}/{d}/{d}, n_max {d}/{d}, target {d}x{d} (w {d}/{d}), {d} params", .{
+            try log.print("model: B-det (L=2{s}{s}), d={d} H={d} ff={d} layers {d}/{d}/{d}/{d}/{d} (enc1/enc2/main/dec2/dec1), windows {d}/{d}/{d}, n_max {d}/{d}, target {d}x{d} (w {d}/{d}), {d} params", .{
                 if (c.pool_gate) ", pool-gate" else if (c.pool_main) ", pool" else "",
+                if (c.hasL2HybridCls()) ", L1-CLS" else "",
                 c.d_model, c.n_heads, c.d_ff, c.enc_layers, c.enc2_layers, c.main_layers, c.dec2_layers, c.dec_layers,
                 c.enc_window, c.mid_window, c.dec_window, c.n_max, c.n_max2, c.target_ratio, c.target_ratio2, c.ratio_weight, c.ratio_weight2, n_params,
             });
@@ -1559,7 +1564,13 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         if (comptime is_hpgm) {
             if (hpgm_rate_active) {
                 last_rate = rate_sum * inv_ga;
-                rate_mu += o.hpgm.rate_lr * @as(f32, @floatCast(last_rate - o.hpgm.target_rate));
+                if (o.hpgm.rate_weight > 0) {
+                    if (o.hpgm.rate_lr > 0) {
+                        rate_mu = std.math.clamp(rate_mu * 0.995 + o.hpgm.rate_lr * @as(f32, @floatCast(last_rate - o.hpgm.target_rate)), -1.0, 1.0);
+                    }
+                } else {
+                    rate_mu += o.hpgm.rate_lr * @as(f32, @floatCast(last_rate - o.hpgm.target_rate));
+                }
             }
         }
         if (grad_acc) |gbuf| try dev.copy(f32, model.grads, gbuf);
@@ -1683,7 +1694,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
                     }
                 }
             }
-            if (is_hpgm and o.hpgm.target_rate > 0) try log.print("  rate {d:.3} mu {d:.3}", .{ last_rate, rate_mu });
+            if (is_hpgm and o.hpgm.target_rate > 0) try log.print("  rate {d:.3} mu {d:.3}", .{ last_rate, model.eff_rate_mu });
             if (is_hpgm) try log.print("  B/seg {d:.2}  D/R_M/R_z {d:.3}/{d:.3}/{d:.3}  beta_z {d:.2} tau {d:.2}", .{ model.bytesPerChunk(), train_rates[0], train_rates[1], train_rates[2], sched.beta_z, sched.tau });
             if (do_eval) try log.print("  val {d:.4} (true {d:.4}, gap {d:.4})", .{ last_val, bench.splits.val.true_bpb, last_val - bench.splits.val.true_bpb });
             if (do_eval and near != null) try log.print("  near-start gap {d:.4}", .{last_near - true_near});
@@ -1901,6 +1912,7 @@ fn runModel(comptime M: type, cfg_in: anytype, gpa: std.mem.Allocator, io: Io, o
         try j.fieldFloat("ratio_weight", c.ratio_weight);
         if (c.hasLevel2()) try j.fieldFloat("ratio_weight2", c.ratio_weight2);
         if (c.pool_main) try j.fieldBool("pool_main", true);
+        if (c.l1_cls) try j.fieldBool("l1_cls", true);
         if (c.pool_gate) {
             try j.fieldBool("pool_gate", true);
             if (try model.poolGateStats()) |pg| {
