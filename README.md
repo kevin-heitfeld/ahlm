@@ -3,11 +3,14 @@
 AHLM is a from-scratch Zig + CUDA research project studying two open problems of modern
 Transformers on **raw UTF-8 bytes** (`V = 256`, no tokenizer):
 
-1. **Learned multi-level byte hierarchies (M2–M4):** deterministic dynamic chunking (`B-det`) vs.
-   causal semi-Markov latent hierarchies (`HPGM`).
-2. **Lifelong continual & one-shot learning without catastrophic forgetting (N1–N46d):** a
+1. **Learned multi-level byte hierarchies (M2–M4, N44–N48b):** deterministic dynamic chunking
+   (`B-det` `L = 1` & unified `L = 2` with `--pool-gate`, `--l1-cls`, and zero-parameter
+   per-L1-query compressed-key sparse global attention `--l2-route-l1`) vs. `2×` faster
+   self-stabilized causal semi-Markov latent hierarchies (`HPGM` with `--z-cat-bal`,
+   `--rate-weight`, and $O(T)$ KV-cached prior generation).
+2. **Lifelong continual & one-shot learning without catastrophic forgetting (N1–N48b):** a
    **3-timescale Complementary Learning Systems (CLS)** architecture combining `B-det` dynamic
-   chunking (scaled to **`459.6M` params** with `--pool-gate` & `--dec-window 128` pretrained on 12 domains / 6 scripts + optional `1 KB` zero-English-drift script-adaptive UTF-8
+   chunking (scaled to **`459.6M` params** with `--pool-gate` & `--dec-window 128` pretrained on 12 domains / 6 scripts, and unified into `L = 2` `--l1-cls --l2-route-l1` + optional `1 KB` zero-English-drift script-adaptive UTF-8
    chunking `--chunk-utf8-adapt`), `0`-FLOP routed gated delta-rule **`FastMem`**, sparse
    hybrid-topic **`SlowMoE`** (`256` experts, `0.78%` active) + optional surprisal-gated
    centered/z-scored/UTF-8-signature-gated **`cur`-only dynamic `AddonMoE`** (`--addon-dynamic`
@@ -26,13 +29,13 @@ Transformers on **raw UTF-8 bytes** (`V = 256`, no tokenizer):
    routing, abstention, hop-depth, 3-timescale blending, and eviction/release thresholds.
 
 > **Start here — Consolidated Research Reports:**
-> - **Persistent Learning & Continual Adaptation Synthesis (N1–N46d):**
+> - **Persistent Learning & Continual Adaptation Synthesis (N1–N48b):**
 >   [docs/reports/persistent_learning_summary.md](docs/reports/persistent_learning_summary.md)
->   *(architecture, master results table, solved vs. cleanly falsified hypotheses, CLI recipes, and complete N4–N46d report index)*
+>   *(architecture, master results table, solved vs. cleanly falsified hypotheses, CLI recipes, and complete N4–N48b report index)*
 > - **Learned Hierarchies at Small Scale (M2–M4, `doclex16` & `doclex32`):**
 >   [docs/reports/hierarchy_at_small_scale.md](docs/reports/hierarchy_at_small_scale.md)
 
-## Headline Results (N16–N43b, Zero Retraining + Lightweight QA SFT)
+## Headline Results (N16–N48b, Zero Retraining + Lightweight QA SFT)
 
 All continual-learning results below run **zero retraining** on a single Wikipedia-only byte-level
 checkpoint (`n16-bdet384-hmoe256-enwiki-144k`: `145.1M` params, `val = 1.1397` BPB; and scaled
@@ -54,6 +57,7 @@ checkpoint (`n16-bdet384-hmoe256-enwiki-144k`: `145.1M` params, `val = 1.1397` B
 | **Unified learned end-to-end `MemController`** (`Ripple-3`, `HotpotQA`, `Mutable 256w`, `SQuAD 512w`, `10,240`-episode scale) | **ONE `2,602`-param (`~11 KB`) 4-head controller** (`--mem-ctrl`, `ctrl-train`, `6.3 s` CPU, uniform `--epi-hops 3`, zero hand-tuned thresholds!) | **Zero-shot across all 5 held-out benchmarks (N43/N43b)**: auto-calibrates hop depth (**`1.00` Mutable / `1.09` SQuAD / `1.93` HotpotQA [`81.2%` H2 @ `95.5%` P] / `3.00` Ripple-3 [`100%` H1/2/3 @ `100%` P]**); **beats every single pathway on BPB everywhere** & sets all-time records: **Ripple-3 `CTRL 0.8740` (`86.18%` top1, `54.17%` EM, `slow 51.6%` override, `dEnW −0.0017`)**, **HotpotQA `CTRL 0.5759` (`88.31%` top1, `41.67%` EM) & all-time closed-book `CTRL_CB 20.83%` EM**, **Mutable `256w` `xpara 88.3% @ 100% P` (`39.31%` EM N43, `94.5% / 0%`-stale Task A N43b)**, **bounded SQuAD `cap=128` `1.3251` / `8.17%` EM (`dEnW +0.0097`)**, and **`10,240`-episode scale (`0.8667` BPB / `21.68%` EM / `93.9%` P / `1.6–6.2%` FP = `2.3–8.8×` lower than EVT `rerank`)**! | [N43](docs/reports/persistent_learning_n43.md) |
 | **Real long-context byte hierarchies (`16–32 KiB` PG-19 Books & Python Code)** | Balanced discrete `--z-cat` (`K=64`, `--z-cat-bal 0.5`, `--sf-no-fb-tax`) HPGM & unified gated `L = 2` `B-det` (`--dec-window 256 --mid-window 64 --pool-gate`, streaming `KvCache`) | **Unified `L = 2` `B-det` beats `Flat W=1024` on BOTH `32 KiB` domains at `~30%` fewer FLOPs, and `32 KiB` discrete HPGM shatters prose records (N44–N45b)**: **ONE unified `L = 2` `B-det+pgate` (`dw=256, mw=64`)** beats `Flat W=1024` overall & on `far_recur` on BOTH **`32 KiB` Python code (`0.8890` [best `0.8863`] vs `0.8934`, `far 1.5117`, `−31.9%` FLOPs `5.09 MF/B`, `+3.7%` faster `567 kB/s`)** AND **`32 KiB` PG-19 books (`1.5973` vs `1.6017`, `far 1.8312`, `−27.5%` FLOPs `5.42 MF/B`)** (`16 KiB` `L=1` code `0.9148`, `far 0.9548`); **`32 KiB` balanced discrete HPGM (`64/64` codes, `W=4`)** shatters `books32` at **`1.5727` ELBO / `1.5263` `IWAE64`** (`−0.075` vs `Flat W=1024`, **`far 1.8019`**, `5.22 MF/B` = `−30.1%` FLOPs, `81.3%` word-end F1, `100%` UTF-8 prior samples `ref_bpb 1.9332`)! | [N44](docs/reports/persistent_learning_n44.md) · [N45](docs/reports/persistent_learning_n45.md) · [hierarchy](docs/reports/hierarchy_at_small_scale.md) |
 | **Unified `460M` Next-Gen Multi-Domain Base + GPU Speedups & FP-Calibrated `MemController` (`d=768`, `--pool-gate`, `--dec-window 128`, 12 domains / 6 scripts)** | `n46-bdet768-pgate-hmoe256-multimix-144k` (`val = 0.9870`, `14.0 h` on 1×L4) + elastic SFT (`val = 0.19995`, `+0.0001` drift) + `1536d` `n46b` keyers + `n46d-mem-ctrl` + `forwardPrefillKv` (`2.8–3.1×` faster `dream`, `1.7–1.9×` faster `recall`) + active-expert fused SlowMoE optimizer (`19–23%` faster `train`, **`1.44–1.62×` total `online` speedup!**) | **Shatters `n28` across every major continual benchmark at `0.0%` `xpara` `ctrl_FP` on 4/5 suites (N46–N46d)**: **10-dom / 6-script `seq10`** plunges **`AbsBPB 1.9433 → 1.1676` (`−0.776` BPB, `dEnW +0.0025`)**; **real `192w` HotpotQA `val` (100% tag-free)** hits **`59.90%` `epi` / `58.85%` `CTRL` EM (`bf1 0.4665`, `81.8%` J2, N46c)** and **`0.0%` `ctrl_FP` / `57.81%` `CTRL` / `LCS 81.3 B` + all-time closed-book `21.35%` `CTRL_CB` & bounded `cap=192` `34.90%` `slow_epi` EM (N46d)** (`42.71%` zero-SFT); **Mutable `256w`** shatters records at **`50.78%` `slow_epi` / `50.73%` `CTRL` / `50.44%` `hybrid` EM (`512/512` `100%` hit, `128/128` `100%` P/R, margin `+1.0326`, `0.0%` `ctrl_FP` @ `99.2%` P, Task A `83.6% / 0%`-stale, `slow 1.0965`)**; **`10,240`-episode scale** hits **`29.74%` `CTRL` EM (`3.14×` base, `+8.06 pp` vs `n28`, `bf1 0.8284`, `2.52 ms/q`, `0.0%` `ctrl_FP` @ `95.1%` P)**; **512w SQuAD `val`** hits **record `CTRL bf1 1.2450` / `CTRL_CB 1.3356` (`ctrl_FP 15.6%` = `4×` lower, `12.23%` N46b EM)**; **Ripple-3** hits **`64/64` (`100%` P/R), `slow_epi 48.78%` / `CTRL 48.61%` EM (`LCS 130.6 B`, `0.0%` `ctrl_FP`) & record closed-book `slow 15.10%` / `slow_sr 15.45%` EM**! | [N46](docs/reports/persistent_learning_n46.md) |
+| **Unified Track 1 + Track 2 Backbone (`L = 2` CLS + Sparse Global L1 Attn) & `2×` Faster Self-Stabilized `HPGM`** (`WorldStream`, unseen EnWiki `256w`, `16–32 KiB` Books) | `L = 2 B-det` (`--pool-gate --l1-cls --l2-route-k 16 --l2-route-l1`, zero new params, $O((T/16)^2)$ global + per-L1-query compressed-key sparse global attn) & packed `HPGM` (`--rate-weight`, $O(T)$ KV prior gen) | **Merges Track 1 & Track 2 into ONE superior backbone (N47–N48b)**: **N48b (`--l1-cls --l2-route-l1`) unanimously beats `L = 1 B-det` across EVERY SINGLE REGIME of unseen EnWiki `256w` online continual learning & 7-regime recall (`base 2.0607`, `slow 2.0236`, `epi 1.8262 / 50.8% hit / 25.2 B LCS`, `slow_epi 1.8052 / 62.64% top1 / 16.97% WE`, `hybrid 1.8047`, prequential `later_bf1 1.7756`, `2.64×` `η_end`, `dEnW +0.0028`)**, closes `89%` of `4 KiB` `WorldStream` (`1.3055` vs `1.2998`), and sets **new all-time `32 KiB` Books records (`1.5481` BPB, `far_recur 1.7568`, `near_recur 2.0304`) at `−11.2%` fewer inf FLOP/B than `Flat W = 1024` (`6.63` vs `7.47 MF/B`)**; **`2×` faster `HPGM`** (`413 kB/s` on `32 KiB` books, `1.5342` `IWAE64`, `0`-teacher `--rate-weight`) beats `L = 2 B-det+pgate` at `d = 512` by **`−0.0519` BPB (`−0.1246` `far_recur`, `−8.1%` FLOPs)**! | [N47](docs/reports/persistent_learning_n47.md) · [N48](docs/reports/persistent_learning_n48.md) |
 
 The original design and research plans live in [docs/planning/](docs/planning/):
 
@@ -102,7 +106,8 @@ The original design and research plans live in [docs/planning/](docs/planning/):
 | **N44 / N44b** | **Track 1 + Track 2 Unification on Real `16–32 KiB` Natural Text (`PG-19 Books`, `Python Code`) & `doclex32`**: balanced discrete `--z-cat-bal 0.5` HPGM, asymmetric `L = 2` `B-det` (`--dec-window 128`, `--mid-window 64`), & exact intra-doc `FastMem` curriculum | **complete** (`64/64` active MAP codes; `books16` HPGM **`1.6066` ELBO** [`−0.069` vs `B-det`, `far 1.8172`, `4.80 MF/B`]; FLOP-matched `code16` HPGM **`1.0714` ELBO / `1.0470` IWAE64** [`−0.381` vs `B-det`, `−0.309` vs `Flat`, `far 1.1807`, `5.36 MF/B`]; `L=2 dw128` hits **`1.6058` / `far 1.8386`** on `books32` & **`0.9705`** on `code32` at `−31%..−35%` FLOPs vs `Flat W=1024`; `doclex32` `L=2` record **`1.7085`**; [N44](docs/reports/persistent_learning_n44.md)) |
 | **N45a / N45b** | **Causal Segment Pooling (`--pool-main`) → Learned Per-Channel Gated Pooling (`--pool-gate`, streaming `KvCache`) in `B-det` (`L = 1` & `L = 2`) & First `32 KiB` Balanced Discrete HPGM** | **complete** (N45a proves `97%` of HPGM's `16 KiB` prose win is discrete latents + semi-Markov boundaries; N45b `--pool-gate` strictly beats unpooled & hard-pooled everywhere: **ONE unified `L=2` `B-det` (`dw=256, mw=64, --pool-gate`) beats `Flat W=1024` OVERALL & on `far_recur` on BOTH `32 KiB` code [`0.8890`/`0.8863`, `far 1.5117`, `−31.9%` FLOPs, `+3.7%` faster] AND `32 KiB` books [`1.5973`, `far 1.8312`, `−27.5%` FLOPs]**; `16 KiB` `L=1` code `0.9148` [`far 0.9548`]; and **`32 KiB` balanced discrete HPGM (`64/64` codes, `W=4`)** shatters `books32` at **`1.5727` ELBO / `1.5263` `IWAE64`** [`−0.075` vs `Flat W=1024`, `far 1.8019`, `−30.1%` FLOPs, `81.3%` word-end F1]; [N45](docs/reports/persistent_learning_n45.md)) |
 | **N46–N46d** | **Unified `459.6M` Next-Gen Multi-Domain Base (`d = 768`, `--pool-gate`, `--dec-window 128`, `H-MoE-256`, `12` domains / `6` scripts)** + elastic SFT + `1536d` `n46b` keyers + **N46c parallel `KvCache` prefill (`2.8–3.1×` faster `dream`, `1.7–1.9×` faster `recall`)** + **N46d active-expert fused SlowMoE optimizer (`19–23%` faster `train`, `1.44–1.62×` total `online` speedup) & FP-calibrated `n46d-mem-ctrl`** | **complete** (`val 0.9870`, `seq10 AbsBPB 1.1676` [`−0.776` BPB, `dEnW +0.0025`], real HotpotQA **`59.90%` `epi` / `58.85%` `CTRL` EM (N46c) & `0.0%` `ctrl_FP` / `21.35%` closed-book `CTRL_CB` / `34.90%` bounded `cap=192` / `LCS 81.3 B` (N46d)**, Mutable `256w` **`50.78%` `slow_epi` / `50.73%` `CTRL` EM (`128/128`, `512/512`, margin `+1.0326`, `0.0%` `ctrl_FP`, Task A `83.6% / 0%`-stale)**, `10K` scale **`29.74%` `CTRL` EM (`+8.06 pp` vs `n28`, `bf1 0.8284`, `2.52 ms/q`, `0.0%` `ctrl_FP` @ `95.1%` P)**, 512w SQuAD **record `CTRL bf1 1.2450` / `ctrl_FP 15.6%` / `12.23%` N46b EM**, Ripple-3 **`64/64` (`100%` P/R), `slow_epi 48.78%` / `CTRL 48.61%` EM (`0.0%` `ctrl_FP`), record closed-book `slow 15.10%` / `slow_sr 15.45%` EM**; [N46](docs/reports/persistent_learning_n46.md)) |
-| **Next** | Scaling balanced discrete `HPGM` / `L = 2` `B-det`, `100K+`-episode continual memory, and online verifiable-reward RL over consolidated `SlowMoE` | **planned** |
+| **N47–N48b** | **Direction 2 — Unified Track 1 + Track 2 Next-Gen Backbone (`L = 2 B-det + --pool-gate + --l1-cls + --l2-route-k 16 --l2-route-l1`) & `2×` Faster Self-Stabilized `HPGM` (`--rate-weight`, $O(T)$ KV prior gen, `d = 512`)** | **complete** (**`2.00×` faster `HPGM`** [`413 kB/s`, `1.5342` `IWAE64`, `d = 512` `−0.0519` BPB / `−0.1246` `far_recur` vs `L = 2 B-det+pgate` at `−8.1%` FLOPs, `--rate-weight 0.5` cures oscillation teacher-free]; **unified N48b `L = 2 + --l1-cls --l2-route-l1` unanimously beats `L = 1 B-det` across EVERY regime of unseen EnWiki `256w` online continual learning & recall [`base 2.0607`, `slow 2.0236`, `epi 1.8262 / 50.8% hit / 25.2 B LCS`, `slow_epi 1.8052`, `hybrid 1.8047`, `2.64×` `η_end`, `dEnW +0.0028`]**, closes `89%` of `4 KiB` `WorldStream` [`1.3055`], and sets **all-time `32 KiB` Books records [`1.5481` BPB, `far_recur 1.7568`] at `−11.2%` fewer inf FLOP/B than `Flat W = 1024`**; [N47](docs/reports/persistent_learning_n47.md) · [N48](docs/reports/persistent_learning_n48.md)) |
+| **Next** | Scaling unified `N48b` (`L = 2 + --pool-gate + --l1-cls + --l2-route-l1`) to `500M–1B` on `16–32 KiB` multi-domain pretraining, `100K+`-episode continual memory, and online verifiable-reward RL over consolidated `SlowMoE` | **planned** |
 
 ## Build and test
 
@@ -161,18 +166,18 @@ src/
     config.zig          flat Transformer config, parameter layout, initialisation
     bdet_config.zig     B-det learned byte-chunking config (with FastMem & SlowMoE)
     hpgm_config.zig     M4 HPGM (one latent level) config, parameter layout, FLOPs
-    kernels.cu          CUDA kernels (attention, RoPE, RMSNorm, grouped FP16 SlowMoE, stiffness, AdamW)
+    kernels.cu          CUDA kernels (attention, RoPE, RMSNorm, grouped FP16 SlowMoE, active-expert AdamW, sparse routed L1 attn, packed HPGM)
     ops.zig             shared GPU tensor ops & block primitives
-    stack.zig           transformer layer stack with optional FastMem & SlowMoE
+    stack.zig           transformer layer stack with optional FastMem, SlowMoE, & L1/L2 sparse global attention
     fastmem.zig         N4 sparse routed gated delta-rule associative memory (fp16/f32/int8)
-    slowmoe.zig         N7–N34 hybrid local+topic sparse SlowMoE FFN experts (up to 256E)
+    slowmoe.zig         N7–N48b hybrid local+topic sparse SlowMoE FFN experts (up to 256E)
     addon.zig           N22–N42b zero-init z-score + UTF-8 script-gated dynamic AddonMoE (`cur`-only, recycle-before-merge)
-    episodic.zig        N19–N43b compact LRU EpisodicStore (IVF/PLAID, prefix-filtered 4-gram/word, EVT rerank, tag-free `querySameSubject`/`supersedeSlot`, MemController pools)
-    keyer.zig           N21–N38 contrastive InfoNCE semantic keyer (`1024d lo_hi`, `K`-chunk MaxSim, `--keyer-strip-templates`)
-    controller.zig      N43/N43b unified 4-head learned MemController (`~11 KB`, `ctrl-train`, `--mem-ctrl`, `--ctrl-dump`)
+    episodic.zig        N19–N46d compact LRU EpisodicStore (IVF/PLAID, prefix-filtered 4-gram/word, EVT rerank, tag-free `querySameSubject`/`supersedeSlot`, MemController pools)
+    keyer.zig           N21–N46b contrastive InfoNCE semantic keyer (`<= 2048d lo_hi`, `K`-chunk MaxSim, `--keyer-strip-templates`)
+    controller.zig      N43–N46d unified 4-head learned MemController (`~11 KB`, `ctrl-train`, `--mem-ctrl`, `--ctrl-dump`)
     gpt.zig             flat GPU model + O(L) KV-cache + chunk embedding extraction
-    bdet.zig            B-det GPU model (`L=1/2`, L1 `FastMem`, `ChunkUtf8Adapter`, `O(L)` KV-cached decode, embeddings)
-    hpgm.zig            HPGM GPU model (Gaussian/Categorical latents, `--free-bits-end`, `--sf-no-fb-tax`)
+    bdet.zig            B-det GPU model (`L=1/2`, `--pool-gate`, `--l1-cls`, `--l2-route-k`, `--l2-route-l1`, `ChunkUtf8Adapter`, `O(L)` KV-cached decode & parallel prefill)
+    hpgm.zig            HPGM GPU model (segment-packed `main`, $O(T)$ KV prior gen, `--z-cat-bal`, `--rate-weight`, `FastMem` + `SlowMoE`)
     auxpred.zig         Architecture A auxiliary multi-horizon latent prediction
     ref.zig / ref_bdet.zig / ref_hpgm.zig   f64 CPU references & finite-difference verifiers
     train.zig           pretraining & warm-start SFT driver (`--init-from`, `--init-anchor-wd/clip`), resumable checkpoints, evaluation
@@ -192,7 +197,7 @@ colab/
   ahlm.ipynb / pack.sh / jobs-*.sh   Colab L4 training & online-sweep harness
 docs/
   planning/             original v0.1–v0.2 research planning documents
-  reports/              consolidated synthesis (`persistent_learning_summary.md`) + M2–M4 & N4–N43b reports
+  reports/              consolidated synthesis (`persistent_learning_summary.md`) + M2–M4 & N4–N48b reports
 ```
 
 ## M2: synthetic HSMM benchmark
